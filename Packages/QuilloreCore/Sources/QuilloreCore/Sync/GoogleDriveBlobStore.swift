@@ -27,6 +27,9 @@ public struct GoogleDriveConfiguration: Sendable, Equatable {
 /// resumable sessions and read the file one chunk at a time.
 public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     public static let keychainService = "com.nullskymc.quillore.gdrive"
+    private static let maxAppPropertyBytes = 124
+    private static let objectKeyProperty = "quillore_object_key"
+    private static let objectKeyHashProperty = "quillore_key_sha256"
     public let backendKind = "gdrive"
     public let configuration: GoogleDriveConfiguration
     public let transfer: GoogleDriveTransferOptions
@@ -95,7 +98,7 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         if let providerId, !providerId.isEmpty {
             let url = try filesURL(
                 path: providerId,
-                query: [URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties")]
+                query: [URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties,description")]
             )
             let response = try await send(method: "GET", url: url, body: nil)
             if response.statusCode == 404 {
@@ -104,7 +107,12 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
             try accept(response, allowing: [200])
             return try descriptor(objectKey: objectKey, json: response.body)
         }
-        let query = "appProperties has { key='quillore_object_key' and value='\(escapeQuery(objectKey))' } and trashed = false"
+        let query: String
+        if Self.fitsAppProperty(key: Self.objectKeyProperty, value: objectKey) {
+            query = "appProperties has { key='\(Self.objectKeyProperty)' and value='\(escapeQuery(objectKey))' } and trashed = false"
+        } else {
+            query = "appProperties has { key='\(Self.objectKeyHashProperty)' and value='\(Self.objectKeyHash(objectKey))' } and trashed = false"
+        }
         let files = try await listFiles(query: query)
         guard let file = files.first else { return nil }
         return try descriptor(objectKey: objectKey, file: file)
@@ -247,13 +255,21 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         let parents = (try jsonObject(info.body)["parents"] as? [String]) ?? []
         var query = [
             URLQueryItem(name: "addParents", value: parent),
-            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties"),
+            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties,description"),
         ]
         if let remove = parents.first {
             query.append(URLQueryItem(name: "removeParents", value: remove))
         }
         let patchURL = try filesURL(path: fileID, query: query)
-        let body = try JSONSerialization.data(withJSONObject: ["name": fileName], options: [.sortedKeys])
+        let built = Self.fileMetadataProperties(objectKey: newKey, sha256: existing.sha256, clearOversizedObjectKey: true)
+        var patchMetadata: [String: Any] = [
+            "name": fileName,
+            "appProperties": built.appProperties,
+        ]
+        if let description = built.description {
+            patchMetadata["description"] = description
+        }
+        let body = try JSONSerialization.data(withJSONObject: patchMetadata, options: [.sortedKeys])
         let response = try await send(method: "PATCH", url: patchURL, body: body)
         try accept(response, allowing: [200])
         return try descriptor(objectKey: newKey, json: response.body, fallbackSHA256: existing.sha256, fallbackSize: existing.sizeBytes)
@@ -278,16 +294,12 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     }
 
     public func list(prefix: String) async throws -> [BlobDescriptor] {
-        let query: String
-        if prefix.isEmpty {
-            query = "trashed = false and appProperties has { key='quillore_object_key' }"
-        } else {
-            query = "trashed = false and appProperties has { key='quillore_object_key' and value contains '\(escapeQuery(prefix))' }"
-        }
+        let query = "trashed = false and (appProperties has { key='\(Self.objectKeyProperty)' } or appProperties has { key='\(Self.objectKeyHashProperty)' })"
         let files = try await listFiles(query: query)
         var descriptors: [BlobDescriptor] = []
         for file in files {
-            guard let key = file.appProperties?["quillore_object_key"], key.hasPrefix(prefix) else { continue }
+            let key = file.appProperties?[Self.objectKeyProperty] ?? file.description
+            guard let key, key.hasPrefix(prefix) else { continue }
             descriptors.append(try descriptor(objectKey: key, file: file))
         }
         return descriptors.sorted { $0.objectKey < $1.objectKey }
@@ -333,17 +345,14 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         let existing = try await stat(objectKey: objectKey, providerId: nil)
         let parent = try await ensureParentFolder(objectKey: objectKey)
         let fileName = objectKey.split(separator: "/").last.map(String.init) ?? objectKey
-        var properties = [
-            "quillore_sha256": sha256,
-            "quillore_object_key": objectKey,
-        ]
-        if let zoteroKey = ZoteroObjectKey.zoteroKey(in: objectKey) {
-            properties["quillore_zotero_key"] = zoteroKey
-        }
+        let built = Self.fileMetadataProperties(objectKey: objectKey, sha256: sha256)
         var metadata: [String: Any] = [
             "name": fileName,
-            "appProperties": properties,
+            "appProperties": built.appProperties,
         ]
+        if let description = built.description {
+            metadata["description"] = description
+        }
         let fileID = existing?.providerId
         if fileID == nil {
             metadata["parents"] = [parent]
@@ -388,7 +397,7 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         }
         components.queryItems = [
             URLQueryItem(name: "uploadType", value: "resumable"),
-            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties"),
+            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties,description"),
         ]
         guard let url = components.url else {
             throw BlobStoreError.io("Invalid Drive upload URL")
@@ -605,7 +614,7 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         repeat {
             var queryItems = [
                 URLQueryItem(name: "q", value: query),
-                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,size,md5Checksum,modifiedTime,appProperties)"),
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,size,md5Checksum,modifiedTime,appProperties,description)"),
                 URLQueryItem(name: "pageSize", value: "100"),
                 URLQueryItem(name: "spaces", value: "drive"),
             ]
@@ -716,6 +725,41 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     private func escapeQuery(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
     }
+
+    private static func fitsAppProperty(key: String, value: String) -> Bool {
+        key.utf8.count + value.utf8.count <= maxAppPropertyBytes
+    }
+
+    private static func objectKeyHash(_ objectKey: String) -> String {
+        ContentHash.sha256Hex(data: Data(objectKey.utf8))
+    }
+
+    /// Google Drive limits each `appProperties` entry (`key + value`) to 124 UTF-8 bytes.
+    /// Oversized object keys are indexed by `quillore_key_sha256` and stored verbatim in `description`.
+    private static func fileMetadataProperties(
+        objectKey: String,
+        sha256: String?,
+        clearOversizedObjectKey: Bool = false
+    ) -> (appProperties: [String: Any], description: String?) {
+        var properties: [String: Any] = [
+            objectKeyHashProperty: objectKeyHash(objectKey),
+        ]
+        if let sha256, !sha256.isEmpty {
+            properties["quillore_sha256"] = sha256
+        }
+        if let zoteroKey = ZoteroObjectKey.zoteroKey(in: objectKey),
+           fitsAppProperty(key: "quillore_zotero_key", value: zoteroKey) {
+            properties["quillore_zotero_key"] = zoteroKey
+        }
+        if fitsAppProperty(key: objectKeyProperty, value: objectKey) {
+            properties[objectKeyProperty] = objectKey
+            return (properties, nil)
+        }
+        if clearOversizedObjectKey {
+            properties[objectKeyProperty] = NSNull()
+        }
+        return (properties, objectKey)
+    }
 }
 
 enum ZoteroObjectKey {
@@ -740,4 +784,5 @@ private struct DriveFile: Decodable {
     var md5Checksum: String?
     var modifiedTime: String?
     var appProperties: [String: String]?
+    var description: String?
 }
