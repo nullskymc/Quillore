@@ -2,6 +2,7 @@ import { useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t } from "../i18n"
 import type { ZoteroAccountStatus } from "../types"
+import { ExternalIcon, EyeIcon, EyeSlashIcon } from "./Icons"
 
 const ZOTERO_KEY_URL = "https://www.zotero.org/settings/keys/new"
 const ZOTERO_KEYS_URL = "https://www.zotero.org/settings/keys"
@@ -71,6 +72,7 @@ export function ZoteroKeyForm({
           }}
         >
           {t("zoteroEditPermsLink")}
+          <ExternalIcon size={12} />
         </button>
         {error ? <p className="settings-error">{error}</p> : null}
       </div>
@@ -85,6 +87,7 @@ export function ZoteroKeyForm({
         </p>
         <div className="settings-actions">
           <button type="button" className="tool-btn" onClick={() => void createKey()} disabled={disabled}>
+            <ExternalIcon size={13} />
             {busy === "link" ? t("opening") : t("createKeyOnZotero")}
           </button>
         </div>
@@ -111,8 +114,16 @@ export function ZoteroKeyForm({
                 }
               }}
             />
-            <button type="button" className="tool-btn" aria-pressed={reveal} disabled={locked || !inApp} onClick={() => setReveal(!reveal)}>
-              {reveal ? t("hide") : t("show")}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-pressed={reveal}
+              aria-label={reveal ? t("hide") : t("show")}
+              title={reveal ? t("hide") : t("show")}
+              disabled={locked || !inApp}
+              onClick={() => setReveal(!reveal)}
+            >
+              {reveal ? <EyeSlashIcon size={15} /> : <EyeIcon size={15} />}
             </button>
           </span>
         </label>

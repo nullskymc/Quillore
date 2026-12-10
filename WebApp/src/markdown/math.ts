@@ -4,6 +4,7 @@
 // depends on style attributes that the sanitizer strips.
 import katex from "katex"
 import type { TokenizerAndRendererExtension, Tokens } from "marked"
+import { CHECK_ICON_BODY, COPY_ICON_BODY, svgIconHtml } from "../components/Icons"
 import { t } from "../i18n"
 
 type MathToken = Tokens.Generic & { text: string; displayMode: boolean; block: boolean }
@@ -20,12 +21,8 @@ const BLOCK_ENV = new RegExp(`^ {0,3}(\\\\begin\\{(${ENV})\\}[\\s\\S]+?\\\\end\\
 const INLINE_ENV = new RegExp(`^(\\\\begin\\{(${ENV})\\}[\\s\\S]+?\\\\end\\{\\2\\})`)
 const ENV_AT = new RegExp(`^\\\\begin\\{(?:${ENV})\\}`)
 const MATH_FENCE = /^(math|katex|tex)$/i
-const svgIcon = (body: string) =>
-  `<svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`
-const COPY_ICON = svgIcon(
-  '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
-)
-const CHECK_ICON = svgIcon('<path d="M20 6 9 17l-5-5"/>')
+const COPY_ICON = svgIconHtml(COPY_ICON_BODY, 13)
+const CHECK_ICON = svgIconHtml(CHECK_ICON_BODY, 13)
 
 function slot(token: MathToken): string {
   const tag = token.block ? "div" : "span"

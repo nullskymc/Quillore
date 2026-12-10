@@ -28,7 +28,7 @@ import { copyToClipboard, ItemMetadataFacts } from "./Annotations"
 import { AttachmentIcon, AvailabilityBadge } from "./Children"
 import { openContextMenu } from "./ContextMenu"
 import { EditToast } from "./EditToast"
-import { CloseIcon, CopyIcon, DocIcon, ExternalIcon, NoteIcon, PenIcon, SidebarIcon } from "./Icons"
+import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, DocIcon, ExternalIcon, NoteIcon, PaperclipIcon, PenIcon, SidebarIcon } from "./Icons"
 import { NotesPane } from "./NotesPane"
 import { PdfView } from "./PdfView"
 import "./tabs.css"
@@ -64,6 +64,7 @@ function Overview({ item }: { item: LibraryItem }) {
         <h3>
           {t("attachments")}<span className="h-count">{item.attachments.length}</span>
           <button type="button" className="text-btn" onClick={() => void attachPdfToItem(item.key)}>
+            <PaperclipIcon size={12} />
             {t("attachPdf")}
           </button>
         </h3>
@@ -89,6 +90,7 @@ function Overview({ item }: { item: LibraryItem }) {
           {item.notes.length > 0 ? (
             <button type="button" className="text-btn" onClick={() => setReaderTab("notes")}>
               {t("viewAll")}
+              <ChevronRightIcon size={12} />
             </button>
           ) : null}
         </h3>
@@ -198,9 +200,15 @@ function Cite({ item }: { item: LibraryItem }) {
       <div className="code-card">
         <div className="code-head">
           <span>BibTeX</span>
-          <button type="button" className="text-btn" onClick={() => void copyText("bibtex", text)}>
-            <CopyIcon size={13} />
-            {copied.value === "bibtex" ? t("copied") : t("copy")}
+          <button
+            type="button"
+            className={copied.value === "bibtex" ? "icon-btn copied" : "icon-btn"}
+            style={{ width: "24px", height: "24px" }}
+            title={copied.value === "bibtex" ? t("copied") : t("copy")}
+            aria-label={copied.value === "bibtex" ? t("copied") : t("copy")}
+            onClick={() => void copyText("bibtex", text)}
+          >
+            {copied.value === "bibtex" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
           </button>
         </div>
         <pre className="code">{text}</pre>
@@ -441,13 +449,23 @@ export function Reader() {
         <span className="bar-spacer" />
         {item ? (
           <>
-            <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)} title={t("editItemInfo")}>
-              <PenIcon size={14} />
-              {t("edit")}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => openEditItemModal(item)}
+              title={t("editItemInfo")}
+              aria-label={t("editItemInfo")}
+            >
+              <PenIcon size={15} />
             </button>
-            <button type="button" className="tool-btn" onClick={() => void copyText("cite", bibtex(item))} title={t("copyBibtexTitle")}>
-              <CopyIcon size={14} />
-              {copied.value === "cite" ? t("copied") : t("copyCitation")}
+            <button
+              type="button"
+              className={copied.value === "cite" ? "icon-btn copied" : "icon-btn"}
+              onClick={() => void copyText("cite", bibtex(item))}
+              title={copied.value === "cite" ? t("copiedBibtex") : t("copyBibtexTitle")}
+              aria-label={t("copyCitation")}
+            >
+              {copied.value === "cite" ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
             </button>
           </>
         ) : null}

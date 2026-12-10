@@ -3,6 +3,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { t } from "../i18n"
 import { conflictsOpen } from "../state"
 import type { SyncConflict, SyncConflictList, SyncNoteFile } from "../types"
+import { CloseIcon, FolderIcon } from "./Icons"
 
 function getSampleList(): SyncConflictList {
   return {
@@ -104,8 +105,14 @@ export function ConflictsPanel() {
       <div className="conflict-window" role="dialog" aria-modal="true" aria-labelledby="conflict-title">
         <header className="settings-head">
           <h2 id="conflict-title">{t("syncConflicts")}</h2>
-          <button type="button" className="tool-btn" onClick={() => (conflictsOpen.value = false)}>
-            {t("done")}
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t("done")}
+            title={`${t("done")} (Esc)`}
+            onClick={() => (conflictsOpen.value = false)}
+          >
+            <CloseIcon size={14} />
           </button>
         </header>
         <div className="conflict-body">
@@ -151,6 +158,7 @@ export function ConflictsPanel() {
                   <li key={file.path || file.name}>
                     <span>{file.name}</span>
                     <button type="button" className="text-btn" disabled={!inApp || !file.path} onClick={() => void reveal(file)}>
+                      <FolderIcon size={12} />
                       {t("revealInFinder")}
                     </button>
                   </li>

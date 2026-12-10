@@ -15,7 +15,7 @@ import { locale, t } from "../i18n"
 import { MarkdownView } from "../markdown/render"
 import { focusedChildKey } from "../state"
 import type { LibraryItem, Note } from "../types"
-import { NoteIcon } from "./Icons"
+import { CheckIcon, NoteIcon, PenIcon, PlusIcon, TrashIcon } from "./Icons"
 import "./editing.css"
 
 export function NotesPane({ item }: { item: LibraryItem }) {
@@ -43,6 +43,7 @@ export function NotesPane({ item }: { item: LibraryItem }) {
       {draft?.noteKey === null ? <NoteEditor key="new-note" title={t("newNote")} saving={saving} /> : null}
       {draft?.noteKey === null ? null : (
         <button type="button" className="text-btn note-new" onClick={() => beginNoteEdit(item.key, null)}>
+          <PlusIcon size={13} />
           {t("newNote")}
         </button>
       )}
@@ -90,11 +91,25 @@ function NoteView({ itemKey, note, focused }: { itemKey: string; note: Note; foc
             </span>
           ) : (
             <>
-              <button type="button" className="text-btn" onClick={() => beginNoteEdit(itemKey, note)}>
-                {t("edit")}
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: "24px", height: "24px" }}
+                title={t("edit")}
+                aria-label={t("edit")}
+                onClick={() => beginNoteEdit(itemKey, note)}
+              >
+                <PenIcon size={13} />
               </button>
-              <button type="button" className="text-btn note-delete" onClick={() => askDeleteNote(note.key)}>
-                {t("delete")}
+              <button
+                type="button"
+                className="icon-btn note-delete"
+                style={{ width: "24px", height: "24px" }}
+                title={t("delete")}
+                aria-label={t("delete")}
+                onClick={() => askDeleteNote(note.key)}
+              >
+                <TrashIcon size={13} />
               </button>
             </>
           )}
@@ -167,6 +182,7 @@ function NoteEditor({ title, saving }: { title: string; saving: boolean }) {
           {t("cancel")}
         </button>
         <button type="button" className="tool-btn note-save" disabled={saving} onClick={() => void saveNoteDraft()}>
+          <CheckIcon size={13} />
           {saving ? t("savingShort") : t("save")}
         </button>
       </div>

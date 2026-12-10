@@ -2,7 +2,7 @@ import { render } from "preact"
 import { App } from "./app"
 import { loadShellVersion, setOpenSettingsHandler } from "./bridge"
 import { copyToClipboard } from "./components/Annotations"
-import { initLanguageFromBridge, t } from "./i18n"
+import { initLanguageFromBridge } from "./i18n"
 import "./markdown/markdown.css"
 import { openSettings } from "./state"
 import "./styles.css"
@@ -20,10 +20,8 @@ document.addEventListener("click", (event) => {
     ? (copy.getAttribute("data-copy") ?? "")
     : (copy.closest(".code-block")?.querySelector("code")?.textContent ?? "")
   void copyToClipboard(text)
-  if (!isMath) copy.textContent = "✓"
   copy.classList.add("done")
   window.setTimeout(() => {
-    if (!isMath) copy.textContent = t("copy")
     copy.classList.remove("done")
   }, 1400)
 })

@@ -18,19 +18,34 @@ import type {
   ZoteroPermissions,
 } from "../types"
 import { explainMissing } from "./missingFiles"
+import {
+  BooksIcon,
+  CheckIcon,
+  CloseIcon,
+  CloudIcon,
+  CopyIcon,
+  FolderIcon,
+  InfoIcon,
+  PersonCircleIcon,
+  SlidersIcon,
+  SparklesIcon,
+  StorageIcon,
+  SyncIcon,
+  TerminalIcon,
+} from "./Icons"
 import { ZoteroKeyForm } from "./ZoteroKeyForm"
 import "./settings-cli.css"
 import "./settings-gdrive.css"
 
-const sections: { id: string; labelKey: MessageKey }[] = [
-  { id: "general", labelKey: "settingsGeneral" },
-  { id: "zotero", labelKey: "settingsZotero" },
-  { id: "library", labelKey: "settingsLibrary" },
-  { id: "drive", labelKey: "settingsDrive" },
-  { id: "storage", labelKey: "settingsStorage" },
-  { id: "search", labelKey: "settingsSearch" },
-  { id: "cli", labelKey: "settingsCli" },
-  { id: "about", labelKey: "settingsAbout" },
+const sections: { id: SectionId; labelKey: MessageKey; icon: () => preact.JSX.Element }[] = [
+  { id: "general", labelKey: "settingsGeneral", icon: () => <SlidersIcon size={15} /> },
+  { id: "zotero", labelKey: "settingsZotero", icon: () => <PersonCircleIcon size={15} /> },
+  { id: "library", labelKey: "settingsLibrary", icon: () => <BooksIcon size={15} /> },
+  { id: "drive", labelKey: "settingsDrive", icon: () => <CloudIcon size={15} /> },
+  { id: "storage", labelKey: "settingsStorage", icon: () => <StorageIcon size={15} /> },
+  { id: "search", labelKey: "settingsSearch", icon: () => <SparklesIcon size={15} /> },
+  { id: "cli", labelKey: "settingsCli", icon: () => <TerminalIcon size={15} /> },
+  { id: "about", labelKey: "settingsAbout", icon: () => <InfoIcon size={15} /> },
 ]
 
 type SectionId = "general" | "zotero" | "library" | "drive" | "storage" | "search" | "cli" | "about"
@@ -238,9 +253,10 @@ export function SettingsPanel() {
               type="button"
               className={section === item.id ? "settings-nav-btn active" : "settings-nav-btn"}
               aria-current={section === item.id ? "page" : undefined}
-              onClick={() => selectSection(item.id as SectionId)}
+              onClick={() => selectSection(item.id)}
             >
-              {t(item.labelKey)}
+              {item.icon()}
+              <span>{t(item.labelKey)}</span>
             </button>
           ))}
           <span className="settings-nav-version mono">{appVersion ? `v${appVersion}` : "Quillore"}</span>
@@ -248,8 +264,14 @@ export function SettingsPanel() {
         <section className="settings-main">
           <header className="settings-head">
             <h2 id="settings-title">{title}</h2>
-            <button type="button" className="tool-btn" onClick={() => closeSettings()}>
-              {t("done")}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t("done")}
+              title={`${t("done")} (Esc)`}
+              onClick={() => closeSettings()}
+            >
+              <CloseIcon size={14} />
             </button>
           </header>
           <div className="settings-content">
@@ -427,6 +449,7 @@ function ZoteroSection({
           ) : (
             <div className="settings-actions" style={{ marginTop: 0 }}>
               <button type="button" className="tool-btn" onClick={onVerify} disabled={locked || busy !== null}>
+                <SyncIcon size={13} />
                 {busy === "verify" ? t("reverifying") : t("reverify")}
               </button>
               <button type="button" className="tool-btn settings-danger" onClick={onAskDisconnect} disabled={locked || busy !== null}>
@@ -494,6 +517,7 @@ function LibrarySection({
             onClick={onChoose}
             disabled={locked || busy !== null}
           >
+            <FolderIcon size={13} />
             {busy === "vault" ? t("choosing") : vaultReady ? t("changeFolderDots") : t("chooseFolderDots")}
           </button>
         </div>
@@ -563,6 +587,7 @@ function LinkedPDFCard({ locked }: { locked: boolean }) {
       {backlog.missing > 0 ? (
         <div className="settings-actions">
           <button type="button" className="settings-primary" onClick={() => void pick()} disabled={locked || busy}>
+            <FolderIcon size={13} />
             {busy ? t("copying") : t("chooseFolderDots")}
           </button>
         </div>
@@ -922,6 +947,7 @@ function StorageSection({
             <span className="settings-keyline">
               <input value={settings.localBlobPath ?? ""} disabled={locked} spellcheck={false} onInput={(event) => patch({ localBlobPath: (event.currentTarget as HTMLInputElement).value })} />
               <button type="button" className="tool-btn" disabled={locked || busy !== null} onClick={() => void pickDirectory()}>
+                <FolderIcon size={13} />
                 {busy === "pick" ? t("choosing") : t("chooseFolderDots")}
               </button>
             </span>
@@ -1300,8 +1326,14 @@ function CLISection({ locked }: { locked: boolean }) {
             <p>{t("cliPathMissing")}</p>
             <div className="settings-cli-command">
               <code>{PATH_HINT}</code>
-              <button type="button" className="tool-btn" onClick={() => void copyPath()}>
-                {t("copy")}
+              <button
+                type="button"
+                className={copied ? "icon-btn copied" : "icon-btn"}
+                title={copied ? t("copied") : t("copy")}
+                aria-label={copied ? t("copied") : t("copy")}
+                onClick={() => void copyPath()}
+              >
+                {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
               </button>
             </div>
             {copied ? <p className="settings-alert-inline">{t("copied")}</p> : null}

@@ -1,4 +1,3 @@
-import { signal } from "@preact/signals"
 import { useEffect, useState } from "preact/hooks"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import {
@@ -11,15 +10,20 @@ import {
 import { openEditItemModal } from "../edit-state"
 import { t } from "../i18n"
 import { authorFull, citeKey, kindLabel } from "../library"
+import { persistedSignal } from "../storage"
 import type { LibraryItem } from "../types"
-import { ChevronIcon, CopyIcon, ExternalIcon, PenIcon, SidebarIcon } from "./Icons"
+import { AnnotationsIcon, CheckIcon, ChevronIcon, CopyIcon, ExternalIcon, HighlighterIcon, InfoIcon, PenIcon, SyncIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import "./annotations.css"
 import "./reader-inspector.css"
 
 export type RightInspectorTab = "annotations" | "info"
 
-export const rightInspectorTab = signal<RightInspectorTab>("annotations")
+export const rightInspectorTab = persistedSignal<RightInspectorTab>(
+  "quillore.rightInspectorTab",
+  "annotations",
+  (raw) => (raw === "info" ? "info" : "annotations"),
+)
 
 export async function copyToClipboard(text: string): Promise<void> {
   try {
@@ -51,27 +55,6 @@ export function safeExternalUrl(url?: string | null): string | null {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null
 }
 
-function InfoIcon({ size = 14 }: { size?: number }) {
-  return (
-    <svg
-      className="icon"
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="8" cy="8" r="5.75" />
-      <path d="M8 7.3 V11.2" />
-      <path d="M8 4.9 V5.0" />
-    </svg>
-  )
-}
-
 function toggleRightTab(target: RightInspectorTab): void {
   if (annotationSidebarOpen.value && rightInspectorTab.value === target) {
     annotationSidebarOpen.value = false
@@ -94,11 +77,13 @@ export function AnnotationTools() {
     <div className="ann-tools">
       <button
         type="button"
-        className={active ? "tool-btn active" : "tool-btn"}
+        className={active ? "icon-btn active" : "icon-btn"}
         aria-pressed={active}
+        aria-label={t("highlight")}
+        title={t("highlight")}
         onClick={() => (highlightMode.value = !highlightMode.value)}
       >
-        {t("highlight")}
+        <HighlighterIcon size={15} />
       </button>
       <div className="ann-swatches" role="radiogroup" aria-label={t("highlightColorAria")}>
         {ZOTERO_COLORS.map((swatch) => (
@@ -119,21 +104,25 @@ export function AnnotationTools() {
       </div>
       <button
         type="button"
-        className={annotationsActive ? "tool-btn active" : "tool-btn"}
+        className={annotationsActive ? (count > 0 ? "tool-btn active" : "icon-btn active") : (count > 0 ? "tool-btn" : "icon-btn")}
+        style={count > 0 ? { padding: "0 8px", gap: "4px" } : undefined}
         aria-pressed={annotationsActive}
+        aria-label={count > 0 ? t("annotationsWithCount", count) : t("annotations")}
+        title={count > 0 ? t("annotationsWithCount", count) : t("annotations")}
         onClick={() => toggleRightTab("annotations")}
       >
-        <SidebarIcon size={14} />
-        {count > 0 ? t("annotationsWithCount", count) : t("annotations")}
+        <AnnotationsIcon size={15} />
+        {count > 0 ? <span className="tool-btn-badge">{count}</span> : null}
       </button>
       <button
         type="button"
-        className={infoActive ? "tool-btn active" : "tool-btn"}
+        className={infoActive ? "icon-btn active" : "icon-btn"}
         aria-pressed={infoActive}
+        aria-label={t("info")}
+        title={t("info")}
         onClick={() => toggleRightTab("info")}
       >
-        <InfoIcon size={14} />
-        {t("info")}
+        <InfoIcon size={15} />
       </button>
     </div>
   )
@@ -218,9 +207,14 @@ export function ItemMetadataFacts({
           {variant === "inspector" ? (
             <span className="inspector-cite-row">
               <span className="cite-pill mono">{key}</span>
-              <button type="button" className="inspector-copy-btn" onClick={copyCite} title={t("copyCiteKey")}>
-                <CopyIcon size={11} />
-                {copiedCite ? t("copied") : t("copy")}
+              <button
+                type="button"
+                className={copiedCite ? "inspector-copy-btn copied" : "inspector-copy-btn"}
+                onClick={copyCite}
+                title={copiedCite ? t("copied") : t("copyCiteKey")}
+                aria-label={copiedCite ? t("copied") : t("copyCiteKey")}
+              >
+                {copiedCite ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
               </button>
             </span>
           ) : (
@@ -280,10 +274,10 @@ function InfoInspector({ item }: { item: LibraryItem }) {
             type="button"
             className="inspector-edit-btn"
             title={t("editItemInfo")}
+            aria-label={t("editItemInfo")}
             onClick={() => openEditItemModal(item)}
           >
-            <PenIcon size={12} />
-            {t("edit")}
+            <PenIcon size={13} />
           </button>
         </div>
         <p className="inspector-authors">{authorFull(item.authors)}</p>
@@ -464,6 +458,7 @@ export function DownloadPanel({
         ) : (
           <div className="pdf-dl-actions">
             <button type="button" className="tool-btn active" onClick={onRetry}>
+              <SyncIcon size={13} />
               {t("retry")}
             </button>
           </div>

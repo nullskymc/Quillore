@@ -3,6 +3,7 @@
 // highlights finished code blocks lazily.
 import DOMPurify from "dompurify"
 import { Marked, Renderer, type Token, type Tokens } from "marked"
+import { CHECK_ICON_BODY, COPY_ICON_BODY, svgIconHtml } from "../components/Icons"
 import { t } from "../i18n"
 import { canonicalLang, highlight } from "./highlight"
 import { mathExtensions, mountMath, renderMathFence } from "./math"
@@ -10,10 +11,14 @@ import { mathExtensions, mountMath, renderMathFence } from "./math"
 const escapeHTML = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 
+const CODE_COPY_HTML =
+  `<span class="code-copy-icon">${svgIconHtml(COPY_ICON_BODY, 13)}</span>` +
+  `<span class="code-copy-check">${svgIconHtml(CHECK_ICON_BODY, 13)}</span>`
+
 const codeBlockHTML = (label: string, text: string) =>
   `<div class="code-block" data-lang="${escapeHTML(label)}">` +
   `<div class="code-head"><span class="code-lang">${escapeHTML(label || "text")}</span>` +
-  `<button class="code-copy" type="button" tabindex="-1">${escapeHTML(t("copy"))}</button></div>` +
+  `<button class="code-copy" type="button" tabindex="-1" title="${escapeHTML(t("copy"))}" aria-label="${escapeHTML(t("copy"))}"></button></div>` +
   `<pre><code>${escapeHTML(text.replace(/\n$/, ""))}</code></pre></div>`
 
 // Jekyll/Hugo-style YAML at the very top of a file. The body must hold at
@@ -153,8 +158,15 @@ function renderToken(token: Token, links: Tokens.Generic["links"]): HTMLElement 
   const html = marked.parser(list as never)
   div.innerHTML = purifyDocument(html)
   lockInputs(div)
+  mountCodeCopy(div)
   mountMath(div)
   return div
+}
+
+function mountCodeCopy(root: HTMLElement): void {
+  root.querySelectorAll<HTMLButtonElement>(".code-copy").forEach((button) => {
+    button.innerHTML = CODE_COPY_HTML
+  })
 }
 
 /** Folded by default: metadata matters less than the prose under it. */
@@ -164,6 +176,7 @@ function renderFrontMatter(yaml: string): HTMLElement {
   div.innerHTML = purifyDocument(
     `<details><summary>${escapeHTML(t("frontMatter"))}</summary>${codeBlockHTML("yaml", yaml)}</details>`,
   )
+  mountCodeCopy(div)
   return div
 }
 

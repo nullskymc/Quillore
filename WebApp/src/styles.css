@@ -177,12 +177,17 @@ kbd {
 .icon-btn {
   width: 28px;
   height: 28px;
+  flex: none;
   display: grid;
   place-items: center;
   border-radius: 7px;
   color: var(--text-2);
+  transition: background 0.12s ease, color 0.12s ease;
 }
-.icon-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.icon-btn.active { background: var(--accent-soft); color: var(--accent-text); }
+.icon-btn.copied { color: var(--ok); }
+.icon-btn:disabled { opacity: 0.38; cursor: default; }
 
 /* ---------- sidebar ---------- */
 
@@ -210,39 +215,25 @@ kbd {
   gap: 4px;
   flex: none;
 }
-.section-add-btn {
-  flex: none;
-  width: 19px;
-  height: 19px;
-  display: grid;
-  place-items: center;
-  border-radius: 5px;
-  color: var(--text-3);
-}
-.section-add-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
+.section-add-btn,
 .section-toggle {
   flex: none;
-  height: 19px;
-  padding: 0 6px;
-  border-radius: 5px;
-  font-size: 10.5px;
-  font-weight: 500;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
   color: var(--text-3);
-  background: transparent;
-  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
-  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
 }
+.section-add-btn:hover,
 .section-toggle:hover {
   background: var(--hover);
-  color: var(--text-2);
+  color: var(--text);
 }
 .section-toggle.active {
   background: var(--accent-soft);
   color: var(--accent-text);
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .section-label {
@@ -322,10 +313,14 @@ button.disclosure:hover { color: var(--text); }
   height: 19px;
   padding: 0 6px;
   border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--accent-text);
   background: var(--accent-soft);
   font-size: 10.5px;
   font-weight: 550;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .tag-clear-btn:hover { filter: brightness(0.96); }
@@ -528,9 +523,11 @@ button.disclosure:hover { color: var(--text); }
   padding-left: 2px;
 }
 .density-switch .segment {
+  width: 26px;
   height: 20px;
-  padding: 0 8px;
-  font-size: 11px;
+  padding: 0;
+  display: grid;
+  place-items: center;
 }
 .active-tags-bar {
   display: flex;
@@ -812,11 +809,20 @@ button.disclosure:hover { color: var(--text); }
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .tool-btn { flex: none; height: 28px; padding: 0 10px; }
-.tool-btn:hover { background: var(--hover); color: var(--text); }
-.text-btn { color: var(--accent-text); padding: 2px 4px; margin: -2px -4px; }
-.text-btn:hover { background: var(--accent-soft); }
+.tool-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.tool-btn.active { background: var(--accent-soft); color: var(--accent-text); }
+.tool-btn:disabled { opacity: 0.42; cursor: default; }
+.tool-btn-badge {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.text-btn { color: var(--accent-text); padding: 3px 6px; margin: -3px -6px; border-radius: 6px; }
+.text-btn:hover:not(:disabled) { background: var(--accent-soft); }
+.text-btn:disabled { opacity: 0.42; cursor: default; }
 
 .reader-scroll { padding: 36px 48px 64px; }
 .paper { max-width: 720px; margin: 0 auto; user-select: text; cursor: auto; }
@@ -1120,17 +1126,22 @@ button.disclosure:hover { color: var(--text); }
   white-space: nowrap;
   flex: none;
   height: 30px;
-  padding: 0 10px;
+  padding: 0 9px;
   border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   text-align: left;
   color: var(--text-2);
   font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
+.settings-nav-btn .icon { flex: none; color: var(--text-3); }
 .settings-nav-btn:hover { background: var(--hover); color: var(--text); }
+.settings-nav-btn:hover .icon { color: var(--text-2); }
 .settings-nav-btn.active { background: var(--selected-nav); color: var(--text); font-weight: 600; }
+.settings-nav-btn.active .icon { color: var(--accent); }
 
 .settings-main {
   min-width: 0;
@@ -1326,6 +1337,10 @@ button.disclosure:hover { color: var(--text); }
 }
 
 .settings-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   height: 28px;
   padding: 0 12px;
   border-radius: 7px;
@@ -1510,18 +1525,13 @@ button.disclosure:hover { color: var(--text); }
 }
 .inspector-edit-btn {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
   border-radius: 6px;
-  background: var(--well);
-  box-shadow: inset 0 0 0 0.5px var(--hairline);
-  color: var(--text-2);
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
+  color: var(--text-3);
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .inspector-edit-btn:hover {
   background: var(--hover);

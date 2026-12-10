@@ -2,6 +2,7 @@ import { signal } from "@preact/signals"
 import { annotationSortIndex, ZOTERO_COLORS } from "./annotation-geometry"
 import { bridgeAvailable, BridgeCallError, callBridge } from "./bridge"
 import { t } from "./i18n"
+import { persistedBoolSignal } from "./storage"
 import type { AttachmentDownloadEvent } from "./types"
 
 export type PdfAnnotation = {
@@ -33,7 +34,7 @@ export type AnnotationDraft = {
 
 export const highlightMode = signal(false)
 export const highlightColor = signal<(typeof ZOTERO_COLORS)[number] | string>(ZOTERO_COLORS[0])
-export const annotationSidebarOpen = signal(true)
+export const annotationSidebarOpen = persistedBoolSignal("quillore.annotationSidebarOpen", false)
 export const annotations = signal<PdfAnnotation[]>([])
 
 const memory = new Map<string, PdfAnnotation[]>()

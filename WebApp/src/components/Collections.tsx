@@ -23,7 +23,7 @@ import {
 } from "../state"
 import type { Collection, SyncStatus, ZoteroAccountStatus } from "../types"
 import { openContextMenu } from "./ContextMenu"
-import { BooksIcon, ChevronIcon, ClockIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon, TrayIcon } from "./Icons"
+import { BooksIcon, ChevronIcon, ClockIcon, CloseIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SubcollectionsIcon, SyncIcon, TrayIcon } from "./Icons"
 
 const openCollections = signal<Record<string, boolean>>({})
 
@@ -114,7 +114,7 @@ function SyncStatusBlock({
           void callBridge("sync.runNow", {}, 0).catch(() => undefined)
         }}
       >
-        <SyncIcon size={14} />
+        <SyncIcon size={15} />
       </button>
     </>
   )
@@ -269,9 +269,11 @@ function SidebarTagPanel() {
             type="button"
             className="tag-clear-btn"
             title={t("clearSelectedTagsTitle")}
+            aria-label={t("clearSelectedTagsTitle")}
             onClick={() => clearTagFilters()}
           >
-            {t("clearWithCount", activeTags.length)}
+            <CloseIcon size={10} />
+            <span>{activeTags.length}</span>
           </button>
         ) : null}
       </div>
@@ -359,7 +361,7 @@ export function Collections() {
     <nav className="pane sidebar" aria-label={t("collections")}>
       <header className="pane-bar sidebar-bar">
         <button type="button" className="icon-btn" title={t("focusModeShortcut")} aria-label={t("hideSidebar")} onClick={() => (focusMode.value = true)}>
-          <SidebarIcon />
+          <SidebarIcon size={15} />
         </button>
       </header>
       <div
@@ -383,10 +385,11 @@ export function Collections() {
               type="button"
               className={recursive ? "section-toggle active" : "section-toggle"}
               aria-pressed={recursive}
+              aria-label={t("includeSubcollections")}
               title={recursive ? t("includeSubcollectionsActiveTitle") : t("includeSubcollectionsInactiveTitle")}
               onClick={toggleIncludeSubcollections}
             >
-              {t("includeSubcollections")}
+              <SubcollectionsIcon size={13} />
             </button>
             <button
               type="button"
@@ -395,7 +398,7 @@ export function Collections() {
               aria-label={t("newCollection")}
               onClick={() => openCreateCollectionModal(null)}
             >
-              <PlusIcon size={12} />
+              <PlusIcon size={13} />
             </button>
           </div>
         </div>
@@ -405,7 +408,7 @@ export function Collections() {
       <footer className="sidebar-foot">
         <SyncStatusBlock phase={phase} count={count} account={account} version={version} />
         <button type="button" className="icon-btn settings-launch" title={t("settingsTitleShortcut")} aria-label={t("settings")} onClick={() => openSettings()}>
-          <GearIcon />
+          <GearIcon size={15} />
         </button>
       </footer>
     </nav>

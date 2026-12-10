@@ -1,4 +1,3 @@
-import { signal } from "@preact/signals"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   annotationSidebarOpen,
@@ -22,35 +21,15 @@ import { editModalOpen } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
 import { conflictsOpen, focusMode, focusedChildKey, settingsOpen } from "../state"
+import { persistedBoolSignal } from "../storage"
 import type { Attachment, LibraryItem, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { AnnotationSidebar, AnnotationTools, DownloadPanel, rightInspectorTab } from "./Annotations"
-import { ChevronIcon } from "./Icons"
+import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, FitPageIcon, FitWidthIcon, MinusIcon, OutlineIcon, PlusIcon } from "./Icons"
 import "./reader-inspector.css"
 
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
 
-const outlineSidebarOpen = signal(false)
-
-function OutlineIcon({ size = 14 }: { size?: number }) {
-  return (
-    <svg
-      className="icon"
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4 H3.01 M6 4 H13" />
-      <path d="M5 8 H5.01 M8 8 H13" />
-      <path d="M5 12 H5.01 M8 12 H13" />
-    </svg>
-  )
-}
+const outlineSidebarOpen = persistedBoolSignal("quillore.outlineSidebarOpen", false)
 
 function chosenPdf(item: LibraryItem): Attachment | null {
   const focused = focusedChildKey.value
@@ -565,14 +544,14 @@ export function PdfView({
       <div className="pdf-tools">
         <button
           type="button"
-          className={outlineOpen ? "tool-btn active" : "tool-btn"}
+          className={outlineOpen ? "icon-btn active" : "icon-btn"}
           aria-pressed={outlineOpen}
+          aria-label={t("outline")}
           disabled={phase !== "ready"}
           title={outlineOpen ? t("hideOutline") : t("showOutline")}
           onClick={() => (outlineSidebarOpen.value = !outlineOpen)}
         >
-          <OutlineIcon size={14} />
-          {t("outline")}
+          <OutlineIcon size={15} />
         </button>
         <div className="pdf-tool-group" aria-label={t("paginationAria")}>
           <button
@@ -583,7 +562,7 @@ export function PdfView({
             disabled={pageCount === 0 || current <= 1}
             onClick={() => goToPage(current - 1)}
           >
-            ‹
+            <ChevronLeftIcon size={13} />
           </button>
           <span className="pdf-page-pill">{pageCount === 0 ? "—" : `${current} / ${pageCount}`}</span>
           <button
@@ -594,7 +573,7 @@ export function PdfView({
             disabled={pageCount === 0 || current >= pageCount}
             onClick={() => goToPage(current + 1)}
           >
-            ›
+            <ChevronRightIcon size={13} />
           </button>
         </div>
         <div className="pdf-tool-group" aria-label={t("zoomAria")}>
@@ -606,7 +585,7 @@ export function PdfView({
             disabled={phase !== "ready"}
             onClick={() => setZoom({ action: "out" })}
           >
-            −
+            <MinusIcon size={13} />
           </button>
           <button
             type="button"
@@ -626,7 +605,7 @@ export function PdfView({
             disabled={phase !== "ready"}
             onClick={() => setZoom({ action: "in" })}
           >
-            +
+            <PlusIcon size={13} />
           </button>
         </div>
         <div className="pdf-fit-group" role="group" aria-label={t("pageFitAria")}>
@@ -634,19 +613,23 @@ export function PdfView({
             type="button"
             className={zoomMode === "fit-width" ? "pdf-tool-btn active" : "pdf-tool-btn"}
             aria-pressed={zoomMode === "fit-width"}
+            aria-label={t("fitWidth")}
+            title={t("fitWidth")}
             disabled={phase !== "ready"}
             onClick={() => setZoom({ mode: "fit-width" })}
           >
-            {t("fitWidth")}
+            <FitWidthIcon size={14} />
           </button>
           <button
             type="button"
             className={zoomMode === "fit-page" ? "pdf-tool-btn active" : "pdf-tool-btn"}
             aria-pressed={zoomMode === "fit-page"}
+            aria-label={t("fitPage")}
+            title={t("fitPage")}
             disabled={phase !== "ready"}
             onClick={() => setZoom({ mode: "fit-page" })}
           >
-            {t("fitPage")}
+            <FitPageIcon size={14} />
           </button>
         </div>
         {notice ? <span className="pdf-tool-notice">{notice}</span> : null}

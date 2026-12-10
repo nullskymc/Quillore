@@ -1,5 +1,6 @@
 import { dismissEditToast, editToast } from "../edit-state"
 import { t } from "../i18n"
+import { UndoIcon } from "./Icons"
 import "./editing.css"
 
 export function EditToast() {
@@ -18,6 +19,7 @@ export function EditToast() {
             undo?.()
           }}
         >
+          <UndoIcon size={13} />
           {t("undo")}
         </button>
       ) : null}

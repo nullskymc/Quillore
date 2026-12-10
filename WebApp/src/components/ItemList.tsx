@@ -61,13 +61,13 @@ import {
   toggleTagFilter,
   visibleItems,
 } from "../state"
-import type { ListDensity, SortBy, SortDir } from "../state"
+import type { ListDensity, SortBy } from "../state"
 import type { LibraryItem, SearchMode } from "../types"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { AttachmentIcon, AvailabilityIcon } from "./Children"
 import { openContextMenu } from "./ContextMenu"
 import type { ContextMenuItem } from "./ContextMenu"
-import { ChevronIcon, NoteIcon, PlusIcon, SearchIcon } from "./Icons"
+import { ChevronIcon, CloseIcon, ListCardIcon, ListCompactIcon, NoteIcon, PlusIcon, SearchIcon, SortArrowIcon } from "./Icons"
 
 const modes: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "hybrid", labelKey: "modeHybrid" },
@@ -86,35 +86,6 @@ const densities: { id: ListDensity; labelKey: MessageKey }[] = [
   { id: "compact", labelKey: "densityCompact" },
   { id: "card", labelKey: "densityCard" },
 ]
-
-function SortArrow({ dir }: { dir: SortDir }) {
-  return (
-    <svg
-      className="icon"
-      width={12}
-      height={12}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      {dir === "asc" ? (
-        <>
-          <path d="M8 12.5 V3.5" />
-          <path d="M4.5 6.8 L8 3.3 L11.5 6.8" />
-        </>
-      ) : (
-        <>
-          <path d="M8 3.5 V12.5" />
-          <path d="M4.5 9.2 L8 12.7 L11.5 9.2" />
-        </>
-      )}
-    </svg>
-  )
-}
 
 function renderRowTags(tags: string[], maxTags: number) {
   if (tags.length === 0) return null
@@ -285,7 +256,7 @@ export function ItemList() {
                 aria-label={sortDir.value === "asc" ? t("sortSwitchDescAria") : t("sortSwitchAscAria")}
                 onClick={toggleSortDir}
               >
-                <SortArrow dir={sortDir.value} />
+                <SortArrowIcon dir={sortDir.value} size={13} />
               </button>
             </div>
           )}
@@ -297,9 +268,11 @@ export function ItemList() {
                 role="radio"
                 aria-checked={density === entry.id}
                 className={density === entry.id ? "segment active" : "segment"}
+                title={t(entry.labelKey)}
+                aria-label={t(entry.labelKey)}
                 onClick={() => setListDensity(entry.id)}
               >
-                {t(entry.labelKey)}
+                {entry.id === "compact" ? <ListCompactIcon size={13} /> : <ListCardIcon size={13} />}
               </button>
             ))}
           </div>
@@ -316,11 +289,12 @@ export function ItemList() {
                 onClick={() => toggleTagFilter(tag)}
               >
                 <span>{tag}</span>
-                <span aria-hidden="true">×</span>
+                <CloseIcon size={10} />
               </button>
             ))}
-            <button type="button" className="tag-clear-btn" onClick={clearTagFilters}>
-              {t("clear")}
+            <button type="button" className="tag-clear-btn" onClick={clearTagFilters} title={t("clearSelectedTagsTitle")}>
+              <CloseIcon size={10} />
+              <span>{t("clear")}</span>
             </button>
           </div>
         ) : null}
