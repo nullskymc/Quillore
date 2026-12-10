@@ -61,6 +61,137 @@ struct SearchServiceTests {
         #expect(keyword.warning == nil)
         #expect(await loads.count == 1)
     }
+
+    @Test func vectorMatrixCacheHitsInvalidatesOnExternalWriteAndClearsOnIdleAndInvalidate() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-matrix-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let externalStore = try LibraryStore(vaultRoot: root)
+        let dim = EmbeddingContract.vectorDimension
+        var v1 = [Float](repeating: 0, count: dim)
+        v1[0] = 1
+        var v2 = [Float](repeating: 0, count: dim)
+        v2[0] = 0.99
+        v2[1] = sqrt(1 - 0.99 * 0.99)
+
+        try externalStore.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0001', 'preprint', 'First Paper', 'library/ITEM0001', '{}', 1, 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00001', 'ITEM0001', 'paper.pdf', 'application/pdf', 'library/ITEM0001/paper.pdf', 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c1', 'ITEM0001', 'ATT00001', 'abc', 1, 0, 'first paper passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v1)]
+            )
+        }
+
+        let matrixLoads = LoadCounter()
+        let embedderLoads = LoadCounter()
+        let queryVector = v1
+        let service = QuilloreSearchService(
+            loadTextEmbedder: {
+                await embedderLoads.add()
+                return FixedTestEmbedder(vector: queryVector)
+            },
+            onMatrixLoad: {
+                await matrixLoads.add()
+            },
+            idle: .milliseconds(80)
+        )
+
+        // 1st query: cold load
+        let first = try await service.query(vaultRoot: root, query: "first", mode: .semantic, top: 5)
+        #expect(first.results.map(\.itemKey) == ["ITEM0001"])
+        #expect(await matrixLoads.count == 1)
+        #expect(await embedderLoads.count == 1)
+        #expect(await service.hasCachedMatrix == true)
+
+        // 2nd query with no DB changes: cache hit (matrixLoads stays 1)
+        let second = try await service.query(vaultRoot: root, query: "first again", mode: .semantic, top: 5)
+        #expect(second.results.map(\.itemKey) == ["ITEM0001"])
+        #expect(await matrixLoads.count == 1)
+        #expect(await embedderLoads.count == 1)
+
+        // External write via a separate LibraryStore connection bumps PRAGMA data_version
+        try externalStore.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0002', 'preprint', 'Second Paper', 'library/ITEM0002', '{}', 2, 2)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00002', 'ITEM0002', 'paper.pdf', 'application/pdf', 'library/ITEM0002/paper.pdf', 2)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c2', 'ITEM0002', 'ATT00002', 'def', 3, 0, 'second paper passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v2)]
+            )
+        }
+
+        // 3rd query sees new data_version -> reloads VectorMatrix and finds ITEM0002
+        let third = try await service.query(vaultRoot: root, query: "both", mode: .semantic, top: 5)
+        #expect(third.results.map(\.itemKey) == ["ITEM0001", "ITEM0002"])
+        #expect(await matrixLoads.count == 2)
+
+        // Filtered query reuses cached matrix without reloading
+        try externalStore.database.write { db in
+            try db.execute(sql: "UPDATE items SET year = 2025 WHERE zotero_key = 'ITEM0002'")
+            try db.execute(sql: "UPDATE items SET year = 2020 WHERE zotero_key = 'ITEM0001'")
+        }
+        let filteredAfterYearWrite = try await service.query(vaultRoot: root, query: "both", mode: .semantic, top: 5, year: 2025)
+        #expect(filteredAfterYearWrite.results.map(\.itemKey) == ["ITEM0002"])
+        #expect(await matrixLoads.count == 3)
+        let filteredCacheHit = try await service.query(vaultRoot: root, query: "both again", mode: .semantic, top: 5, year: 2020)
+        #expect(filteredCacheHit.results.map(\.itemKey) == ["ITEM0001"])
+        #expect(await matrixLoads.count == 3)
+
+        // Explicit invalidateEmbedder() clears cached matrix
+        await service.invalidateEmbedder()
+        #expect(await service.hasCachedMatrix == false)
+
+        // Reloads after invalidate
+        _ = try await service.query(vaultRoot: root, query: "after invalidate", mode: .semantic, top: 5)
+        #expect(await matrixLoads.count == 4)
+        #expect(await embedderLoads.count == 2)
+        #expect(await service.hasCachedMatrix == true)
+
+        // Idle timeout clears cached matrix & embedder
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(await service.hasCachedMatrix == false)
+    }
+}
+
+private struct FixedTestEmbedder: TextEmbedder {
+    let vector: [Float]
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        vector
+    }
 }
 
 private actor LoadCounter {

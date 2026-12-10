@@ -1,0 +1,645 @@
+import Foundation
+import GRDB
+import Testing
+@testable import QuilloreCore
+
+@Suite("Hybrid Search v2 & VectorMatrix")
+struct HybridSearchV2Tests {
+
+    // MARK: - VectorMatrix Tests
+
+    @Test func vectorMatrixMatchesNaiveDotProductAndMatryoshkaPrefix() throws {
+        let dim = 1024
+        let rowCount = 32
+        var chunkIDs: [String] = []
+        var itemKeys: [String] = []
+        var rows: [[Float]] = []
+        var flat: [Float] = []
+        flat.reserveCapacity(rowCount * dim)
+
+        for r in 0..<rowCount {
+            chunkIDs.append(String(format: "c%03d", r))
+            itemKeys.append(r % 2 == 0 ? "EVEN" : "ODD")
+            var vec = [Float](repeating: 0, count: dim)
+            for d in 0..<dim {
+                vec[d] = sin(Float(r * 13 + d * 7) * 0.01)
+            }
+            let normalized = VectorMath.l2Normalize(vec)
+            rows.append(normalized)
+            flat.append(contentsOf: normalized)
+        }
+
+        var query = [Float](repeating: 0, count: dim)
+        for d in 0..<dim {
+            query[d] = cos(Float(d * 11) * 0.013)
+        }
+        query = VectorMath.l2Normalize(query)
+
+        let matrix = try VectorMatrix(chunkIDs: chunkIDs, itemKeys: itemKeys, dimension: dim, storage: flat)
+        let top = try matrix.topChunks(query: query, limit: 10)
+        #expect(top.count == 10)
+
+        let expectedFull = rows.enumerated().map { idx, row in
+            ScoredChunkID(
+                chunkID: chunkIDs[idx],
+                itemKey: itemKeys[idx],
+                score: zip(row, query).reduce(0) { $0 + $1.0 * $1.1 }
+            )
+        }.sorted { lhs, rhs in
+            lhs.score != rhs.score ? lhs.score > rhs.score : lhs.chunkID < rhs.chunkID
+        }
+
+        for i in 0..<10 {
+            #expect(top[i].chunkID == expectedFull[i].chunkID)
+            #expect(abs(top[i].score - expectedFull[i].score) < 1e-4)
+        }
+
+        // Allowed item keys masking
+        let masked = try matrix.topChunks(query: query, allowedItemKeys: ["ODD"], limit: 5)
+        #expect(masked.count == 5)
+        #expect(masked.allSatisfy { $0.itemKey == "ODD" })
+        let expectedOdd = expectedFull.filter { $0.itemKey == "ODD" }
+        for i in 0..<5 {
+            #expect(masked[i].chunkID == expectedOdd[i].chunkID)
+            #expect(abs(masked[i].score - expectedOdd[i].score) < 1e-4)
+        }
+
+        // Empty allowedItemKeys returns empty
+        let emptyMasked = try matrix.topChunks(query: query, allowedItemKeys: [], limit: 5)
+        #expect(emptyMasked.isEmpty)
+
+        // Active dimension (Matryoshka 256-dim prefix)
+        let prefix = try matrix.topChunks(query: query, limit: 8, activeDimension: 256)
+        #expect(prefix.count == 8)
+        let expectedPrefix = rows.enumerated().map { idx, row in
+            ScoredChunkID(
+                chunkID: chunkIDs[idx],
+                itemKey: itemKeys[idx],
+                score: zip(row.prefix(256), query.prefix(256)).reduce(0) { $0 + $1.0 * $1.1 }
+            )
+        }.sorted { lhs, rhs in
+            lhs.score != rhs.score ? lhs.score > rhs.score : lhs.chunkID < rhs.chunkID
+        }
+        for i in 0..<8 {
+            #expect(prefix[i].chunkID == expectedPrefix[i].chunkID)
+            #expect(abs(prefix[i].score - expectedPrefix[i].score) < 1e-4)
+        }
+    }
+
+    @Test func vectorMatrixDimensionValidationAndSQLiteLoad() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let v1 = VectorMath.l2Normalize([1, 0, 0, 0])
+        let v2 = VectorMath.l2Normalize([0, 1, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "P1", title: "Paper 1")
+            try insertItem(db, key: "P2", title: "Paper 2")
+            try insertAttachment(db, key: "A1", item: "P1")
+            try insertAttachment(db, key: "A2", item: "P2")
+            try insertChunk(db, id: "c1", item: "P1", attachment: "A1", page: 1, index: 0, text: "alpha", vector: v1, insertFTS: true)
+            try insertChunk(db, id: "c2", item: "P2", attachment: "A2", page: 1, index: 0, text: "beta", vector: v2, insertFTS: true)
+        }
+
+        let matrix = try fixture.store.database.read { db in
+            try VectorMatrix.load(from: db, dimension: 4)
+        }
+        #expect(matrix.rowCount == 2)
+        #expect(matrix.dimension == 4)
+
+        // Wrong query dimension throws dimensionMismatch
+        #expect(throws: SearchError.dimensionMismatch(expected: 4, actual: 3)) {
+            _ = try matrix.topChunks(query: [1, 0, 0], limit: 5)
+        }
+
+        // Invalid activeDimension throws dimensionMismatch
+        #expect(throws: SearchError.dimensionMismatch(expected: 4, actual: 5)) {
+            _ = try matrix.topChunks(query: v1, limit: 5, activeDimension: 5)
+        }
+
+        // Loading with wrong expected dimension throws dimensionMismatch
+        #expect(throws: SearchError.dimensionMismatch(expected: 8, actual: 4)) {
+            _ = try fixture.store.database.read { db in
+                try VectorMatrix.load(from: db, dimension: 8)
+            }
+        }
+    }
+
+    // MARK: - 3-Way RRF & Paper-Level Deduplication
+
+    @Test func paperLevelDeduplicationPreventsLongPaperBiasInThreeWayRRF() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        // Paper LONG has 50 chunks, all with slightly higher dense cosine (0.90) than SHORT (0.85),
+        // but Paper SHORT matches both body BM25 and meta BM25.
+        let longVec = VectorMath.l2Normalize([0.90, 0.43589, 0, 0])
+        let shortVec = VectorMath.l2Normalize([0.85, 0.52678, 0, 0])
+
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "LONG", title: "Long Unrelated Survey", abstract: "broad overview")
+            try insertItem(db, key: "SHORT", title: "Entropy Minimization at Test Time", abstract: "test-time entropy adaptation")
+            try insertAttachment(db, key: "ALONG", item: "LONG")
+            try insertAttachment(db, key: "ASHORT", item: "SHORT")
+
+            for idx in 0..<50 {
+                try insertChunk(
+                    db,
+                    id: String(format: "long-%02d", idx),
+                    item: "LONG",
+                    attachment: "ALONG",
+                    page: idx / 5 + 1,
+                    index: idx % 5,
+                    text: "generic survey content paragraph \(idx)",
+                    vector: longVec,
+                    insertFTS: true
+                )
+            }
+            try insertChunk(
+                db,
+                id: "short-00",
+                item: "SHORT",
+                attachment: "ASHORT",
+                page: 3,
+                index: 0,
+                text: "entropy minimization improves test-time adaptation",
+                vector: shortVec,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "LONG", title: "Long Unrelated Survey", abstract: "broad overview")
+            try insertFTSItem(db, itemKey: "SHORT", title: "Entropy Minimization at Test Time", abstract: "test-time entropy adaptation")
+        }
+
+        let response = try VaultSearch(store: fixture.store).search(
+            query: "entropy minimization",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .hybrid,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+
+        #expect(response.results.map(\.itemKey) == ["SHORT", "LONG"])
+        let shortHit = response.results[0]
+        let longHit = response.results[1]
+
+        // SHORT: dense rank 2 (1/62) + body rank 1 (1/61) + meta rank 1 (0.7/61)
+        let expectedShortScore = (1.0 / 62.0) + (1.0 / 61.0) + (0.7 / 61.0)
+        // LONG: dense rank 1 (1/61) only — NOT 50x!
+        let expectedLongScore = 1.0 / 61.0
+
+        #expect(abs(shortHit.score - round4(expectedShortScore)) < 1e-4)
+        #expect(abs(longHit.score - round4(expectedLongScore)) < 1e-4)
+        #expect(shortHit.denseScore > 0.84)
+        #expect(shortHit.lexicalScore > 0.02)
+        #expect(longHit.lexicalScore == 0)
+        #expect(longHit.passages.count == 3)
+        #expect(shortHit.passages.count == 1)
+        #expect(shortHit.pageNum == 3)
+    }
+
+    // MARK: - Lexical Mode & Body BM25
+
+    @Test func lexicalModeCombinesBodyBM25AndMetaBM25() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let dummyVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            // BODYONLY matches only in fts_chunks (page 14 body detail, not in title/abstract)
+            try insertItem(db, key: "BODYONLY", title: "Generic Neural Paper", abstract: "standard benchmark")
+            try insertAttachment(db, key: "ABODY", item: "BODYONLY")
+            try insertChunk(
+                db,
+                id: "body-p14",
+                item: "BODYONLY",
+                attachment: "ABODY",
+                page: 14,
+                index: 2,
+                text: "Appendix Table 9 reports spectral hypergraph calibration gain",
+                vector: dummyVec,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "BODYONLY", title: "Generic Neural Paper", abstract: "standard benchmark")
+
+            // METAONLY matches only in fts_items (no chunks)
+            try insertItem(db, key: "METAONLY", title: "Spectral Hypergraph Calibration", abstract: "metadata summary")
+            try insertFTSItem(db, itemKey: "METAONLY", title: "Spectral Hypergraph Calibration", abstract: "metadata summary")
+        }
+
+        let response = try VaultSearch(store: fixture.store).search(
+            query: "spectral hypergraph calibration",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+
+        // Body BM25 weight (1.0/61) > Meta BM25 weight (0.7/61)
+        #expect(response.results.map(\.itemKey) == ["BODYONLY", "METAONLY"])
+        #expect(response.results[0].pageNum == 14)
+        #expect(response.results[0].denseScore == 0)
+        #expect(response.results[0].lexicalScore == response.results[0].score)
+        #expect(response.results[0].passages.count == 1)
+        #expect(response.results[0].passages[0].pageNum == 14)
+
+        #expect(response.results[1].pageNum == nil)
+        #expect(response.results[1].passages.isEmpty)
+        #expect(response.results[1].text.contains("metadata summary"))
+    }
+
+    // MARK: - Chinese Query Support
+
+    @Test func chineseQueriesProducePositiveLexicalScoreAndRankAccurately() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let vMatch = VectorMath.l2Normalize([0.8, 0.6, 0, 0])
+        let vOther = VectorMath.l2Normalize([0.8, 0.6, 0, 0])
+
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "ZH1", title: "无监督域适应与测试时熵最小化", abstract: "研究测试阶段的熵最小化方法")
+            try insertItem(db, key: "ZH2", title: "图像分类基础数据集综述", abstract: "介绍常见视觉数据集")
+            try insertAttachment(db, key: "AZH1", item: "ZH1")
+            try insertAttachment(db, key: "AZH2", item: "ZH2")
+            try insertChunk(
+                db,
+                id: "zh1-c1",
+                item: "ZH1",
+                attachment: "AZH1",
+                page: 5,
+                index: 0,
+                text: "通过测试时熵最小化可以显著提升源域无关域适应的鲁棒性",
+                vector: vMatch,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "zh2-c1",
+                item: "ZH2",
+                attachment: "AZH2",
+                page: 1,
+                index: 0,
+                text: "本文回顾了经典卷积神经网络架构的发展历程",
+                vector: vOther,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "ZH1", title: "无监督域适应与测试时熵最小化", abstract: "研究测试阶段的熵最小化方法")
+            try insertFTSItem(db, itemKey: "ZH2", title: "图像分类基础数据集综述", abstract: "介绍常见视觉数据集")
+        }
+
+        let hybrid = try VaultSearch(store: fixture.store).search(
+            query: "测试时熵最小化",
+            embedder: MockEmbedder(vector: vMatch),
+            mode: .hybrid,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(hybrid.results.first?.itemKey == "ZH1")
+        #expect((hybrid.results.first?.lexicalScore ?? 0) > 0)
+
+        let lexical = try VaultSearch(store: fixture.store).search(
+            query: "熵最小化",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(lexical.results.map(\.itemKey) == ["ZH1"])
+        #expect(lexical.results[0].lexicalScore > 0)
+        #expect(lexical.results[0].pageNum == 5)
+    }
+
+    // MARK: - Special Character FTS5 Safety
+
+    @Test func specialCharacterQueriesNeverCrashOrSilentlyReturnEmpty() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let v = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "SPEC", title: "C++ foo-bar \"quotes\" NOT AND operators", abstract: "Covers C++ templates, foo-bar pipelines, quotes handling, NOT and AND logic.")
+            try insertAttachment(db, key: "ASPEC", item: "SPEC")
+            try insertChunk(
+                db,
+                id: "spec-c1",
+                item: "SPEC",
+                attachment: "ASPEC",
+                page: 2,
+                index: 0,
+                text: "We benchmark C++ kernels with foo-bar configs, literal quotes, NOT gates, and AND gates.",
+                vector: v,
+                insertFTS: true
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "SPEC",
+                title: "C++ foo-bar \"quotes\" NOT AND operators",
+                abstract: "Covers C++ templates, foo-bar pipelines, quotes handling, NOT and AND logic."
+            )
+        }
+
+        let trickyQueries = [
+            "C++",
+            "foo-bar",
+            "\"quotes\"",
+            "NOT",
+            "AND",
+            "foo-bar NOT \"quotes\"",
+            "C++ AND foo-bar*",
+            "^title:quotes (NOT)",
+            "NEAR(foo, bar)",
+            "foo-bar's \"AND\" OR NOT",
+        ]
+
+        for query in trickyQueries {
+            let result = try VaultSearch(store: fixture.store).search(
+                query: query,
+                embedder: FailingEmbedder(),
+                mode: .lexical,
+                top: 5,
+                collection: nil,
+                tag: nil,
+                year: nil
+            )
+            #expect(result.results.map(\.itemKey) == ["SPEC"], "Query failed or returned empty: \(query)")
+            #expect(result.results[0].lexicalScore > 0, "Expected positive lexical score for: \(query)")
+        }
+    }
+
+    // MARK: - Multi-Passage Output, JSON Contract & Semantic Mode
+
+    @Test func multiPassageOutputAndLegacyJSONCompatibility() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let q = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "MULTI", title: "Multi Passage Paper", year: 2025, cite: "Multi2025", abstract: "abstract")
+            try insertAttachment(db, key: "AMULTI", item: "MULTI")
+            // 5 chunks with distinct dense cosines
+            let scores: [(Int, Float, String)] = [
+                (1, 0.50, "page one intro"),
+                (4, 0.95, "page four strongest evidence"),
+                (7, 0.85, "page seven second evidence"),
+                (11, 0.75, "page eleven third evidence"),
+                (15, 0.60, "page fifteen fourth evidence"),
+            ]
+            for (idx, entry) in scores.enumerated() {
+                let y = sqrt(max(0, 1 - entry.1 * entry.1))
+                try insertChunk(
+                    db,
+                    id: "m-\(idx)",
+                    item: "MULTI",
+                    attachment: "AMULTI",
+                    page: entry.0,
+                    index: 0,
+                    text: entry.2,
+                    vector: [entry.1, y, 0, 0],
+                    insertFTS: true
+                )
+            }
+        }
+
+        // Semantic mode: score == denseScore, lexicalScore == 0, top 3 passages in descending order
+        let semantic = try VaultSearch(store: fixture.store).search(
+            query: "evidence",
+            embedder: MockEmbedder(vector: [5, 0, 0, 0]), // intentionally unnormalized to test safe normalization
+            mode: .semantic,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(semantic.results.count == 1)
+        let hit = semantic.results[0]
+        #expect(hit.score == hit.denseScore)
+        #expect(hit.lexicalScore == 0)
+        #expect(abs(hit.score - 0.95) < 1e-4)
+        #expect(hit.passages.count == 3)
+        #expect(hit.passages.map(\.pageNum) == [4, 7, 11])
+        #expect(hit.pageNum == 4)
+        #expect(hit.text == "page four strongest evidence")
+
+        // Verify JSON keeps all legacy keys plus `passages`
+        let jsonObject = hit.jsonObject()
+        let requiredKeys = [
+            "item_key", "cite_key", "title", "year", "score", "dense_score",
+            "lexical_score", "folder_path", "page_num", "text", "passages",
+        ]
+        for key in requiredKeys {
+            #expect(jsonObject[key] != nil, "Missing JSON key: \(key)")
+        }
+        let passagesJSON = try #require(jsonObject["passages"] as? [[String: Any]])
+        #expect(passagesJSON.count == 3)
+        #expect(passagesJSON[0]["page_num"] as? Int == 4)
+        #expect(passagesJSON[0]["text"] as? String == "page four strongest evidence")
+
+        // Verify unit-norm query matches unnormalized query identically
+        let semanticUnit = try VaultSearch(store: fixture.store).search(
+            query: "evidence",
+            embedder: MockEmbedder(vector: q),
+            mode: .semantic,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(semanticUnit.results == semantic.results)
+    }
+
+    // MARK: - Metadata-Only Items & Legacy Vault Fallback
+
+    @Test func metadataOnlyItemSurfacesInHybridAndLegacyVaultWithoutFTSChunksWorks() throws {
+        let fixture = try makeVault(withFTSChunks: false) // simulates legacy vault without fts_chunks
+        defer { fixture.cleanup() }
+
+        let v = VectorMath.l2Normalize([0, 1, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "CHUNKED", title: "Chunked Paper", abstract: "other topic")
+            try insertAttachment(db, key: "ACH", item: "CHUNKED")
+            try insertChunk(db, id: "ch-1", item: "CHUNKED", attachment: "ACH", page: 1, index: 0, text: "unrelated body", vector: v, insertFTS: false)
+
+            try insertItem(db, key: "METAONLY", title: "Rare Metadata Discovery", abstract: "uniqueabstractkeyword is described here")
+            try insertFTSItem(db, itemKey: "METAONLY", title: "Rare Metadata Discovery", abstract: "uniqueabstractkeyword is described here")
+        }
+
+        let hybrid = try VaultSearch(store: fixture.store).search(
+            query: "uniqueabstractkeyword",
+            embedder: MockEmbedder(vector: VectorMath.l2Normalize([1, 0, 0, 0])),
+            mode: .hybrid,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+
+        #expect(hybrid.results.contains { $0.itemKey == "METAONLY" })
+        let metaHit = try #require(hybrid.results.first { $0.itemKey == "METAONLY" })
+        #expect(metaHit.pageNum == nil)
+        #expect(metaHit.passages.isEmpty)
+        #expect(metaHit.text.contains("uniqueabstractkeyword"))
+        #expect(metaHit.denseScore == 0)
+        #expect(metaHit.lexicalScore > 0)
+    }
+
+    @Test func filteredThreeWaySearchAppliesCollectionTagAndYearToBodyBM25AndMatrix() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let v = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "P2020", title: "Alpha 2020", year: 2020, abstract: "calibrated attention")
+            try insertItem(db, key: "P2025", title: "Beta 2025", year: 2025, abstract: "calibrated attention")
+            try insertAttachment(db, key: "A2020", item: "P2020")
+            try insertAttachment(db, key: "A2025", item: "P2025")
+            try insertChunk(db, id: "c-2020", item: "P2020", attachment: "A2020", page: 1, index: 0, text: "calibrated attention mechanism", vector: v, insertFTS: true)
+            try insertChunk(db, id: "c-2025", item: "P2025", attachment: "A2025", page: 2, index: 0, text: "calibrated attention mechanism", vector: v, insertFTS: true)
+            try insertFTSItem(db, itemKey: "P2020", title: "Alpha 2020", abstract: "calibrated attention")
+            try insertFTSItem(db, itemKey: "P2025", title: "Beta 2025", abstract: "calibrated attention")
+            try db.execute(sql: "INSERT INTO collections (zotero_key, name, updated_at) VALUES ('COL1', 'Recent', 1)")
+            try db.execute(sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL1', 'P2025')")
+            try db.execute(sql: "INSERT INTO tags (name) VALUES ('focus')")
+            try db.execute(sql: "INSERT INTO item_tags (item_key, tag_name) VALUES ('P2025', 'focus')")
+        }
+
+        let preloaded = try fixture.store.database.read { db in
+            try VectorMatrix.load(from: db, dimension: 4)
+        }
+        let filtered = try VaultSearch(store: fixture.store).search(
+            query: "calibrated attention",
+            embedder: MockEmbedder(vector: v),
+            mode: .hybrid,
+            top: 5,
+            collection: "Recent",
+            tag: "FOCUS",
+            year: YearRange(range: 2024...2026),
+            matrix: preloaded
+        )
+        #expect(filtered.results.map(\.itemKey) == ["P2025"])
+        #expect(filtered.results[0].pageNum == 2)
+        #expect(filtered.results[0].lexicalScore > 0)
+        #expect(filtered.results[0].denseScore > 0.99)
+    }
+
+    // MARK: - Test Helpers
+
+    private struct VaultFixture {
+        var root: URL
+        var store: LibraryStore
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func makeVault(withFTSChunks: Bool) throws -> VaultFixture {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-v2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = try LibraryStore(vaultRoot: root)
+        if withFTSChunks {
+            try store.database.write { db in
+                try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+                    chunk_id UNINDEXED,
+                    item_key UNINDEXED,
+                    text_segmented,
+                    tokenize = 'unicode61'
+                )
+                """)
+            }
+        }
+        return VaultFixture(root: root, store: store)
+    }
+
+    private func insertItem(
+        _ db: Database,
+        key: String,
+        title: String,
+        year: Int? = 2024,
+        cite: String? = nil,
+        abstract: String = ""
+    ) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO items (
+                zotero_key, item_type, title, year, cite_key, abstract, folder_rel_path, raw_zotero_json, created_at, updated_at
+            ) VALUES (?, 'journalArticle', ?, ?, ?, ?, ?, '{}', 1, 1)
+            """,
+            arguments: [key, title, year, cite, abstract, "library/\(key)"]
+        )
+    }
+
+    private func insertAttachment(_ db: Database, key: String, item: String) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO attachments (
+                zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at
+            ) VALUES (?, ?, 'paper.pdf', 'application/pdf', ?, 'present', 1)
+            """,
+            arguments: [key, item, "library/\(item)/paper.pdf"]
+        )
+    }
+
+    private func insertChunk(
+        _ db: Database,
+        id: String,
+        item: String,
+        attachment: String,
+        page: Int,
+        index: Int,
+        text: String,
+        vector: [Float],
+        insertFTS: Bool
+    ) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO chunks (
+                chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+            ) VALUES (?, ?, ?, 'sha', ?, ?, ?, ?)
+            """,
+            arguments: [id, item, attachment, page, index, text, VectorMath.float32Data(vector)]
+        )
+        if insertFTS {
+            let rowID = db.lastInsertedRowID
+            try db.execute(
+                sql: "INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented) VALUES (?, ?, ?, ?)",
+                arguments: [rowID, id, item, LocalQueryTokenizer.tokenizeForIndex(text)]
+            )
+        }
+    }
+
+    private func insertFTSItem(_ db: Database, itemKey: String, title: String, abstract: String) throws {
+        try db.execute(
+            sql: "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags) VALUES (?, ?, '', ?, '', '')",
+            arguments: [itemKey, LocalQueryTokenizer.tokenizeForIndex(title), LocalQueryTokenizer.tokenizeForIndex(abstract)]
+        )
+    }
+
+    private func round4(_ value: Double) -> Double {
+        (value * 10_000).rounded() / 10_000
+    }
+}
+
+private struct MockEmbedder: TextEmbedder {
+    let vector: [Float]
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        vector
+    }
+}
+
+private struct FailingEmbedder: TextEmbedder {
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        throw EmbedderError.predictionFailed("should not be called")
+    }
+}

@@ -55,16 +55,27 @@ public enum AppSearchError: Error, Equatable, Sendable, CustomStringConvertible 
     }
 }
 
-/// Loads the embedding model on the first semantic or hybrid query, reuses it
-/// across later queries, and drops it after `idle` with no queries.
+/// Loads the embedding model and chunk `VectorMatrix` on the first semantic or hybrid query,
+/// reuses them across later queries (invalidating the matrix automatically via SQLite
+/// `PRAGMA data_version` on external writes), and drops both after `idle` with no queries.
 public actor QuilloreSearchService {
     public static let shared = QuilloreSearchService()
 
-    private let loadEmbedder: @Sendable () async throws -> CoreMLEmbedder
+    private let loadEmbedder: @Sendable () async throws -> LoadedEmbedder
+    private let matrixDimension: Int
+    private let onMatrixLoad: (@Sendable () async -> Void)?
     private let idle: Duration
-    private var embedder: CoreMLEmbedder?
+
+    private var embedder: LoadedEmbedder?
+    private var cachedStore: (vaultRoot: URL, fileNumber: UInt64?, store: LibraryStore)?
+    private var cachedMatrix: (vaultRoot: URL, dataVersion: Int64, matrix: VectorMatrix)?
     private var epoch = 0
     private var releaseTask: Task<Void, Never>?
+
+    private struct LoadedEmbedder: Sendable {
+        var instance: any TextEmbedder
+        var release: @Sendable () -> Void
+    }
 
     public init(
         loadEmbedder: @escaping @Sendable () async throws -> CoreMLEmbedder = {
@@ -73,7 +84,27 @@ public actor QuilloreSearchService {
         },
         idle: Duration = .seconds(60)
     ) {
-        self.loadEmbedder = loadEmbedder
+        self.loadEmbedder = {
+            let created = try await loadEmbedder()
+            return LoadedEmbedder(instance: created, release: { created.release() })
+        }
+        self.matrixDimension = EmbeddingContract.vectorDimension
+        self.onMatrixLoad = nil
+        self.idle = idle
+    }
+
+    internal init(
+        loadTextEmbedder: @escaping @Sendable () async throws -> any TextEmbedder,
+        matrixDimension: Int = EmbeddingContract.vectorDimension,
+        onMatrixLoad: (@Sendable () async -> Void)? = nil,
+        idle: Duration = .seconds(60)
+    ) {
+        self.loadEmbedder = {
+            let created = try await loadTextEmbedder()
+            return LoadedEmbedder(instance: created, release: {})
+        }
+        self.matrixDimension = matrixDimension
+        self.onMatrixLoad = onMatrixLoad
         self.idle = idle
     }
 
@@ -93,47 +124,67 @@ public actor QuilloreSearchService {
         releaseTask?.cancel()
         releaseTask = nil
 
-        let store: LibraryStore
+        let normalizedRoot = vaultRoot.standardizedFileURL
+        let store = try borrowStore(vaultRoot: normalizedRoot)
+        let chunkCount: Int
         do {
-            store = try LibraryStore(vaultRoot: vaultRoot)
+            chunkCount = try store.database.read { database in
+                try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM chunks") ?? 0
+            }
         } catch {
-            throw AppSearchError.invalidVault
+            throw AppSearchError.failed
         }
-        let chunkCount = try store.database.read { database in
-            try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM chunks") ?? 0
-        }
+
         let limit = min(50, max(1, top))
         let collection = collectionKey.flatMap { value -> String? in
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == "all" || trimmed == "recent" || trimmed == "unfiled" { return nil }
             return trimmed
         }
-        let yearSpec = year.map(String.init)
+        let yearRange: YearRange?
+        do {
+            yearRange = try year.map { try YearRange.parse(String($0)) }
+        } catch {
+            throw AppSearchError.failed
+        }
+
         var warning: String?
         var used = mode
-        let embedder: any TextEmbedder
+        let activeEmbedder: any TextEmbedder
         if mode == .lexical || chunkCount == 0 {
-            embedder = IdleEmbedder()
+            activeEmbedder = IdleEmbedder()
         } else {
             do {
-                embedder = try await borrowEmbedder()
+                activeEmbedder = try await borrowEmbedder()
             } catch let error as EmbedderError {
                 used = .lexical
-                embedder = IdleEmbedder()
+                activeEmbedder = IdleEmbedder()
                 warning = Self.fallbackWarning(error)
             }
         }
+
+        let matrix: VectorMatrix?
+        if used != .lexical && chunkCount > 0 {
+            do {
+                matrix = try await borrowMatrix(vaultRoot: normalizedRoot, store: store)
+            } catch {
+                throw AppSearchError.failed
+            }
+        } else {
+            matrix = nil
+        }
+
         let response: SearchResponse
         do {
-            response = try QuilloreSearch.search(
+            response = try VaultSearch(store: store).search(
                 query: cleaned,
-                in: store,
-                embedder: embedder,
+                embedder: activeEmbedder,
                 mode: used,
                 top: limit,
                 collection: collection,
                 tag: tag,
-                year: yearSpec
+                year: yearRange,
+                matrix: matrix
             )
         } catch is SearchError {
             throw AppSearchError.failed
@@ -150,7 +201,7 @@ public actor QuilloreSearchService {
                 attachmentKey: attachments[hit.itemKey]
             )
         }
-        if self.embedder != nil {
+        if self.embedder != nil || self.cachedMatrix != nil || self.cachedStore != nil {
             scheduleRelease()
         }
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
@@ -162,13 +213,64 @@ public actor QuilloreSearchService {
         releaseTask = nil
         embedder?.release()
         embedder = nil
+        cachedMatrix = nil
+        cachedStore = nil
     }
 
-    private func borrowEmbedder() async throws -> CoreMLEmbedder {
-        if let embedder { return embedder }
+    internal var hasCachedMatrix: Bool {
+        cachedMatrix != nil
+    }
+
+    private func borrowStore(vaultRoot: URL) throws -> LibraryStore {
+        let dbURL = vaultRoot
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        let fileNumber = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.systemFileNumber]) as? UInt64
+        if let existing = cachedStore,
+           existing.vaultRoot == vaultRoot,
+           fileNumber != nil,
+           existing.fileNumber == fileNumber {
+            return existing.store
+        }
+        do {
+            let opened = try LibraryStore(vaultRoot: vaultRoot)
+            let openedNumber = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.systemFileNumber]) as? UInt64
+            cachedStore = (vaultRoot, openedNumber, opened)
+            cachedMatrix = nil
+            return opened
+        } catch {
+            cachedStore = nil
+            cachedMatrix = nil
+            throw AppSearchError.invalidVault
+        }
+    }
+
+    private func borrowMatrix(vaultRoot: URL, store: LibraryStore) async throws -> VectorMatrix {
+        let dataVersion: Int64 = try store.database.read { database in
+            try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? 0
+        }
+        if let cached = cachedMatrix,
+           cached.vaultRoot == vaultRoot,
+           cached.dataVersion == dataVersion {
+            return cached.matrix
+        }
+        let (loaded, versionAfterLoad): (VectorMatrix, Int64) = try store.database.read { database in
+            let version = try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? dataVersion
+            let matrix = try VectorMatrix.load(from: database, dimension: matrixDimension)
+            return (matrix, version)
+        }
+        cachedMatrix = (vaultRoot, versionAfterLoad, loaded)
+        if let onMatrixLoad {
+            await onMatrixLoad()
+        }
+        return loaded
+    }
+
+    private func borrowEmbedder() async throws -> any TextEmbedder {
+        if let embedder { return embedder.instance }
         let created = try await loadEmbedder()
         embedder = created
-        return created
+        return created.instance
     }
 
     private func scheduleRelease() {
@@ -189,6 +291,8 @@ public actor QuilloreSearchService {
         guard stamp == epoch else { return }
         embedder?.release()
         embedder = nil
+        cachedMatrix = nil
+        cachedStore = nil
         releaseTask = nil
     }
 
