@@ -23,6 +23,7 @@
 		QB10000000000000000000E3 /* CLIInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E3 /* CLIInstaller.swift */; };
 		QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F1 /* OnboardingBridge.swift */; };
 		QB10000000000000000000F2 /* NativePDFView.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F2 /* NativePDFView.swift */; };
+		QB10000000000000000000F3 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F3 /* Localization.swift */; };
 		QB100000000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = QA0000000000000000000002 /* QuilloreCore */; };
 /* End PBXBuildFile section */
 
@@ -45,6 +46,7 @@
 		QF10000000000000000000E3 /* CLIInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLIInstaller.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F1 /* OnboardingBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingBridge.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F2 /* NativePDFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePDFView.swift; sourceTree = "<group>"; };
+		QF10000000000000000000F3 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -71,6 +73,7 @@
 			isa = PBXGroup;
 			children = (
 				QF1000000000000000000001 /* QuilloreApp.swift */,
+				QF10000000000000000000F3 /* Localization.swift */,
 				QF1000000000000000000002 /* Info.plist */,
 				QF1000000000000000000003 /* Assets.xcassets */,
 				QF10000000000000000000C1 /* AppIcon.icon */,
@@ -243,6 +246,7 @@
 				QB10000000000000000000E3 /* CLIInstaller.swift in Sources */,
 				QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */,
 				QB10000000000000000000F2 /* NativePDFView.swift in Sources */,
+				QB10000000000000000000F3 /* Localization.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

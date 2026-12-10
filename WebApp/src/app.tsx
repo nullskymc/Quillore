@@ -9,6 +9,7 @@ import { Onboarding } from "./components/Onboarding"
 import { Reader } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { anyEditModalOpen, approveNoteLeave, contextMenuOpen, openAddItemModal } from "./edit-state"
+import { t } from "./i18n"
 import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -183,7 +184,7 @@ export function App() {
   if (gate === "boot") {
     return (
       <div className="library-gate">
-        <p className="reader-empty-title">正在打开文献库</p>
+        <p className="reader-empty-title">{t("openingLibrary")}</p>
       </div>
     )
   }
@@ -251,8 +252,8 @@ export function App() {
           className={resizingPane === "sidebar" ? "pane-resizer resizer-sidebar active" : "pane-resizer resizer-sidebar"}
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整侧栏宽度"
-          title="拖动调整宽度，双击恢复默认"
+          aria-label={t("resizeSidebar")}
+          title={t("resizeTitle")}
           onPointerDown={(event) => beginResize("sidebar", event)}
           onDblClick={() => setSidebarWidth(null)}
         />
@@ -260,8 +261,8 @@ export function App() {
           className={resizingPane === "list" ? "pane-resizer resizer-list active" : "pane-resizer resizer-list"}
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整列表宽度"
-          title="拖动调整宽度，双击恢复默认"
+          aria-label={t("resizeList")}
+          title={t("resizeTitle")}
           onPointerDown={(event) => beginResize("list", event)}
           onDblClick={() => setListWidth(null)}
         />

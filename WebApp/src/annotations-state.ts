@@ -1,6 +1,7 @@
 import { signal } from "@preact/signals"
 import { annotationSortIndex, ZOTERO_COLORS } from "./annotation-geometry"
 import { bridgeAvailable, BridgeCallError, callBridge } from "./bridge"
+import { t } from "./i18n"
 import type { AttachmentDownloadEvent } from "./types"
 
 export type PdfAnnotation = {
@@ -120,7 +121,7 @@ export async function createAnnotation(draft: AnnotationDraft): Promise<PdfAnnot
   const sortIndex = annotationSortIndex(draft.pageIndex, draft.textOffset ?? 0, pageHeight, draft.rects)
   if (bridgeAvailable()) {
     const result = normalize(await callBridge("annotations.create", { ...draft, textOffset: draft.textOffset ?? 0, pageHeight }))
-    if (!result) throw new BridgeCallError("批注没有保存")
+    if (!result) throw new BridgeCallError(t("annotationNotSaved"))
     await loadAnnotations(draft.attachmentKey)
     return annotations.value.find((item) => item.key === result.key) ?? result
   }
@@ -201,5 +202,5 @@ export async function materializeAttachment(attachmentKey: string): Promise<{ at
     })
     await new Promise((resolve) => window.setTimeout(resolve, 240))
   }
-  throw new BridgeCallError("开发模式无法从云端下载")
+  throw new BridgeCallError(t("devCannotDownload"))
 }

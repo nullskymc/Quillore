@@ -71,6 +71,8 @@ export type BridgeMethod =
   | "version"
   | "ping"
   | "settings.get"
+  | "settings.getLanguage"
+  | "settings.setLanguage"
   | "settings.chooseVault"
   | "sync.configureZotero"
   | "sync.zoteroStatus"
@@ -381,6 +383,9 @@ export type OnboardingProgress = {
   completed?: number | null
   total?: number | null
 }
+
+export type LanguagePref = "system" | "zh-Hans" | "en"
+export type AppLocale = "zh" | "en"
 
 export type PdfAnnotationRecord = {
   key: string

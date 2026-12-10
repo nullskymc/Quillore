@@ -1,5 +1,4 @@
-import type { JSX } from "preact"
-import { useEffect, useRef } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks"
 import {
   askDeleteNote,
   beginNoteEdit,
@@ -12,6 +11,8 @@ import {
   saveNoteDraft,
   updateNoteDraft,
 } from "../edit-state"
+import { locale, t } from "../i18n"
+import { MarkdownView } from "../markdown/render"
 import { focusedChildKey } from "../state"
 import type { LibraryItem, Note } from "../types"
 import { NoteIcon } from "./Icons"
@@ -27,26 +28,45 @@ export function NotesPane({ item }: { item: LibraryItem }) {
     <>
       {notes.length === 0 && !draft ? (
         <div className="tab-empty">
-          <p>这篇文献还没有笔记</p>
-          <p className="muted">笔记会保存为论文目录下的 notes.md，并同步为 Zotero 子笔记。</p>
+          <p>{t("noNotesLong")}</p>
+          <p className="muted">{t("notesHint")}</p>
         </div>
       ) : null}
       {notes.map((note) =>
         draft?.noteKey === note.key ? (
-          <NoteEditor key={note.key} title={note.title || "笔记"} saving={saving} />
+          <NoteEditor key={note.key} title={note.title || t("noteFallback")} saving={saving} />
         ) : (
           <NoteView key={note.key} itemKey={item.key} note={note} focused={focusedChildKey.value === note.key} />
         ),
       )}
-      {orphan ? <NoteEditor key={orphan.noteKey ?? "draft"} title="笔记" saving={saving} /> : null}
-      {draft?.noteKey === null ? <NoteEditor key="new-note" title="新笔记" saving={saving} /> : null}
+      {orphan ? <NoteEditor key={orphan.noteKey ?? "draft"} title={t("noteFallback")} saving={saving} /> : null}
+      {draft?.noteKey === null ? <NoteEditor key="new-note" title={t("newNote")} saving={saving} /> : null}
       {draft?.noteKey === null ? null : (
         <button type="button" className="text-btn note-new" onClick={() => beginNoteEdit(item.key, null)}>
-          新建笔记
+          {t("newNote")}
         </button>
       )}
     </>
   )
+}
+
+function MarkdownBody({ markdown }: { markdown: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const view = useRef<MarkdownView | null>(null)
+  const currentLocale = locale.value
+
+  useLayoutEffect(() => {
+    const root = ref.current
+    if (!root) return
+    view.current = new MarkdownView(root)
+    return () => view.current?.dispose()
+  }, [])
+
+  useLayoutEffect(() => {
+    view.current?.set(markdown, currentLocale)
+  }, [markdown, currentLocale])
+
+  return <div ref={ref} />
 }
 
 function NoteView({ itemKey, note, focused }: { itemKey: string; note: Note; focused: boolean }) {
@@ -57,30 +77,30 @@ function NoteView({ itemKey, note, focused }: { itemKey: string; note: Note; foc
       <header className="note-block-head">
         <h3>{note.title}</h3>
         <span className="note-actions">
-          {saved ? <span className="note-saved">已保存 · 待同步</span> : <span className="note-card-date">更新于 {note.updatedAt}</span>}
+          {saved ? <span className="note-saved">{t("noteSavedPendingSync")}</span> : <span className="note-card-date">{t("updatedAt", note.updatedAt)}</span>}
           {confirming ? (
             <span className="note-confirm">
-              删除这条笔记？
+              {t("confirmDeleteNotePrompt")}
               <button type="button" className="text-btn note-delete" onClick={() => void deleteNote(itemKey, note.key)}>
-                删除
+                {t("delete")}
               </button>
               <button type="button" className="text-btn" onClick={() => askDeleteNote(note.key)}>
-                取消
+                {t("cancel")}
               </button>
             </span>
           ) : (
             <>
               <button type="button" className="text-btn" onClick={() => beginNoteEdit(itemKey, note)}>
-                编辑
+                {t("edit")}
               </button>
               <button type="button" className="text-btn note-delete" onClick={() => askDeleteNote(note.key)}>
-                删除
+                {t("delete")}
               </button>
             </>
           )}
         </span>
       </header>
-      {paragraphs(note.markdown)}
+      <MarkdownBody markdown={note.markdown} />
     </section>
   )
 }
@@ -135,31 +155,21 @@ function NoteEditor({ title, saving }: { title: string; saving: boolean }) {
       <textarea
         ref={area}
         className="note-editor"
-        aria-label="笔记 Markdown"
+        aria-label={t("noteMarkdownAria")}
         value={text}
         spellcheck={false}
         disabled={saving}
         onInput={(event) => updateNoteDraft(event.currentTarget.value)}
       />
       <div className="note-edit-bar">
-        <span className="note-edit-hint">Markdown · ⌘S 保存 · Esc 取消</span>
+        <span className="note-edit-hint">{t("noteEditHint")}</span>
         <button type="button" className="tool-btn" disabled={saving} onClick={() => discardNoteDraft()}>
-          取消
+          {t("cancel")}
         </button>
         <button type="button" className="tool-btn note-save" disabled={saving} onClick={() => void saveNoteDraft()}>
-          {saving ? "保存中" : "保存"}
+          {saving ? t("savingShort") : t("save")}
         </button>
       </div>
     </section>
   )
-}
-
-function paragraphs(markdown: string): JSX.Element[] {
-  const blocks = markdown.split(/\n{2,}/)
-  if (blocks.length === 0) return []
-  return blocks.map((paragraph, index) => (
-    <p key={index} className="prose">
-      {paragraph}
-    </p>
-  ))
 }

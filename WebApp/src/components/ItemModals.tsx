@@ -16,21 +16,22 @@ import {
   renameCollection,
   updateItem,
 } from "../edit-state"
+import { locale, t, type MessageKey } from "../i18n"
 import { collectionPath } from "../library"
 import { collectionsSignal } from "../library-data"
 import { CloseIcon } from "./Icons"
 import "./menus-modals.css"
 
-const ITEM_TYPE_OPTIONS: { value: string; label: string }[] = [
-  { value: "journalArticle", label: "期刊论文" },
-  { value: "conferencePaper", label: "会议论文" },
-  { value: "preprint", label: "预印本" },
-  { value: "book", label: "图书" },
-  { value: "bookSection", label: "书章节" },
-  { value: "thesis", label: "学位论文" },
-  { value: "report", label: "报告" },
-  { value: "webpage", label: "网页" },
-  { value: "document", label: "文档" },
+const ITEM_TYPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
+  { value: "journalArticle", labelKey: "kindJournalArticle" },
+  { value: "conferencePaper", labelKey: "kindConferencePaper" },
+  { value: "preprint", labelKey: "kindPreprint" },
+  { value: "book", labelKey: "kindBook" },
+  { value: "bookSection", labelKey: "kindBookSection" },
+  { value: "thesis", labelKey: "kindThesis" },
+  { value: "report", labelKey: "kindReport" },
+  { value: "webpage", labelKey: "kindWebpage" },
+  { value: "document", labelKey: "kindDocument" },
 ]
 
 type AddTab = "identifier" | "pdf" | "manual"
@@ -71,14 +72,16 @@ function parseYearFromDate(dateRaw: string): number | undefined {
 
 function useSortedCollectionOptions(): { key: string; label: string }[] {
   const collections = collectionsSignal.value
+  const currentLocale = locale.value
   return useMemo(() => {
+    const loc = currentLocale === "zh" ? "zh-CN" : "en-US"
     return collections
       .map((collection) => ({
         key: collection.key,
         label: collectionPath(collection.key) || collection.name,
       }))
-      .sort((left, right) => left.label.localeCompare(right.label, "zh"))
-  }, [collections])
+      .sort((left, right) => left.label.localeCompare(right.label, loc))
+  }, [collections, currentLocale])
 }
 
 function ModalHeader({
@@ -100,8 +103,8 @@ function ModalHeader({
       <button
         type="button"
         className="icon-btn"
-        aria-label="关闭"
-        title="关闭 (Esc)"
+        aria-label={t("close")}
+        title={`${t("close")} (Esc)`}
         disabled={disabled}
         onClick={onClose}
       >
@@ -190,7 +193,7 @@ export function AddItemModal(): JSX.Element | null {
     if (busy) return
     const trimmed = source.trim()
     if (!trimmed) {
-      setLocalError("请输入 DOI、arXiv ID 或论文链接")
+      setLocalError(t("enterIdentifierModal"))
       return
     }
     setLocalError("")
@@ -220,7 +223,7 @@ export function AddItemModal(): JSX.Element | null {
     if (busy) return
     const trimmedTitle = title.trim()
     if (!trimmedTitle) {
-      setLocalError("请输入文献标题")
+      setLocalError(t("enterItemTitle"))
       return
     }
     setLocalError("")
@@ -260,14 +263,14 @@ export function AddItemModal(): JSX.Element | null {
   const targetMetaFields = (
     <div className="modal-grid modal-grid-2" style={{ marginTop: "12px" }}>
       <label className="modal-field" style={{ marginTop: 0 }}>
-        <span className="modal-label">目标分类</span>
+        <span className="modal-label">{t("targetCollection")}</span>
         <select
           className="modal-select"
           value={collectionKey}
           disabled={busy}
           onChange={(event) => setCollectionKey(event.currentTarget.value)}
         >
-          <option value="">不加入分类（未归类）</option>
+          <option value="">{t("noCollectionUnfiled")}</option>
           {collectionOptions.map((option) => (
             <option key={option.key} value={option.key}>
               {option.label}
@@ -276,11 +279,11 @@ export function AddItemModal(): JSX.Element | null {
         </select>
       </label>
       <label className="modal-field" style={{ marginTop: 0 }}>
-        <span className="modal-label">标签（逗号分隔）</span>
+        <span className="modal-label">{t("tagsCommaSeparated")}</span>
         <input
           type="text"
           className="modal-input"
-          placeholder="例如：LLM, 精读"
+          placeholder={t("tagsExamplePlaceholder")}
           value={tagsText}
           disabled={busy}
           onInput={(event) => setTagsText(event.currentTarget.value)}
@@ -297,9 +300,9 @@ export function AddItemModal(): JSX.Element | null {
       }}
     >
       <div className="modal-window" role="dialog" aria-modal="true" aria-labelledby="add-item-title">
-        <ModalHeader title="新增文献" titleId="add-item-title" onClose={closeAddItemModal} disabled={busy} />
+        <ModalHeader title={t("addItem")} titleId="add-item-title" onClose={closeAddItemModal} disabled={busy} />
         <div className="modal-tabs-wrap">
-          <div className="modal-segmented" role="tablist" aria-label="新增文献方式">
+          <div className="modal-segmented" role="tablist" aria-label={t("addItemMethodAria")}>
             <button
               type="button"
               role="tab"
@@ -311,7 +314,7 @@ export function AddItemModal(): JSX.Element | null {
                 setTab("identifier")
               }}
             >
-              标识符导入
+              {t("addTabIdentifier")}
             </button>
             <button
               type="button"
@@ -324,7 +327,7 @@ export function AddItemModal(): JSX.Element | null {
                 setTab("pdf")
               }}
             >
-              导入本地 PDF
+              {t("addTabPdf")}
             </button>
             <button
               type="button"
@@ -337,7 +340,7 @@ export function AddItemModal(): JSX.Element | null {
                 setTab("manual")
               }}
             >
-              手动新建
+              {t("addTabManual")}
             </button>
           </div>
         </div>
@@ -347,19 +350,19 @@ export function AddItemModal(): JSX.Element | null {
             <div className="modal-body">
               <label className="modal-field">
                 <span className="modal-label">
-                  DOI / arXiv ID / 论文链接<span className="modal-label-req">*</span>
+                  {t("identifierFieldLabel")}<span className="modal-label-req">*</span>
                 </span>
                 <input
                   ref={sourceInputRef}
                   type="text"
                   className="modal-input mono"
-                  placeholder="10.18653/v1/2023.acl-long.1 或 2602.15927"
+                  placeholder={t("identifierPlaceholder")}
                   value={source}
                   disabled={busy}
                   onInput={(event) => setSource(event.currentTarget.value)}
                 />
               </label>
-              <p className="modal-hint">支持标准 DOI、arXiv 编号（含链接）或论文页面 URL，会自动抓取元数据并归档可获取的 PDF。</p>
+              <p className="modal-hint">{t("identifierHint")}</p>
               <div className="modal-examples">
                 <button
                   type="button"
@@ -367,7 +370,7 @@ export function AddItemModal(): JSX.Element | null {
                   disabled={busy}
                   onClick={() => setSource("2602.15927")}
                 >
-                  示例: 2602.15927
+                  {t("exampleChip", "2602.15927")}
                 </button>
                 <button
                   type="button"
@@ -375,7 +378,7 @@ export function AddItemModal(): JSX.Element | null {
                   disabled={busy}
                   onClick={() => setSource("10.18653/v1/2023.acl-long.1")}
                 >
-                  示例: 10.18653/v1/2023.acl-long.1
+                  {t("exampleChip", "10.18653/v1/2023.acl-long.1")}
                 </button>
               </div>
               {targetMetaFields}
@@ -383,11 +386,11 @@ export function AddItemModal(): JSX.Element | null {
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
-                取消
+                {t("cancel")}
               </button>
               <button type="submit" className="modal-btn primary" disabled={busy || !source.trim()}>
                 {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-                {busy ? "正在抓取元数据与 PDF…" : "导入文献"}
+                {busy ? t("fetchingMetaAndPdf") : t("importItemBtn")}
               </button>
             </footer>
           </form>
@@ -397,9 +400,9 @@ export function AddItemModal(): JSX.Element | null {
           <div className="modal-form">
             <div className="modal-body">
               <div className="modal-pdf-box">
-                <p className="modal-pdf-title">从本地选取 PDF 文件</p>
+                <p className="modal-pdf-title">{t("pickLocalPdfTitle")}</p>
                 <p className="modal-pdf-desc">
-                  Quillore 会自动从 PDF 内容中识别 DOI、arXiv 编号与标题作者元数据，并将文件复制归档到当前文献库 Vault。
+                  {t("pickLocalPdfDesc")}
                 </p>
                 <button
                   type="button"
@@ -408,7 +411,7 @@ export function AddItemModal(): JSX.Element | null {
                   onClick={() => void handlePdfImport()}
                 >
                   {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-                  {busy ? "正在导入并归档…" : "选择 PDF 文件…"}
+                  {busy ? t("importingAndArchiving") : t("choosePdfFileDots")}
                 </button>
               </div>
               {targetMetaFields}
@@ -416,7 +419,7 @@ export function AddItemModal(): JSX.Element | null {
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
-                关闭
+                {t("close")}
               </button>
             </footer>
           </div>
@@ -427,13 +430,13 @@ export function AddItemModal(): JSX.Element | null {
             <div className="modal-body">
               <label className="modal-field">
                 <span className="modal-label">
-                  标题<span className="modal-label-req">*</span>
+                  {t("fieldTitle")}<span className="modal-label-req">*</span>
                 </span>
                 <input
                   ref={titleInputRef}
                   type="text"
                   className="modal-input"
-                  placeholder="输入论文或文献标题"
+                  placeholder={t("titlePlaceholder")}
                   value={title}
                   disabled={busy}
                   onInput={(event) => setTitle(event.currentTarget.value)}
@@ -442,7 +445,7 @@ export function AddItemModal(): JSX.Element | null {
 
               <div className="modal-grid modal-grid-2">
                 <label className="modal-field" style={{ marginTop: 0 }}>
-                  <span className="modal-label">文献类型</span>
+                  <span className="modal-label">{t("fieldItemType")}</span>
                   <select
                     className="modal-select"
                     value={itemType}
@@ -451,17 +454,17 @@ export function AddItemModal(): JSX.Element | null {
                   >
                     {ITEM_TYPE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </option>
                     ))}
                   </select>
                 </label>
                 <label className="modal-field" style={{ marginTop: 0 }}>
-                  <span className="modal-label">年份 / 日期</span>
+                  <span className="modal-label">{t("fieldYearDate")}</span>
                   <input
                     type="text"
                     className="modal-input"
-                    placeholder="例如：2025 或 2025-03-15"
+                    placeholder={t("yearDatePlaceholder")}
                     value={dateRaw}
                     disabled={busy}
                     onInput={(event) => setDateRaw(event.currentTarget.value)}
@@ -470,7 +473,7 @@ export function AddItemModal(): JSX.Element | null {
               </div>
 
               <label className="modal-field">
-                <span className="modal-label">作者（每行一位，或用分号分隔）</span>
+                <span className="modal-label">{t("fieldAuthorsMultiline")}</span>
                 <textarea
                   className="modal-textarea"
                   rows={2}
@@ -484,22 +487,22 @@ export function AddItemModal(): JSX.Element | null {
 
               <div className="modal-grid modal-grid-2">
                 <label className="modal-field" style={{ marginTop: 0 }}>
-                  <span className="modal-label">来源 / 期刊 / 会议</span>
+                  <span className="modal-label">{t("fieldVenueFull")}</span>
                   <input
                     type="text"
                     className="modal-input"
-                    placeholder="例如：NeurIPS 2024"
+                    placeholder={t("venuePlaceholder")}
                     value={venue}
                     disabled={busy}
                     onInput={(event) => setVenue(event.currentTarget.value)}
                   />
                 </label>
                 <label className="modal-field" style={{ marginTop: 0 }}>
-                  <span className="modal-label">出版社</span>
+                  <span className="modal-label">{t("publisher")}</span>
                   <input
                     type="text"
                     className="modal-input"
-                    placeholder="例如：ACL / PMLR"
+                    placeholder={t("publisherPlaceholder")}
                     value={publisher}
                     disabled={busy}
                     onInput={(event) => setPublisher(event.currentTarget.value)}
@@ -533,7 +536,7 @@ export function AddItemModal(): JSX.Element | null {
               </div>
 
               <label className="modal-field">
-                <span className="modal-label">网址 (URL)</span>
+                <span className="modal-label">{t("fieldUrlFull")}</span>
                 <input
                   type="url"
                   className="modal-input mono"
@@ -547,11 +550,11 @@ export function AddItemModal(): JSX.Element | null {
               {targetMetaFields}
 
               <label className="modal-field">
-                <span className="modal-label">摘要</span>
+                <span className="modal-label">{t("abstract")}</span>
                 <textarea
                   className="modal-textarea"
                   rows={3}
-                  placeholder="可选填写论文摘要…"
+                  placeholder={t("abstractPlaceholder")}
                   value={abstractText}
                   disabled={busy}
                   onInput={(event) => setAbstractText(event.currentTarget.value)}
@@ -563,11 +566,11 @@ export function AddItemModal(): JSX.Element | null {
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
-                取消
+                {t("cancel")}
               </button>
               <button type="submit" className="modal-btn primary" disabled={busy || !title.trim()}>
                 {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-                {busy ? "正在创建…" : "创建文献"}
+                {busy ? t("creating") : t("createItemBtn")}
               </button>
             </footer>
           </form>
@@ -634,9 +637,13 @@ export function EditItemModal(): JSX.Element | null {
 
   if (!target) return null
 
-  const typeOptions = ITEM_TYPE_OPTIONS.some((option) => option.value === itemType)
-    ? ITEM_TYPE_OPTIONS
-    : [...ITEM_TYPE_OPTIONS, { value: itemType, label: itemType }]
+  const typeOptions: { value: string; label: string }[] = ITEM_TYPE_OPTIONS.map((option) => ({
+    value: option.value,
+    label: t(option.labelKey),
+  }))
+  if (!typeOptions.some((option) => option.value === itemType)) {
+    typeOptions.push({ value: itemType, label: itemType })
+  }
   const displayError = localError || lastEditError.value || ""
 
   async function handleSave(event: Event): Promise<void> {
@@ -644,7 +651,7 @@ export function EditItemModal(): JSX.Element | null {
     if (!target || busy) return
     const trimmedTitle = title.trim()
     if (!trimmedTitle) {
-      setLocalError("请输入文献标题")
+      setLocalError(t("enterItemTitle"))
       return
     }
     setLocalError("")
@@ -692,12 +699,12 @@ export function EditItemModal(): JSX.Element | null {
       }}
     >
       <div className="modal-window wide" role="dialog" aria-modal="true" aria-labelledby="edit-item-title">
-        <ModalHeader title="编辑文献信息" titleId="edit-item-title" onClose={closeEditItemModal} disabled={busy} />
+        <ModalHeader title={t("editItemInfo")} titleId="edit-item-title" onClose={closeEditItemModal} disabled={busy} />
         <form className="modal-form" onSubmit={(e) => void handleSave(e)}>
           <div className="modal-body">
             <label className="modal-field">
               <span className="modal-label">
-                标题<span className="modal-label-req">*</span>
+                {t("fieldTitle")}<span className="modal-label-req">*</span>
               </span>
               <input
                 ref={titleRef}
@@ -711,7 +718,7 @@ export function EditItemModal(): JSX.Element | null {
 
             <div className="modal-grid modal-grid-2">
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">文献类型</span>
+                <span className="modal-label">{t("fieldItemType")}</span>
                 <select
                   className="modal-select"
                   value={itemType}
@@ -726,11 +733,11 @@ export function EditItemModal(): JSX.Element | null {
                 </select>
               </label>
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">日期 / 年份</span>
+                <span className="modal-label">{t("dateYearLabel")}</span>
                 <input
                   type="text"
                   className="modal-input"
-                  placeholder="例如：2024 或 2024-06-01"
+                  placeholder={t("dateYearPlaceholder")}
                   value={dateRaw}
                   disabled={busy}
                   onInput={(event) => setDateRaw(event.currentTarget.value)}
@@ -739,7 +746,7 @@ export function EditItemModal(): JSX.Element | null {
             </div>
 
             <label className="modal-field">
-              <span className="modal-label">作者（每行一位）</span>
+              <span className="modal-label">{t("fieldAuthorsLines")}</span>
               <textarea
                 className="modal-textarea"
                 rows={3}
@@ -752,7 +759,7 @@ export function EditItemModal(): JSX.Element | null {
 
             <div className="modal-grid modal-grid-2">
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">来源</span>
+                <span className="modal-label">{t("venue")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -762,7 +769,7 @@ export function EditItemModal(): JSX.Element | null {
                 />
               </label>
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">出版社</span>
+                <span className="modal-label">{t("publisher")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -775,7 +782,7 @@ export function EditItemModal(): JSX.Element | null {
 
             <div className="modal-grid modal-grid-3">
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">卷</span>
+                <span className="modal-label">{t("fieldVolume")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -785,7 +792,7 @@ export function EditItemModal(): JSX.Element | null {
                 />
               </label>
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">期</span>
+                <span className="modal-label">{t("fieldIssue")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -795,7 +802,7 @@ export function EditItemModal(): JSX.Element | null {
                 />
               </label>
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">页码</span>
+                <span className="modal-label">{t("pages")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -809,7 +816,7 @@ export function EditItemModal(): JSX.Element | null {
 
             <div className="modal-grid modal-grid-3">
               <label className="modal-field" style={{ marginTop: 0 }}>
-                <span className="modal-label">地点</span>
+                <span className="modal-label">{t("place")}</span>
                 <input
                   type="text"
                   className="modal-input"
@@ -841,7 +848,7 @@ export function EditItemModal(): JSX.Element | null {
             </div>
 
             <label className="modal-field">
-              <span className="modal-label">网址</span>
+              <span className="modal-label">{t("url")}</span>
               <input
                 type="url"
                 className="modal-input mono"
@@ -852,7 +859,7 @@ export function EditItemModal(): JSX.Element | null {
             </label>
 
             <label className="modal-field">
-              <span className="modal-label">摘要</span>
+              <span className="modal-label">{t("abstract")}</span>
               <textarea
                 className="modal-textarea"
                 rows={4}
@@ -867,11 +874,11 @@ export function EditItemModal(): JSX.Element | null {
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeEditItemModal}>
-              取消
+              {t("cancel")}
             </button>
             <button type="submit" className="modal-btn primary" disabled={busy || !title.trim()}>
               {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-              {busy ? "正在保存…" : "保存修改"}
+              {busy ? t("savingChanges") : t("saveChanges")}
             </button>
           </footer>
         </form>
@@ -913,7 +920,7 @@ export function CollectionModal(): JSX.Element | null {
   if (!state) return null
 
   const parentLabel = state.mode === "create" && state.parentKey ? collectionPath(state.parentKey) : ""
-  const title = state.mode === "rename" ? "重命名分类" : parentLabel ? "新建子分类" : "新建分类"
+  const title = state.mode === "rename" ? t("renameCollection") : parentLabel ? t("newSubcollection") : t("newCollection")
   const displayError = localError || lastEditError.value || ""
 
   async function handleSubmit(event: Event): Promise<void> {
@@ -921,7 +928,7 @@ export function CollectionModal(): JSX.Element | null {
     if (!state || busy) return
     const trimmed = name.trim()
     if (!trimmed) {
-      setLocalError("请输入分类名称")
+      setLocalError(t("enterCollectionName"))
       return
     }
     setLocalError("")
@@ -950,16 +957,16 @@ export function CollectionModal(): JSX.Element | null {
         <ModalHeader title={title} titleId="collection-modal-title" onClose={closeCollectionModal} disabled={busy} />
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
-            {parentLabel ? <div className="modal-parent-pill">上级分类：{parentLabel}</div> : null}
+            {parentLabel ? <div className="modal-parent-pill">{t("parentCollectionLabel", parentLabel)}</div> : null}
             <label className="modal-field">
               <span className="modal-label">
-                分类名称<span className="modal-label-req">*</span>
+                {t("collectionNameField")}<span className="modal-label-req">*</span>
               </span>
               <input
                 ref={inputRef}
                 type="text"
                 className="modal-input"
-                placeholder="例如：Test-Time Adaptation"
+                placeholder={t("collectionNamePlaceholder")}
                 value={name}
                 disabled={busy}
                 onInput={(event) => setName(event.currentTarget.value)}
@@ -969,11 +976,11 @@ export function CollectionModal(): JSX.Element | null {
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeCollectionModal}>
-              取消
+              {t("cancel")}
             </button>
             <button type="submit" className="modal-btn primary" disabled={busy || !name.trim()}>
               {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-              {state.mode === "rename" ? "保存" : "创建"}
+              {state.mode === "rename" ? t("save") : t("create")}
             </button>
           </footer>
         </form>

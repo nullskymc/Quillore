@@ -5,6 +5,7 @@ import type { JSX } from "preact"
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import { canDropOnCollection, collectionDrop, deleteCollection, dragCarriesItem, dropItemOnCollection, itemDragType, openAddItemModal, openCreateCollectionModal, openRenameCollectionModal } from "../edit-state"
+import { formatItemCount, t, type MessageKey } from "../i18n"
 import { childCollections, collectionCount, includeSubcollections, tagHue, tagsInScope, toggleIncludeSubcollections } from "../library"
 import { itemsSignal, libraryPhase, vaultName } from "../library-data"
 import {
@@ -31,17 +32,17 @@ function toggleCollection(key: string): void {
   openCollections.value = { ...openCollections.value, [key]: !open }
 }
 
-const libraryRows: { key: string; name: string; icon: () => JSX.Element }[] = [
-  { key: "all", name: "全部文献", icon: () => <BooksIcon /> },
-  { key: "recent", name: "最近阅读", icon: () => <ClockIcon /> },
-  { key: "unfiled", name: "未归类", icon: () => <TrayIcon /> },
+const libraryRows: { key: string; labelKey: MessageKey; icon: () => JSX.Element }[] = [
+  { key: "all", labelKey: "allPapers", icon: () => <BooksIcon /> },
+  { key: "recent", labelKey: "recentReads", icon: () => <ClockIcon /> },
+  { key: "unfiled", labelKey: "unfiled", icon: () => <TrayIcon /> },
 ]
 
 function syncedLabel(at: number | null | undefined): string {
-  if (!at) return "尚未同步"
+  if (!at) return t("notSyncedYet")
   const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000))
-  if (minutes < 1) return "刚刚同步"
-  return `${minutes} 分钟前`
+  if (minutes < 1) return t("syncedJustNow")
+  return t("minutesAgo", minutes)
 }
 
 function SyncStatusBlock({
@@ -67,10 +68,26 @@ function SyncStatusBlock({
           : status.state === "idle"
             ? "sync-dot live"
             : "sync-dot"
-  const title = phase === "ready" ? vaultName.value || "文献库" : phase === "loading" ? "正在读取" : "样例数据"
-  const librarySub = phase === "ready" ? `${count} 篇` : phase === "loading" ? "文献库" : account ? `Zotero · ${account}` : version ? `Quillore ${version}` : "尚未连接文献库"
-  const pending = status.pending > 0 ? `${status.pending} 项待推送` : null
-  const when = status.state === "syncing" ? "正在同步" : status.state === "offline" ? "离线" : status.state === "error" ? status.message || "同步失败" : syncedLabel(status.lastSyncedAt)
+  const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
+  const librarySub =
+    phase === "ready"
+      ? formatItemCount(count)
+      : phase === "loading"
+        ? t("libraryDefaultName")
+        : account
+          ? t("zoteroConnectedAccount", account)
+          : version
+            ? `Quillore ${version}`
+            : t("libraryNotConnected")
+  const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
+  const when =
+    status.state === "syncing"
+      ? t("syncing")
+      : status.state === "offline"
+        ? t("offline")
+        : status.state === "error"
+          ? status.message || t("syncFailed")
+          : syncedLabel(status.lastSyncedAt)
   return (
     <>
       <span className={dot} aria-hidden="true" />
@@ -79,7 +96,7 @@ function SyncStatusBlock({
         <span className="sync-sub">{librarySub}</span>
         {conflicted ? (
           <button type="button" className="sync-link" onClick={() => (conflictsOpen.value = true)}>
-            {status.conflicts} 个冲突
+            {t("conflictCount", status.conflicts)}
           </button>
         ) : (
           <span className="sync-sub">{pending ? `${when} · ${pending}` : when}</span>
@@ -88,8 +105,8 @@ function SyncStatusBlock({
       <button
         type="button"
         className={status.state === "syncing" ? "icon-btn sync-now spinning" : "icon-btn sync-now"}
-        title="立即同步"
-        aria-label="立即同步"
+        title={t("syncNow")}
+        aria-label={t("syncNow")}
         disabled={status.state === "syncing" || !bridgeAvailable()}
         onClick={() => {
           if (!bridgeAvailable() || syncStatus.value.state === "syncing") return
@@ -130,10 +147,10 @@ function NavRow({
         collection
           ? (event) => {
               openContextMenu(event, [
-                { type: "item", label: "新建子分类…", onSelect: () => openCreateCollectionModal(collection.key) },
-                { type: "item", label: "重命名…", onSelect: () => openRenameCollectionModal(collection) },
+                { type: "item", label: t("newSubcollectionDots"), onSelect: () => openCreateCollectionModal(collection.key) },
+                { type: "item", label: t("renameDots"), onSelect: () => openRenameCollectionModal(collection) },
                 { type: "separator" },
-                { type: "item", label: "删除分类…", danger: true, onSelect: () => void deleteCollection(collection.key) },
+                { type: "item", label: t("deleteCollectionDots"), danger: true, onSelect: () => void deleteCollection(collection.key) },
               ])
             }
           : undefined
@@ -161,7 +178,7 @@ function NavRow({
       }}
     >
       {parent ? (
-        <button type="button" className="disclosure" aria-label={open ? "折叠分类" : "展开分类"} onClick={() => toggleCollection(id)}>
+        <button type="button" className="disclosure" aria-label={open ? t("collapseCollection") : t("expandCollection")} onClick={() => toggleCollection(id)}>
           <ChevronIcon open={open} size={12} />
         </button>
       ) : (
@@ -176,7 +193,7 @@ function NavRow({
       >
         <span className="nav-icon">{icon}</span>
         <span className="nav-name">{name}</span>
-        {targeted ? <span className="drop-hint">{drop?.move ? "移动" : "添加"}</span> : null}
+        {targeted ? <span className="drop-hint">{drop?.move ? t("dropMove") : t("dropAdd")}</span> : null}
         <span className="nav-count">{collectionCount(id)}</span>
       </button>
     </div>
@@ -235,7 +252,7 @@ function SidebarTagPanel() {
   }
 
   return (
-    <section className="tag-panel" aria-label="标签筛选">
+    <section className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
           type="button"
@@ -244,17 +261,17 @@ function SidebarTagPanel() {
           onClick={toggleOpen}
         >
           <ChevronIcon open={open} size={11} />
-          <span>标签</span>
+          <span>{t("tags")}</span>
           <span className="tag-panel-count">{combined.length}</span>
         </button>
         {activeTags.length > 0 ? (
           <button
             type="button"
             className="tag-clear-btn"
-            title="清除已选标签筛选"
+            title={t("clearSelectedTagsTitle")}
             onClick={() => clearTagFilters()}
           >
-            清除 ({activeTags.length})
+            {t("clearWithCount", activeTags.length)}
           </button>
         ) : null}
       </div>
@@ -264,8 +281,8 @@ function SidebarTagPanel() {
             <SearchIcon size={12} />
             <input
               type="search"
-              placeholder="筛选标签"
-              aria-label="筛选标签"
+              placeholder={t("filterTags")}
+              aria-label={t("filterTags")}
               value={tagQuery}
               spellcheck={false}
               onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
@@ -279,7 +296,7 @@ function SidebarTagPanel() {
           </label>
           <div className="tag-cloud">
             {filtered.length === 0 ? (
-              <p className="tag-empty">{combined.length === 0 ? "当前分类暂无标签" : "没有匹配的标签"}</p>
+              <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
             ) : (
               filtered.map(({ tag, count }) => {
                 const active = activeTags.includes(tag)
@@ -290,7 +307,7 @@ function SidebarTagPanel() {
                     className={active ? "tag-filter active" : "tag-filter"}
                     style={{ "--tag-hue": tagHue(tag) }}
                     aria-pressed={active}
-                    title={`${tag} (${count} 篇)`}
+                    title={`${tag} (${formatItemCount(count)})`}
                     onClick={() => toggleTagFilter(tag)}
                   >
                     <span className="tag-filter-name">{tag}</span>
@@ -339,9 +356,9 @@ export function Collections() {
   }, [])
 
   return (
-    <nav className="pane sidebar" aria-label="分类">
+    <nav className="pane sidebar" aria-label={t("collections")}>
       <header className="pane-bar sidebar-bar">
-        <button type="button" className="icon-btn" title="专注阅读 (⌘\)" aria-label="收起侧栏与列表" onClick={() => (focusMode.value = true)}>
+        <button type="button" className="icon-btn" title={t("focusModeShortcut")} aria-label={t("hideSidebar")} onClick={() => (focusMode.value = true)}>
           <SidebarIcon />
         </button>
       </header>
@@ -350,32 +367,32 @@ export function Collections() {
         onContextMenu={(event) => {
           if (event.target instanceof Element && event.target.closest("[data-collection], .nav-line, .section-head")) return
           openContextMenu(event, [
-            { type: "item", label: "新建分类…", onSelect: () => openCreateCollectionModal(null) },
-            { type: "item", label: "新增文献…", onSelect: () => openAddItemModal(null) },
+            { type: "item", label: t("newCollectionDots"), onSelect: () => openCreateCollectionModal(null) },
+            { type: "item", label: t("addItemDots"), onSelect: () => openAddItemModal(null) },
           ])
         }}
       >
-        <p className="section-label">文献库</p>
+        <p className="section-label">{t("library")}</p>
         {libraryRows.map((row) => (
-          <NavRow key={row.key} id={row.key} name={row.name} icon={row.icon()} depth={0} parent={false} />
+          <NavRow key={row.key} id={row.key} name={t(row.labelKey)} icon={row.icon()} depth={0} parent={false} />
         ))}
         <div className="section-head">
-          <p className="section-label">分类</p>
+          <p className="section-label">{t("collections")}</p>
           <div className="section-head-actions">
             <button
               type="button"
               className={recursive ? "section-toggle active" : "section-toggle"}
               aria-pressed={recursive}
-              title={recursive ? "已包含子分类文献（点击仅显示当前分类直属文献）" : "仅显示当前分类直属文献（点击包含子分类）"}
+              title={recursive ? t("includeSubcollectionsActiveTitle") : t("includeSubcollectionsInactiveTitle")}
               onClick={toggleIncludeSubcollections}
             >
-              含子分类
+              {t("includeSubcollections")}
             </button>
             <button
               type="button"
               className="section-add-btn"
-              title="新建分类"
-              aria-label="新建分类"
+              title={t("newCollection")}
+              aria-label={t("newCollection")}
               onClick={() => openCreateCollectionModal(null)}
             >
               <PlusIcon size={12} />
@@ -387,7 +404,7 @@ export function Collections() {
       <SidebarTagPanel />
       <footer className="sidebar-foot">
         <SyncStatusBlock phase={phase} count={count} account={account} version={version} />
-        <button type="button" className="icon-btn settings-launch" title="设置 (⌘,)" aria-label="设置" onClick={() => openSettings()}>
+        <button type="button" className="icon-btn settings-launch" title={t("settingsTitleShortcut")} aria-label={t("settings")} onClick={() => openSettings()}>
           <GearIcon />
         </button>
       </footer>

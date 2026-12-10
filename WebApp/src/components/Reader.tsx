@@ -1,7 +1,9 @@
 import { signal } from "@preact/signals"
 import { useEffect, useRef } from "preact/hooks"
 import { approveNoteLeave, attachPdfToItem, deleteAttachment, discardNoteDraft, noteDraft, noteDraftDirty, openEditItemModal, revealAttachment } from "../edit-state"
+import { t, type MessageKey } from "../i18n"
 import { attachmentKind, attachmentKindLabel, authorFull, availability, bibtex, findItem, formatBytes, kindLabel, primaryPdf } from "../library"
+import { markdownPreview } from "../markdown/render"
 import {
   activateTab,
   activeTabId,
@@ -43,11 +45,11 @@ async function copyText(label: string, text: string): Promise<void> {
   copiedTimer = window.setTimeout(() => (copied.value = null), 1400)
 }
 
-const tabs: { id: ReaderTab; label: string }[] = [
-  { id: "read", label: "阅读" },
-  { id: "overview", label: "概览" },
-  { id: "notes", label: "笔记" },
-  { id: "cite", label: "引用" },
+const tabs: { id: ReaderTab; labelKey: MessageKey }[] = [
+  { id: "read", labelKey: "tabRead" },
+  { id: "overview", labelKey: "tabOverview" },
+  { id: "notes", labelKey: "tabNotes" },
+  { id: "cite", labelKey: "tabCite" },
 ]
 
 function Overview({ item }: { item: LibraryItem }) {
@@ -60,13 +62,13 @@ function Overview({ item }: { item: LibraryItem }) {
 
       <section className="prose-block">
         <h3>
-          附件<span className="h-count">{item.attachments.length}</span>
+          {t("attachments")}<span className="h-count">{item.attachments.length}</span>
           <button type="button" className="text-btn" onClick={() => void attachPdfToItem(item.key)}>
-            附加 PDF
+            {t("attachPdf")}
           </button>
         </h3>
         {item.attachments.length === 0 ? (
-          <p className="muted block-empty">这篇文献没有附件。</p>
+          <p className="muted block-empty">{t("noAttachments")}</p>
         ) : (
           <ul className="attachments">
             {item.attachments.map((attachment) => (
@@ -77,21 +79,21 @@ function Overview({ item }: { item: LibraryItem }) {
       </section>
 
       <section className="prose-block">
-        <h3>摘要</h3>
-        {abstract ? <p className="prose">{abstract}</p> : <p className="muted block-empty">暂无摘要。</p>}
+        <h3>{t("abstract")}</h3>
+        {abstract ? <p className="prose">{abstract}</p> : <p className="muted block-empty">{t("noAbstract")}</p>}
       </section>
 
       <section className="prose-block">
         <h3>
-          笔记<span className="h-count">{item.notes.length}</span>
+          {t("notes")}<span className="h-count">{item.notes.length}</span>
           {item.notes.length > 0 ? (
             <button type="button" className="text-btn" onClick={() => setReaderTab("notes")}>
-              查看全部
+              {t("viewAll")}
             </button>
           ) : null}
         </h3>
         {item.notes.length === 0 ? (
-          <p className="muted block-empty">还没有笔记。</p>
+          <p className="muted block-empty">{t("noNotes")}</p>
         ) : (
           <ul className="note-list">
             {item.notes.map((note) => (
@@ -102,7 +104,7 @@ function Overview({ item }: { item: LibraryItem }) {
                     <span className="note-card-title">{note.title}</span>
                     <span className="note-card-date">{note.updatedAt}</span>
                   </span>
-                  <span className="note-card-body">{note.markdown.split(/\n{2,}/)[0]}</span>
+                  <span className="note-card-body">{markdownPreview(note.markdown)}</span>
                 </button>
               </li>
             ))}
@@ -119,11 +121,11 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
   const openPdf = kind === "pdf" ? () => openChild(itemKey, attachment.key, "attachment") : undefined
   const details = [
     kind === "pdf" ? null : attachmentKindLabel(kind),
-    attachment.linkMode === "linked_file" ? "链接文件" : null,
+    attachment.linkMode === "linked_file" ? t("linkedFile") : null,
     attachment.filename,
     formatBytes(attachment.sizeBytes),
-    attachment.pageCount ? `${attachment.pageCount} 页` : null,
-    attachment.annotationCount > 0 ? `${attachment.annotationCount} 条批注` : null,
+    attachment.pageCount ? t("pageCount", attachment.pageCount) : null,
+    attachment.annotationCount > 0 ? t("annotationCount", attachment.annotationCount) : null,
   ].filter((part): part is string => Boolean(part))
   return (
     <li
@@ -138,7 +140,7 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
             ? [
                 {
                   type: "item" as const,
-                  label: "打开阅读",
+                  label: t("openForReading"),
                   onSelect: () => openChild(itemKey, attachment.key, "attachment"),
                 },
               ]
@@ -147,7 +149,7 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
             ? [
                 {
                   type: "item" as const,
-                  label: "在 Finder 中显示",
+                  label: t("revealInFinder"),
                   onSelect: () => void revealAttachment(attachment.key),
                 },
               ]
@@ -155,7 +157,7 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
           { type: "separator" },
           {
             type: "item",
-            label: "删除附件…",
+            label: t("deleteAttachmentDots"),
             danger: true,
             onSelect: () => void deleteAttachment(itemKey, attachment.key),
           },
@@ -180,7 +182,7 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
             title={attachment.url}
             onClick={(event) => event.stopPropagation()}
           >
-            打开链接
+            {t("openLink")}
             <ExternalIcon size={12} />
           </a>
         ) : null}
@@ -198,7 +200,7 @@ function Cite({ item }: { item: LibraryItem }) {
           <span>BibTeX</span>
           <button type="button" className="text-btn" onClick={() => void copyText("bibtex", text)}>
             <CopyIcon size={13} />
-            {copied.value === "bibtex" ? "已复制" : "复制"}
+            {copied.value === "bibtex" ? t("copied") : t("copy")}
           </button>
         </div>
         <pre className="code">{text}</pre>
@@ -213,18 +215,18 @@ function EmptyReader() {
       <span className="reader-empty-icon">
         <DocIcon size={28} />
       </span>
-      <p className="reader-empty-title">选择一篇文献</p>
-      <p className="reader-empty-copy">在列表中选择论文，查看元数据、摘要、笔记与引用。</p>
+      <p className="reader-empty-title">{t("selectPaperTitle")}</p>
+      <p className="reader-empty-copy">{t("selectPaperCopy")}</p>
       <ul className="shortcuts">
         <li>
-          <kbd>⌘K</kbd>搜索
+          <kbd>⌘K</kbd>{t("shortcutSearch")}
         </li>
         <li>
           <kbd>↑</kbd>
-          <kbd>↓</kbd>切换文献
+          <kbd>↓</kbd>{t("shortcutSwitchPaper")}
         </li>
         <li>
-          <kbd>⌘\</kbd>专注阅读
+          <kbd>⌘\</kbd>{t("shortcutFocus")}
         </li>
       </ul>
     </div>
@@ -245,19 +247,19 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
   }, [activeId, tabs.length])
 
   return (
-    <div className="doc-tabs" aria-label="打开的文献标签页">
+    <div className="doc-tabs" aria-label={t("openTabsAria")}>
       {focused ? (
         <button
           type="button"
           className="icon-btn doc-tabs-focus-btn"
-          title="显示侧栏 (⌘\)"
-          aria-label="显示侧栏与列表"
+          title={t("showSidebarShortcut")}
+          aria-label={t("showSidebar")}
           onClick={() => (focusMode.value = false)}
         >
           <SidebarIcon />
         </button>
       ) : null}
-      <div className="doc-tabs-track" role="tablist" aria-label="文献标签页" ref={trackRef}>
+      <div className="doc-tabs-track" role="tablist" aria-label={t("docTabsAria")} ref={trackRef}>
         {tabs.map((tab, index) => {
           const item = findItem(tab.itemKey)
           const title = item?.title?.trim() || tab.itemKey
@@ -304,7 +306,7 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
                     ? [
                         {
                           type: "item" as const,
-                          label: "固定标签",
+                          label: t("pinTab"),
                           onSelect: () => pinTab(tab.id),
                         },
                         { type: "separator" as const },
@@ -312,19 +314,19 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
                     : []),
                   {
                     type: "item",
-                    label: "关闭标签",
+                    label: t("closeTab"),
                     shortcut: "⌘W",
                     onSelect: () => closeTab(tab.id),
                   },
                   {
                     type: "item",
-                    label: "关闭其他标签",
+                    label: t("closeOtherTabs"),
                     disabled: tabs.length <= 1,
                     onSelect: () => closeOtherTabs(tab.id),
                   },
                   {
                     type: "item",
-                    label: "关闭右侧标签",
+                    label: t("closeTabsToRight"),
                     disabled: isLast,
                     onSelect: () => closeTabsToRight(tab.id),
                   },
@@ -338,8 +340,8 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
               <button
                 type="button"
                 className="doc-tab-close"
-                aria-label="关闭标签"
-                title="关闭标签 (⌘W)"
+                aria-label={t("closeTab")}
+                title={t("closeTabShortcut")}
                 onClick={(event) => {
                   event.stopPropagation()
                   closeTab(tab.id)
@@ -379,7 +381,7 @@ export function Reader() {
       if (noteDraft.value && !findItem(noteDraft.value.itemKey)) {
         discardNoteDraft()
       } else {
-        const keep = !window.confirm("这条笔记还有未保存的修改。离开后会丢弃这些修改。")
+        const keep = !window.confirm(t("unsavedNoteConfirm"))
         if (keep) {
           if (anchor.current.key) activateTab(anchor.current.key)
           else selectedItemKey.value = anchor.current.key
@@ -404,11 +406,11 @@ export function Reader() {
   }, [item?.key, tab, child])
 
   return (
-    <main className={hasTabs ? "pane reader has-doc-tabs" : "pane reader"} aria-label="阅读">
+    <main className={hasTabs ? "pane reader has-doc-tabs" : "pane reader"} aria-label={t("readerAria")}>
       {hasTabs ? <DocumentTabStrip focused={focused} /> : null}
       <header className="pane-bar reader-bar">
         {focused && !hasTabs ? (
-          <button type="button" className="icon-btn" title="显示侧栏 (⌘\)" aria-label="显示侧栏与列表" onClick={() => (focusMode.value = false)}>
+          <button type="button" className="icon-btn" title={t("showSidebarShortcut")} aria-label={t("showSidebar")} onClick={() => (focusMode.value = false)}>
             <SidebarIcon />
           </button>
         ) : null}
@@ -418,7 +420,7 @@ export function Reader() {
           </span>
         ) : null}
         {item ? (
-          <div className="segmented" role="tablist" aria-label="阅读视图">
+          <div className="segmented" role="tablist" aria-label={t("readerViewsAria")}>
             {tabs.map((entry) => (
               <button
                 key={entry.id}
@@ -431,7 +433,7 @@ export function Reader() {
                   setReaderTab(entry.id)
                 }}
               >
-                {entry.label}
+                {t(entry.labelKey)}
               </button>
             ))}
           </div>
@@ -439,13 +441,13 @@ export function Reader() {
         <span className="bar-spacer" />
         {item ? (
           <>
-            <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)} title="编辑文献信息">
+            <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)} title={t("editItemInfo")}>
               <PenIcon size={14} />
-              编辑
+              {t("edit")}
             </button>
-            <button type="button" className="tool-btn" onClick={() => void copyText("cite", bibtex(item))} title="复制 BibTeX">
+            <button type="button" className="tool-btn" onClick={() => void copyText("cite", bibtex(item))} title={t("copyBibtexTitle")}>
               <CopyIcon size={14} />
-              {copied.value === "cite" ? "已复制" : "复制引用"}
+              {copied.value === "cite" ? t("copied") : t("copyCitation")}
             </button>
           </>
         ) : null}

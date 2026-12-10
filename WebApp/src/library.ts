@@ -1,4 +1,5 @@
 import { signal } from "@preact/signals"
+import { intlLocale, t, type MessageKey } from "./i18n"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
 
@@ -31,11 +32,11 @@ export function toggleIncludeSubcollections(): void {
   }
 }
 
-export const virtualCollections = [
-  { key: "all", name: "全部文献" },
-  { key: "recent", name: "最近阅读" },
-  { key: "unfiled", name: "未归类" },
-] as const
+export const virtualCollections: { key: string; labelKey: MessageKey }[] = [
+  { key: "all", labelKey: "allPapers" },
+  { key: "recent", labelKey: "recentReads" },
+  { key: "unfiled", labelKey: "unfiled" },
+]
 
 export function childCollections(parentKey: string | null): Collection[] {
   return collectionsSignal.value.filter((collection) => collection.parentKey === parentKey)
@@ -43,8 +44,8 @@ export function childCollections(parentKey: string | null): Collection[] {
 
 export function collectionName(key: string): string {
   const virtual = virtualCollections.find((collection) => collection.key === key)
-  if (virtual) return virtual.name
-  return collectionsSignal.value.find((collection) => collection.key === key)?.name ?? "文献"
+  if (virtual) return t(virtual.labelKey)
+  return collectionsSignal.value.find((collection) => collection.key === key)?.name ?? t("paperFallback")
 }
 
 function descendantKeys(key: string): Set<string> {
@@ -90,9 +91,10 @@ export function tagsInScope(collectionKey: string): ScopedTag[] {
       counts.set(tag, (counts.get(tag) ?? 0) + 1)
     }
   }
+  const loc = intlLocale()
   return [...counts.entries()]
     .map(([tag, count]) => ({ tag, count }))
-    .sort((left, right) => right.count - left.count || left.tag.localeCompare(right.tag, "zh"))
+    .sort((left, right) => right.count - left.count || left.tag.localeCompare(right.tag, loc))
 }
 
 function addedTimestamp(item: LibraryItem, collectionKey: string): number {
@@ -104,6 +106,7 @@ function addedTimestamp(item: LibraryItem, collectionKey: string): number {
 
 export function sortLibraryItems(items: LibraryItem[], sortBy: SortBy, sortDir: SortDir, collectionKey: string): LibraryItem[] {
   const factor = sortDir === "asc" ? 1 : -1
+  const loc = intlLocale()
   return [...items].sort((left, right) => {
     if (sortBy === "added") {
       const leftTs = addedTimestamp(left, collectionKey)
@@ -117,10 +120,10 @@ export function sortLibraryItems(items: LibraryItem[], sortBy: SortBy, sortDir: 
       const rightMissing = right.year <= 0
       if (leftMissing !== rightMissing) return leftMissing ? 1 : -1
       if (left.year !== right.year) return (left.year - right.year) * factor
-      return left.title.localeCompare(right.title, "zh")
+      return left.title.localeCompare(right.title, loc)
     }
     if (sortBy === "title") {
-      const cmp = left.title.localeCompare(right.title, "zh", { sensitivity: "base" })
+      const cmp = left.title.localeCompare(right.title, loc, { sensitivity: "base" })
       if (cmp !== 0) return cmp * factor
       return left.key.localeCompare(right.key)
     }
@@ -128,9 +131,9 @@ export function sortLibraryItems(items: LibraryItem[], sortBy: SortBy, sortDir: 
     const rightAuthor = right.authors[0] ?? ""
     if (!leftAuthor && rightAuthor) return 1
     if (leftAuthor && !rightAuthor) return -1
-    const cmp = leftAuthor.localeCompare(rightAuthor, "zh", { sensitivity: "base" })
+    const cmp = leftAuthor.localeCompare(rightAuthor, loc, { sensitivity: "base" })
     if (cmp !== 0) return cmp * factor
-    return (left.year - right.year) * -1 || left.title.localeCompare(right.title, "zh")
+    return (left.year - right.year) * -1 || left.title.localeCompare(right.title, loc)
   })
 }
 
@@ -177,15 +180,15 @@ export function attachmentKind(attachment: Attachment): AttachmentKind {
 export function attachmentKindLabel(kind: AttachmentKind): string {
   switch (kind) {
     case "pdf":
-      return "PDF"
+      return t("attKindPdf")
     case "snapshot":
-      return "网页快照"
+      return t("attKindSnapshot")
     case "epub":
-      return "EPUB"
+      return t("attKindEpub")
     case "link":
-      return "链接"
+      return t("attKindLink")
     case "file":
-      return "文件"
+      return t("attKindFile")
   }
 }
 
@@ -202,15 +205,15 @@ export function availability(attachment: Attachment): Availability {
 export function availabilityLabel(state: Availability): string {
   switch (state) {
     case "local":
-      return "已在本地"
+      return t("availLocal")
     case "cloud":
-      return "在云端，打开时下载"
+      return t("availCloud")
     case "downloading":
-      return "正在下载"
+      return t("availDownloading")
     case "missing":
-      return "文件缺失"
+      return t("availMissing")
     case "link":
-      return "外部链接"
+      return t("availLink")
   }
 }
 
@@ -232,7 +235,7 @@ export function attachmentSummary(item: LibraryItem): string[] {
     .map((kind) => {
       const count = counts.get(kind) ?? 0
       const label = attachmentKindLabel(kind)
-      return count > 1 ? `${count} ${label}` : label
+      return count > 1 ? t("countWithLabel", count, label) : label
     })
 }
 
@@ -246,36 +249,38 @@ export function formatBytes(bytes: number | null): string | null {
 export function kindLabel(kind: ItemKind): string {
   switch (kind) {
     case "preprint":
-      return "预印本"
+      return t("kindPreprint")
     case "conferencePaper":
-      return "会议论文"
+      return t("kindConferencePaper")
     case "journalArticle":
-      return "期刊论文"
+      return t("kindJournalArticle")
     case "book":
-      return "图书"
+      return t("kindBook")
     case "bookSection":
-      return "书章节"
+      return t("kindBookSection")
     case "thesis":
-      return "学位论文"
+      return t("kindThesis")
     case "report":
-      return "报告"
+      return t("kindReport")
     case "webpage":
-      return "网页"
+      return t("kindWebpage")
     case "presentation":
-      return "演示"
+      return t("kindPresentation")
+    case "document":
+      return t("kindDocument")
     default:
       return kind
   }
 }
 
 export function authorShort(authors: string[]): string {
-  if (authors.length === 0) return "佚名"
+  if (authors.length === 0) return t("anonymous")
   const family = authors[0]?.split(/\s+/).filter(Boolean).at(-1) ?? authors[0]
-  return authors.length > 1 ? `${family} 等` : family
+  return authors.length > 1 ? t("authorsEtAl", family) : family
 }
 
 export function authorFull(authors: string[]): string {
-  if (authors.length === 0) return "佚名"
+  if (authors.length === 0) return t("anonymous")
   return authors.join(", ")
 }
 

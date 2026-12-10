@@ -1,4 +1,5 @@
 import { dismissEditToast, editToast } from "../edit-state"
+import { t } from "../i18n"
 import "./editing.css"
 
 export function EditToast() {
@@ -17,7 +18,7 @@ export function EditToast() {
             undo?.()
           }}
         >
-          撤销
+          {t("undo")}
         </button>
       ) : null}
     </div>

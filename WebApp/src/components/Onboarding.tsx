@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, setOnboardingProgressListener } from "../bridge"
+import { t, type MessageKey } from "../i18n"
 import { noteZoteroStatus } from "../state"
 import type {
   LinkedAttachmentBacklog,
@@ -20,11 +21,11 @@ type Mode = "zotero" | "standalone"
 type Step = "welcome" | "zotero" | "location" | "working" | "linked" | "drive"
 type PhaseID = "catalog" | "sync" | "linking" | "done"
 
-const phaseLabels: Record<PhaseID, string> = {
-  catalog: "建立文献库",
-  sync: "从 Zotero 云端同步",
-  linking: "查找链接的 PDF",
-  done: "完成",
+const phaseLabelKeys: Record<PhaseID, MessageKey> = {
+  catalog: "phaseCatalog",
+  sync: "phaseSync",
+  linking: "phaseLinking",
+  done: "phaseDone",
 }
 
 const previewInspection: OnboardingInspection = {
@@ -36,13 +37,13 @@ const previewInspection: OnboardingInspection = {
 const previewBacklog: LinkedAttachmentBacklog = {
   missing: 31,
   stored: 12,
-  suggestedFolder: "/Users/preview/Library/CloudStorage/OneDrive-个人/论文",
+  suggestedFolder: "/Users/preview/Library/CloudStorage/OneDrive/Papers",
   sampleNames: ["Tent - Fully Test-Time Adaptation.pdf", "MEMO.pdf", "CoTTA.pdf"],
 }
 
 function present(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message
-  return "操作失败"
+  return t("operationFailed")
 }
 
 function count(value: number | null | undefined): number {
@@ -50,7 +51,7 @@ function count(value: number | null | undefined): number {
 }
 
 function formatBytes(value: number | null | undefined): string {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "剩余空间未知"
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return t("freeSpaceUnknown")
   const units = ["B", "KB", "MB", "GB", "TB"]
   let size = value
   let unit = 0
@@ -59,7 +60,7 @@ function formatBytes(value: number | null | undefined): string {
     unit += 1
   }
   const digits = size >= 10 || unit === 0 ? 0 : 1
-  return `剩余 ${size.toFixed(digits)} ${units[unit]}`
+  return t("freeSpaceFmt", `${size.toFixed(digits)} ${units[unit]}`)
 }
 
 function previewStep(preview: string | null | undefined): Step | null {
@@ -187,7 +188,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
       const first = (await callBridge("onboarding.importLinked", { pick: false }, 0)) as LinkedAttachmentImportReport
       const left = (await callBridge("onboarding.linkedBacklog", {})) as LinkedAttachmentBacklog
       setBacklog(left)
-      setSummary((current) => (first.copied > 0 ? `${current}，复制了 ${first.copied} 个链接的 PDF` : current))
+      setSummary((current) => (first.copied > 0 ? `${current}${t("copiedLinkedOnboarding", first.copied)}` : current))
     } catch {
       setBacklog(null)
     }
@@ -201,14 +202,14 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
     try {
       const status = (await callBridge("sync.runNow", {}, 0)) as SyncStatus
       if (status.state === "error" || status.state === "offline") {
-        throw new Error(status.message?.trim() || "同步没有完成")
+        throw new Error(status.message?.trim() || t("syncIncomplete"))
       }
     } catch (reason) {
-      setError(`${present(reason)}。文献库已经建好，可以重试，也可以稍后在主界面同步。`)
+      setError(t("syncRetryHint", present(reason)))
       setSyncFailed(true)
       return
     }
-    setSummary("已从 Zotero 同步")
+    setSummary(t("syncedFromZotero"))
     await collectLinked()
   }
 
@@ -231,7 +232,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
     if (mode === "zotero") {
       await syncWithZotero()
     } else {
-      setSummary("文献库已建好")
+      setSummary(t("vaultCreated"))
       setProgress({ phase: "done" })
     }
     setBusy(false)
@@ -294,23 +295,23 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
         {step === "welcome" ? (
           <>
             <p className="onboard-kicker">Quillore</p>
-            <h1>欢迎使用 Quillore</h1>
-            <p className="onboard-lead">Quillore 使用自己独立的文献库，通过 Zotero 云端与 Zotero 双向同步。</p>
+            <h1>{t("welcomeTitle")}</h1>
+            <p className="onboard-lead">{t("welcomeLead")}</p>
             <div className="onboard-choices">
               <button type="button" className="onboard-choice recommended" disabled={busy} onClick={() => chooseMode("zotero")}>
                 <span className="onboard-choice-title">
-                  连接 Zotero
-                  <span className="onboard-badge">推荐</span>
+                  {t("connectZotero")}
+                  <span className="onboard-badge">{t("recommended")}</span>
                 </span>
-                <span className="onboard-choice-copy">条目、分类、标签、笔记和批注与 Zotero 保持同步，在 Zotero 里的改动也会回到这里。</span>
+                <span className="onboard-choice-copy">{t("connectZoteroCopy")}</span>
               </button>
               <button type="button" className="onboard-choice" disabled={busy} onClick={() => chooseMode("standalone")}>
-                <span className="onboard-choice-title">不使用 Zotero</span>
-                <span className="onboard-choice-copy">新建只在这台 Mac 上的文献库，以后可以在设置里连接 Zotero。</span>
+                <span className="onboard-choice-title">{t("standaloneZotero")}</span>
+                <span className="onboard-choice-copy">{t("standaloneZoteroCopy")}</span>
               </button>
               <button type="button" className="onboard-choice" disabled={busy} onClick={() => void openExisting()}>
-                <span className="onboard-choice-title">打开已有文献库</span>
-                <span className="onboard-choice-copy">选择一个已经包含 Quillore 文献库的文件夹。</span>
+                <span className="onboard-choice-title">{t("openExistingVault")}</span>
+                <span className="onboard-choice-copy">{t("openExistingVaultCopy")}</span>
               </button>
             </div>
             {error ? <p className="onboard-error">{error}</p> : null}
@@ -319,9 +320,9 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "zotero" ? (
           <>
-            <p className="onboard-kicker">第 1 步 · Zotero</p>
-            <h1>连接 Zotero 账户</h1>
-            <p className="onboard-lead">API Key 只保存在这台 Mac 上，不会经过任何第三方服务器。</p>
+            <p className="onboard-kicker">{t("step1Zotero")}</p>
+            <h1>{t("connectZoteroTitle")}</h1>
+            <p className="onboard-lead">{t("connectZoteroLead")}</p>
             <div className="onboard-form">
               <ZoteroKeyForm
                 account={account}
@@ -332,15 +333,15 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
               />
             </div>
             {account.connected ? (
-              <p className="onboard-connected">已连接 {account.displayName || account.username || "Zotero"}</p>
+              <p className="onboard-connected">{t("connectedTo", account.displayName || account.username || "Zotero")}</p>
             ) : null}
             {error ? <p className="onboard-error">{error}</p> : null}
             <div className="onboard-actions">
               <button type="button" className="tool-btn" onClick={() => go("welcome")}>
-                返回
+                {t("back")}
               </button>
               <button type="button" className="settings-primary" disabled={!account.connected} onClick={() => go("location")}>
-                继续
+                {t("continue")}
               </button>
             </div>
           </>
@@ -348,27 +349,27 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "location" ? (
           <>
-            <p className="onboard-kicker">{mode === "zotero" ? "第 2 步 · 位置" : "文献库位置"}</p>
-            <h1>文献库放在哪里</h1>
-            <p className="onboard-lead">需要一个新文件夹或空文件夹，PDF、笔记和数据库都会放在这里。</p>
+            <p className="onboard-kicker">{mode === "zotero" ? t("step2Location") : t("vaultLocationKicker")}</p>
+            <h1>{t("whereToPutVault")}</h1>
+            <p className="onboard-lead">{t("vaultLocationLead")}</p>
             <div className="onboard-card">
-              <p className="onboard-path-label">完整路径</p>
-              <p className="onboard-path">{path || "尚未选择"}</p>
+              <p className="onboard-path-label">{t("fullPath")}</p>
+              <p className="onboard-path">{path || t("notChosenYet")}</p>
               <div className="onboard-row">
                 <span className="onboard-space">{formatBytes(freeBytes)}</span>
                 <button type="button" className="tool-btn" disabled={busy} onClick={() => void changeLocation()}>
-                  更改…
+                  {t("changeDots")}
                 </button>
               </div>
-              {!locationEmpty ? <p className="onboard-error">这个位置已经有内容，请换一个文件夹</p> : null}
+              {!locationEmpty ? <p className="onboard-error">{t("locationNotEmpty")}</p> : null}
             </div>
             {error ? <p className="onboard-error">{error}</p> : null}
             <div className="onboard-actions">
               <button type="button" className="tool-btn" disabled={busy} onClick={() => go(mode === "zotero" ? "zotero" : "welcome")}>
-                返回
+                {t("back")}
               </button>
               <button type="button" className="settings-primary" disabled={busy || !path || !locationEmpty} onClick={() => void create()}>
-                {mode === "zotero" ? "创建并同步" : "创建文献库"}
+                {mode === "zotero" ? t("createAndSync") : t("createVault")}
               </button>
             </div>
           </>
@@ -376,14 +377,16 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "working" ? (
           <>
-            <p className="onboard-kicker">{finished ? "完成" : mode === "zotero" ? "第 3 步 · 同步" : "正在创建"}</p>
-            <h1>{finished ? summary || "文献库已就绪" : mode === "zotero" ? "正在从 Zotero 同步" : "正在建立文献库"}</h1>
+            <p className="onboard-kicker">{finished ? t("done") : mode === "zotero" ? t("step3Sync") : t("creatingVaultKicker")}</p>
+            <h1>{finished ? summary || t("vaultReady") : mode === "zotero" ? t("syncingFromZotero") : t("buildingVault")}</h1>
             <p className="onboard-progress-label">
               {finished
-                ? "可以开始使用了"
+                ? t("readyToUse")
                 : counting
-                  ? `${phaseLabels.linking} ${count(progress.completed)}/${count(progress.total)}`
-                  : phaseLabels[progress.phase as PhaseID] || "请稍候"}
+                  ? `${t(phaseLabelKeys.linking)} ${count(progress.completed)}/${count(progress.total)}`
+                  : phaseLabelKeys[progress.phase as PhaseID]
+                    ? t(phaseLabelKeys[progress.phase as PhaseID])
+                    : t("pleaseWait")}
             </p>
             <div className={`onboard-track${indeterminate ? " indeterminate" : ""}`} aria-hidden="true">
               <div className="onboard-fill" style={indeterminate ? undefined : { width: `${Math.round(fraction * 100)}%` }} />
@@ -394,7 +397,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
                 return (
                   <li key={id} className={done ? "done" : index === activePhase ? "current" : undefined}>
                     <span className="onboard-phase-mark">{done ? "✓" : index === activePhase ? "•" : ""}</span>
-                    {phaseLabels[id]}
+                    {t(phaseLabelKeys[id])}
                   </li>
                 )
               })}
@@ -404,15 +407,15 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
               {syncFailed ? (
                 <>
                   <button type="button" className="onboard-skip" onClick={() => go("drive")}>
-                    稍后再同步
+                    {t("syncLater")}
                   </button>
                   <button type="button" className="settings-primary" onClick={() => void syncWithZotero()}>
-                    重试同步
+                    {t("retrySync")}
                   </button>
                 </>
               ) : (
                 <button type="button" className="settings-primary" disabled={!finished} onClick={afterWorking}>
-                  继续
+                  {t("continue")}
                 </button>
               )}
             </div>
@@ -421,14 +424,14 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "linked" ? (
           <>
-            <p className="onboard-kicker">第 4 步 · 找回 PDF</p>
-            <h1>{linkedLeft > 0 ? `还有 ${linkedLeft} 个 PDF 没找到` : "PDF 都已就位"}</h1>
+            <p className="onboard-kicker">{t("step4Linked")}</p>
+            <h1>{linkedLeft > 0 ? t("missingLinkedTitle", linkedLeft) : t("allPdfsInPlace")}</h1>
             {backlog && linkedLeft > 0 ? <p className="onboard-lead">{explainMissing(backlog)}</p> : null}
             {linkedLeft > 0 ? (
               <div className="onboard-card">
                 {backlog?.suggestedFolder ? (
                   <>
-                    <p className="onboard-path-label">Zotero 记录的位置</p>
+                    <p className="onboard-path-label">{t("zoteroRecordedLocation")}</p>
                     <p className="onboard-path">{backlog.suggestedFolder}</p>
                   </>
                 ) : null}
@@ -437,14 +440,15 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
                     {backlog.sampleNames.map((name) => (
                       <li key={name}>{name}</li>
                     ))}
-                    {linkedLeft > backlog.sampleNames.length ? <li className="more">另外 {linkedLeft - backlog.sampleNames.length} 个</li> : null}
+                    {linkedLeft > backlog.sampleNames.length ? <li className="more">{t("moreFilesCount", linkedLeft - backlog.sampleNames.length)}</li> : null}
                   </ul>
                 ) : null}
               </div>
             ) : null}
             {linkedResult ? (
               <p className="onboard-connected">
-                复制了 {linkedResult.copied} 个{linkedResult.remaining > 0 ? `，还有 ${linkedResult.remaining} 个不在这个文件夹里` : ""}
+                {t("copiedLinkedSummary", linkedResult.copied)}
+                {linkedResult.remaining > 0 ? t("copiedLinkedRemaining", linkedResult.remaining) : ""}
               </p>
             ) : null}
             {error ? <p className="onboard-error">{error}</p> : null}
@@ -452,15 +456,15 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
               {linkedLeft > 0 ? (
                 <>
                   <button type="button" className="onboard-skip" disabled={busy} onClick={() => go("drive")}>
-                    以后再说
+                    {t("doLater")}
                   </button>
                   <button type="button" className="settings-primary" disabled={busy} onClick={() => void pickLinkedFolder()}>
-                    {busy ? "正在复制…" : linkedResult ? "再选一个文件夹…" : "选择文件夹…"}
+                    {busy ? t("copying") : linkedResult ? t("chooseAnotherFolderDots") : t("chooseFolderDots")}
                   </button>
                 </>
               ) : (
                 <button type="button" className="settings-primary" onClick={() => go("drive")}>
-                  继续
+                  {t("continue")}
                 </button>
               )}
             </div>
@@ -469,18 +473,16 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "drive" ? (
           <>
-            <p className="onboard-kicker">可选</p>
-            <h1>PDF 存到 Google Drive</h1>
-            <p className="onboard-lead">
-              Zotero 免费空间只有 300 MB。PDF 可以改存到你自己的 Google Drive，其他设备打开时按需下载。Quillore 只能访问它自己创建的文件。
-            </p>
+            <p className="onboard-kicker">{t("optionalKicker")}</p>
+            <h1>{t("storePdfsInDrive")}</h1>
+            <p className="onboard-lead">{t("storePdfsInDriveLead")}</p>
             {error ? <p className="onboard-error">{error}</p> : null}
             <div className="onboard-actions">
               <button type="button" className="onboard-skip" disabled={busy} onClick={onDone}>
-                跳过
+                {t("skip")}
               </button>
               <button type="button" className="settings-primary" disabled={busy} onClick={() => void connectDrive()}>
-                {busy ? "正在登录…" : "登录 Google Drive"}
+                {busy ? t("loggingIn") : t("loginGoogleDrive")}
               </button>
             </div>
           </>

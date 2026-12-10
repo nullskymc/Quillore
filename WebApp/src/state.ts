@@ -1,6 +1,7 @@
 import { batch, computed, effect, signal } from "@preact/signals"
 import { bridgeAvailable, setSyncStatusListener, vaultRevision } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, itemsFor, sortLibraryItems, toggleIncludeSubcollections } from "./library"
+import { t } from "./i18n"
 import type { ListDensity, SortBy, SortDir } from "./library"
 import { itemsSignal, libraryPhase } from "./library-data"
 import type { LibraryItem, SearchHit, SearchMode, SyncStatus } from "./types"
@@ -162,7 +163,7 @@ export function noteZoteroStatus(status: { connected?: boolean; username?: strin
     return
   }
   const name = status.username?.trim() || status.userID?.trim() || ""
-  zoteroAccountName.value = name || "已连接"
+  zoteroAccountName.value = name || t("connected")
 }
 
 export const visibleItems = computed((): LibraryItem[] => {

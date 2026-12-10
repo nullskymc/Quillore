@@ -1,4 +1,5 @@
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
+import { t } from "./i18n"
 import { collectionsSignal, itemsSignal, libraryPhase, parseLibrarySnapshot, vaultFolderName, vaultName } from "./library-data"
 import { clearAllTabs, pruneTabsForItems } from "./state"
 
@@ -33,6 +34,6 @@ export async function refreshLibrary(): Promise<void> {
 
 async function fetchDevSnapshot(): Promise<unknown> {
   const response = await fetch("/__quillore/snapshot")
-  if (!response.ok) throw new Error("尚未连接文献库")
+  if (!response.ok) throw new Error(t("vaultNotConnected"))
   return response.json()
 }

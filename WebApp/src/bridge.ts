@@ -1,4 +1,5 @@
 import { signal } from "@preact/signals"
+import { t } from "./i18n"
 import type { BridgeMethod, BridgeRequest, BridgeResponse } from "./types"
 
 /**
@@ -132,7 +133,7 @@ export function callBridge(method: BridgeMethod, params?: Record<string, unknown
     const timer = limited
       ? window.setTimeout(() => {
           if (!pending.delete(id)) return
-          reject(new BridgeCallError("请求超时，请重试"))
+          reject(new BridgeCallError(t("requestTimeout")))
         }, timeoutMs)
       : 0
 
@@ -165,11 +166,11 @@ function errorFrom(error: unknown): Error {
   if (typeof error === "string" && error.trim()) return new BridgeCallError(error)
   if (error && typeof error === "object") {
     const record = error as { message?: unknown; category?: unknown }
-    const message = typeof record.message === "string" && record.message.trim() ? record.message : "操作失败"
+    const message = typeof record.message === "string" && record.message.trim() ? record.message : t("operationFailed")
     const category = typeof record.category === "string" ? record.category : undefined
     return new BridgeCallError(message, category)
   }
-  return new BridgeCallError("操作失败")
+  return new BridgeCallError(t("operationFailed"))
 }
 
 function reply(response: BridgeResponse): void {

@@ -19,6 +19,7 @@ import {
   vaultRevision,
 } from "../bridge"
 import { editModalOpen } from "../edit-state"
+import { t } from "../i18n"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
 import { conflictsOpen, focusMode, focusedChildKey, settingsOpen } from "../state"
 import type { Attachment, LibraryItem, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
@@ -155,7 +156,7 @@ function OutlineBranch({
                 <button
                   type="button"
                   className="pdf-outline-toggle"
-                  aria-label={isCollapsed ? "展开子目录" : "收起子目录"}
+                  aria-label={isCollapsed ? t("expandSuboutline") : t("collapseSuboutline")}
                   aria-expanded={!isCollapsed}
                   onClick={() => onToggle(path)}
                 >
@@ -226,15 +227,15 @@ function OutlineSidebar({
   }
 
   return (
-    <aside className="pdf-outline-sidebar" aria-label="文档目录">
+    <aside className="pdf-outline-sidebar" aria-label={t("docOutlineAria")}>
       <div className="pdf-outline-head">
-        <span className="pdf-outline-title">目录</span>
+        <span className="pdf-outline-title">{t("outline")}</span>
       </div>
       <div className="pdf-outline-scroll">
         {loading ? (
-          <p className="pdf-outline-empty">正在加载目录…</p>
+          <p className="pdf-outline-empty">{t("loadingOutline")}</p>
         ) : items.length === 0 ? (
-          <p className="pdf-outline-empty">这篇 PDF 没有书签目录。</p>
+          <p className="pdf-outline-empty">{t("noOutlineInPdf")}</p>
         ) : (
           <OutlineBranch
             nodes={items}
@@ -334,7 +335,7 @@ export function PdfView({
     if (!attachment || demo) return
     if (!nativeAvailable) {
       setPhase("error")
-      setMessage("PDFKit 阅读器需要在 macOS 应用中使用。")
+      setMessage(t("pdfNeedsMacApp"))
       return
     }
     let cancelled = false
@@ -373,7 +374,7 @@ export function PdfView({
             const event = parseDownloadEvent(payload)
             if (!event || event.attachmentKey !== attachment.key) return
             setProgress({ completed: event.bytesCompleted, total: event.totalBytes })
-            if (event.state === "failed") failure = event.message || "下载失败"
+            if (event.state === "failed") failure = event.message || t("downloadFailed")
           })
           try {
             await materializeAttachment(attachment.key)
@@ -381,7 +382,7 @@ export function PdfView({
             setReloadToken((value) => value + 1)
           } catch (error) {
             if (cancelled) return
-            setMessage(failure || (error instanceof Error ? error.message : "下载失败"))
+            setMessage(failure || (error instanceof Error ? error.message : t("downloadFailed")))
             setPhase("download-failed")
           } finally {
             setAttachmentDownloadListener(() => {})
@@ -391,7 +392,7 @@ export function PdfView({
 
         if (result.status === "error") {
           setPhase("error")
-          setMessage(result.message || "无法打开 PDF")
+          setMessage(result.message || t("cannotOpenPdf"))
           return
         }
 
@@ -405,7 +406,7 @@ export function PdfView({
       } catch (error) {
         if (cancelled) return
         setPhase("error")
-        setMessage(error instanceof Error ? error.message : "无法打开 PDF")
+        setMessage(error instanceof Error ? error.message : t("cannotOpenPdf"))
       }
     })()
 
@@ -503,7 +504,7 @@ export function PdfView({
   if (!attachment) {
     return (
       <div className="pdf-status">
-        <p>这篇文献没有 PDF</p>
+        <p>{t("noPdfInItem")}</p>
       </div>
     )
   }
@@ -525,7 +526,7 @@ export function PdfView({
           phase={demo === "failed" ? "failed" : "downloading"}
           completed={7_728_640}
           total={18_400_000}
-          message="连接中断"
+          message={t("connectionInterrupted")}
           onRetry={() => undefined}
         />
       </div>
@@ -567,18 +568,18 @@ export function PdfView({
           className={outlineOpen ? "tool-btn active" : "tool-btn"}
           aria-pressed={outlineOpen}
           disabled={phase !== "ready"}
-          title={outlineOpen ? "隐藏目录" : "显示目录"}
+          title={outlineOpen ? t("hideOutline") : t("showOutline")}
           onClick={() => (outlineSidebarOpen.value = !outlineOpen)}
         >
           <OutlineIcon size={14} />
-          目录
+          {t("outline")}
         </button>
-        <div className="pdf-tool-group" aria-label="翻页">
+        <div className="pdf-tool-group" aria-label={t("paginationAria")}>
           <button
             type="button"
             className="pdf-tool-btn"
-            aria-label="上一页"
-            title="上一页"
+            aria-label={t("prevPage")}
+            title={t("prevPage")}
             disabled={pageCount === 0 || current <= 1}
             onClick={() => goToPage(current - 1)}
           >
@@ -588,20 +589,20 @@ export function PdfView({
           <button
             type="button"
             className="pdf-tool-btn"
-            aria-label="下一页"
-            title="下一页"
+            aria-label={t("nextPage")}
+            title={t("nextPage")}
             disabled={pageCount === 0 || current >= pageCount}
             onClick={() => goToPage(current + 1)}
           >
             ›
           </button>
         </div>
-        <div className="pdf-tool-group" aria-label="缩放">
+        <div className="pdf-tool-group" aria-label={t("zoomAria")}>
           <button
             type="button"
             className="pdf-tool-btn"
-            aria-label="缩小"
-            title="缩小"
+            aria-label={t("zoomOut")}
+            title={t("zoomOut")}
             disabled={phase !== "ready"}
             onClick={() => setZoom({ action: "out" })}
           >
@@ -610,8 +611,8 @@ export function PdfView({
           <button
             type="button"
             className="pdf-tool-btn pdf-zoom-pill"
-            aria-label="重置缩放为 100%"
-            title="点击重置为 100%"
+            aria-label={t("resetZoom100")}
+            title={t("resetZoom100Title")}
             disabled={phase !== "ready"}
             onClick={() => setZoom({ mode: "actual" })}
           >
@@ -620,15 +621,15 @@ export function PdfView({
           <button
             type="button"
             className="pdf-tool-btn"
-            aria-label="放大"
-            title="放大"
+            aria-label={t("zoomIn")}
+            title={t("zoomIn")}
             disabled={phase !== "ready"}
             onClick={() => setZoom({ action: "in" })}
           >
             +
           </button>
         </div>
-        <div className="pdf-fit-group" role="group" aria-label="页面适配">
+        <div className="pdf-fit-group" role="group" aria-label={t("pageFitAria")}>
           <button
             type="button"
             className={zoomMode === "fit-width" ? "pdf-tool-btn active" : "pdf-tool-btn"}
@@ -636,7 +637,7 @@ export function PdfView({
             disabled={phase !== "ready"}
             onClick={() => setZoom({ mode: "fit-width" })}
           >
-            适合宽度
+            {t("fitWidth")}
           </button>
           <button
             type="button"
@@ -645,7 +646,7 @@ export function PdfView({
             disabled={phase !== "ready"}
             onClick={() => setZoom({ mode: "fit-page" })}
           >
-            适合整页
+            {t("fitPage")}
           </button>
         </div>
         {notice ? <span className="pdf-tool-notice">{notice}</span> : null}
@@ -663,7 +664,7 @@ export function PdfView({
           />
         ) : null}
         {phase === "loading" ? (
-          <div className="pdf-status-inline">正在打开 PDF…</div>
+          <div className="pdf-status-inline">{t("openingPdf")}</div>
         ) : phase === "error" ? (
           <div className="pdf-status-inline">{message}</div>
         ) : (

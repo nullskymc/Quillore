@@ -43,6 +43,21 @@ final class QuilloreBridge: NSObject {
             deliver(id: id, ok: true, result: ["pong": true], error: nil)
         case "settings.get":
             finish(id) { SettingsBridge.snapshot() }
+        case "settings.getLanguage":
+            deliver(
+                id: id,
+                ok: true,
+                result: ["language": L10n.languageCode, "locale": L10n.resolvedWebLocale],
+                error: nil
+            )
+        case "settings.setLanguage":
+            L10n.languageCode = params["language"] as? String ?? L10n.systemLanguage
+            deliver(
+                id: id,
+                ok: true,
+                result: ["language": L10n.languageCode, "locale": L10n.resolvedWebLocale],
+                error: nil
+            )
         case "settings.chooseVault":
             let requestID = id
             Task { @MainActor in
@@ -81,7 +96,7 @@ final class QuilloreBridge: NSObject {
         case "settings.chooseBlobDirectory":
             let requestID = id
             Task { @MainActor in
-                guard let path = self.pickDirectory(message: "选择本地附件文件夹") else {
+                guard let path = self.pickDirectory(message: L10n.tr("chooseBlobDir")) else {
                     self.deliver(.success(BlobDirectoryChoice(cancelled: true, path: nil)), id: requestID)
                     return
                 }

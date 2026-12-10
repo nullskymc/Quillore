@@ -1,0 +1,191 @@
+/* Markdown renderer styles adapted from Aureways. Scoped under .md;
+   tokens map to Quillore's CSS variables in styles.css. */
+@import "katex/dist/katex.min.css";
+
+.md {
+  --link: var(--accent-text);
+  --border: var(--hairline);
+  --border-strong: var(--hairline-strong);
+  --fill: var(--well);
+  --fill-2: var(--well);
+  --code-bg: var(--well);
+  --fs-code: 12.5px;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.note-block .md {
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.7;
+  margin-bottom: 10px;
+}
+
+.md .blk > :first-child { margin-top: 0; }
+.md > .blk:first-child > :first-child { margin-top: 0; }
+.md > .blk:last-child > :last-child { margin-bottom: 0; }
+
+.md p,
+.md ul,
+.md ol,
+.md blockquote,
+.md .table-wrap,
+.md .code-block,
+.md hr,
+.md .math-display {
+  margin: 0 0 10px;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  font-family: var(--sans);
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 20px 0 8px;
+  letter-spacing: -0.005em;
+  color: var(--text);
+}
+.md h1 { font-size: 1.36em; }
+.md h2 { font-size: 1.18em; }
+.md h3 { font-size: 1.06em; }
+.md h4,
+.md h5,
+.md h6 { font-size: 1em; }
+
+.md ul,
+.md ol { padding-left: 1.5em; }
+.md li + li { margin-top: 3px; }
+.md li > ul,
+.md li > ol { margin: 3px 0 0; }
+.md li > p { margin: 0 0 4px; }
+.md li::marker { color: var(--text-3); }
+.md li input[type="checkbox"] { margin: 0 6px 0 -1.2em; vertical-align: -1px; }
+
+.md a { color: var(--link); text-decoration: none; cursor: pointer; }
+.md a:hover { text-decoration: underline; }
+.md strong { font-weight: 600; }
+.md blockquote { padding: 0 0 0 12px; border-left: 2px solid var(--border-strong); color: var(--text-2); }
+.md hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
+.md img { max-width: 100%; border-radius: 8px; }
+.md code { font-family: var(--mono); font-size: 0.88em; }
+.md :not(pre) > code { background: var(--fill); border-radius: 5px; padding: 1.5px 5px; }
+
+.md .code-block {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.md .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 6px 0 12px;
+  font-size: 11px;
+  color: var(--text-3);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.md .code-lang { font-family: var(--mono); }
+.md .code-copy {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 2px 7px;
+  opacity: 0;
+  transition: opacity 0.12s;
+  cursor: pointer;
+}
+.md .code-block:hover .code-copy,
+.md .code-copy.done { opacity: 1; }
+.md .code-copy:hover { background: var(--fill); color: var(--text); }
+.md pre {
+  margin: 0;
+  padding: 6px 12px 11px;
+  overflow-x: auto;
+  font-size: var(--fs-code);
+  line-height: 1.55;
+  tab-size: 4;
+}
+.md pre code { font-size: inherit; white-space: pre; overflow-wrap: normal; }
+.md code.shiki span { color: light-dark(var(--shiki-light), var(--shiki-dark)); }
+
+/* Front matter: a quiet disclosure row above the first heading. */
+.md .front-matter { margin: 0 0 14px; }
+.md .front-matter summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: default;
+  font-size: 12px;
+  color: var(--text-3);
+  list-style: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.md .front-matter summary::-webkit-details-marker { display: none; }
+.md .front-matter summary::before { content: "▸"; font-size: 10px; transition: transform 0.12s; }
+.md .front-matter details[open] > summary::before { transform: rotate(90deg); }
+.md .front-matter summary:hover { color: var(--text-2); }
+.md .front-matter .code-block { margin: 6px 0 0; }
+
+.md .math-display,
+.md .math-inline,
+.md .katex,
+.md .katex * { overflow-wrap: normal; }
+.md .math-display { display: block; max-width: 100%; text-align: center; }
+.md .math-frame { display: inline-block; position: relative; max-width: 100%; vertical-align: top; text-align: initial; }
+.md .math-frame > .katex-display { display: inline-block; width: max-content; max-width: 100%; text-align: center; }
+.md .math-copy {
+  position: absolute;
+  top: 0;
+  left: 100%;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0 0 0 6px;
+  box-sizing: content-box;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.md .math-frame:hover > .math-copy,
+.md .math-copy.done { opacity: 1; pointer-events: auto; }
+.md .math-copy:hover { background: var(--hover); color: var(--text); }
+.md .math-copy-check { display: none; }
+.md .math-copy.done .math-copy-icon { display: none; }
+.md .math-copy.done .math-copy-check { display: grid; }
+.md .math-display.math-scroll { overflow-x: auto; overflow-y: hidden; text-align: initial; }
+.md .math-display.math-scroll > .math-frame,
+.md .math-display.math-scroll .katex-display,
+.md .math-display.math-scroll .katex-display > .katex {
+  display: inline-block;
+  width: max-content;
+  max-width: none;
+  text-align: initial;
+}
+.md .katex-display { margin: 0.15em 0; }
+.md .math-display.math-scroll .katex-display { margin: 0; }
+.md .math-fallback { font-family: var(--mono); font-size: 0.92em; white-space: pre-wrap; }
+
+.md .table-wrap { max-width: 100%; overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 0.92em; line-height: 1.45; }
+.md th,
+.md td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; overflow-wrap: normal; }
+.md th { font-weight: 600; background: var(--fill-2); white-space: nowrap; }

@@ -35,11 +35,13 @@ private struct MainWindowRoot: View {
 
 private struct QuilloreCommands: Commands {
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(L10n.languageDefaultsKey) private var appLanguage = L10n.systemLanguage
     let appDelegate: AppDelegate
 
     var body: some Commands {
+        let _ = appLanguage
         CommandGroup(replacing: .appSettings) {
-            Button("设置…") {
+            Button(L10n.tr("settingsMenu")) {
                 appDelegate.openMainWindow = {
                     openWindow(id: "main")
                 }
@@ -48,7 +50,7 @@ private struct QuilloreCommands: Commands {
             .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
         }
         CommandGroup(after: .windowList) {
-            Button("显示主窗口") {
+            Button(L10n.tr("showMainWindow")) {
                 appDelegate.openMainWindow = {
                     openWindow(id: "main")
                 }

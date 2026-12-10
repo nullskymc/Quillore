@@ -1,6 +1,7 @@
 import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { addItemCollection, addItemTag, knownTags, removeItemCollection, removeItemTag } from "../edit-state"
+import { t } from "../i18n"
 import { childCollections, collectionPath, tagHue } from "../library"
 import type { Collection, LibraryItem } from "../types"
 import { CloseIcon, PlusIcon } from "./Icons"
@@ -29,13 +30,13 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
 
   return (
     <div>
-      <dt>分类</dt>
+      <dt>{t("collections")}</dt>
       <dd className="chips meta-anchor" ref={box}>
-        {item.collectionKeys.length === 0 ? <span className="muted">未归类</span> : null}
+        {item.collectionKeys.length === 0 ? <span className="muted">{t("unfiled")}</span> : null}
         {item.collectionKeys.map((key) => (
           <span key={key} className="chip chip-edit">
             {collectionPath(key)}
-            <button type="button" className="chip-x" aria-label={`从分类移除 ${collectionPath(key)}`} onClick={() => removeItemCollection(item.key, key)}>
+            <button type="button" className="chip-x" aria-label={t("removeFromCollectionAria", collectionPath(key))} onClick={() => removeItemCollection(item.key, key)}>
               <CloseIcon size={10} />
             </button>
           </span>
@@ -43,7 +44,7 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
         <button
           type="button"
           className="chip chip-add"
-          aria-label="添加分类"
+          aria-label={t("addCollectionAria")}
           aria-expanded={open}
           onClick={() => {
             setQuery("")
@@ -53,11 +54,11 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
           <PlusIcon size={11} />
         </button>
         {open ? (
-          <div className="edit-pop" role="dialog" aria-label="选择分类">
+          <div className="edit-pop" role="dialog" aria-label={t("chooseCollectionAria")}>
             <input
               className="edit-field"
-              placeholder="搜索分类"
-              aria-label="搜索分类"
+              placeholder={t("searchCollection")}
+              aria-label={t("searchCollection")}
               value={query}
               spellcheck={false}
               autoFocus
@@ -104,13 +105,13 @@ function CollectionChoices({
           <li key={collection.key}>
             <button type="button" disabled={added} style={{ paddingLeft: `${8 + depth * 14}px` }} onClick={() => onPick(collection.key)}>
               <span>{collection.name}</span>
-              {added ? <span className="muted">已添加</span> : null}
+              {added ? <span className="muted">{t("added")}</span> : null}
             </button>
             <CollectionChoices parentKey={collection.key} depth={depth + 1} query={query} taken={taken} onPick={onPick} />
           </li>
         )
       })}
-      {depth === 0 && rows.length === 0 ? <li className="edit-empty">没有匹配的分类</li> : null}
+      {depth === 0 && rows.length === 0 ? <li className="edit-empty">{t("noMatchingCollections")}</li> : null}
     </>
   )
 }
@@ -151,13 +152,13 @@ export function TagEditor({ item }: { item: LibraryItem }) {
 
   return (
     <div>
-      <dt>标签</dt>
+      <dt>{t("tags")}</dt>
       <dd className="chips meta-anchor" ref={box}>
-        {item.tags.length === 0 ? <span className="muted">无标签</span> : null}
+        {item.tags.length === 0 ? <span className="muted">{t("noTags")}</span> : null}
         {item.tags.map((tag) => (
           <span key={tag} className="tag tag-edit" style={{ "--tag-hue": tagHue(tag) }}>
             {tag}
-            <button type="button" className="tag-x" aria-label={`移除标签 ${tag}`} onClick={() => removeItemTag(item.key, tag)}>
+            <button type="button" className="tag-x" aria-label={t("removeTagAria", tag)} onClick={() => removeItemTag(item.key, tag)}>
               <CloseIcon size={10} />
             </button>
           </span>
@@ -165,7 +166,7 @@ export function TagEditor({ item }: { item: LibraryItem }) {
         <button
           type="button"
           className="chip chip-add tag-add"
-          aria-label="添加标签"
+          aria-label={t("addTagAria")}
           aria-expanded={open}
           onClick={() => {
             setText("")
@@ -175,11 +176,11 @@ export function TagEditor({ item }: { item: LibraryItem }) {
           <PlusIcon size={11} />
         </button>
         {open ? (
-          <div className="edit-pop" role="dialog" aria-label="添加标签">
+          <div className="edit-pop" role="dialog" aria-label={t("addTagAria")}>
             <input
               className="edit-field"
-              placeholder="输入标签，回车添加"
-              aria-label="新标签"
+              placeholder={t("tagInputPlaceholder")}
+              aria-label={t("newTagAria")}
               value={text}
               spellcheck={false}
               autoFocus

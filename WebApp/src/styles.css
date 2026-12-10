@@ -832,7 +832,7 @@ button.disclosure:hover { color: var(--text); }
 }
 .kicker > .kind + span::before { content: none; }
 
-.paper h1 {
+.paper > h1 {
   margin-top: 14px;
   font-family: var(--serif);
   font-size: 30px;
@@ -1055,7 +1055,7 @@ button.disclosure:hover { color: var(--text); }
 @media (max-width: 1100px) {
   .app { --sidebar-w: 208px; --list-w: 300px; }
   .reader-scroll { padding: 28px 32px 48px; }
-  .paper h1 { font-size: 26px; }
+  .paper > h1 { font-size: 26px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

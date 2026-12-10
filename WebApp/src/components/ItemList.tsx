@@ -18,6 +18,7 @@ import {
   revealItemFolder,
   showEditToast,
 } from "../edit-state"
+import { formatItemCount, t, type MessageKey } from "../i18n"
 import {
   attachmentKind,
   attachmentSummary,
@@ -68,22 +69,22 @@ import { openContextMenu } from "./ContextMenu"
 import type { ContextMenuItem } from "./ContextMenu"
 import { ChevronIcon, NoteIcon, PlusIcon, SearchIcon } from "./Icons"
 
-const modes: { id: SearchMode; label: string }[] = [
-  { id: "hybrid", label: "混合" },
-  { id: "semantic", label: "语义" },
-  { id: "lexical", label: "关键词" },
+const modes: { id: SearchMode; labelKey: MessageKey }[] = [
+  { id: "hybrid", labelKey: "modeHybrid" },
+  { id: "semantic", labelKey: "modeSemantic" },
+  { id: "lexical", labelKey: "modeLexical" },
 ]
 
-const sortOptions: { id: SortBy; label: string }[] = [
-  { id: "added", label: "添加时间" },
-  { id: "year", label: "年份" },
-  { id: "title", label: "题名" },
-  { id: "author", label: "作者" },
+const sortOptions: { id: SortBy; labelKey: MessageKey }[] = [
+  { id: "added", labelKey: "sortAdded" },
+  { id: "year", labelKey: "sortYear" },
+  { id: "title", labelKey: "sortTitle" },
+  { id: "author", labelKey: "sortAuthor" },
 ]
 
-const densities: { id: ListDensity; label: string }[] = [
-  { id: "compact", label: "紧凑" },
-  { id: "card", label: "卡片" },
+const densities: { id: ListDensity; labelKey: MessageKey }[] = [
+  { id: "compact", labelKey: "densityCompact" },
+  { id: "card", labelKey: "densityCard" },
 ]
 
 function SortArrow({ dir }: { dir: SortDir }) {
@@ -206,15 +207,15 @@ export function ItemList() {
   }, [query.value, searchMode.value, selectedCollectionKey.value])
 
   return (
-    <section className="pane list" aria-label="文献列表">
+    <section className="pane list" aria-label={t("itemListLabel")}>
       <header className="pane-bar list-bar">
-        <h2 className="list-title">{searching ? "检索结果" : collectionName(selectedCollectionKey.value)}</h2>
-        <span className="list-count">{items.length} 篇</span>
+        <h2 className="list-title">{searching ? t("searchResults") : collectionName(selectedCollectionKey.value)}</h2>
+        <span className="list-count">{formatItemCount(items.length)}</span>
         <button
           type="button"
           className="icon-btn list-add-btn"
-          title="新增文献 (⌘N)"
-          aria-label="新增文献"
+          title={t("addItemShortcut")}
+          aria-label={t("addItem")}
           onClick={() => openAddItemModal(activeRealCollectionKey)}
         >
           <PlusIcon size={15} />
@@ -228,8 +229,8 @@ export function ItemList() {
               searchInput.current = node
             }}
             type="search"
-            placeholder="搜索题名、作者或标签"
-            aria-label="搜索文献"
+            placeholder={t("searchPlaceholder")}
+            aria-label={t("searchPapersAria")}
             value={query.value}
             spellcheck={false}
             onInput={(event: TargetedEvent<HTMLInputElement>) => {
@@ -239,7 +240,7 @@ export function ItemList() {
           />
           {query.value ? null : <kbd>⌘K</kbd>}
         </label>
-        <div className="search-modes" role="radiogroup" aria-label="检索模式" hidden={!query.value.trim()}>
+        <div className="search-modes" role="radiogroup" aria-label={t("searchModeAria")} hidden={!query.value.trim()}>
           <div className="segmented">
             {modes.map((mode) => (
               <button
@@ -253,19 +254,19 @@ export function ItemList() {
                   searchMode.value = mode.id
                 }}
               >
-                {mode.label}
+                {t(mode.labelKey)}
               </button>
             ))}
           </div>
         </div>
         <div className="list-toolbar">
           {searching ? (
-            <span className="sort-search-label">按相关度排序</span>
+            <span className="sort-search-label">{t("sortByRelevance")}</span>
           ) : (
             <div className="sort-control">
               <select
                 className="sort-select"
-                aria-label="排序方式"
+                aria-label={t("sortByAria")}
                 value={sortBy.value}
                 onChange={(event: TargetedEvent<HTMLSelectElement>) => {
                   setSortBy(event.currentTarget.value as SortBy)
@@ -273,22 +274,22 @@ export function ItemList() {
               >
                 {sortOptions.map((option) => (
                   <option key={option.id} value={option.id}>
-                    {option.label}
+                    {t(option.labelKey)}
                   </option>
                 ))}
               </select>
               <button
                 type="button"
                 className="sort-dir-btn"
-                title={sortDir.value === "asc" ? "当前升序，点击切换降序" : "当前降序，点击切换升序"}
-                aria-label={sortDir.value === "asc" ? "切换为降序" : "切换为升序"}
+                title={sortDir.value === "asc" ? t("sortAscTitle") : t("sortDescTitle")}
+                aria-label={sortDir.value === "asc" ? t("sortSwitchDescAria") : t("sortSwitchAscAria")}
                 onClick={toggleSortDir}
               >
                 <SortArrow dir={sortDir.value} />
               </button>
             </div>
           )}
-          <div className="segmented density-switch" role="radiogroup" aria-label="列表密度">
+          <div className="segmented density-switch" role="radiogroup" aria-label={t("listDensityAria")}>
             {densities.map((entry) => (
               <button
                 key={entry.id}
@@ -298,20 +299,20 @@ export function ItemList() {
                 className={density === entry.id ? "segment active" : "segment"}
                 onClick={() => setListDensity(entry.id)}
               >
-                {entry.label}
+                {t(entry.labelKey)}
               </button>
             ))}
           </div>
         </div>
         {activeTags.length > 0 ? (
-          <div className="active-tags-bar" aria-label="已选标签">
+          <div className="active-tags-bar" aria-label={t("activeTagsAria")}>
             {activeTags.map((tag) => (
               <button
                 key={tag}
                 type="button"
                 className="active-tag-chip"
                 style={{ "--tag-hue": tagHue(tag) }}
-                title={`移除标签筛选：${tag}`}
+                title={t("removeTagFilterTitle", tag)}
                 onClick={() => toggleTagFilter(tag)}
               >
                 <span>{tag}</span>
@@ -319,7 +320,7 @@ export function ItemList() {
               </button>
             ))}
             <button type="button" className="tag-clear-btn" onClick={clearTagFilters}>
-              清除
+              {t("clear")}
             </button>
           </div>
         ) : null}
@@ -333,7 +334,7 @@ export function ItemList() {
           openContextMenu(event, [
             {
               type: "item",
-              label: "新增文献…",
+              label: t("addItemDots"),
               shortcut: "⌘N",
               onSelect: () => openAddItemModal(activeRealCollectionKey),
             },
@@ -342,14 +343,14 @@ export function ItemList() {
       >
         {libraryPhase.value === "loading" ? (
           <div className="list-empty">
-            <p>正在读取文献库</p>
+            <p>{t("loadingLibrary")}</p>
           </div>
         ) : items.length === 0 ? (
           <div className="list-empty">
-            <p>{searching ? "没有检索到文献" : "没有匹配的文献"}</p>
+            <p>{searching ? t("noSearchHits") : t("noMatchingItems")}</p>
             {query.value || activeTags.length > 0 ? (
               <p className="list-empty-sub">
-                {activeTags.length > 0 ? "试试清除部分标签筛选，或切换到「全部文献」。" : "试试更短的关键词，或切换到「全部文献」。"}
+                {activeTags.length > 0 ? t("emptyHintTags") : t("emptyHintQuery")}
               </p>
             ) : null}
           </div>
@@ -364,9 +365,9 @@ export function ItemList() {
             const hasExtraChildren = item.attachments.length > 1 || item.notes.length > 0 || (item.attachments.length > 0 && !pdf)
             const expanded = hasExtraChildren && Boolean(expandedMap[item.key])
             const extraParts: string[] = []
-            if (item.attachments.length > 1) extraParts.push(`${item.attachments.length} 附件`)
+            if (item.attachments.length > 1) extraParts.push(t("attachmentsCount", item.attachments.length))
             else if (item.attachments.length === 1 && !pdf) extraParts.push(...attachmentSummary(item))
-            if (item.notes.length > 0) extraParts.push(`${item.notes.length} 笔记`)
+            if (item.notes.length > 0) extraParts.push(t("notesCount", item.notes.length))
             const extraLabel = extraParts.join(" · ")
             const byline = [authorShort(item.authors), item.year > 0 ? String(item.year) : "", item.venue].filter(Boolean).join(" · ")
             const compactMeta = [authorShort(item.authors), item.year > 0 ? String(item.year) : ""].filter(Boolean).join(" · ")
@@ -429,7 +430,7 @@ export function ItemList() {
                       pdf
                         ? {
                             type: "item",
-                            label: "打开 PDF 阅读",
+                            label: t("openPdfReading"),
                             onSelect: () => {
                               if (item.key !== selectedItemKey.value && !approveNoteLeave()) return
                               openItemPdf(item.key)
@@ -437,12 +438,12 @@ export function ItemList() {
                           }
                         : {
                             type: "item",
-                            label: "打开 PDF 阅读",
+                            label: t("openPdfReading"),
                             disabled: true,
                           },
                       {
                         type: "item",
-                        label: "在新标签页打开",
+                        label: t("openInNewTab"),
                         onSelect: () => {
                           if (item.key !== selectedItemKey.value && !approveNoteLeave()) return
                           openItemTab(item.key, { pinned: true, view: pdf ? "read" : "overview" })
@@ -450,17 +451,17 @@ export function ItemList() {
                       },
                       {
                         type: "item",
-                        label: "编辑文献信息…",
+                        label: t("editItemInfoDots"),
                         onSelect: () => openEditItemModal(item),
                       },
                       {
                         type: "item",
-                        label: "附加本地 PDF…",
+                        label: t("attachLocalPdfDots"),
                         onSelect: () => void attachPdfToItem(item.key),
                       },
                       {
                         type: "item",
-                        label: "新建笔记",
+                        label: t("newNote"),
                         onSelect: () => {
                           if (item.key !== selectedItemKey.value && !approveNoteLeave()) return
                           openItemTab(item.key, { pinned: true, view: "notes" })
@@ -470,7 +471,7 @@ export function ItemList() {
                       { type: "separator" },
                       {
                         type: "item",
-                        label: "添加到分类",
+                        label: t("addToCollection"),
                         disabled: targetCollections.length === 0,
                         children: targetCollections.length > 0 ? targetCollections : undefined,
                       },
@@ -478,7 +479,7 @@ export function ItemList() {
                         ? [
                             {
                               type: "item" as const,
-                              label: "从当前分类移除",
+                              label: t("removeFromCurrentCollection"),
                               onSelect: () => removeItemCollection(item.key, activeRealCollectionKey),
                             },
                           ]
@@ -487,33 +488,33 @@ export function ItemList() {
                       pdf && status === "local"
                         ? {
                             type: "item",
-                            label: "在 Finder 中显示 PDF",
+                            label: t("revealPdfInFinder"),
                             onSelect: () => void revealAttachment(pdf.key),
                           }
                         : {
                             type: "item",
-                            label: "在 Finder 中显示文件夹",
+                            label: t("revealFolderInFinder"),
                             onSelect: () => void revealItemFolder(item.key),
                           },
                       {
                         type: "item",
-                        label: "复制 BibTeX",
+                        label: t("copyBibtex"),
                         onSelect: () => {
-                          void copyToClipboard(bibtex(item)).then(() => showEditToast("已复制 BibTeX"))
+                          void copyToClipboard(bibtex(item)).then(() => showEditToast(t("copiedBibtex")))
                         },
                       },
                       {
                         type: "item",
-                        label: "复制引用键",
+                        label: t("copyCiteKey"),
                         onSelect: () => {
-                          void copyToClipboard(citeKey(item)).then(() => showEditToast("已复制引用键"))
+                          void copyToClipboard(citeKey(item)).then(() => showEditToast(t("copiedCiteKey")))
                         },
                       },
                       ...(externalUrl
                         ? [
                             {
                               type: "item" as const,
-                              label: "打开链接",
+                              label: t("openLink"),
                               onSelect: () => openExternalUrl(externalUrl),
                             },
                           ]
@@ -521,7 +522,7 @@ export function ItemList() {
                       { type: "separator" },
                       {
                         type: "item",
-                        label: "删除文献…",
+                        label: t("deleteItemDots"),
                         danger: true,
                         onSelect: () => void deleteItem(item.key),
                       },
@@ -552,7 +553,7 @@ export function ItemList() {
                             {openTab ? (
                               <span
                                 className={openTab.pinned ? "row-tab-dot" : "row-tab-dot preview"}
-                                title={openTab.pinned ? "已在标签页打开" : "当前预览标签"}
+                                title={openTab.pinned ? t("openInTabTitle") : t("previewTabTitle")}
                                 aria-hidden="true"
                               />
                             ) : null}
@@ -562,7 +563,7 @@ export function ItemList() {
                                 role="button"
                                 tabIndex={-1}
                                 className={expanded ? "row-children-pill open" : "row-children-pill"}
-                                title={expanded ? `收起 (${extraLabel})` : `展开 (${extraLabel})`}
+                                title={expanded ? t("collapseLabelTitle", extraLabel) : t("expandLabelTitle", extraLabel)}
                                 onClick={(event) => {
                                   event.stopPropagation()
                                   toggleItemExpanded(item.key)
@@ -572,11 +573,11 @@ export function ItemList() {
                               </span>
                             ) : null}
                             {status ? (
-                              <span className={`row-avail avail-${status}`} title={`主 PDF ${availabilityLabel(status)}`}>
+                              <span className={`row-avail avail-${status}`} title={t("primaryPdfTitle", availabilityLabel(status))}>
                                 <AvailabilityIcon state={status} size={12} />
                               </span>
                             ) : (
-                              <span className="row-avail-empty" title="无 PDF 附件" aria-hidden="true">·</span>
+                              <span className="row-avail-empty" title={t("noPdfAttachment")} aria-hidden="true">·</span>
                             )}
                             {!hasSnippet && hit?.page ? <span className="row-page">p.{hit.page}</span> : null}
                           </span>
@@ -596,7 +597,7 @@ export function ItemList() {
                           {openTab ? (
                             <span
                               className={openTab.pinned ? "row-tab-dot" : "row-tab-dot preview"}
-                              title={openTab.pinned ? "已在标签页打开" : "当前预览标签"}
+                              title={openTab.pinned ? t("openInTabTitle") : t("previewTabTitle")}
                               aria-hidden="true"
                             />
                           ) : null}
@@ -605,7 +606,7 @@ export function ItemList() {
                               role="button"
                               tabIndex={-1}
                               className={expanded ? "row-children-pill open" : "row-children-pill"}
-                              title={expanded ? "收起附件和笔记" : "展开附件和笔记"}
+                              title={expanded ? t("collapseChildrenTitle") : t("expandChildrenTitle")}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 toggleItemExpanded(item.key)
@@ -616,11 +617,11 @@ export function ItemList() {
                             </span>
                           ) : null}
                           {status ? (
-                            <span className={`row-avail avail-${status}`} title={`主 PDF ${availabilityLabel(status)}`}>
+                            <span className={`row-avail avail-${status}`} title={t("primaryPdfTitle", availabilityLabel(status))}>
                               <AvailabilityIcon state={status} />
                             </span>
                           ) : (
-                            <span className="row-no-pdf" title="无 PDF 附件">无 PDF</span>
+                            <span className="row-no-pdf" title={t("noPdfAttachment")}>{t("noPdfShort")}</span>
                           )}
                           {!hasSnippet && hit?.page ? <span className="row-page">p.{hit.page}</span> : null}
                         </span>
@@ -651,7 +652,7 @@ function ChildRows({ item }: { item: LibraryItem }) {
   if (item.attachments.length === 0 && item.notes.length === 0) return null
   const focused = focusedChildKey.value
   return (
-    <ul className="child-rows" aria-label="附件和笔记">
+    <ul className="child-rows" aria-label={t("childrenAria")}>
       {item.attachments.map((attachment) => {
         const state = availability(attachment)
         return (
@@ -671,7 +672,7 @@ function ChildRows({ item }: { item: LibraryItem }) {
                     ? [
                         {
                           type: "item" as const,
-                          label: "打开阅读",
+                          label: t("openForReading"),
                           onSelect: () => {
                             if (!approveNoteLeave()) return
                             openChild(item.key, attachment.key, "attachment")
@@ -683,7 +684,7 @@ function ChildRows({ item }: { item: LibraryItem }) {
                     ? [
                         {
                           type: "item" as const,
-                          label: "在 Finder 中显示",
+                          label: t("revealInFinder"),
                           onSelect: () => void revealAttachment(attachment.key),
                         },
                       ]
@@ -691,7 +692,7 @@ function ChildRows({ item }: { item: LibraryItem }) {
                   { type: "separator" },
                   {
                     type: "item",
-                    label: "删除附件…",
+                    label: t("deleteAttachmentDots"),
                     danger: true,
                     onSelect: () => void deleteAttachment(item.key, attachment.key),
                   },

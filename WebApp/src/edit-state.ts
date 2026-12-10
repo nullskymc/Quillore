@@ -1,6 +1,7 @@
 import { computed, signal } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
 import { closeContextMenu, contextMenuOpen } from "./components/ContextMenu"
+import { intlLocale, t } from "./i18n"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import { focusedChildKey, selectCollection, selectItem, selectedCollectionKey, selectedItemKey } from "./state"
@@ -127,7 +128,7 @@ export function approveNoteLeave(): boolean {
     discardNoteDraft()
     return true
   }
-  const ok = window.confirm("这条笔记还有未保存的修改。离开后会丢弃这些修改。")
+  const ok = window.confirm(t("unsavedNoteConfirm"))
   if (!ok) return false
   discardNoteDraft()
   return true
@@ -153,7 +154,7 @@ export function knownTags(): string[] {
   for (const item of itemsSignal.value) {
     for (const tag of item.tags) tags.add(tag)
   }
-  return [...tags].sort((left, right) => left.localeCompare(right, "zh"))
+  return [...tags].sort((left, right) => left.localeCompare(right, intlLocale()))
 }
 
 export function canDropOnCollection(key: string): boolean {
@@ -210,7 +211,7 @@ export async function saveNoteDraft(): Promise<void> {
     if (current.noteKey) params.noteKey = current.noteKey
     const result = (await callBridge("notes.save", params, 20000)) as { noteKey?: unknown; updatedAt?: unknown }
     const key = typeof result.noteKey === "string" && result.noteKey ? result.noteKey : current.noteKey
-    if (!key) throw new BridgeCallError("没有返回笔记标识")
+    if (!key) throw new BridgeCallError(t("noteMissingKey"))
     const fresh = itemsSignal.value.find((entry) => entry.key === current.itemKey) ?? item
     writeNote(fresh, current.noteKey, {
       key,
@@ -286,11 +287,11 @@ export function dropItemOnCollection(itemKey: string, collectionKey: string, mov
   const remove = move && canDropOnCollection(source) && source !== collectionKey ? [source] : []
   const add = item.collectionKeys.includes(collectionKey) ? [] : [collectionKey]
   if (add.length === 0 && remove.length === 0) {
-    showEditToast(item.collectionKeys.includes(collectionKey) ? "已在这个分类中" : "没有需要更改的分类")
+    showEditToast(item.collectionKeys.includes(collectionKey) ? t("alreadyInCollection") : t("noCollectionChange"))
     return
   }
-  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? "分类"
-  const message = remove.length > 0 ? `已移到「${name}」` : `已加入「${name}」`
+  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
+  const message = remove.length > 0 ? t("movedToCollection", name) : t("addedToCollection", name)
   void changeMembership(
     itemKey,
     { addCollections: add, removeCollections: remove },
@@ -303,7 +304,7 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
   lastEditError.value = null
   const title = typeof payload.title === "string" ? payload.title.trim() : ""
   if (!title) {
-    const message = "请输入文献标题"
+    const message = t("enterItemTitle")
     lastEditError.value = message
     showEditToast(message, undefined, 3000)
     return null
@@ -339,7 +340,7 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
     }
     itemsSignal.value = [created, ...itemsSignal.value]
     selectItem(key)
-    showEditToast("已新增文献")
+    showEditToast(t("itemAdded"))
     return key
   }
   try {
@@ -350,10 +351,10 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
         : typeof result?.key === "string" && result.key
           ? result.key
           : null
-    if (!itemKey) throw new BridgeCallError("没有返回文献标识")
+    if (!itemKey) throw new BridgeCallError(t("itemMissingKey"))
     await refreshLibrary()
     selectItem(itemKey)
-    showEditToast("已新增文献")
+    showEditToast(t("itemAdded"))
     return itemKey
   } catch (error) {
     const message = errorText(error)
@@ -368,7 +369,7 @@ export async function updateItem(itemKey: string, payload: Record<string, unknow
   if (!bridgeAvailable()) {
     const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
     if (!existing) {
-      const message = "找不到这篇文献"
+      const message = t("itemNotFound")
       lastEditError.value = message
       showEditToast(message, undefined, 3000)
       return false
@@ -399,13 +400,13 @@ export async function updateItem(itemKey: string, payload: Record<string, unknow
       abstract: typeof payload.abstract === "string" ? payload.abstract.trim() : existing.abstract,
       updatedAt: Date.now(),
     })
-    showEditToast("已保存文献信息")
+    showEditToast(t("itemUpdated"))
     return true
   }
   try {
     await callBridge("items.update", { itemKey, ...payload }, 20000)
     await refreshLibrary()
-    showEditToast("已保存文献信息")
+    showEditToast(t("itemUpdated"))
     return true
   } catch (error) {
     const message = errorText(error)
@@ -417,15 +418,15 @@ export async function updateItem(itemKey: string, payload: Record<string, unknow
 
 export async function deleteItem(itemKey: string): Promise<void> {
   const target = itemsSignal.value.find((entry) => entry.key === itemKey)
-  const title = target?.title?.trim() || "这篇文献"
-  if (!window.confirm(`确定要删除「${title}」吗？\n删除后将移除该文献及本地附件（移入废纸篓）。`)) return
+  const title = target?.title?.trim() || t("thisPaper")
+  if (!window.confirm(t("confirmDeleteItem", title))) return
   if (!bridgeAvailable()) {
     itemsSignal.value = itemsSignal.value.filter((entry) => entry.key !== itemKey)
     if (selectedItemKey.value === itemKey) {
       selectedItemKey.value = null
       focusedChildKey.value = null
     }
-    showEditToast("已删除文献")
+    showEditToast(t("itemDeleted"))
     return
   }
   try {
@@ -435,7 +436,7 @@ export async function deleteItem(itemKey: string): Promise<void> {
       focusedChildKey.value = null
     }
     await refreshLibrary()
-    showEditToast("已删除文献")
+    showEditToast(t("itemDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }
@@ -449,13 +450,13 @@ export async function ingestItem(
   lastEditError.value = null
   const trimmed = source.trim()
   if (!trimmed) {
-    const message = "请输入 DOI、arXiv ID 或论文 URL"
+    const message = t("enterIdentifier")
     lastEditError.value = message
     showEditToast(message, undefined, 3000)
     return null
   }
   if (!bridgeAvailable()) {
-    const message = "标识符导入需要在 Quillore.app 中运行"
+    const message = t("ingestNeedsApp")
     lastEditError.value = message
     showEditToast(message, undefined, 3200)
     return null
@@ -467,12 +468,12 @@ export async function ingestItem(
       120000,
     )) as { itemKey?: unknown; title?: unknown; duplicate?: unknown }
     const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
-    if (!itemKey) throw new BridgeCallError("导入未返回文献标识")
-    const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "文献"
+    if (!itemKey) throw new BridgeCallError(t("ingestMissingKey"))
+    const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : t("paperFallback")
     const duplicate = result?.duplicate === true
     await refreshLibrary()
     selectItem(itemKey)
-    showEditToast(duplicate ? `文献已在库中：${title}` : `已导入：${title}`, undefined, 2600)
+    showEditToast(duplicate ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
     return { itemKey, title, duplicate }
   } catch (error) {
     const message = errorText(error)
@@ -485,7 +486,7 @@ export async function ingestItem(
 export async function importLocalPdf(collectionKeys: string[] = [], tags: string[] = []): Promise<string | null> {
   lastEditError.value = null
   if (!bridgeAvailable()) {
-    const message = "导入本地 PDF 需要在 Quillore.app 中运行"
+    const message = t("importPdfNeedsApp")
     lastEditError.value = message
     showEditToast(message, undefined, 3200)
     return null
@@ -499,11 +500,11 @@ export async function importLocalPdf(collectionKeys: string[] = [], tags: string
     }
     if (result?.cancelled === true) return null
     const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
-    if (!itemKey) throw new BridgeCallError("导入未返回文献标识")
+    if (!itemKey) throw new BridgeCallError(t("ingestMissingKey"))
     await refreshLibrary()
     selectItem(itemKey)
     const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "PDF"
-    showEditToast(result?.duplicate === true ? `文献已在库中：${title}` : `已导入：${title}`, undefined, 2600)
+    showEditToast(result?.duplicate === true ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
     return itemKey
   } catch (error) {
     const message = errorText(error)
@@ -515,7 +516,7 @@ export async function importLocalPdf(collectionKeys: string[] = [], tags: string
 
 export async function attachPdfToItem(itemKey: string): Promise<void> {
   if (!bridgeAvailable()) {
-    showEditToast("附加本地 PDF 需要在 Quillore.app 中运行", undefined, 3200)
+    showEditToast(t("attachPdfNeedsApp"), undefined, 3200)
     return
   }
   try {
@@ -528,7 +529,7 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
     if (typeof result?.attachmentKey === "string" && result.attachmentKey && selectedItemKey.value === itemKey) {
       focusedChildKey.value = result.attachmentKey
     }
-    showEditToast("已附加 PDF")
+    showEditToast(t("attachedPdf"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }
@@ -537,8 +538,8 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
 export async function deleteAttachment(itemKey: string, attachmentKey: string): Promise<void> {
   const item = itemsSignal.value.find((entry) => entry.key === itemKey)
   const attachment = item?.attachments.find((entry) => entry.key === attachmentKey)
-  const label = attachment?.filename || attachment?.title || "这个附件"
-  if (!window.confirm(`确定要删除附件「${label}」吗？本地文件会移入废纸篓。`)) return
+  const label = attachment?.filename || attachment?.title || t("thisAttachment")
+  if (!window.confirm(t("confirmDeleteAttachment", label))) return
   if (!bridgeAvailable()) {
     if (item) {
       replaceItem(itemKey, {
@@ -547,14 +548,14 @@ export async function deleteAttachment(itemKey: string, attachmentKey: string): 
       })
     }
     if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
-    showEditToast("已删除附件")
+    showEditToast(t("attachmentDeleted"))
     return
   }
   try {
     await callBridge("attachments.delete", { attachmentKey }, 20000)
     if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
     await refreshLibrary()
-    showEditToast("已删除附件")
+    showEditToast(t("attachmentDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }
@@ -562,7 +563,7 @@ export async function deleteAttachment(itemKey: string, attachmentKey: string): 
 
 export async function revealAttachment(attachmentKey: string): Promise<void> {
   if (!bridgeAvailable()) {
-    showEditToast("在 Finder 中显示需要在 Quillore.app 中运行", undefined, 3200)
+    showEditToast(t("revealNeedsApp"), undefined, 3200)
     return
   }
   try {
@@ -574,7 +575,7 @@ export async function revealAttachment(attachmentKey: string): Promise<void> {
 
 export async function revealItemFolder(itemKey: string): Promise<void> {
   if (!bridgeAvailable()) {
-    showEditToast("在 Finder 中显示需要在 Quillore.app 中运行", undefined, 3200)
+    showEditToast(t("revealNeedsApp"), undefined, 3200)
     return
   }
   try {
@@ -588,7 +589,7 @@ export async function createCollection(name: string, parentKey: string | null): 
   lastEditError.value = null
   const trimmed = name.trim()
   if (!trimmed) {
-    const message = "请输入分类名称"
+    const message = t("enterCollectionName")
     lastEditError.value = message
     showEditToast(message, undefined, 3000)
     return null
@@ -598,7 +599,7 @@ export async function createCollection(name: string, parentKey: string | null): 
     const key = localNoteKey()
     collectionsSignal.value = [...collectionsSignal.value, { key, name: trimmed, parentKey: normalizedParent }]
     selectCollection(key)
-    showEditToast(`已创建分类「${trimmed}」`)
+    showEditToast(t("collectionCreated", trimmed))
     return key
   }
   try {
@@ -613,10 +614,10 @@ export async function createCollection(name: string, parentKey: string | null): 
         : typeof result?.collectionKey === "string" && result.collectionKey
           ? result.collectionKey
           : null
-    if (!key) throw new BridgeCallError("没有返回分类标识")
+    if (!key) throw new BridgeCallError(t("collectionMissingKey"))
     await refreshLibrary()
     selectCollection(key)
-    showEditToast(`已创建分类「${trimmed}」`)
+    showEditToast(t("collectionCreated", trimmed))
     return key
   } catch (error) {
     const message = errorText(error)
@@ -630,7 +631,7 @@ export async function renameCollection(collectionKey: string, name: string): Pro
   lastEditError.value = null
   const trimmed = name.trim()
   if (!trimmed) {
-    const message = "请输入分类名称"
+    const message = t("enterCollectionName")
     lastEditError.value = message
     showEditToast(message, undefined, 3000)
     return false
@@ -639,13 +640,13 @@ export async function renameCollection(collectionKey: string, name: string): Pro
     collectionsSignal.value = collectionsSignal.value.map((entry) =>
       entry.key === collectionKey ? { ...entry, name: trimmed } : entry,
     )
-    showEditToast("已重命名分类")
+    showEditToast(t("collectionRenamed"))
     return true
   }
   try {
     await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)
     await refreshLibrary()
-    showEditToast("已重命名分类")
+    showEditToast(t("collectionRenamed"))
     return true
   } catch (error) {
     const message = errorText(error)
@@ -657,8 +658,8 @@ export async function renameCollection(collectionKey: string, name: string): Pro
 
 export async function deleteCollection(collectionKey: string): Promise<void> {
   const collection = collectionsSignal.value.find((entry) => entry.key === collectionKey)
-  const name = collection?.name || "这个分类"
-  if (!window.confirm(`确定要删除分类「${name}」吗？\n子分类也会一并删除，但文献本身会保留在文献库中。`)) return
+  const name = collection?.name || t("thisCollection")
+  if (!window.confirm(t("confirmDeleteCollection", name))) return
 
   const removedKeys = collectDescendantKeys(collectionKey, collectionsSignal.value)
   const shouldResetSelection = removedKeys.has(selectedCollectionKey.value)
@@ -671,7 +672,7 @@ export async function deleteCollection(collectionKey: string): Promise<void> {
         : item,
     )
     if (shouldResetSelection) selectCollection("all")
-    showEditToast("已删除分类")
+    showEditToast(t("collectionDeleted"))
     return
   }
 
@@ -679,7 +680,7 @@ export async function deleteCollection(collectionKey: string): Promise<void> {
     await callBridge("collections.delete", { collectionKey }, 20000)
     if (shouldResetSelection) selectCollection("all")
     await refreshLibrary()
-    showEditToast("已删除分类")
+    showEditToast(t("collectionDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }
@@ -726,7 +727,7 @@ async function changeMembership(itemKey: string, patch: OrganizePatch, undo: Org
     )
     if (success) {
       showEditToast(success, () => {
-        void changeMembership(itemKey, undo, patch, "已撤销")
+        void changeMembership(itemKey, undo, patch, t("undone"))
       })
     }
   } catch (error) {
@@ -752,7 +753,7 @@ function applyMembership(item: LibraryItem, patch: OrganizePatch): LibraryItem {
   return {
     ...item,
     collectionKeys: [...collections].sort((left, right) => left.localeCompare(right)),
-    tags: [...tags].sort((left, right) => left.localeCompare(right, "zh")),
+    tags: [...tags].sort((left, right) => left.localeCompare(right, intlLocale())),
   }
 }
 
@@ -770,7 +771,7 @@ function replaceItem(key: string, next: LibraryItem): void {
 function errorText(error: unknown): string {
   if (error instanceof BridgeCallError && error.message.trim()) return error.message
   if (error instanceof Error && error.message.trim()) return error.message
-  return "操作失败"
+  return t("operationFailed")
 }
 
 function localNoteKey(): string {
@@ -791,7 +792,7 @@ function noteTitle(markdown: string): string {
     line = line.trim()
     if (line) return line
   }
-  return "笔记"
+  return t("noteFallback")
 }
 
 function today(): string {

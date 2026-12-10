@@ -9,6 +9,7 @@ import {
   type PdfAnnotation,
 } from "../annotations-state"
 import { openEditItemModal } from "../edit-state"
+import { t } from "../i18n"
 import { authorFull, citeKey, kindLabel } from "../library"
 import type { LibraryItem } from "../types"
 import { ChevronIcon, CopyIcon, ExternalIcon, PenIcon, SidebarIcon } from "./Icons"
@@ -97,9 +98,9 @@ export function AnnotationTools() {
         aria-pressed={active}
         onClick={() => (highlightMode.value = !highlightMode.value)}
       >
-        高亮
+        {t("highlight")}
       </button>
-      <div className="ann-swatches" role="radiogroup" aria-label="高亮颜色">
+      <div className="ann-swatches" role="radiogroup" aria-label={t("highlightColorAria")}>
         {ZOTERO_COLORS.map((swatch) => (
           <button
             key={swatch}
@@ -123,7 +124,7 @@ export function AnnotationTools() {
         onClick={() => toggleRightTab("annotations")}
       >
         <SidebarIcon size={14} />
-        {count > 0 ? `批注 ${count}` : "批注"}
+        {count > 0 ? t("annotationsWithCount", count) : t("annotations")}
       </button>
       <button
         type="button"
@@ -132,7 +133,7 @@ export function AnnotationTools() {
         onClick={() => toggleRightTab("info")}
       >
         <InfoIcon size={14} />
-        信息
+        {t("info")}
       </button>
     </div>
   )
@@ -173,53 +174,53 @@ export function ItemMetadataFacts({
     <>
       {venue ? (
         <div>
-          <dt>来源</dt>
+          <dt>{t("venue")}</dt>
           <dd>{venue}</dd>
         </div>
       ) : null}
       <div>
-        <dt>{variant === "inspector" ? "条目类型" : "类型"}</dt>
+        <dt>{variant === "inspector" ? t("itemType") : t("type")}</dt>
         <dd>{kindLabel(item.kind)}</dd>
       </div>
       {showPublisher ? (
         <div>
-          <dt>出版社</dt>
+          <dt>{t("publisher")}</dt>
           <dd>{publisher}</dd>
         </div>
       ) : null}
       {dateText ? (
         <div>
-          <dt>日期</dt>
+          <dt>{t("date")}</dt>
           <dd>{dateText}</dd>
         </div>
       ) : null}
       {volIssue ? (
         <div>
-          <dt>卷/期</dt>
+          <dt>{t("volumeIssue")}</dt>
           <dd>{volIssue}</dd>
         </div>
       ) : null}
       {pages ? (
         <div>
-          <dt>页码</dt>
+          <dt>{t("pages")}</dt>
           <dd>{pages}</dd>
         </div>
       ) : null}
       {place ? (
         <div>
-          <dt>地点</dt>
+          <dt>{t("place")}</dt>
           <dd>{place}</dd>
         </div>
       ) : null}
       <div>
-        <dt>引用键</dt>
+        <dt>{t("citeKey")}</dt>
         <dd>
           {variant === "inspector" ? (
             <span className="inspector-cite-row">
               <span className="cite-pill mono">{key}</span>
-              <button type="button" className="inspector-copy-btn" onClick={copyCite} title="复制引用键">
+              <button type="button" className="inspector-copy-btn" onClick={copyCite} title={t("copyCiteKey")}>
                 <CopyIcon size={11} />
-                {copiedCite ? "已复制" : "复制"}
+                {copiedCite ? t("copied") : t("copy")}
               </button>
             </span>
           ) : (
@@ -251,7 +252,7 @@ export function ItemMetadataFacts({
       ) : null}
       {url ? (
         <div>
-          <dt>网址</dt>
+          <dt>{t("url")}</dt>
           <dd>
             <a className={linkClass} href={url} target="_blank" rel="noreferrer" title={url}>
               <span>{url}</span>
@@ -278,11 +279,11 @@ function InfoInspector({ item }: { item: LibraryItem }) {
           <button
             type="button"
             className="inspector-edit-btn"
-            title="编辑文献信息"
+            title={t("editItemInfo")}
             onClick={() => openEditItemModal(item)}
           >
             <PenIcon size={12} />
-            编辑
+            {t("edit")}
           </button>
         </div>
         <p className="inspector-authors">{authorFull(item.authors)}</p>
@@ -297,14 +298,14 @@ function InfoInspector({ item }: { item: LibraryItem }) {
           aria-expanded={abstractOpen}
           onClick={() => setAbstractOpen((value) => !value)}
         >
-          <span>摘要</span>
+          <span>{t("abstract")}</span>
           <ChevronIcon open={abstractOpen} size={12} />
         </button>
         {abstractOpen ? (
           abstract ? (
             <div className="inspector-abstract-body">{abstract}</div>
           ) : (
-            <p className="inspector-abstract-empty">暂无摘要</p>
+            <p className="inspector-abstract-empty">{t("noAbstract")}</p>
           )
         ) : null}
       </section>
@@ -332,11 +333,11 @@ export function AnnotationSidebar({
   return (
     <aside
       className="ann-sidebar"
-      aria-label={tab === "annotations" ? "批注列表" : "文献信息"}
+      aria-label={tab === "annotations" ? t("annotationsListAria") : t("itemInfoAria")}
       data-attachment={attachmentKey}
     >
       <div className="pdf-drawer-tabs">
-        <div className="segmented" role="tablist" aria-label="右侧面板">
+        <div className="segmented" role="tablist" aria-label={t("rightInspectorAria")}>
           <button
             type="button"
             role="tab"
@@ -344,7 +345,7 @@ export function AnnotationSidebar({
             className={tab === "annotations" ? "segment active" : "segment"}
             onClick={() => (rightInspectorTab.value = "annotations")}
           >
-            <span>批注</span>
+            <span>{t("annotations")}</span>
             {all.length > 0 ? <span className="pdf-drawer-count">{all.length}</span> : null}
           </button>
           <button
@@ -354,7 +355,7 @@ export function AnnotationSidebar({
             className={tab === "info" ? "segment active" : "segment"}
             onClick={() => (rightInspectorTab.value = "info")}
           >
-            信息
+            {t("info")}
           </button>
         </div>
       </div>
@@ -364,10 +365,10 @@ export function AnnotationSidebar({
         ) : (
           <>
             <div className="ann-side-head">
-              <span className="ann-side-label">批注</span>
+              <span className="ann-side-label">{t("annotations")}</span>
               <span className="ann-side-count">{colorFilter ? `${list.length}/${all.length}` : all.length}</span>
               {all.length > 0 ? (
-                <div className="ann-filter-dots" role="group" aria-label="按颜色筛选批注">
+                <div className="ann-filter-dots" role="group" aria-label={t("filterAnnotationsByColorAria")}>
                   {ZOTERO_COLORS.map((swatch) => {
                     const selected = colorFilter === swatch
                     return (
@@ -377,7 +378,7 @@ export function AnnotationSidebar({
                         className={selected ? "ann-filter-dot active" : "ann-filter-dot"}
                         style={{ background: swatch }}
                         aria-pressed={selected}
-                        aria-label={`筛选 ${swatch}`}
+                        aria-label={t("filterSwatchAria", swatch)}
                         onClick={() => setColorFilter((current) => (current === swatch ? null : swatch))}
                       />
                     )
@@ -386,9 +387,9 @@ export function AnnotationSidebar({
               ) : null}
             </div>
             {all.length === 0 ? (
-              <p className="ann-empty">选中文字可以高亮。评论会跟这条高亮一起同步。</p>
+              <p className="ann-empty">{t("annotationsEmpty")}</p>
             ) : list.length === 0 ? (
-              <p className="ann-empty">当前颜色下没有批注。</p>
+              <p className="ann-empty">{t("annotationsEmptyColor")}</p>
             ) : null}
             {list.map((entry) => (
               <button
@@ -402,9 +403,9 @@ export function AnnotationSidebar({
                 <span className="ann-row-body">
                   <span className="ann-row-meta">
                     <span className="ann-row-page">p.{entry.pageLabel}</span>
-                    {entry.syncState === "dirty" ? <span className="ann-dirty">未同步</span> : null}
+                    {entry.syncState === "dirty" ? <span className="ann-dirty">{t("unsynced")}</span> : null}
                   </span>
-                  <span className="ann-row-quote">{entry.text || (entry.type === "note" ? "便签" : "高亮")}</span>
+                  <span className="ann-row-quote">{entry.text || (entry.type === "note" ? t("stickyNote") : t("highlight"))}</span>
                   {entry.comment ? <span className="ann-row-comment">{entry.comment}</span> : null}
                 </span>
               </button>
@@ -435,12 +436,12 @@ export function DownloadPanel({
   return (
     <div className="pdf-dl">
       <div className="pdf-dl-card">
-        <div className="pdf-dl-kicker">{phase === "failed" ? "下载没有完成" : "正在从云端下载"}</div>
+        <div className="pdf-dl-kicker">{phase === "failed" ? t("downloadIncomplete") : t("downloadingFromCloud")}</div>
         <p className="pdf-dl-title">{title || "PDF"}</p>
         {phase === "failed" ? (
-          <p className="pdf-dl-copy warn">{message || "下载失败"}</p>
+          <p className="pdf-dl-copy warn">{message || t("downloadFailed")}</p>
         ) : (
-          <p className="pdf-dl-copy">文件会保存在这台 Mac 上，完成后自动打开。</p>
+          <p className="pdf-dl-copy">{t("downloadSaveHint")}</p>
         )}
         {phase === "downloading" ? (
           <>
@@ -454,7 +455,7 @@ export function DownloadPanel({
               <span style={total > 0 ? { width: `${percent}%` } : undefined} />
             </div>
             <div className="pdf-dl-meta">
-              <span>{total > 0 ? `${percent}%` : "正在连接"}</span>
+              <span>{total > 0 ? `${percent}%` : t("connecting")}</span>
               <span>
                 {formatMB(completed)} / {total > 0 ? formatMB(total) : "—"}
               </span>
@@ -463,7 +464,7 @@ export function DownloadPanel({
         ) : (
           <div className="pdf-dl-actions">
             <button type="button" className="tool-btn active" onClick={onRetry}>
-              重试
+              {t("retry")}
             </button>
           </div>
         )}

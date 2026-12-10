@@ -1,6 +1,7 @@
 import { signal } from "@preact/signals"
 import { bridgeAvailable } from "./bridge"
 import { collections as sampleCollections, libraryItems as sampleItems } from "./fixtures"
+import { t } from "./i18n"
 import type { Attachment, Collection, LibraryItem, LibrarySnapshot, LinkMode, LocalState, Note } from "./types"
 
 const liveAtStart = bridgeAvailable() || __QUILLORE_DEV_PDF__
@@ -112,7 +113,7 @@ function parseNote(value: unknown): Note | null {
   if (!key) return null
   return {
     key,
-    title: text(row.title, "笔记"),
+    title: text(row.title, t("noteFallback")),
     markdown: text(row.markdown),
     updatedAt: text(row.updatedAt),
   }
@@ -181,5 +182,5 @@ export function parseLibrarySnapshot(value: unknown): LibrarySnapshot {
 export function vaultFolderName(vaultRoot: string): string {
   const trimmed = vaultRoot.replace(/\/+$/, "")
   const name = trimmed.split("/").pop()
-  return name || "文献库"
+  return name || t("libraryDefaultName")
 }

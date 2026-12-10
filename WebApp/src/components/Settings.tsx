@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "preact/hooks"
 import { BridgeCallError, bridgeAvailable, callBridge, setModelProgressListener } from "../bridge"
+import { languagePref, setLanguagePref, t, type MessageKey } from "../i18n"
 import { closeSettings, noteZoteroStatus } from "../state"
 import type {
   BlobSettings,
   CLIStatus,
   GoogleDriveStatus,
+  LanguagePref,
   LinkedAttachmentBacklog,
   LinkedAttachmentImportReport,
   ModelDownloadProgress,
@@ -20,33 +22,32 @@ import { ZoteroKeyForm } from "./ZoteroKeyForm"
 import "./settings-cli.css"
 import "./settings-gdrive.css"
 
-const APP_NOTE = "需要在 Quillore.app 中运行"
-
-const sections = [
-  { id: "zotero", label: "Zotero 账户" },
-  { id: "library", label: "文献库" },
-  { id: "drive", label: "Google Drive" },
-  { id: "storage", label: "附件存储" },
-  { id: "search", label: "语义检索" },
-  { id: "cli", label: "命令行工具" },
-  { id: "about", label: "关于" },
-] as const
-
-type SectionId = (typeof sections)[number]["id"]
-
-const permissionRows: { key: keyof ZoteroPermissions; label: string }[] = [
-  { key: "library", label: "文献库" },
-  { key: "notes", label: "笔记" },
-  { key: "files", label: "附件" },
-  { key: "write", label: "写入" },
+const sections: { id: string; labelKey: MessageKey }[] = [
+  { id: "general", labelKey: "settingsGeneral" },
+  { id: "zotero", labelKey: "settingsZotero" },
+  { id: "library", labelKey: "settingsLibrary" },
+  { id: "drive", labelKey: "settingsDrive" },
+  { id: "storage", labelKey: "settingsStorage" },
+  { id: "search", labelKey: "settingsSearch" },
+  { id: "cli", labelKey: "settingsCli" },
+  { id: "about", labelKey: "settingsAbout" },
 ]
 
-const shortcuts: { keys: string[]; label: string }[] = [
-  { keys: ["⌘", "K"], label: "搜索" },
-  { keys: ["↑", "↓"], label: "选择文献" },
-  { keys: ["⌘", "\\"], label: "专注阅读" },
-  { keys: ["⌘", "1–3"], label: "概览、笔记、引用" },
-  { keys: ["⌘", ","], label: "设置" },
+type SectionId = "general" | "zotero" | "library" | "drive" | "storage" | "search" | "cli" | "about"
+
+const permissionRows: { key: keyof ZoteroPermissions; labelKey: MessageKey }[] = [
+  { key: "library", labelKey: "permLibrary" },
+  { key: "notes", labelKey: "permNotes" },
+  { key: "files", labelKey: "permFiles" },
+  { key: "write", labelKey: "permWrite" },
+]
+
+const shortcuts: { keys: string[]; labelKey: MessageKey }[] = [
+  { keys: ["⌘", "K"], labelKey: "shortcutSearch" },
+  { keys: ["↑", "↓"], labelKey: "shortcutSelectPaper" },
+  { keys: ["⌘", "\\"], labelKey: "shortcutFocus" },
+  { keys: ["⌘", "1–4"], labelKey: "shortcutTabs" },
+  { keys: ["⌘", ","], labelKey: "shortcutSettings" },
 ]
 
 const emptyVault: VaultStatus = {
@@ -59,7 +60,7 @@ const emptyVault: VaultStatus = {
 
 function present(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message
-  return "操作失败"
+  return t("operationFailed")
 }
 
 function vaultFromChoice(result: VaultChoiceResult): VaultStatus {
@@ -80,7 +81,7 @@ function display(value: string | null | undefined): string {
 export function SettingsPanel() {
   const inApp = bridgeAvailable()
   const dialog = useRef<HTMLDivElement>(null)
-  const [section, setSection] = useState<SectionId>("zotero")
+  const [section, setSection] = useState<SectionId>("general")
   const [appVersion, setAppVersion] = useState<string | null>(null)
   const [vault, setVault] = useState<VaultStatus>(emptyVault)
   const [zotero, setZotero] = useState<ZoteroAccountStatus>({ connected: false })
@@ -210,7 +211,8 @@ export function SettingsPanel() {
     }
   }
 
-  const title = sections.find((item) => item.id === section)?.label ?? "设置"
+  const currentSection = sections.find((item) => item.id === section)
+  const title = currentSection ? t(currentSection.labelKey) : t("settings")
   const locked = !inApp
 
   return (
@@ -228,17 +230,17 @@ export function SettingsPanel() {
         tabIndex={-1}
         ref={dialog}
       >
-        <nav className="settings-nav" aria-label="设置分区">
-          <p className="settings-nav-caption">偏好设置</p>
+        <nav className="settings-nav" aria-label={t("settingsSectionsAria")}>
+          <p className="settings-nav-caption">{t("preferences")}</p>
           {sections.map((item) => (
             <button
               key={item.id}
               type="button"
               className={section === item.id ? "settings-nav-btn active" : "settings-nav-btn"}
               aria-current={section === item.id ? "page" : undefined}
-              onClick={() => selectSection(item.id)}
+              onClick={() => selectSection(item.id as SectionId)}
             >
-              {item.label}
+              {t(item.labelKey)}
             </button>
           ))}
           <span className="settings-nav-version mono">{appVersion ? `v${appVersion}` : "Quillore"}</span>
@@ -247,12 +249,13 @@ export function SettingsPanel() {
           <header className="settings-head">
             <h2 id="settings-title">{title}</h2>
             <button type="button" className="tool-btn" onClick={() => closeSettings()}>
-              完成
+              {t("done")}
             </button>
           </header>
           <div className="settings-content">
-            {locked ? <p className="settings-note">{APP_NOTE}</p> : null}
-            {!loaded ? <p className="settings-copy">正在读取设置…</p> : null}
+            {locked && section !== "general" ? <p className="settings-note">{t("runInApp")}</p> : null}
+            {!loaded && section !== "general" ? <p className="settings-copy">{t("loadingSettings")}</p> : null}
+            {section === "general" ? <GeneralSection /> : null}
             {loaded && section === "zotero" ? (
               <ZoteroSection
                 locked={locked}
@@ -300,6 +303,37 @@ export function SettingsPanel() {
   )
 }
 
+function GeneralSection() {
+  const current = languagePref.value
+  const choices: { id: LanguagePref; labelKey: MessageKey }[] = [
+    { id: "system", labelKey: "languageSystem" },
+    { id: "zh-Hans", labelKey: "languageZh" },
+    { id: "en", labelKey: "languageEn" },
+  ]
+  return (
+    <div>
+      <div className="settings-card">
+        <p className="settings-label" style={{ marginTop: 0 }}>{t("uiLanguage")}</p>
+        <div className="segmented settings-segment" role="radiogroup" aria-label={t("uiLanguage")}>
+          {choices.map((choice) => (
+            <button
+              key={choice.id}
+              type="button"
+              role="radio"
+              aria-checked={current === choice.id}
+              className={current === choice.id ? "segment active" : "segment"}
+              onClick={() => setLanguagePref(choice.id)}
+            >
+              {t(choice.labelKey)}
+            </button>
+          ))}
+        </div>
+        <p className="settings-copy" style={{ marginTop: "10px" }}>{t("languageFooter")}</p>
+      </div>
+    </div>
+  )
+}
+
 function ZoteroSection({
   locked,
   busy,
@@ -324,7 +358,7 @@ function ZoteroSection({
   onDisconnect: () => void
 }) {
   if (account.connected) {
-    const name = account.displayName?.trim() || account.username?.trim() || "已连接"
+    const name = account.displayName?.trim() || account.username?.trim() || t("connected")
     return (
       <div>
         <div className="settings-card">
@@ -337,11 +371,11 @@ function ZoteroSection({
           </div>
           <dl className="settings-facts">
             <div>
-              <dt>用户名</dt>
+              <dt>{t("username")}</dt>
               <dd>{display(account.username)}</dd>
             </div>
             <div>
-              <dt>显示名</dt>
+              <dt>{t("displayName")}</dt>
               <dd>{display(account.displayName)}</dd>
             </div>
             <div>
@@ -354,18 +388,18 @@ function ZoteroSection({
             </div>
           </dl>
           {account.permissions ? (
-            <div className="settings-perms" aria-label="权限">
+            <div className="settings-perms" aria-label={t("permissionsAria")}>
               {permissionRows.map((row) => {
                 const allowed = account.permissions?.[row.key] === true
                 return (
                   <span key={row.key} className={allowed ? "chip settings-perm ok" : "chip settings-perm"}>
-                    {allowed ? "✓" : "✗"} {row.label}
+                    {allowed ? "✓" : "✗"} {t(row.labelKey)}
                   </span>
                 )
               })}
             </div>
           ) : (
-            <p className="settings-copy">权限需要重新验证后显示。</p>
+            <p className="settings-copy">{t("permissionsReverifyHint")}</p>
           )}
         </div>
         <ZoteroKeyForm account={account} locked={locked || busy !== null} onAccount={onAccount} />
@@ -380,23 +414,23 @@ function ZoteroSection({
         <div className="settings-card">
           {confirmDisconnect ? (
             <div className="settings-confirm" style={{ marginTop: 0 }}>
-              <p>只删除本机凭据文件 ~/.config/quillore/credentials.json 中的 Key（仅当前用户可读），不会在 Zotero 上撤销。</p>
+              <p>{t("disconnectZoteroConfirm")}</p>
               <div className="settings-actions">
                 <button type="button" className="tool-btn" onClick={onCancelDisconnect} disabled={busy !== null}>
-                  取消
+                  {t("cancel")}
                 </button>
                 <button type="button" className="settings-primary" onClick={onDisconnect} disabled={locked || busy !== null}>
-                  {busy === "disconnect" ? "正在断开…" : "断开连接"}
+                  {busy === "disconnect" ? t("disconnecting") : t("disconnect")}
                 </button>
               </div>
             </div>
           ) : (
             <div className="settings-actions" style={{ marginTop: 0 }}>
               <button type="button" className="tool-btn" onClick={onVerify} disabled={locked || busy !== null}>
-                {busy === "verify" ? "正在验证…" : "重新验证"}
+                {busy === "verify" ? t("reverifying") : t("reverify")}
               </button>
               <button type="button" className="tool-btn settings-danger" onClick={onAskDisconnect} disabled={locked || busy !== null}>
-                断开连接
+                {t("disconnect")}
               </button>
             </div>
           )}
@@ -426,29 +460,29 @@ function LibrarySection({
     <div>
       <div className="settings-card">
         {vault.path ? (
-          <p className="settings-copy">文献库路径保存在本机配置中，配置文件不含密钥。</p>
+          <p className="settings-copy">{t("vaultPathStoredNote")}</p>
         ) : (
-          <p className="settings-copy">尚未选择文献库文件夹。选择后，路径会写入本机配置，不含任何密钥。</p>
+          <p className="settings-copy">{t("vaultNotChosenNote")}</p>
         )}
         <dl className="settings-facts">
           <div>
-            <dt>路径</dt>
+            <dt>{t("pathLabel")}</dt>
             <dd className="settings-path">{display(vault.path)}</dd>
           </div>
           <div>
-            <dt>文件夹</dt>
-            <dd>{vault.path ? (vault.exists ? "存在" : "不存在") : "—"}</dd>
+            <dt>{t("folderLabel")}</dt>
+            <dd>{vault.path ? (vault.exists ? t("folderExists") : t("folderMissing")) : "—"}</dd>
           </div>
           <div>
-            <dt>文献库</dt>
-            <dd>{vault.path ? (vault.isVault ? "是 Quillore vault" : "还不是 Quillore vault") : "—"}</dd>
+            <dt>{t("library")}</dt>
+            <dd>{vault.path ? (vault.isVault ? t("isQuilloreVault") : t("notQuilloreVault")) : "—"}</dd>
           </div>
           <div>
-            <dt>缓存策略</dt>
+            <dt>{t("cachePolicy")}</dt>
             <dd className="mono">{display(vault.cachePolicy)}</dd>
           </div>
           <div>
-            <dt>存储后端</dt>
+            <dt>{t("storageBackend")}</dt>
             <dd className="mono">{display(vault.activeBlobBackend)}</dd>
           </div>
         </dl>
@@ -460,7 +494,7 @@ function LibrarySection({
             onClick={onChoose}
             disabled={locked || busy !== null}
           >
-            {busy === "vault" ? "正在选择…" : vaultReady ? "更改文件夹…" : "选择文件夹…"}
+            {busy === "vault" ? t("choosing") : vaultReady ? t("changeFolderDots") : t("chooseFolderDots")}
           </button>
         </div>
       </div>
@@ -497,7 +531,7 @@ function LinkedPDFCard({ locked }: { locked: boolean }) {
       setResult(report)
       setBacklog((await callBridge("onboarding.linkedBacklog", {})) as LinkedAttachmentBacklog)
     } catch (reason) {
-      setError(reason instanceof Error && reason.message ? reason.message : "操作失败")
+      setError(reason instanceof Error && reason.message ? reason.message : t("operationFailed"))
     } finally {
       setBusy(false)
     }
@@ -507,27 +541,29 @@ function LinkedPDFCard({ locked }: { locked: boolean }) {
   return (
     <div className="settings-card">
       <h3 className="settings-subhead" style={{ marginTop: 0 }}>
-        {backlog.missing > 0 ? `还有 ${backlog.missing} 个 PDF 不在文献库里` : "缺失的 PDF"}
+        {backlog.missing > 0 ? t("missingPdfsCountTitle", backlog.missing) : t("missingPdfsTitle")}
       </h3>
-      <p className="settings-copy">{backlog.missing > 0 ? explainMissing(backlog) : "PDF 都已复制进文献库。"}</p>
+      <p className="settings-copy">{backlog.missing > 0 ? explainMissing(backlog) : t("missingPdfsResolved")}</p>
       {backlog.missing > 0 && backlog.suggestedFolder ? (
         <dl className="settings-facts">
           <div>
-            <dt>原来的位置</dt>
+            <dt>{t("originalLocation")}</dt>
             <dd className="settings-path">{backlog.suggestedFolder}</dd>
           </div>
         </dl>
       ) : null}
       {result ? (
         <p className="settings-copy">
-          复制了 {result.copied} 个{result.remaining > 0 ? `，还有 ${result.remaining} 个不在这个文件夹里` : ""}。
+          {t("copiedLinkedSummary", result.copied)}
+          {result.remaining > 0 ? t("copiedLinkedRemaining", result.remaining) : ""}
+          {t("sentenceEnd")}
         </p>
       ) : null}
       {error ? <p className="settings-error">{error}</p> : null}
       {backlog.missing > 0 ? (
         <div className="settings-actions">
           <button type="button" className="settings-primary" onClick={() => void pick()} disabled={locked || busy}>
-            {busy ? "正在复制…" : "选择文件夹…"}
+            {busy ? t("copying") : t("chooseFolderDots")}
           </button>
         </div>
       ) : null}
@@ -562,8 +598,8 @@ function DriveSection({
   const [advancedOpen, setAdvancedOpen] = useState(custom)
   const signedIn = status.state === "signedIn"
   const needsLogin = !signedIn || Boolean(status.reloginRequired) || !status.rootFolderReady
-  const stateLabel = signedIn ? "已登录" : "未登录"
-  const modeLabel = custom ? "自定义客户端" : "内置客户端"
+  const stateLabel = signedIn ? t("signedIn") : t("signedOut")
+  const modeLabel = custom ? t("customClient") : t("builtInClient")
 
   useEffect(() => {
     if (custom) setAdvancedOpen(true)
@@ -642,36 +678,36 @@ function DriveSection({
       <div className="settings-card">
         <dl className="settings-facts">
           <div>
-            <dt>状态</dt>
+            <dt>{t("stateLabel")}</dt>
             <dd>{stateLabel}</dd>
           </div>
           <div>
-            <dt>客户端</dt>
+            <dt>{t("clientLabel")}</dt>
             <dd>{modeLabel}</dd>
           </div>
           <div>
-            <dt>根文件夹</dt>
-            <dd>{status.state === "signedIn" ? (status.rootFolderReady ? "已就绪" : "尚未就绪") : "—"}</dd>
+            <dt>{t("rootFolder")}</dt>
+            <dd>{status.state === "signedIn" ? (status.rootFolderReady ? t("ready") : t("notReady")) : "—"}</dd>
           </div>
         </dl>
         <p className="settings-gdrive-note">
-          只申请 drive.file 权限，只能访问 Quillore 创建的文件。登录令牌经 quillore.nullskymc.site 中转，服务器不保存任何令牌。
+          {t("driveNote")}
           {" "}
           <a className="text-btn" href={DRIVE_PRIVACY_URL} target="_blank" rel="noreferrer" onClick={(event) => {
             if (locked) return
             event.preventDefault()
             void openTrusted(DRIVE_PRIVACY_URL)
           }}>
-            隐私政策
+            {t("privacyPolicy")}
           </a>
         </p>
-        {status.reloginRequired ? <p className="settings-alert-inline">已切换客户端，需要重新登录</p> : null}
-        {waiting ? <p className="settings-alert-inline">请在浏览器中完成授权</p> : null}
+        {status.reloginRequired ? <p className="settings-alert-inline">{t("driveReloginRequired")}</p> : null}
+        {waiting ? <p className="settings-alert-inline">{t("driveAuthorizeInBrowser")}</p> : null}
         {error ? <p className="settings-error">{error}</p> : null}
         <div className="settings-actions">
           {waiting ? (
             <button type="button" className="tool-btn" onClick={() => void cancelLogin()}>
-              取消
+              {t("cancel")}
             </button>
           ) : (
             <button
@@ -680,11 +716,11 @@ function DriveSection({
               disabled={locked || busy !== null}
               onClick={() => void login()}
             >
-              {busy === "login" ? "正在等待…" : signedIn ? "重新登录" : "登录 Google Drive"}
+              {busy === "login" ? t("waiting") : signedIn ? t("relogin") : t("loginGoogleDrive")}
             </button>
           )}
           <button type="button" className="tool-btn" disabled={locked || busy !== null || !signedIn} onClick={() => void logout()}>
-            {busy === "logout" ? "正在退出…" : "退出"}
+            {busy === "logout" ? t("loggingOut") : t("logout")}
           </button>
         </div>
       </div>
@@ -694,8 +730,8 @@ function DriveSection({
           open={advancedOpen}
           onToggle={(event) => setAdvancedOpen((event.currentTarget as HTMLDetailsElement).open)}
         >
-          <summary>高级：使用自己的 OAuth 客户端</summary>
-          <p className="settings-copy">Client Secret 只保存在本机凭据里。这里不回显密钥，只记录是否已设置。</p>
+          <summary>{t("driveAdvancedSummary")}</summary>
+          <p className="settings-copy">{t("driveSecretNote")}</p>
           <label className="settings-field">
             <span>Client ID</span>
             <span className="settings-keyline">
@@ -717,7 +753,7 @@ function DriveSection({
                 value={clientSecret}
                 autoComplete="off"
                 spellcheck={false}
-                placeholder={status.clientSecretSet ? "已设置，留空则保持不变" : "Desktop client secret"}
+                placeholder={status.clientSecretSet ? t("clientSecretSetPlaceholder") : "Desktop client secret"}
                 disabled={locked || busy !== null}
                 onInput={(event) => setClientSecret((event.currentTarget as HTMLInputElement).value)}
               />
@@ -725,11 +761,11 @@ function DriveSection({
           </label>
           <div className="settings-actions">
             <button type="button" className="tool-btn" disabled={locked || busy !== null || !clientId.trim()} onClick={() => void saveClient()}>
-              {busy === "save" ? "正在保存…" : "保存客户端"}
+              {busy === "save" ? t("savingClient") : t("saveClient")}
             </button>
             {custom ? (
               <button type="button" className="tool-btn" disabled={locked || busy !== null} onClick={() => void clearClient()}>
-                {busy === "clear" ? "正在恢复…" : "恢复内置客户端"}
+                {busy === "clear" ? t("restoring") : t("restoreBuiltInClient")}
               </button>
             ) : null}
           </div>
@@ -818,14 +854,14 @@ function StorageSection({
   return (
     <div>
       <div className="settings-card">
-        <p className="settings-copy">附件可以留在本机、放到 Google Drive，或先不指定后端。</p>
-        <p className="settings-label">存储后端</p>
-        <div className="segmented settings-segment" role="radiogroup" aria-label="存储后端">
+        <p className="settings-copy">{t("storageIntro")}</p>
+        <p className="settings-label">{t("storageBackend")}</p>
+        <div className="segmented settings-segment" role="radiogroup" aria-label={t("storageBackend")}>
           {(
             [
-              ["none", "无"],
+              ["none", t("storageNone")],
               ["gdrive", "Google Drive"],
-              ["local", "本地目录"],
+              ["local", t("storageLocalDir")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -841,12 +877,12 @@ function StorageSection({
             </button>
           ))}
         </div>
-        <p className="settings-label">缓存策略</p>
-        <div className="segmented settings-segment" role="radiogroup" aria-label="缓存策略">
+        <p className="settings-label">{t("cachePolicy")}</p>
+        <div className="segmented settings-segment" role="radiogroup" aria-label={t("cachePolicy")}>
           {(
             [
-              ["full", "全部下载"],
-              ["on_demand", "按需下载"],
+              ["full", t("cacheFull")],
+              ["on_demand", t("cacheOnDemand")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -864,7 +900,7 @@ function StorageSection({
         </div>
         {policy === "on_demand" ? (
           <label className="settings-field">
-            <span>最大缓存 GB</span>
+            <span>{t("maxCacheGb")}</span>
             <span className="settings-keyline">
               <input
                 type="number"
@@ -882,11 +918,11 @@ function StorageSection({
         ) : null}
         {backend === "local" ? (
           <label className="settings-field">
-            <span>本地目录</span>
+            <span>{t("storageLocalDir")}</span>
             <span className="settings-keyline">
               <input value={settings.localBlobPath ?? ""} disabled={locked} spellcheck={false} onInput={(event) => patch({ localBlobPath: (event.currentTarget as HTMLInputElement).value })} />
               <button type="button" className="tool-btn" disabled={locked || busy !== null} onClick={() => void pickDirectory()}>
-                {busy === "pick" ? "正在选择…" : "选择文件夹…"}
+                {busy === "pick" ? t("choosing") : t("chooseFolderDots")}
               </button>
             </span>
           </label>
@@ -899,7 +935,7 @@ function StorageSection({
             disabled={locked || busy !== null || !dirty}
             onClick={() => void save()}
           >
-            {busy === "save" ? "正在保存…" : "保存"}
+            {busy === "save" ? t("saving") : t("save")}
           </button>
         </div>
       </div>
@@ -918,16 +954,16 @@ const previewCLI: CLIStatus = {
 }
 
 function cliStateLabel(status: CLIStatus): string {
-  if (!status.bundled && status.bundledPath) return "本 App 未包含命令行工具"
+  if (!status.bundled && status.bundledPath) return t("cliNotBundled")
   switch (status.installed) {
     case "linked":
-      return "已链接到本 App"
+      return t("cliLinked")
     case "otherLink":
-      return "指向其他文件"
+      return t("cliOtherLink")
     case "file":
-      return "该位置已有普通文件"
+      return t("cliOrdinaryFile")
     case "none":
-      return "尚未安装"
+      return t("cliNotInstalled")
   }
 }
 
@@ -954,18 +990,18 @@ function modelProgressText(progress: ModelDownloadProgress): string {
     case "downloading": {
       if (progress.totalBytes > 0) {
         const pct = Math.min(100, Math.round((progress.bytesCompleted / progress.totalBytes) * 100))
-        return `正在下载 ${pct}% (${formatMiB(progress.bytesCompleted)} / ${formatMiB(progress.totalBytes)})`
+        return t("readingProgressDownloadingPct", pct, formatMiB(progress.bytesCompleted), formatMiB(progress.totalBytes))
       }
-      return `正在下载 ${formatMiB(progress.bytesCompleted)}`
+      return t("readingProgressDownloadingBytes", formatMiB(progress.bytesCompleted))
     }
     case "verifying":
-      return "正在校验 SHA-256…"
+      return t("readingProgressVerifying")
     case "extracting":
-      return "正在解压安装…"
+      return t("readingProgressExtracting")
     case "done":
-      return "安装完成"
+      return t("readingProgressDone")
     default:
-      return "正在准备…"
+      return t("readingProgressPreparing")
   }
 }
 
@@ -1065,36 +1101,36 @@ function ModelSection({ locked }: { locked: boolean }) {
   const stateLabel = !inApp || status
     ? view.installed
       ? view.isManagedInstall
-        ? "已安装（按需托管）"
-        : "已安装（外部目录）"
-      : "未安装（当前仅使用关键词检索）"
-    : "正在读取…"
+        ? t("modelInstalledManaged")
+        : t("modelInstalledExternal")
+      : t("modelNotInstalled")
+    : t("loadingStatus")
 
   return (
     <div>
       <div className="settings-card">
         <p className="settings-copy">
-          语义检索使用 Apple Neural Engine 运行本地 Qwen3-Embedding 模型（可选按需下载，不占用安装包体积）。未安装时 ⌘K 检索会自动降级为关键词检索。
+          {t("modelIntro")}
         </p>
         <dl className="settings-facts">
           <div>
-            <dt>状态</dt>
+            <dt>{t("stateLabel")}</dt>
             <dd>{stateLabel}</dd>
           </div>
           <div>
-            <dt>模型</dt>
+            <dt>{t("modelLabel")}</dt>
             <dd className="mono">{view.embedderID}</dd>
           </div>
           <div>
-            <dt>神经网络引擎</dt>
-            <dd>{view.neuralEngineAvailable ? "可用" : "不可用"}</dd>
+            <dt>{t("neuralEngineLabel")}</dt>
+            <dd>{view.neuralEngineAvailable ? t("available") : t("unavailable")}</dd>
           </div>
           <div>
-            <dt>目录</dt>
+            <dt>{t("directoryLabel")}</dt>
             <dd className="settings-path">{view.path}</dd>
           </div>
           <div>
-            <dt>{view.installed ? "占用空间" : "安装包大小"}</dt>
+            <dt>{view.installed ? t("diskUsedLabel") : t("packageSizeLabel")}</dt>
             <dd className="mono">{formatMiB(view.installed ? view.diskBytes : view.expectedDownloadBytes)}</dd>
           </div>
         </dl>
@@ -1111,7 +1147,7 @@ function ModelSection({ locked }: { locked: boolean }) {
         {showCustomURL ? (
           <div className="settings-model-custom">
             <label className="settings-field">
-              <span>镜像或本地压缩包地址（默认使用 ModelScope 官方源，支持 https:// 或本地 .tar.gz 路径）</span>
+              <span>{t("mirrorInputLabel")}</span>
               <input
                 type="text"
                 className="settings-input mono"
@@ -1128,7 +1164,7 @@ function ModelSection({ locked }: { locked: boolean }) {
                 onChange={(e) => setSkipVerify((e.target as HTMLInputElement).checked)}
                 disabled={busy !== null}
               />
-              <span>跳过内置 SHA-256 校验（仅使用自定义重打包模型时需要）</span>
+              <span>{t("skipShaVerify")}</span>
             </label>
           </div>
         ) : null}
@@ -1138,7 +1174,7 @@ function ModelSection({ locked }: { locked: boolean }) {
         <div className="settings-actions">
           {busy === "install" ? (
             <button type="button" className="tool-btn" onClick={() => void cancelInstall()}>
-              取消下载
+              {t("cancelDownload")}
             </button>
           ) : (
             <button
@@ -1147,12 +1183,12 @@ function ModelSection({ locked }: { locked: boolean }) {
               onClick={() => void install()}
               disabled={locked || busy !== null || (view.installed && !view.isManagedInstall && !showCustomURL)}
             >
-              {view.installed ? "重新下载安装" : "下载并安装"}
+              {view.installed ? t("redownloadInstall") : t("downloadAndInstall")}
             </button>
           )}
           {view.isManagedInstall ? (
             <button type="button" className="tool-btn" onClick={() => void uninstall()} disabled={locked || busy !== null}>
-              {busy === "uninstall" ? "正在卸载…" : "卸载模型"}
+              {busy === "uninstall" ? t("uninstalling") : t("uninstallModel")}
             </button>
           ) : null}
           <button
@@ -1161,7 +1197,7 @@ function ModelSection({ locked }: { locked: boolean }) {
             onClick={() => setShowCustomURL((prev) => !prev)}
             disabled={busy !== null}
           >
-            {showCustomURL ? "收起镜像设置" : "镜像 / 本地包"}
+            {showCustomURL ? t("hideMirrorSettings") : t("mirrorOrLocalPackage")}
           </button>
         </div>
       </div>
@@ -1233,7 +1269,7 @@ function CLISection({ locked }: { locked: boolean }) {
       setCopied(true)
     } catch {
       setCopied(false)
-      setError("无法写入剪贴板")
+      setError(t("clipboardFailed"))
     }
   }
 
@@ -1241,46 +1277,46 @@ function CLISection({ locked }: { locked: boolean }) {
     <div>
       <div className="settings-card">
         <p className="settings-copy">
-          把 quillore 链接到 ~/.local/bin。命令行工具和 App 读取同一份本机凭据文件 ~/.config/quillore/credentials.json（仅当前用户可读）。
+          {t("cliIntro")}
         </p>
         <dl className="settings-facts">
           <div>
-            <dt>状态</dt>
-            <dd>{inApp && !status ? "正在读取…" : cliStateLabel(view)}</dd>
+            <dt>{t("stateLabel")}</dt>
+            <dd>{inApp && !status ? t("loadingStatus") : cliStateLabel(view)}</dd>
           </div>
           <div>
-            <dt>链接</dt>
+            <dt>{t("linkLabel")}</dt>
             <dd className="settings-path">{view.linkPath}</dd>
           </div>
           {view.target ? (
             <div>
-              <dt>指向</dt>
+              <dt>{t("targetLabel")}</dt>
               <dd className="settings-path">{view.target}</dd>
             </div>
           ) : null}
         </dl>
         {!view.pathContainsBin ? (
           <div className="settings-alert" role="status">
-            <p>终端的 PATH 里还没有 ~/.local/bin。可以把下面这行加到 shell 配置里。</p>
+            <p>{t("cliPathMissing")}</p>
             <div className="settings-cli-command">
               <code>{PATH_HINT}</code>
               <button type="button" className="tool-btn" onClick={() => void copyPath()}>
-                复制
+                {t("copy")}
               </button>
             </div>
-            {copied ? <p className="settings-alert-inline">已复制</p> : null}
+            {copied ? <p className="settings-alert-inline">{t("copied")}</p> : null}
           </div>
         ) : null}
         {error ? <p className="settings-error">{error}</p> : null}
         {confirmReplace ? (
           <div className="settings-confirm">
-            <p>该位置已有其他文件。确认后才会替换成指向本 App 的链接。</p>
+            <p>{t("cliReplaceConfirm")}</p>
             <div className="settings-actions">
               <button type="button" className="tool-btn" onClick={() => setConfirmReplace(false)} disabled={busy !== null}>
-                取消
+                {t("cancel")}
               </button>
               <button type="button" className="settings-primary" onClick={() => void install(true)} disabled={locked || busy !== null}>
-                {busy === "install" ? "正在替换…" : "替换"}
+                {busy === "install" ? t("replacing") : t("replace")}
               </button>
             </div>
           </div>
@@ -1292,10 +1328,10 @@ function CLISection({ locked }: { locked: boolean }) {
               onClick={() => void install(false)}
               disabled={locked || busy !== null || !view.bundled}
             >
-              {busy === "install" ? (alreadyLinked ? "正在链接…" : "正在安装…") : alreadyLinked ? "重新链接" : "安装到 ~/.local/bin"}
+              {busy === "install" ? (alreadyLinked ? t("linking") : t("installing")) : alreadyLinked ? t("relink") : t("installCli")}
             </button>
             <button type="button" className="tool-btn" onClick={() => void uninstall()} disabled={locked || busy !== null || !alreadyLinked}>
-              {busy === "uninstall" ? "正在移除…" : "移除"}
+              {busy === "uninstall" ? t("removing") : t("remove")}
             </button>
           </div>
         )}
@@ -1310,22 +1346,22 @@ function AboutSection({ version, inApp }: { version: string | null; inApp: boole
       <div className="settings-card">
         <dl className="settings-facts">
           <div>
-            <dt>版本</dt>
+            <dt>{t("version")}</dt>
             <dd className="mono">{inApp ? display(version) : "—"}</dd>
           </div>
         </dl>
       </div>
       <div className="settings-card">
-        <h3 className="settings-subhead" style={{ marginTop: 0 }}>快捷键</h3>
+        <h3 className="settings-subhead" style={{ marginTop: 0 }}>{t("shortcuts")}</h3>
         <ul className="shortcuts settings-shortcuts">
           {shortcuts.map((item) => (
-            <li key={item.label}>
+            <li key={item.labelKey}>
               <span className="settings-keys">
                 {item.keys.map((key) => (
                   <kbd key={key}>{key}</kbd>
                 ))}
               </span>
-              <span>{item.label}</span>
+              <span>{t(item.labelKey)}</span>
             </li>
           ))}
         </ul>

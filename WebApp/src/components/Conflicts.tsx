@@ -1,43 +1,46 @@
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
+import { t } from "../i18n"
 import { conflictsOpen } from "../state"
 import type { SyncConflict, SyncConflictList, SyncNoteFile } from "../types"
 
-const sampleList: SyncConflictList = {
-  conflicts: [
-    {
-      id: 1,
-      entityType: "item",
-      entityKey: "8WZPBSM7",
-      title: "Tent: Fully Test-Time Adaptation by Entropy Minimization",
-      fields: [
-        {
-          field: "题名",
-          localValue: "Tent: Fully Test-Time Adaptation",
-          remoteValue: "Tent: Fully Test-Time Adaptation by Entropy Minimization",
-        },
-        { field: "标签", localValue: "TTA, entropy", remoteValue: "test-time adaptation" },
-      ],
-    },
-    {
-      id: 2,
-      entityType: "note",
-      entityKey: "NOTE2345",
-      title: "阅读笔记",
-      fields: [{ field: "笔记", localValue: "本地还保留了实验设置。", remoteValue: "远端版本已更新" }],
-    },
-  ],
-  noteFiles: [{ name: "notes.conflict-20261209.md", path: "" }],
+function getSampleList(): SyncConflictList {
+  return {
+    conflicts: [
+      {
+        id: 1,
+        entityType: "item",
+        entityKey: "8WZPBSM7",
+        title: "Tent: Fully Test-Time Adaptation by Entropy Minimization",
+        fields: [
+          {
+            field: t("sortTitle"),
+            localValue: "Tent: Fully Test-Time Adaptation",
+            remoteValue: "Tent: Fully Test-Time Adaptation by Entropy Minimization",
+          },
+          { field: t("tags"), localValue: "TTA, entropy", remoteValue: "test-time adaptation" },
+        ],
+      },
+      {
+        id: 2,
+        entityType: "note",
+        entityKey: "NOTE2345",
+        title: t("noteFallback"),
+        fields: [{ field: t("noteFallback"), localValue: t("localSide"), remoteValue: t("remoteUpdated") }],
+      },
+    ],
+    noteFiles: [{ name: "notes.conflict-20261209.md", path: "" }],
+  }
 }
 
 function present(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message
-  return "操作失败"
+  return t("operationFailed")
 }
 
 export function ConflictsPanel() {
   const inApp = bridgeAvailable()
-  const [list, setList] = useState<SyncConflictList>(inApp ? { conflicts: [], noteFiles: [] } : sampleList)
+  const [list, setList] = useState<SyncConflictList>(() => (inApp ? { conflicts: [], noteFiles: [] } : getSampleList()))
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<number | null>(null)
 
@@ -100,14 +103,14 @@ export function ConflictsPanel() {
     >
       <div className="conflict-window" role="dialog" aria-modal="true" aria-labelledby="conflict-title">
         <header className="settings-head">
-          <h2 id="conflict-title">同步冲突</h2>
+          <h2 id="conflict-title">{t("syncConflicts")}</h2>
           <button type="button" className="tool-btn" onClick={() => (conflictsOpen.value = false)}>
-            完成
+            {t("done")}
           </button>
         </header>
         <div className="conflict-body">
-          {!inApp ? <p className="settings-note">开发样例。在 Quillore.app 中会读取文献库里的冲突。</p> : null}
-          {list.conflicts.length === 0 ? <p className="settings-copy">没有待处理的冲突。</p> : null}
+          {!inApp ? <p className="settings-note">{t("conflictsDevNote")}</p> : null}
+          {list.conflicts.length === 0 ? <p className="settings-copy">{t("noPendingConflicts")}</p> : null}
           {list.conflicts.map((conflict) => (
             <article key={conflict.id} className="conflict-card">
               <header className="conflict-card-head">
@@ -119,36 +122,36 @@ export function ConflictsPanel() {
                   <p className="conflict-field-name">{field.field}</p>
                   <div className="conflict-compare">
                     <div className="conflict-side">
-                      <h4>本地</h4>
-                      <p>{field.localValue || "（空）"}</p>
+                      <h4>{t("localSide")}</h4>
+                      <p>{field.localValue || t("emptyValue")}</p>
                     </div>
                     <div className="conflict-side">
                       <h4>Zotero</h4>
-                      <p>{field.remoteValue || "远端版本已更新"}</p>
+                      <p>{field.remoteValue || t("remoteUpdated")}</p>
                     </div>
                   </div>
                 </div>
               ))}
               <div className="settings-actions">
                 <button type="button" className="tool-btn" disabled={!inApp || busy !== null} onClick={() => void resolve(conflict, "keepLocal")}>
-                  {busy === conflict.id ? "正在处理…" : "保留本地"}
+                  {busy === conflict.id ? t("processing") : t("keepLocal")}
                 </button>
                 <button type="button" className="settings-primary" disabled={!inApp || busy !== null} onClick={() => void resolve(conflict, "takeRemote")}>
-                  采用 Zotero
+                  {t("useZotero")}
                 </button>
               </div>
             </article>
           ))}
           {list.noteFiles.length > 0 ? (
             <section className="conflict-notes">
-              <h3>笔记冲突文件</h3>
-              <p className="settings-copy">这些文件只作提示，不会自动合并。</p>
+              <h3>{t("noteConflictFiles")}</h3>
+              <p className="settings-copy">{t("noteConflictHint")}</p>
               <ul>
                 {list.noteFiles.map((file) => (
                   <li key={file.path || file.name}>
                     <span>{file.name}</span>
                     <button type="button" className="text-btn" disabled={!inApp || !file.path} onClick={() => void reveal(file)}>
-                      在 Finder 中显示
+                      {t("revealInFinder")}
                     </button>
                   </li>
                 ))}
@@ -178,8 +181,8 @@ function parseConflict(value: unknown): SyncConflict[] {
     ? row.fields.flatMap((field) => {
         if (!field || typeof field !== "object") return []
         const item = field as Record<string, unknown>
-        const name = typeof item.field === "string" ? item.field : "同步"
-        return [{ field: name, localValue: typeof item.localValue === "string" ? item.localValue : "", remoteValue: typeof item.remoteValue === "string" ? item.remoteValue : "远端版本已更新" }]
+        const name = typeof item.field === "string" ? item.field : t("syncFieldDefault")
+        return [{ field: name, localValue: typeof item.localValue === "string" ? item.localValue : "", remoteValue: typeof item.remoteValue === "string" ? item.remoteValue : t("remoteUpdated") }]
       })
     : []
   return [
@@ -187,7 +190,7 @@ function parseConflict(value: unknown): SyncConflict[] {
       id,
       entityType: typeof row.entityType === "string" ? row.entityType : "item",
       entityKey: typeof row.entityKey === "string" ? row.entityKey : "",
-      title: typeof row.title === "string" && row.title ? row.title : "未命名",
+      title: typeof row.title === "string" && row.title ? row.title : t("unnamed"),
       fields,
     },
   ]

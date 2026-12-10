@@ -1,5 +1,28 @@
-import { defineConfig } from "vite"
+import { defineConfig, type Plugin } from "vite"
 import { quilloreDevPlugin } from "./dev/vault-dev"
+
+// KaTeX ships woff2, woff, and ttf for the same faces. Safari 18 takes woff2.
+// Match `.woff)` exactly so `.woff2)` stays.
+function katexWoff2Only(): Plugin {
+  return {
+    name: "katex-woff2-only",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        if (file.type !== "asset" || file.source == null) continue
+        const text = typeof file.source === "string" ? file.source : new TextDecoder().decode(file.source)
+        if (!text.includes("KaTeX_Main")) continue
+        file.source = text
+          .replace(/,url\([^)]+\.woff\) format\("[^"]+"\)/g, "")
+          .replace(/,url\([^)]+\.ttf\) format\("[^"]+"\)/g, "")
+          .replace(/body\{counter-reset:[^}]+\}/g, "")
+      }
+      for (const name of Object.keys(bundle)) {
+        if (/KaTeX_.*\.(?:woff|ttf)$/.test(name)) delete bundle[name]
+      }
+    },
+  }
+}
 
 // Relative base so dist/index.html loads from a file URL inside WKWebView
 // (quillore:// or a folder reference) as well as from the dev server.
@@ -10,7 +33,7 @@ export default defineConfig(({ command }) => ({
     __QUILLORE_DEV_PDF__: JSON.stringify(command === "serve" && Boolean(process.env.QUILLORE_DEV_VAULT)),
   },
   // Dev server also serves /__quillore/search for lexical checks.
-  plugins: command === "serve" ? [quilloreDevPlugin()] : [],
+  plugins: [katexWoff2Only(), ...(command === "serve" ? [quilloreDevPlugin()] : [])],
   server: {
     host: "127.0.0.1",
     port: 5174,
