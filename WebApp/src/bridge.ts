@@ -20,6 +20,11 @@ let openSettingsImpl = (): void => {}
 let syncStatusImpl = (_payload: unknown): void => {}
 let attachmentDownloadImpl = (_payload: unknown): void => {}
 let onboardingProgressImpl = (_payload: unknown): void => {}
+let modelProgressImpl = (_payload: unknown): void => {}
+
+export function setModelProgressListener(handler: (payload: unknown) => void): void {
+  modelProgressImpl = handler
+}
 
 export function setOnboardingProgressListener(handler: (payload: unknown) => void): void {
   onboardingProgressImpl = handler
@@ -163,6 +168,7 @@ window.quillore = {
       if (event === "sync.status") syncStatusImpl(payload)
       if (event === "attachment.download") attachmentDownloadImpl(payload)
       if (event === "onboarding.progress") onboardingProgressImpl(payload)
+      if (event === "model.progress") modelProgressImpl(payload)
       return
     }
     if (event?.type === "vaultDidChange") vaultRevision.value += 1

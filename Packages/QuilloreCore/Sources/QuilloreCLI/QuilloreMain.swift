@@ -17,6 +17,7 @@ struct QuilloreCommand: AsyncParsableCommand {
             BibCommand.self,
             SearchCommand.self,
             IndexCommand.self,
+            ModelCommand.self,
             ReadCommand.self,
             AnnotateCommand.self,
             SyncCommand.self,

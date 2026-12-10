@@ -46,7 +46,7 @@ struct SearchServiceTests {
         }, idle: .milliseconds(20))
         let fallback = try await service.query(vaultRoot: root, query: "entropy", mode: .hybrid, top: 5)
         #expect(fallback.mode == "lexical")
-        #expect(fallback.warning == "未找到嵌入模型，已改为关键词检索。")
+        #expect(fallback.warning == "未安装语义检索模型，已使用关键词检索（可在设置 → 语义检索中按需安装）。")
         #expect(fallback.results.first?.itemKey == "AAAAAAAA")
         #expect(fallback.results.first?.page == 2)
         #expect(fallback.results.first?.attachmentKey == "CCCCCCCC")

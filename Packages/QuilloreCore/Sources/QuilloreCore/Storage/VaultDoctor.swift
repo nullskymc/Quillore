@@ -393,7 +393,7 @@ public enum VaultDoctor {
         if modelOK && tokenizerOK {
             return VaultDoctorCheck(name: "index.model", status: .ok, message: "嵌入模型可用")
         }
-        return VaultDoctorCheck(name: "index.model", status: .warn, message: "嵌入模型目录不可用")
+        return VaultDoctorCheck(name: "index.model", status: .warn, message: "未安装语义检索模型（可选：运行 quillore model install 或在设置中按需安装）")
     }
 
     private static func syncState(_ queue: DatabaseQueue) -> VaultDoctorCheck {

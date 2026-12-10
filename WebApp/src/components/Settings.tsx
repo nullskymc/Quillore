@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import { BridgeCallError, bridgeAvailable, callBridge } from "../bridge"
+import { BridgeCallError, bridgeAvailable, callBridge, setModelProgressListener } from "../bridge"
 import { closeSettings, noteZoteroStatus } from "../state"
 import type {
   BlobSettings,
@@ -7,6 +7,8 @@ import type {
   GoogleDriveStatus,
   LinkedAttachmentBacklog,
   LinkedAttachmentImportReport,
+  ModelDownloadProgress,
+  ModelStatus,
   SettingsSnapshot,
   VaultChoiceResult,
   VaultStatus,
@@ -25,6 +27,7 @@ const sections = [
   { id: "library", label: "文献库" },
   { id: "drive", label: "Google Drive" },
   { id: "storage", label: "附件存储" },
+  { id: "search", label: "语义检索" },
   { id: "cli", label: "命令行工具" },
   { id: "about", label: "关于" },
 ] as const
@@ -272,6 +275,7 @@ export function SettingsPanel() {
             {loaded && section === "storage" ? (
               <StorageSection locked={locked} settings={blob} onChange={setBlob} onError={setFormError} error={formError} />
             ) : null}
+            {loaded && section === "search" ? <ModelSection locked={locked} /> : null}
             {loaded && section === "cli" ? <CLISection locked={locked} /> : null}
             {loaded && section === "about" ? <AboutSection version={appVersion} inApp={inApp} /> : null}
           </div>
@@ -870,6 +874,244 @@ function cliStateLabel(status: CLIStatus): string {
     case "none":
       return "尚未安装"
   }
+}
+
+function formatMiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB"
+  return `${(bytes / 1_048_576).toFixed(1)} MiB`
+}
+
+const previewModelStatus: ModelStatus = {
+  embedderID: "qwen3-embedding-0.6b-s128-int8",
+  installed: false,
+  isManagedInstall: false,
+  neuralEngineAvailable: true,
+  path: "~/Library/Application Support/Quillore/models/qwen3_ane",
+  installDirectory: "~/Library/Application Support/Quillore/models/qwen3_ane",
+  diskBytes: 0,
+  downloadURL: "https://huggingface.co/nullskymc/quillore-qwen3-embedding-0.6b-ane/resolve/main/qwen3-embedding-0.6b-s128-int8.tar.gz",
+  expectedDownloadBytes: 537_152_077,
+  expectedSHA256: "",
+}
+
+function modelProgressText(progress: ModelDownloadProgress): string {
+  switch (progress.phase) {
+    case "downloading": {
+      if (progress.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((progress.bytesCompleted / progress.totalBytes) * 100))
+        return `正在下载 ${pct}% (${formatMiB(progress.bytesCompleted)} / ${formatMiB(progress.totalBytes)})`
+      }
+      return `正在下载 ${formatMiB(progress.bytesCompleted)}`
+    }
+    case "verifying":
+      return "正在校验 SHA-256…"
+    case "extracting":
+      return "正在解压安装…"
+    case "done":
+      return "安装完成"
+    default:
+      return "正在准备…"
+  }
+}
+
+function ModelSection({ locked }: { locked: boolean }) {
+  const inApp = !locked
+  const [status, setStatus] = useState<ModelStatus | null>(inApp ? null : previewModelStatus)
+  const [busy, setBusy] = useState<"install" | "uninstall" | null>(null)
+  const [progress, setProgress] = useState<ModelDownloadProgress | null>(null)
+  const [showCustomURL, setShowCustomURL] = useState(false)
+  const [customURL, setCustomURL] = useState("")
+  const [skipVerify, setSkipVerify] = useState(false)
+  const [error, setError] = useState("")
+
+  useEffect(() => {
+    setModelProgressListener((payload) => {
+      if (!payload || typeof payload !== "object") return
+      const row = payload as Partial<ModelDownloadProgress>
+      setProgress({
+        phase: typeof row.phase === "string" ? row.phase : "downloading",
+        bytesCompleted: typeof row.bytesCompleted === "number" ? row.bytesCompleted : 0,
+        totalBytes: typeof row.totalBytes === "number" ? row.totalBytes : 0,
+      })
+    })
+    return () => setModelProgressListener(() => undefined)
+  }, [])
+
+  useEffect(() => {
+    if (!inApp) return
+    let cancelled = false
+    void callBridge("model.status", {}, 20_000)
+      .then((result) => {
+        if (!cancelled) setStatus(result as ModelStatus)
+      })
+      .catch((reason) => {
+        if (!cancelled) setError(present(reason))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [inApp])
+
+  const view = status ?? previewModelStatus
+
+  async function install() {
+    if (!inApp || busy) return
+    setBusy("install")
+    setError("")
+    setProgress({ phase: "downloading", bytesCompleted: 0, totalBytes: view.expectedDownloadBytes })
+    try {
+      const params: Record<string, unknown> = {}
+      const trimmed = customURL.trim()
+      if (trimmed) params.url = trimmed
+      if (skipVerify) params.skipVerify = true
+      const next = (await callBridge("model.install", params, 0)) as ModelStatus
+      setStatus(next)
+      setProgress(null)
+    } catch (reason) {
+      if (!(reason instanceof BridgeCallError && reason.category === "cancelled")) {
+        setError(present(reason))
+      }
+      setProgress(null)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function cancelInstall() {
+    if (!inApp || busy !== "install") return
+    try {
+      await callBridge("model.cancel")
+    } catch {
+      // Ignore cancellation errors if the download just finished.
+    }
+  }
+
+  async function uninstall() {
+    if (!inApp || busy) return
+    setBusy("uninstall")
+    setError("")
+    try {
+      const next = (await callBridge("model.uninstall", {}, 20_000)) as ModelStatus
+      setStatus(next)
+    } catch (reason) {
+      setError(present(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const ratio =
+    progress && progress.phase === "downloading" && progress.totalBytes > 0
+      ? Math.max(0, Math.min(1, progress.bytesCompleted / progress.totalBytes))
+      : progress && progress.phase !== "downloading"
+        ? 1
+        : 0
+
+  const stateLabel = !inApp || status
+    ? view.installed
+      ? view.isManagedInstall
+        ? "已安装（按需托管）"
+        : "已安装（外部目录）"
+      : "未安装（当前仅使用关键词检索）"
+    : "正在读取…"
+
+  return (
+    <div>
+      <div className="settings-card">
+        <p className="settings-copy">
+          语义检索使用 Apple Neural Engine 运行本地 Qwen3-Embedding 模型（可选按需下载，不占用安装包体积）。未安装时 ⌘K 检索会自动降级为关键词检索。
+        </p>
+        <dl className="settings-facts">
+          <div>
+            <dt>状态</dt>
+            <dd>{stateLabel}</dd>
+          </div>
+          <div>
+            <dt>模型</dt>
+            <dd className="mono">{view.embedderID}</dd>
+          </div>
+          <div>
+            <dt>神经网络引擎</dt>
+            <dd>{view.neuralEngineAvailable ? "可用" : "不可用"}</dd>
+          </div>
+          <div>
+            <dt>目录</dt>
+            <dd className="settings-path">{view.path}</dd>
+          </div>
+          <div>
+            <dt>{view.installed ? "占用空间" : "安装包大小"}</dt>
+            <dd className="mono">{formatMiB(view.installed ? view.diskBytes : view.expectedDownloadBytes)}</dd>
+          </div>
+        </dl>
+
+        {busy === "install" && progress ? (
+          <div className="settings-model-progress" role="status">
+            <div className="settings-progress-track">
+              <div className="settings-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
+            </div>
+            <p className="settings-copy">{modelProgressText(progress)}</p>
+          </div>
+        ) : null}
+
+        {showCustomURL ? (
+          <div className="settings-model-custom">
+            <label className="settings-field">
+              <span>镜像或本地压缩包地址（支持 https://、ModelScope 或本地 .tar.gz 路径）</span>
+              <input
+                type="text"
+                className="settings-input mono"
+                value={customURL}
+                placeholder={view.downloadURL}
+                onInput={(e) => setCustomURL((e.target as HTMLInputElement).value)}
+                disabled={busy !== null}
+              />
+            </label>
+            <label className="settings-check">
+              <input
+                type="checkbox"
+                checked={skipVerify}
+                onChange={(e) => setSkipVerify((e.target as HTMLInputElement).checked)}
+                disabled={busy !== null}
+              />
+              <span>跳过内置 SHA-256 校验（仅使用自定义重打包模型时需要）</span>
+            </label>
+          </div>
+        ) : null}
+
+        {error ? <p className="settings-error">{error}</p> : null}
+
+        <div className="settings-actions">
+          {busy === "install" ? (
+            <button type="button" className="tool-btn" onClick={() => void cancelInstall()}>
+              取消下载
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="settings-primary"
+              onClick={() => void install()}
+              disabled={locked || busy !== null || (view.installed && !view.isManagedInstall && !showCustomURL)}
+            >
+              {view.installed ? "重新下载安装" : "下载并安装"}
+            </button>
+          )}
+          {view.isManagedInstall ? (
+            <button type="button" className="tool-btn" onClick={() => void uninstall()} disabled={locked || busy !== null}>
+              {busy === "uninstall" ? "正在卸载…" : "卸载模型"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="tool-btn"
+            onClick={() => setShowCustomURL((prev) => !prev)}
+            disabled={busy !== null}
+          >
+            {showCustomURL ? "收起镜像设置" : "镜像 / 本地包"}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function CLISection({ locked }: { locked: boolean }) {

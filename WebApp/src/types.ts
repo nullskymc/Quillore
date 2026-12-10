@@ -88,6 +88,10 @@ export type BridgeMethod =
   | "cli.status"
   | "cli.install"
   | "cli.uninstall"
+  | "model.status"
+  | "model.install"
+  | "model.cancel"
+  | "model.uninstall"
   | "annotations.list"
   | "annotations.create"
   | "annotations.update"
@@ -263,6 +267,25 @@ export type CLIStatus = {
   installed: CLIInstallState
   target?: string | null
   pathContainsBin: boolean
+}
+
+export type ModelStatus = {
+  embedderID: string
+  installed: boolean
+  isManagedInstall: boolean
+  neuralEngineAvailable: boolean
+  path: string
+  installDirectory: string
+  diskBytes: number
+  downloadURL: string
+  expectedDownloadBytes: number
+  expectedSHA256: string
+}
+
+export type ModelDownloadProgress = {
+  phase: "downloading" | "verifying" | "extracting" | "done" | string
+  bytesCompleted: number
+  totalBytes: number
 }
 
 export type OnboardingInspection = {

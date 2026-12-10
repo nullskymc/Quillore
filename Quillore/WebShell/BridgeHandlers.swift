@@ -375,3 +375,108 @@ enum FinderBridge {
 private struct RevealedFile: Encodable {
     var revealed: Bool
 }
+
+private final class ModelProgressRelay: @unchecked Sendable {
+    nonisolated(unsafe) weak var bridge: QuilloreBridge?
+
+    func send(_ event: ModelDownloadProgress) {
+        let target = bridge
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                target?.emit(
+                    name: "model.progress",
+                    payload: [
+                        "phase": event.phase,
+                        "bytesCompleted": event.bytesCompleted,
+                        "totalBytes": event.totalBytes,
+                    ]
+                )
+            }
+        }
+    }
+}
+
+@MainActor
+final class ModelDownloadCenter {
+    static let shared = ModelDownloadCenter()
+
+    private var activeTask: Task<SettingsReply, Never>?
+
+    func install(urlString: String?, skipVerify: Bool, bridge: QuilloreBridge?) async -> SettingsReply {
+        activeTask?.cancel()
+        let relay = ModelProgressRelay()
+        relay.bridge = bridge
+        let task = Task { @MainActor in
+            await self.runInstall(urlString: urlString, skipVerify: skipVerify, relay: relay)
+        }
+        activeTask = task
+        let reply = await task.value
+        activeTask = nil
+        return reply
+    }
+
+    func cancel() -> SettingsReply {
+        activeTask?.cancel()
+        return .success(CancelledModelDownload(cancelled: true))
+    }
+
+    private func runInstall(urlString: String?, skipVerify: Bool, relay: ModelProgressRelay) async -> SettingsReply {
+        let parsedURL: URL?
+        if let raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if raw.contains("://"), let url = URL(string: raw) {
+                parsedURL = url
+            } else {
+                parsedURL = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+            }
+        } else {
+            parsedURL = nil
+        }
+        let expectedSHA = skipVerify ? nil : EmbeddingContract.defaultArchiveSHA256
+        let reply = await Task.detached { () -> SettingsReply in
+            do {
+                let status = try await ModelInstaller.install(
+                    from: parsedURL,
+                    expectedSHA256: expectedSHA
+                ) { event in
+                    relay.send(event)
+                }
+                return .success(status)
+            } catch let error as ModelInstallerError {
+                let category = error == .cancelled ? "cancelled" : "unexpected"
+                return .failure(LocalizedBridgeError(message: error.description, category: category))
+            } catch is CancellationError {
+                return .failure(LocalizedBridgeError(message: "已取消下载", category: "cancelled"))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        if reply.ok {
+            await QuilloreSearchService.shared.invalidateEmbedder()
+        }
+        return reply
+    }
+}
+
+private struct CancelledModelDownload: Encodable {
+    var cancelled: Bool
+}
+
+enum ModelBridge {
+    static func status() -> SettingsReply {
+        .success(ModelInstaller.status())
+    }
+
+    static func uninstall() async -> SettingsReply {
+        let reply = await Task.detached { () -> SettingsReply in
+            do {
+                return .success(try ModelInstaller.uninstall())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        if reply.ok {
+            await QuilloreSearchService.shared.invalidateEmbedder()
+        }
+        return reply
+    }
+}

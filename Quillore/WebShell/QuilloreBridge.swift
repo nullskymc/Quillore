@@ -166,6 +166,16 @@ final class QuilloreBridge: NSObject {
             finish(id) { CLIBridge.install(force: force) }
         case "cli.uninstall":
             finish(id) { CLIBridge.uninstall() }
+        case "model.status":
+            finish(id) { ModelBridge.status() }
+        case "model.install":
+            let modelURL = params["url"] as? String
+            let skipVerify = Self.boolParam(params["skipVerify"])
+            finish(id) { await ModelDownloadCenter.shared.install(urlString: modelURL, skipVerify: skipVerify, bridge: self) }
+        case "model.cancel":
+            deliver(ModelDownloadCenter.shared.cancel(), id: id)
+        case "model.uninstall":
+            finish(id) { await ModelBridge.uninstall() }
         case "annotations.list":
             let listKey = params["attachmentKey"] as? String ?? ""
             finish(id) { AnnotationBridge.list(attachmentKey: listKey) }

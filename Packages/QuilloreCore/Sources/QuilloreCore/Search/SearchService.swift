@@ -157,6 +157,13 @@ public actor QuilloreSearchService {
         return AppSearchResponse(results: hits, mode: used.rawValue, elapsedMs: max(elapsed, 0), warning: warning)
     }
 
+    public func invalidateEmbedder() {
+        releaseTask?.cancel()
+        releaseTask = nil
+        embedder?.release()
+        embedder = nil
+    }
+
     private func borrowEmbedder() async throws -> CoreMLEmbedder {
         if let embedder { return embedder }
         let created = try await loadEmbedder()
@@ -218,7 +225,7 @@ public actor QuilloreSearchService {
         case .neuralEngineUnavailable:
             return "这台 Mac 没有可用的神经网络引擎，已改为关键词检索。"
         case .modelNotFound, .tokenizerNotFound:
-            return "未找到嵌入模型，已改为关键词检索。"
+            return "未安装语义检索模型，已使用关键词检索（可在设置 → 语义检索中按需安装）。"
         default:
             return "嵌入模型无法加载，已改为关键词检索。"
         }
