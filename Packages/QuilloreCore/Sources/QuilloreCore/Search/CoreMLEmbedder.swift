@@ -177,11 +177,11 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
         switch array.dataType {
         case .float16:
             let direct: [Float]? = array.withUnsafeBytes { rawBuffer in
-                let elements = rawBuffer.bindMemory(to: Float16.self)
+                let elements = rawBuffer.bindMemory(to: UInt16.self)
                 if contiguous, elements.count >= count {
                     var result = [Float](repeating: 0, count: count)
                     for index in 0..<count {
-                        result[index] = Float(elements[index])
+                        result[index] = Self.float(fromFloat16Bits: elements[index])
                     }
                     return result
                 }
@@ -190,7 +190,7 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
                     if step >= 0, (count - 1) * step < elements.count {
                         var result = [Float](repeating: 0, count: count)
                         for index in 0..<count {
-                            result[index] = Float(elements[index * step])
+                            result[index] = Self.float(fromFloat16Bits: elements[index * step])
                         }
                         return result
                     }
@@ -225,6 +225,32 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
             break
         }
         return (0..<count).map { index in array[index].floatValue }
+    }
+
+    /// Decodes IEEE-754 binary16 bits into `Float` so universal `x86_64` builds avoid macOS `Float16` gaps.
+    private static func float(fromFloat16Bits bits: UInt16) -> Float {
+        let sign = UInt32(bits & 0x8000) << 16
+        let exponent = UInt32((bits >> 10) & 0x1F)
+        let mantissa = UInt32(bits & 0x03FF)
+        if exponent == 0 {
+            if mantissa == 0 {
+                return Float(bitPattern: sign)
+            }
+            var normalizedMantissa = mantissa
+            var normalizedExponent: UInt32 = 127 - 15 + 1
+            while (normalizedMantissa & 0x0400) == 0 {
+                normalizedMantissa <<= 1
+                normalizedExponent -= 1
+            }
+            normalizedMantissa &= 0x03FF
+            return Float(bitPattern: sign | (normalizedExponent << 23) | (normalizedMantissa << 13))
+        }
+        if exponent == 0x1F {
+            let floatMantissa = mantissa == 0 ? 0 : (mantissa << 13) | 0x0040_0000
+            return Float(bitPattern: sign | 0x7F80_0000 | floatMantissa)
+        }
+        let floatExponent = exponent + (127 - 15)
+        return Float(bitPattern: sign | (floatExponent << 23) | (mantissa << 13))
     }
 
     private static func isContiguous(shape: [Int], strides: [Int]) -> Bool {

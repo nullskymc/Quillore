@@ -82,9 +82,12 @@ final class ANEParityTests: XCTestCase {
         // Float16 [1, 1024] — matches the real Core ML Qwen3 model output type.
         let float16Array = try MLMultiArray(shape: [1, 1024], dataType: .float16)
         for index in 0..<1024 {
-            let value = Float16(sin(Float(index) * 0.03125) * 3.5)
-            float16Array[index] = NSNumber(value: Float(value))
+            float16Array[index] = NSNumber(value: sin(Float(index) * 0.03125) * 3.5)
         }
+        float16Array[0] = NSNumber(value: Float(0.0))
+        float16Array[1] = NSNumber(value: -Float(0.0))
+        float16Array[2] = NSNumber(value: Float(1e-5))
+        float16Array[3] = NSNumber(value: -Float(3.2e-5))
         let direct16 = CoreMLEmbedder.float32Values(from: float16Array)
         let subscript16 = (0..<float16Array.count).map { float16Array[$0].floatValue }
         XCTAssertEqual(direct16.count, 1024)
