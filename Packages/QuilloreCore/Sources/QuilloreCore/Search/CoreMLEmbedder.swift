@@ -75,7 +75,22 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
         return EmbeddingTokenization.prepare(tokenizer: tokenizer, text: text, purpose: purpose)
     }
 
+    public func tokenCount(for text: String) -> Int? {
+        lock.lock()
+        let tokenizer = self.tokenizer
+        lock.unlock()
+        guard let tokenizer else {
+            return nil
+        }
+        return EmbeddingTokenization.tokenCount(tokenizer: tokenizer, text: text)
+    }
+
     public func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        let embedding = try rawEmbeddingArray(text: text, purpose: purpose)
+        return VectorMath.l2Normalize(Self.float32Values(from: embedding))
+    }
+
+    func rawEmbeddingArray(text: String, purpose: EmbeddingPurpose) throws -> MLMultiArray {
         lock.lock()
         let model = self.model
         let tokenizer = self.tokenizer
@@ -107,7 +122,7 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
         guard let embedding else {
             throw EmbedderError.predictionFailed("Model returned no embedding.")
         }
-        return VectorMath.l2Normalize(float32Values(from: embedding))
+        return embedding
     }
 
     private static func requireNeuralEngine() throws {
@@ -125,16 +140,103 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
 
     private func multiArray(_ values: [Int32], name: String) throws -> MLMultiArray {
         let array = try MLMultiArray(shape: [1, NSNumber(value: EmbeddingContract.sequenceLength)], dataType: .int32)
-        for index in values.indices {
-            array[index] = NSNumber(value: values[index])
-        }
         if array.count != values.count {
             throw EmbedderError.predictionFailed("\(name) length \(array.count) != \(values.count)")
+        }
+        let shape = array.shape.map(\.intValue)
+        let copied = array.withUnsafeMutableBytes { rawBuffer, strides -> Bool in
+            guard Self.isContiguous(shape: shape, strides: strides) else {
+                return false
+            }
+            let destination = rawBuffer.bindMemory(to: Int32.self)
+            guard destination.count >= values.count else {
+                return false
+            }
+            values.withUnsafeBufferPointer { source in
+                if let sourceBase = source.baseAddress, let destinationBase = destination.baseAddress {
+                    destinationBase.update(from: sourceBase, count: values.count)
+                }
+            }
+            return true
+        }
+        if !copied {
+            for index in values.indices {
+                array[index] = NSNumber(value: values[index])
+            }
         }
         return array
     }
 
-    private func float32Values(from array: MLMultiArray) -> [Float] {
-        (0..<array.count).map { index in array[index].floatValue }
+    static func float32Values(from array: MLMultiArray) -> [Float] {
+        let count = array.count
+        guard count > 0 else { return [] }
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        let contiguous = isContiguous(shape: shape, strides: strides)
+
+        switch array.dataType {
+        case .float16:
+            let direct: [Float]? = array.withUnsafeBytes { rawBuffer in
+                let elements = rawBuffer.bindMemory(to: Float16.self)
+                if contiguous, elements.count >= count {
+                    var result = [Float](repeating: 0, count: count)
+                    for index in 0..<count {
+                        result[index] = Float(elements[index])
+                    }
+                    return result
+                }
+                if shape.count == 2, shape[0] == 1, strides.count == 2 {
+                    let step = strides[1]
+                    if step >= 0, (count - 1) * step < elements.count {
+                        var result = [Float](repeating: 0, count: count)
+                        for index in 0..<count {
+                            result[index] = Float(elements[index * step])
+                        }
+                        return result
+                    }
+                }
+                return nil
+            }
+            if let direct {
+                return direct
+            }
+        case .float32:
+            let direct: [Float]? = array.withUnsafeBytes { rawBuffer in
+                let elements = rawBuffer.bindMemory(to: Float.self)
+                if contiguous, elements.count >= count {
+                    return Array(elements.prefix(count))
+                }
+                if shape.count == 2, shape[0] == 1, strides.count == 2 {
+                    let step = strides[1]
+                    if step >= 0, (count - 1) * step < elements.count {
+                        var result = [Float](repeating: 0, count: count)
+                        for index in 0..<count {
+                            result[index] = elements[index * step]
+                        }
+                        return result
+                    }
+                }
+                return nil
+            }
+            if let direct {
+                return direct
+            }
+        default:
+            break
+        }
+        return (0..<count).map { index in array[index].floatValue }
+    }
+
+    private static func isContiguous(shape: [Int], strides: [Int]) -> Bool {
+        guard shape.count == strides.count else { return false }
+        var expectedStride = 1
+        for dimension in stride(from: shape.count - 1, through: 0, by: -1) {
+            let size = shape[dimension]
+            if size > 1 && strides[dimension] != expectedStride {
+                return false
+            }
+            expectedStride *= max(1, size)
+        }
+        return true
     }
 }

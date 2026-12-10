@@ -467,6 +467,132 @@ final class LibraryIndexTests: XCTestCase {
         XCTAssertNotNil(response.results[0].pageNum)
     }
 
+    func testFTSChunksWrittenAndCleanedUpOnCascadeDelete() async throws {
+        let fixture = try makeVault()
+        _ = try addPDFItem(
+            fixture,
+            itemKey: "ITEM1",
+            attachmentKey: "ATT1",
+            title: "Domain Adaptation",
+            text: "SFDA pseudo-labeling for medical image segmentation. "
+                + "Test-time entropy minimization improves target generalization significantly across domains.",
+            sha256: "sha-fts-1",
+            localState: "present"
+        )
+        _ = try addPDFItem(
+            fixture,
+            itemKey: "ITEM2",
+            attachmentKey: "ATT2",
+            title: "Second Paper",
+            text: "Contrastive learning with momentum encoders improves representation quality across visual tasks.",
+            sha256: "sha-fts-2",
+            localState: "present"
+        )
+
+        let report = try await LibraryIndex(store: fixture.store).run(embedder: HashEmbedder())
+        XCTAssertEqual(report.indexedAttachments, 2)
+        XCTAssertGreaterThan(report.chunksWritten, 0)
+
+        let (chunkCount, ftsCount, matchingItems) = try fixture.store.database.read { db -> (Int, Int, [String]) in
+            let chunks = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM chunks") ?? 0
+            let fts = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_chunks") ?? 0
+            let query = try XCTUnwrap(SearchTextTokenizer.ftsMatchQuery(from: "SFDA entropy minimization"))
+            let hits = try String.fetchAll(
+                db,
+                sql: "SELECT DISTINCT item_key FROM fts_chunks WHERE fts_chunks MATCH ?",
+                arguments: [query]
+            )
+            return (chunks, fts, hits)
+        }
+        XCTAssertEqual(chunkCount, ftsCount)
+        XCTAssertEqual(matchingItems, ["ITEM1"])
+
+        // Delete attachment -> ON DELETE CASCADE on chunks -> trg_chunks_after_delete removes fts_chunks rows.
+        try fixture.store.database.write { db in
+            try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: ["ATT1"])
+        }
+        let afterAttachmentDelete = try fixture.store.database.read { db -> (Int, Int) in
+            let item1FTS = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_chunks WHERE item_key = 'ITEM1'") ?? -1
+            let item2FTS = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_chunks WHERE item_key = 'ITEM2'") ?? -1
+            return (item1FTS, item2FTS)
+        }
+        XCTAssertEqual(afterAttachmentDelete.0, 0)
+        XCTAssertGreaterThan(afterAttachmentDelete.1, 0)
+
+        // Delete parent item -> cascades through attachments -> chunks -> trg_chunks_after_delete cleans fts_chunks.
+        try fixture.store.database.write { db in
+            try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: ["ITEM2"])
+        }
+        let remainingFTS = try fixture.store.database.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_chunks") ?? -1
+        }
+        XCTAssertEqual(remainingFTS, 0)
+    }
+
+    func testRebuildRefreshesFTSItemsAndCleansOrphanFTSChunks() async throws {
+        let fixture = try makeVault()
+        _ = try addPDFItem(
+            fixture,
+            itemKey: "ITEM_ZH",
+            attachmentKey: "ATT_ZH",
+            title: "无源域自适应中的伪标签去噪",
+            text: pageText("QUILLORECHINESE"),
+            sha256: "sha-zh-1",
+            localState: "present"
+        )
+        // Simulate a stale/unsegmented fts_items entry and an orphan fts_chunks row.
+        try fixture.store.database.write { db in
+            try db.execute(
+                sql: "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags) VALUES ('ITEM_ZH', 'stale', '', '', '', '')"
+            )
+            try db.execute(
+                sql: "INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented) VALUES (999999, 'orphan', 'ITEM_ZH', 'orphantoken')"
+            )
+        }
+
+        let report = try await LibraryIndex(store: fixture.store).run(
+            rebuild: true,
+            embedder: HashEmbedder()
+        )
+        XCTAssertEqual(report.indexedAttachments, 1)
+
+        let (zhHits, orphanCount, chunkCount, ftsCount) = try fixture.store.database.read { db -> ([String], Int, Int, Int) in
+            let query = try XCTUnwrap(SearchTextTokenizer.ftsMatchQuery(from: "伪标签"))
+            let hits = try String.fetchAll(
+                db,
+                sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH ?",
+                arguments: [query]
+            )
+            let orphans = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM fts_chunks WHERE chunk_id = 'orphan'"
+            ) ?? -1
+            let chunks = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM chunks") ?? -1
+            let fts = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_chunks") ?? -1
+            return (hits, orphans, chunks, fts)
+        }
+        XCTAssertEqual(zhHits, ["ITEM_ZH"])
+        XCTAssertEqual(orphanCount, 0)
+        XCTAssertEqual(chunkCount, ftsCount)
+    }
+
+    func testIndexWiresEmbedderTokenCounter() async throws {
+        let fixture = try makeVault()
+        _ = try addPDFItem(
+            fixture,
+            itemKey: "ITEM_CNT",
+            attachmentKey: "ATT_CNT",
+            title: "Token Counter Paper",
+            text: pageText("TOKENCOUNTPROBE"),
+            sha256: "sha-cnt-1",
+            localState: "present"
+        )
+        let countingEmbedder = CountingEmbedder()
+        let report = try await LibraryIndex(store: fixture.store).run(embedder: countingEmbedder)
+        XCTAssertEqual(report.indexedAttachments, 1)
+        XCTAssertGreaterThan(countingEmbedder.tokenCountCalls, 0)
+    }
+
     private struct Fixture {
         var root: URL
         var store: LibraryStore
@@ -711,6 +837,29 @@ private struct FixedEmbedder: TextEmbedder {
 private struct ExplodingEmbedder: TextEmbedder {
     func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
         throw EmbedderError.predictionFailed("embedder should not be called")
+    }
+}
+
+private final class CountingEmbedder: TextEmbedder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    var tokenCountCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.prefix(8).map { Float($0) / 255 }
+    }
+
+    func tokenCount(for text: String) -> Int? {
+        lock.lock()
+        calls += 1
+        lock.unlock()
+        return max(1, text.split(whereSeparator: \.isWhitespace).count)
     }
 }
 

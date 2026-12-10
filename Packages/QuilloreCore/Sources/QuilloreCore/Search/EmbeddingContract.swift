@@ -5,11 +5,17 @@ public enum EmbeddingContract {
     public static let sequenceLength = 128
     /// `<|endoftext|>`. Qwen3-Embedding left-pads with this id.
     public static let padTokenID = 151643
-    /// Query instruction prefix. There is no space between the prefix and the query.
-    public static let queryPrefix = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+    /// `<|endoftext|>`. Qwen3-Embedding uses last-token pooling over EOS at the final position.
+    public static let eosTokenID = 151643
+    /// Default web search query instruction prefix from Qwen3-Embedding.
+    public static let defaultQueryPrefix = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+    /// Academic research query instruction prefix. There is no space between the prefix and the query.
+    public static let academicQueryPrefix = "Instruct: Given an academic research query, retrieve relevant passages from scientific papers that answer the query\nQuery:"
+    /// Active query instruction prefix. There is no space between the prefix and the query.
+    public static let queryPrefix = academicQueryPrefix
     public static let vectorDimension = 1024
-    /// Identity recorded with each indexed attachment. Bump it when the embedding model changes.
-    public static let embedderID = "qwen3-embedding-0.6b-s128-int8"
+    /// Identity recorded with each indexed attachment. Bump it when the embedding model or chunking changes.
+    public static let embedderID = "qwen3-embedding-0.6b-s128-int8-v2"
 
     public static let modelFileName = "qwen3-embedding-0.6b-s128-int8.mlmodelc"
     public static let tokenizerFileName = "tokenizer.json"

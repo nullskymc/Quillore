@@ -4,8 +4,8 @@ import GRDB
 /// SQLite library at `.quillore/library.sqlite`.
 ///
 /// Every connection uses WAL, `foreign_keys = ON`, and a 5 second busy timeout.
-/// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items`, and
-/// `chunks.embedding`) and can be called again without dropping data.
+/// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items` and
+/// `fts_chunks`, and `chunks.embedding`) and can be called again without dropping data.
 public final class DatabaseStore: Sendable {
     public let path: URL
     private let databaseQueue: DatabaseQueue
@@ -212,6 +212,21 @@ public final class DatabaseStore: Sendable {
             tags,
             tokenize = 'unicode61'
         )
+        """,
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+            chunk_id UNINDEXED,
+            item_key UNINDEXED,
+            text_segmented,
+            tokenize = 'unicode61'
+        )
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_after_delete
+        AFTER DELETE ON chunks
+        BEGIN
+            DELETE FROM fts_chunks WHERE rowid = old.rowid;
+        END
         """,
         """
         CREATE TABLE IF NOT EXISTS sync_outbox (

@@ -5,39 +5,32 @@ import XCTest
 @testable import QuilloreCore
 
 final class SearchTests: XCTestCase {
-    func testChunkBoundsMatchPythonIndexer() {
+    func testChunkerV2BoundsAndFullPageCoverage() {
         let titled = Chunker(title: "Clean Title")
         let page = String(repeating: "t", count: 700)
         let chunks = titled.chunk(pages: [page], attachmentKey: "KEY")
-        XCTAssertEqual(chunks.count, 3)
-        XCTAssertEqual(chunks.map(\.pageNumber), [1, 1, 1])
-        XCTAssertEqual(chunks.map(\.chunkIndex), [0, 1, 2])
-        XCTAssertEqual(chunks[0].text.count, 400)
-        XCTAssertEqual(chunks[1].text.count, 400)
-        XCTAssertEqual(chunks[2].text.count, 180)
-        XCTAssertEqual(chunks[0].text, String(page.prefix(400)))
-        XCTAssertEqual(chunks[1].text, String(page.dropFirst(260).prefix(400)))
-        XCTAssertEqual(chunks[2].text, String(page.dropFirst(520)))
-        XCTAssertEqual(chunks[0].embedText, chunks[0].text)
-        XCTAssertEqual(chunks[1].embedText, "Clean Title\n" + chunks[1].text)
-        XCTAssertFalse(chunks[0].text.contains("Clean Title"))
+        XCTAssertGreaterThanOrEqual(chunks.count, 2)
+        XCTAssertTrue(chunks.allSatisfy { $0.pageNumber == 1 })
+        XCTAssertEqual(chunks.map(\.chunkIndex), Array(0..<chunks.count))
+        for chunk in chunks {
+            XCTAssertTrue(chunk.embedText.hasPrefix("Clean Title\n"))
+            XCTAssertFalse(chunk.text.contains("Clean Title"))
+            XCTAssertLessThanOrEqual(Chunker.estimateTokenCount(chunk.embedText), EmbeddingContract.sequenceLength - 1)
+        }
 
         XCTAssertTrue(Chunker().chunk(pages: [String(repeating: "s", count: 49)], attachmentKey: "KEY").isEmpty)
 
-        let shortTail = Chunker().chunk(pages: [String(repeating: "m", count: 299)], attachmentKey: "KEY")
-        XCTAssertEqual(shortTail.count, 1)
-        XCTAssertEqual(shortTail[0].chunkIndex, 0)
-        XCTAssertEqual(shortTail[0].text.count, 299)
+        // All pages beyond page 12 are indexed (no 12-page cap).
+        let fifteen = Array(repeating: String(repeating: "paper content sentence. ", count: 5), count: 15)
+        let allPages = Chunker().chunk(pages: fifteen, attachmentKey: "KEY")
+        XCTAssertEqual(Set(allPages.map(\.pageNumber)), Set(1...15))
 
-        let longPage = String(repeating: "q", count: 3000)
+        // Long pages beyond 2400 characters are fully indexed (no 2400-char cap).
+        let longPage = (1...80).map { "Sentence number \($0) describes experimental findings in detail." }.joined(separator: " ")
+        XCTAssertGreaterThan(longPage.count, 4000)
         let longChunks = Chunker().chunk(pages: [longPage], attachmentKey: "KEY")
-        XCTAssertEqual(longChunks.map(\.chunkIndex), Array(0..<10))
-        XCTAssertEqual(longChunks.last?.text.count, 400)
-
-        let thirteen = Array(repeating: String(repeating: "p", count: 80), count: 13)
-        let limited = Chunker().chunk(pages: thirteen, attachmentKey: "KEY")
-        XCTAssertEqual(limited.count, 12)
-        XCTAssertEqual(limited.map(\.pageNumber), Array(1...12))
+        XCTAssertGreaterThan(longChunks.count, 5)
+        XCTAssertTrue(longChunks.contains { $0.text.contains("Sentence number 80") })
     }
 
     func testChunkIDStability() {

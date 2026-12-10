@@ -235,6 +235,10 @@ public struct LibraryIndex: Sendable {
             log?("remote skipped: \(skipReason ?? "未配置 BlobStore")")
         }
 
+        if rebuild && selected == nil && attachmentKeys == nil {
+            try rebuildFTSIndices()
+        }
+
         let report = IndexReport(
             indexedAttachments: localIndexed + remoteIndexed,
             skippedUnchanged: localSkipped + remoteSkipped,
@@ -631,19 +635,26 @@ public struct LibraryIndex: Sendable {
             var active = chunker
             let title = EmbeddingContract.sanitizePassage(attachment.title)
             active.title = title.isEmpty ? nil : title
+            if active.tokenCounter == nil, embedder.tokenCount(for: "probe") != nil {
+                active.tokenCounter = { text in
+                    embedder.tokenCount(for: text) ?? Chunker.estimateTokenCount(text)
+                }
+            }
             let pieces = active.chunk(pages: pages, attachmentKey: attachment.key)
             var vectors: [[Float]] = []
             vectors.reserveCapacity(pieces.count)
+            let preNormalized = embedder is CoreMLEmbedder
             for piece in pieces {
-                let vector = VectorMath.l2Normalize(try embedder.embed(text: piece.embedText, purpose: .passage))
-                vectors.append(vector)
+                let raw = try embedder.embed(text: piece.embedText, purpose: .passage)
+                vectors.append(preNormalized ? raw : VectorMath.l2Normalize(raw))
             }
+            let segmentedTexts = pieces.map { SearchTextTokenizer.tokenizeForIndex($0.text) }
             try store.database.write { database in
                 try database.execute(
                     sql: "DELETE FROM chunks WHERE attachment_key = ?",
                     arguments: [attachment.key]
                 )
-                for (piece, vector) in zip(pieces, vectors) {
+                for ((piece, segmented), vector) in zip(zip(pieces, segmentedTexts), vectors) {
                     try database.execute(
                         sql: """
                         INSERT INTO chunks (
@@ -661,6 +672,14 @@ public struct LibraryIndex: Sendable {
                             piece.text,
                             VectorMath.float32Data(vector),
                         ]
+                    )
+                    let rowID = database.lastInsertedRowID
+                    try database.execute(
+                        sql: """
+                        INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        arguments: [rowID, piece.chunkID, attachment.itemKey, segmented]
                     )
                 }
                 try recordIndexed(
@@ -700,6 +719,12 @@ public struct LibraryIndex: Sendable {
             )
             try database.execute(
                 sql: """
+                DELETE FROM fts_chunks
+                WHERE rowid NOT IN (SELECT rowid FROM chunks)
+                """
+            )
+            try database.execute(
+                sql: """
                 DELETE FROM attachment_index
                 WHERE attachment_key NOT IN (
                     SELECT a.zotero_key
@@ -708,6 +733,40 @@ public struct LibraryIndex: Sendable {
                 )
                 """
             )
+        }
+    }
+
+    private func rebuildFTSIndices() throws {
+        try store.database.write { database in
+            try LibraryStore.refreshAllSearchIndices(database)
+            try database.execute(
+                sql: """
+                DELETE FROM fts_chunks
+                WHERE rowid NOT IN (SELECT rowid FROM chunks)
+                """
+            )
+            let missing = try Row.fetchAll(
+                database,
+                sql: """
+                SELECT rowid, chunk_id, item_key, text_content
+                FROM chunks
+                WHERE rowid NOT IN (SELECT rowid FROM fts_chunks)
+                """
+            )
+            for row in missing {
+                let rowID: Int64 = row["rowid"]
+                let chunkID: String = row["chunk_id"]
+                let itemKey: String = row["item_key"]
+                let textContent: String = row["text_content"]
+                let segmented = SearchTextTokenizer.tokenizeForIndex(textContent)
+                try database.execute(
+                    sql: """
+                    INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    arguments: [rowID, chunkID, itemKey, segmented]
+                )
+            }
         }
     }
 

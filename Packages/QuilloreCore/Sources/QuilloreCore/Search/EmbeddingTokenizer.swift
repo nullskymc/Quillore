@@ -31,6 +31,10 @@ final class EmbeddingTokenizer: @unchecked Sendable {
     func prepare(text: String, purpose: EmbeddingPurpose) -> PreparedEmbeddingTokens {
         EmbeddingTokenization.prepare(tokenizer: tokenizer, text: text, purpose: purpose)
     }
+
+    func tokenCount(for text: String) -> Int {
+        EmbeddingTokenization.tokenCount(tokenizer: tokenizer, text: text)
+    }
 }
 
 enum EmbeddingTokenization {
@@ -43,12 +47,19 @@ enum EmbeddingTokenization {
         }
     }
 
+    static func tokenCount(tokenizer: any Tokenizer, text: String) -> Int {
+        tokenizer.encode(text: text, addSpecialTokens: false).count
+    }
+
     static func prepare(tokenizer: any Tokenizer, text: String, purpose: EmbeddingPurpose) -> PreparedEmbeddingTokens {
         let prepared = preparedText(text, purpose: purpose)
-        var tokenIDs = tokenizer.encode(text: prepared, addSpecialTokens: true)
-        if tokenIDs.count > EmbeddingContract.sequenceLength {
-            tokenIDs = Array(tokenIDs.prefix(EmbeddingContract.sequenceLength))
+        var tokenIDs = tokenizer.encode(text: prepared, addSpecialTokens: false)
+        let maxContentTokens = EmbeddingContract.sequenceLength - 1
+        if tokenIDs.count > maxContentTokens {
+            tokenIDs = Array(tokenIDs.prefix(maxContentTokens))
         }
+        tokenIDs.append(EmbeddingContract.eosTokenID)
+
         let contentLength = tokenIDs.count
         let padLength = EmbeddingContract.sequenceLength - contentLength
         var inputIDs = Array(repeating: Int32(EmbeddingContract.padTokenID), count: padLength)

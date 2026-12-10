@@ -145,6 +145,7 @@ public enum VaultDoctor {
             "annotations": ["zotero_key", "attachment_key", "parent_item_key", "annotation_type", "page_index", "position_json", "version", "sync_state", "updated_at"],
             "chunks": ["chunk_id", "item_key", "attachment_key", "attachment_sha256", "page_num", "chunk_index", "text_content", "embedding"],
             "fts_items": ["item_key", "title", "creators", "abstract", "notes", "tags"],
+            "fts_chunks": ["chunk_id", "item_key", "text_segmented"],
             "sync_outbox": ["id", "entity_type", "entity_key", "operation", "write_token", "payload_json", "attempts", "last_error", "created_at"],
         ]
         do {

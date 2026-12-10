@@ -322,27 +322,42 @@ public final class LibraryStore: Sendable {
         ) else {
             return
         }
-        let title: String = row["title"]
+        let rawTitle: String = row["title"]
         let creatorsJSON: String = row["creators_json"]
-        let abstract: String? = row["abstract"]
-        let creators = LibraryCreator.parse(creatorsJSON).map(\.displayName).joined(separator: " ")
-        let notes = try String.fetchAll(
+        let rawAbstract: String = (row["abstract"] as String?) ?? ""
+        let rawCreators = LibraryCreator.parse(creatorsJSON).map(\.displayName).joined(separator: " ")
+        let rawNotes = try String.fetchAll(
             db,
             sql: "SELECT markdown FROM notes WHERE parent_item_key = ? ORDER BY updated_at, zotero_key",
             arguments: [itemKey]
         ).joined(separator: "\n")
-        let tags = try String.fetchAll(
+        let rawTags = try String.fetchAll(
             db,
             sql: "SELECT tag_name FROM item_tags WHERE item_key = ? ORDER BY tag_name",
             arguments: [itemKey]
         ).joined(separator: " ")
+
+        let title = SearchTextTokenizer.tokenizeForIndex(rawTitle)
+        let creators = SearchTextTokenizer.tokenizeForIndex(rawCreators)
+        let abstract = SearchTextTokenizer.tokenizeForIndex(rawAbstract)
+        let notes = SearchTextTokenizer.tokenizeForIndex(rawNotes)
+        let tags = SearchTextTokenizer.tokenizeForIndex(rawTags)
+
         try db.execute(
             sql: """
             INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            arguments: [itemKey, title, creators, abstract ?? "", notes, tags]
+            arguments: [itemKey, title, creators, abstract, notes, tags]
         )
+    }
+
+    public static func refreshAllSearchIndices(_ db: Database) throws {
+        try db.execute(sql: "DELETE FROM fts_items")
+        let keys = try String.fetchAll(db, sql: "SELECT zotero_key FROM items ORDER BY zotero_key")
+        for key in keys {
+            try refreshSearchIndex(db, itemKey: key)
+        }
     }
 
     static func markDirty(_ db: Database, entityType: String, entityKey: String, table: String, payload: String, now: Int64) throws {

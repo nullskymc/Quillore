@@ -11,10 +11,16 @@ public protocol TextEmbedder: Sendable {
     func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float]
     /// Stable model id stored in `attachment_index`. A change forces those passages to be embedded again.
     var embedderID: String { get }
+    /// Exact token count for `text` (without special tokens), or `nil` when unavailable.
+    func tokenCount(for text: String) -> Int?
 }
 
 extension TextEmbedder {
     public var embedderID: String {
         String(reflecting: Self.self)
+    }
+
+    public func tokenCount(for text: String) -> Int? {
+        nil
     }
 }
