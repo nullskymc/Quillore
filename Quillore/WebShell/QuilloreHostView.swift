@@ -27,6 +27,7 @@ struct QuilloreWebRepresentable: NSViewRepresentable {
 final class QuilloreHostView: NSView {
     let bridge: QuilloreBridge
     let webView: WKWebView
+    let pdfContainer: NativePDFContainerView
     private let schemeHandler: QuilloreSchemeHandler
     private let navigation: QuilloreNavigationGuard
     private let vaultCenter = VaultDidChangeCenter()
@@ -39,16 +40,19 @@ final class QuilloreHostView: NSView {
         let schemeHandler = QuilloreSchemeHandler()
         let navigation = QuilloreNavigationGuard()
         let webView = Self.makeWebView(bridge: bridge, schemeHandler: schemeHandler, navigation: navigation)
+        let pdfContainer = NativePDFContainerView(bridge: bridge)
         self.bridge = bridge
         self.schemeHandler = schemeHandler
         self.navigation = navigation
         self.webView = webView
+        self.pdfContainer = pdfContainer
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
 
         webView.underPageBackgroundColor = Self.paper
         webView.frame = bounds
         webView.autoresizingMask = [.width, .height]
         addSubview(webView)
+        addSubview(pdfContainer)
         wantsLayer = true
         layer?.backgroundColor = Self.paper.cgColor
 
@@ -57,6 +61,7 @@ final class QuilloreHostView: NSView {
         addSubview(dragStrip)
 
         bridge.webView = webView
+        bridge.pdfContainer = pdfContainer
         BackgroundSync.shared.attach(bridge: bridge)
         AttachmentDownloadCenter.shared.attach(bridge: bridge, schemeHandler: schemeHandler)
         NotificationCenter.default.addObserver(
@@ -65,7 +70,15 @@ final class QuilloreHostView: NSView {
             name: .quilloreOpenSettings,
             object: nil
         )
+        navigation.onFinish = { [weak self] in
+            guard let self else { return }
+            if AppDelegate.shared?.pendingOpenSettings == true {
+                AppDelegate.shared?.pendingOpenSettings = false
+                self.openSettingsFromMenu()
+            }
+        }
         navigation.onTerminate = { [weak self] in
+            self?.pdfContainer.close()
             self?.loadInitialPage()
         }
         navigation.onFailure = { [weak self] error in
@@ -84,7 +97,10 @@ final class QuilloreHostView: NSView {
 
     @objc private nonisolated func openSettingsFromMenu() {
         Task { @MainActor [weak self] in
-            self?.webView.evaluateJavaScript(
+            guard let self else { return }
+            guard !self.webView.isLoading, self.webView.url != nil else { return }
+            AppDelegate.shared?.pendingOpenSettings = false
+            _ = try? await self.webView.evaluateJavaScript(
                 "window.quillore&&typeof window.quillore.openSettings===\"function\"&&window.quillore.openSettings()"
             )
         }
@@ -133,6 +149,7 @@ final class QuilloreHostView: NSView {
 
     /// Bundled `Fallback.html`, with the failure reason in the visible subtitle.
     private func showFallback(reason: String) {
+        pdfContainer.close()
         guard !showingFallback else { return }
         showingFallback = true
         var html = Self.fallbackDocument
@@ -188,6 +205,7 @@ final class QuilloreHostView: NSView {
         webView.allowsMagnification = false
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = navigation
+        webView.uiDelegate = navigation
         #if DEBUG
         webView.isInspectable = true
         #endif
@@ -196,11 +214,88 @@ final class QuilloreHostView: NSView {
 }
 
 @MainActor
-final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate {
+final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegate {
     var allowedRemote: URL?
     var allowedDirectory: URL?
+    var onFinish: (() -> Void)?
     var onTerminate: (() -> Void)?
     var onFailure: ((Error) -> Void)?
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        let lines = message.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        alert.messageText = lines.first ?? "确认操作"
+        if lines.count > 1 {
+            alert.informativeText = lines.dropFirst().joined(separator: "\n")
+        }
+        let isDestructive = message.contains("删除") || message.contains("丢弃")
+        alert.alertStyle = isDestructive ? .warning : .informational
+        let confirmButton = alert.addButton(withTitle: message.contains("删除") ? "删除" : "确定")
+        if isDestructive {
+            confirmButton.hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "取消")
+
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in
+                completionHandler(response == .alertFirstButtonReturn)
+            }
+        } else {
+            let response = alert.runModal()
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "好")
+
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { _ in
+                completionHandler()
+            }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in
+                completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+            }
+        } else {
+            let response = alert.runModal()
+            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+        }
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = navigationAction.request.url else { return .cancel }
@@ -221,6 +316,10 @@ final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate {
         }
         if url.scheme?.lowercased() == "about" { return .allow }
         return .cancel
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onFinish?()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

@@ -55,7 +55,7 @@ struct SyncPipelineCommand: AsyncParsableCommand {
                 vaultRoot: store.vaultRoot,
                 options: options,
                 dependencies: dependencies,
-                progress: Self.progressLogger(quiet: quiet)
+                progress: Self.progressLogger(quiet: quiet || json)
             )
             if report.didWrite {
                 VaultChangeNotifier.shared.vaultDidChange()

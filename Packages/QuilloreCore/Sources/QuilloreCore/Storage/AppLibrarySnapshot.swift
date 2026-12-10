@@ -148,7 +148,8 @@ extension LibraryStore {
         }
 
         let itemSQL = """
-        SELECT i.zotero_key, i.item_type, i.title, i.creators_json, i.year, i.venue, i.doi, i.arxiv_id, i.abstract,
+        SELECT i.zotero_key, i.item_type, i.title, i.creators_json, i.year, i.date_raw, i.venue,
+               i.doi, i.arxiv_id, i.url, i.abstract, i.raw_zotero_json, i.created_at, i.updated_at,
                \(readSQL) AS last_read_at
         FROM items i
         ORDER BY CASE WHEN i.year IS NULL THEN 1 ELSE 0 END, i.year DESC, i.title ASC, i.zotero_key ASC
@@ -156,33 +157,65 @@ extension LibraryStore {
         let recentAfter = Int64(Date().timeIntervalSince1970) - 30 * 24 * 60 * 60
         let items = try Row.fetchAll(db, sql: itemSQL).map { row -> AppLibraryItem in
             let key: String = row["zotero_key"]
+            let rawTitle: String = row["title"]
             let year: Int? = row["year"]
+            let dateRaw: String? = row["date_raw"]
             let venue: String? = row["venue"]
             let doi: String? = row["doi"]
             let arxiv: String? = row["arxiv_id"]
+            let itemURL: String? = row["url"]
             let abstract: String? = row["abstract"]
+            let rawJSON: String = row["raw_zotero_json"]
+            let created: Int64? = row["created_at"]
+            let updated: Int64? = row["updated_at"]
             let creators: String = row["creators_json"]
             let opened: Int64? = row["last_read_at"]
+            let rawFields = rawZoteroFields(rawJSON)
+            let resolvedVenue = HTMLEntities.nonEmptyDecoded(venue) ?? ZoteroVenue.extract(from: rawFields) ?? ""
             return AppLibraryItem(
                 key: key,
-                title: row["title"],
+                title: HTMLEntities.decode(rawTitle),
                 authors: LibraryCreator.parse(creators).map(\.displayName).filter { !$0.isEmpty },
                 year: year ?? 0,
-                venue: nonEmpty(venue) ?? "",
+                venue: resolvedVenue,
                 kind: row["item_type"],
                 doi: nonEmpty(doi),
                 arxiv: nonEmpty(arxiv),
-                abstract: abstract ?? "",
+                abstract: abstract.map(HTMLEntities.decode) ?? "",
                 tags: tags[key] ?? [],
                 collectionKeys: collectionKeys[key] ?? [],
                 attachments: attachments[key] ?? [],
                 notes: notes[key] ?? [],
                 recent: opened.map { $0 >= recentAfter } ?? false,
-                lastOpenedAt: opened.map { $0 * 1000 }
+                lastOpenedAt: opened.map { $0 * 1000 },
+                url: nonEmpty(itemURL) ?? nonEmpty(rawFields["url"] as? String),
+                dateRaw: HTMLEntities.nonEmptyDecoded(dateRaw) ?? rawField(rawFields, "date"),
+                publisher: rawField(rawFields, "publisher"),
+                pages: rawField(rawFields, "pages"),
+                volume: rawField(rawFields, "volume"),
+                issue: rawField(rawFields, "issue"),
+                proceedingsTitle: rawField(rawFields, "proceedingsTitle"),
+                conferenceName: rawField(rawFields, "conferenceName"),
+                place: rawField(rawFields, "place"),
+                createdAt: created.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                updatedAt: updated.flatMap { $0 > 0 ? $0 * 1000 : nil }
             )
         }
 
         return AppLibrarySnapshot(vaultRoot: vaultRoot, collections: collections, items: items)
+    }
+
+    private static func rawZoteroFields(_ rawJSON: String) -> [String: Any] {
+        guard let data = rawJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return (object["data"] as? [String: Any]) ?? object
+    }
+
+    private static func rawField(_ fields: [String: Any], _ key: String) -> String? {
+        guard let text = fields[key] as? String else { return nil }
+        return HTMLEntities.nonEmptyDecoded(text)
     }
 
     private static func normalizedRoot(_ url: URL) -> String {

@@ -21,14 +21,56 @@ export const vaultName = signal("")
 const linkModes = new Set<LinkMode>(["imported_file", "imported_url", "linked_file", "linked_url"])
 const localStates = new Set<LocalState>(["present", "missing", "downloading", "dirty"])
 
+const namedEntities: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+}
+
+/** Decode common HTML entities and numeric character references in Zotero metadata strings. */
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes("&")) return input
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (full, entity: string) => {
+    if (entity.startsWith("#x") || entity.startsWith("#X")) {
+      const code = Number.parseInt(entity.slice(2), 16)
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+        return String.fromCodePoint(code)
+      }
+      return full
+    }
+    if (entity.startsWith("#")) {
+      const code = Number.parseInt(entity.slice(1), 10)
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+        return String.fromCodePoint(code)
+      }
+      return full
+    }
+    return namedEntities[entity.toLowerCase()] ?? full
+  })
+}
+
 function text(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback
+}
+
+function decodedText(value: unknown, fallback = ""): string {
+  return decodeHtmlEntities(text(value, fallback))
 }
 
 function nullableText(value: unknown): string | null {
   if (typeof value !== "string") return null
   const trimmed = value.trim()
   return trimmed ? trimmed : null
+}
+
+function decodedNullableText(value: unknown): string | null {
+  const raw = nullableText(value)
+  if (raw === null) return null
+  const decoded = decodeHtmlEntities(raw).trim()
+  return decoded ? decoded : null
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -92,20 +134,31 @@ function parseItem(value: unknown): LibraryItem | null {
   const notes = Array.isArray(row.notes) ? row.notes.map(parseNote).filter((item): item is Note => item !== null) : []
   return {
     key,
-    title: text(row.title),
+    title: decodedText(row.title),
     authors,
     year: numberOrNull(row.year) ?? 0,
-    venue: text(row.venue),
+    venue: decodedText(row.venue),
     kind: text(row.kind, "document"),
     doi: nullableText(row.doi),
     arxiv: nullableText(row.arxiv),
-    abstract: text(row.abstract),
+    abstract: decodedText(row.abstract),
     tags,
     collectionKeys,
     attachments,
     notes,
     recent: row.recent === true,
     lastOpenedAt: numberOrNull(row.lastOpenedAt),
+    url: nullableText(row.url),
+    dateRaw: nullableText(row.dateRaw),
+    publisher: decodedNullableText(row.publisher),
+    pages: nullableText(row.pages),
+    volume: nullableText(row.volume),
+    issue: nullableText(row.issue),
+    proceedingsTitle: decodedNullableText(row.proceedingsTitle),
+    conferenceName: decodedNullableText(row.conferenceName),
+    place: nullableText(row.place),
+    createdAt: numberOrNull(row.createdAt),
+    updatedAt: numberOrNull(row.updatedAt),
   }
 }
 

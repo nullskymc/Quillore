@@ -96,6 +96,7 @@ export function SettingsPanel() {
     clientSecretSet: false,
   })
   const [blob, setBlob] = useState<BlobSettings>({ activeBlobBackend: "none", cachePolicy: "full" })
+  const [savedBlob, setSavedBlob] = useState<BlobSettings>({ activeBlobBackend: "none", cachePolicy: "full" })
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -126,6 +127,11 @@ export function SettingsPanel() {
         noteZoteroStatus(snapshot.zotero)
         setLoaded(true)
       })
+      .catch((error) => {
+        if (cancelled) return
+        setFormError(present(error))
+        setLoaded(true)
+      })
     void callBridge("settings.googleDriveStatus")
       .then((result) => {
         if (!cancelled) setDrive(result as GoogleDriveStatus)
@@ -133,14 +139,12 @@ export function SettingsPanel() {
       .catch(() => undefined)
     void callBridge("settings.blobConfig")
       .then((result) => {
-        if (!cancelled) setBlob(result as BlobSettings)
+        if (cancelled) return
+        const next = result as BlobSettings
+        setBlob(next)
+        setSavedBlob(next)
       })
       .catch(() => undefined)
-      .catch((error) => {
-        if (cancelled) return
-        setFormError(present(error))
-        setLoaded(true)
-      })
     return () => {
       cancelled = true
     }
@@ -273,7 +277,18 @@ export function SettingsPanel() {
               <DriveSection locked={locked} status={drive} onChange={setDrive} onError={setFormError} error={formError} />
             ) : null}
             {loaded && section === "storage" ? (
-              <StorageSection locked={locked} settings={blob} onChange={setBlob} onError={setFormError} error={formError} />
+              <StorageSection
+                locked={locked}
+                settings={blob}
+                saved={savedBlob}
+                onChange={setBlob}
+                onSaved={(next) => {
+                  setBlob(next)
+                  setSavedBlob(next)
+                }}
+                onError={setFormError}
+                error={formError}
+              />
             ) : null}
             {loaded && section === "search" ? <ModelSection locked={locked} /> : null}
             {loaded && section === "cli" ? <CLISection locked={locked} /> : null}
@@ -406,6 +421,7 @@ function LibrarySection({
   error: string
   onChoose: () => void
 }) {
+  const vaultReady = Boolean(vault.path && vault.exists && vault.isVault)
   return (
     <div>
       <div className="settings-card">
@@ -438,8 +454,13 @@ function LibrarySection({
         </dl>
         {error ? <p className="settings-error">{error}</p> : null}
         <div className="settings-actions">
-          <button type="button" className="settings-primary" onClick={onChoose} disabled={locked || busy !== null}>
-            {busy === "vault" ? "正在选择…" : "选择文件夹…"}
+          <button
+            type="button"
+            className={vaultReady ? "tool-btn" : "settings-primary"}
+            onClick={onChoose}
+            disabled={locked || busy !== null}
+          >
+            {busy === "vault" ? "正在选择…" : vaultReady ? "更改文件夹…" : "选择文件夹…"}
           </button>
         </div>
       </div>
@@ -539,7 +560,9 @@ function DriveSection({
   const [busy, setBusy] = useState<"save" | "login" | "logout" | "clear" | null>(null)
   const [waiting, setWaiting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(custom)
-  const stateLabel = status.state === "signedIn" ? "已登录" : "未登录"
+  const signedIn = status.state === "signedIn"
+  const needsLogin = !signedIn || Boolean(status.reloginRequired) || !status.rootFolderReady
+  const stateLabel = signedIn ? "已登录" : "未登录"
   const modeLabel = custom ? "自定义客户端" : "内置客户端"
 
   useEffect(() => {
@@ -651,11 +674,16 @@ function DriveSection({
               取消
             </button>
           ) : (
-            <button type="button" className="settings-primary" disabled={locked || busy !== null} onClick={() => void login()}>
-              {busy === "login" ? "正在等待…" : "登录 Google Drive"}
+            <button
+              type="button"
+              className={needsLogin ? "settings-primary" : "tool-btn"}
+              disabled={locked || busy !== null}
+              onClick={() => void login()}
+            >
+              {busy === "login" ? "正在等待…" : signedIn ? "重新登录" : "登录 Google Drive"}
             </button>
           )}
-          <button type="button" className="tool-btn" disabled={locked || busy !== null || status.state !== "signedIn"} onClick={() => void logout()}>
+          <button type="button" className="tool-btn" disabled={locked || busy !== null || !signedIn} onClick={() => void logout()}>
             {busy === "logout" ? "正在退出…" : "退出"}
           </button>
         </div>
@@ -711,22 +739,44 @@ function DriveSection({
   )
 }
 
+function normalizeBlobSettings(settings: BlobSettings) {
+  const backend = settings.activeBlobBackend || "none"
+  const policy = settings.cachePolicy === "onDemand" ? "on_demand" : settings.cachePolicy || "full"
+  return {
+    activeBlobBackend: backend,
+    cachePolicy: policy,
+    maxCacheGB: policy === "on_demand" ? settings.maxCacheGB ?? null : null,
+    localBlobPath: backend === "local" ? (settings.localBlobPath ?? "").trim() : "",
+  }
+}
+
 function StorageSection({
   locked,
   settings,
+  saved,
   onChange,
+  onSaved,
   onError,
   error,
 }: {
   locked: boolean
   settings: BlobSettings
+  saved: BlobSettings
   onChange: (settings: BlobSettings) => void
+  onSaved: (settings: BlobSettings) => void
   onError: (message: string) => void
   error: string
 }) {
   const backend = settings.activeBlobBackend || "none"
   const policy = settings.cachePolicy || "full"
   const [busy, setBusy] = useState<"save" | "pick" | null>(null)
+  const currentNorm = normalizeBlobSettings(settings)
+  const savedNorm = normalizeBlobSettings(saved)
+  const dirty =
+    currentNorm.activeBlobBackend !== savedNorm.activeBlobBackend ||
+    currentNorm.cachePolicy !== savedNorm.cachePolicy ||
+    currentNorm.maxCacheGB !== savedNorm.maxCacheGB ||
+    currentNorm.localBlobPath !== savedNorm.localBlobPath
 
   function patch(next: Partial<BlobSettings>) {
     onChange({ ...settings, ...next })
@@ -747,7 +797,7 @@ function StorageSection({
   }
 
   async function save() {
-    if (locked || busy) return
+    if (locked || busy || !dirty) return
     setBusy("save")
     onError("")
     try {
@@ -757,7 +807,7 @@ function StorageSection({
         maxCacheGB: policy === "on_demand" ? settings.maxCacheGB ?? null : null,
         localBlobPath: backend === "local" ? settings.localBlobPath ?? "" : "",
       })) as BlobSettings
-      onChange(result)
+      onSaved(result)
     } catch (reason) {
       onError(present(reason))
     } finally {
@@ -843,7 +893,12 @@ function StorageSection({
         ) : null}
         {error ? <p className="settings-error">{error}</p> : null}
         <div className="settings-actions">
-          <button type="button" className="settings-primary" disabled={locked || busy !== null} onClick={() => void save()}>
+          <button
+            type="button"
+            className={dirty ? "settings-primary" : "tool-btn"}
+            disabled={locked || busy !== null || !dirty}
+            onClick={() => void save()}
+          >
             {busy === "save" ? "正在保存…" : "保存"}
           </button>
         </div>
@@ -889,7 +944,7 @@ const previewModelStatus: ModelStatus = {
   path: "~/Library/Application Support/Quillore/models/qwen3_ane",
   installDirectory: "~/Library/Application Support/Quillore/models/qwen3_ane",
   diskBytes: 0,
-  downloadURL: "https://huggingface.co/nullskymc/quillore-qwen3-embedding-0.6b-ane/resolve/main/qwen3-embedding-0.6b-s128-int8.tar.gz",
+  downloadURL: "https://modelscope.cn/models/nullskymc/quillore-qwen3-embedding-0.6b-ane/resolve/master/qwen3-embedding-0.6b-s128-int8.tar.gz",
   expectedDownloadBytes: 537_152_077,
   expectedSHA256: "",
 }
@@ -1056,7 +1111,7 @@ function ModelSection({ locked }: { locked: boolean }) {
         {showCustomURL ? (
           <div className="settings-model-custom">
             <label className="settings-field">
-              <span>镜像或本地压缩包地址（支持 https://、ModelScope 或本地 .tar.gz 路径）</span>
+              <span>镜像或本地压缩包地址（默认使用 ModelScope 官方源，支持 https:// 或本地 .tar.gz 路径）</span>
               <input
                 type="text"
                 className="settings-input mono"
@@ -1088,7 +1143,7 @@ function ModelSection({ locked }: { locked: boolean }) {
           ) : (
             <button
               type="button"
-              className="settings-primary"
+              className={!view.installed || (showCustomURL && customURL.trim() !== "") ? "settings-primary" : "tool-btn"}
               onClick={() => void install()}
               disabled={locked || busy !== null || (view.installed && !view.isManagedInstall && !showCustomURL)}
             >
@@ -1138,6 +1193,7 @@ function CLISection({ locked }: { locked: boolean }) {
   }, [inApp])
 
   const view = status ?? previewCLI
+  const alreadyLinked = view.installed === "linked"
 
   async function install(force: boolean) {
     if (!inApp || busy) return
@@ -1232,13 +1288,13 @@ function CLISection({ locked }: { locked: boolean }) {
           <div className="settings-actions">
             <button
               type="button"
-              className="settings-primary"
+              className={alreadyLinked ? "tool-btn" : "settings-primary"}
               onClick={() => void install(false)}
               disabled={locked || busy !== null || !view.bundled}
             >
-              {busy === "install" ? "正在安装…" : "安装到 ~/.local/bin"}
+              {busy === "install" ? (alreadyLinked ? "正在链接…" : "正在安装…") : alreadyLinked ? "重新链接" : "安装到 ~/.local/bin"}
             </button>
-            <button type="button" className="tool-btn" onClick={() => void uninstall()} disabled={locked || busy !== null || view.installed !== "linked"}>
+            <button type="button" className="tool-btn" onClick={() => void uninstall()} disabled={locked || busy !== null || !alreadyLinked}>
               {busy === "uninstall" ? "正在移除…" : "移除"}
             </button>
           </div>

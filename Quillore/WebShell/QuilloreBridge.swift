@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import QuilloreCore
+import UniformTypeIdentifiers
 import WebKit
 
 /// Page script posts `{ id, method, params }` to `webkit.messageHandlers.quillore`.
@@ -16,6 +17,7 @@ final class QuilloreBridge: NSObject {
     static let handlerName = "quillore"
 
     weak var webView: WKWebView?
+    weak var pdfContainer: NativePDFContainerView?
 
     func receive(_ message: WKScriptMessage) {
         guard message.name == Self.handlerName else { return }
@@ -124,11 +126,159 @@ final class QuilloreBridge: NSObject {
             let organizeID = id
             do {
                 let organizeRequest = try LibraryEditRequest.organize(from: params)
+                mutate(organizeID) { EditBridge.organize(organizeRequest) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.create":
+            let createItemID = id
+            do {
+                let input = try EditBridge.parseCreateItem(params)
+                mutate(createItemID) { EditBridge.createItem(input) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.update":
+            let updateItemID = id
+            do {
+                let parsed = try EditBridge.parseUpdateItem(params)
+                mutate(updateItemID) { EditBridge.updateItem(key: parsed.itemKey, patch: parsed.patch) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.delete":
+            let deleteItemID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                mutate(deleteItemID) { EditBridge.deleteItem(key: itemKey) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.ingest":
+            let ingestID = id
+            do {
+                let parsed = try EditBridge.parseIngest(params)
+                mutate(ingestID) {
+                    await EditBridge.ingest(
+                        source: parsed.source,
+                        collectionKeys: parsed.collectionKeys,
+                        tags: parsed.tags
+                    )
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.importPDF":
+            let importID = id
+            do {
+                let parsed = try EditBridge.parseImportPDF(params)
                 Task { @MainActor in
-                    let reply = await Task.detached { EditBridge.organize(organizeRequest) }.value
-                    self.deliver(reply, id: organizeID)
+                    guard let fileURL = self.pickPDFFile(message: "选择要导入文献库的 PDF 文件") else {
+                        self.deliver(id: importID, ok: true, result: ["cancelled": true], error: nil)
+                        return
+                    }
+                    let reply = await Task.detached {
+                        await EditBridge.importPDF(
+                            fileURL: fileURL,
+                            collectionKeys: parsed.collectionKeys,
+                            tags: parsed.tags
+                        )
+                    }.value
+                    self.deliver(reply, id: importID)
                     if reply.ok { self.notifyVaultDidChange() }
                 }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.attachPDF":
+            let attachID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                Task { @MainActor in
+                    guard let fileURL = self.pickPDFFile(message: "选择要附加到该文献的 PDF 文件") else {
+                        self.deliver(id: attachID, ok: true, result: ["cancelled": true], error: nil)
+                        return
+                    }
+                    let reply = await Task.detached {
+                        EditBridge.attachPDF(itemKey: itemKey, sourceURL: fileURL)
+                    }.value
+                    self.deliver(reply, id: attachID)
+                    if reply.ok { self.notifyVaultDidChange() }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.delete":
+            let deleteAttachmentID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                mutate(deleteAttachmentID) { EditBridge.deleteAttachment(attachmentKey: attachmentKey) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.reveal":
+            let revealItemID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                Task { @MainActor in
+                    let outcome = await Task.detached {
+                        EditBridge.resolveItemFolderURL(itemKey: itemKey)
+                    }.value
+                    switch outcome {
+                    case .success(let url):
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        self.deliver(id: revealItemID, ok: true, result: ["revealed": true], error: nil)
+                    case .failure(let reply):
+                        self.deliver(reply, id: revealItemID)
+                    }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.reveal":
+            let revealID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                Task { @MainActor in
+                    let outcome = await Task.detached {
+                        EditBridge.resolveAttachmentURL(attachmentKey: attachmentKey)
+                    }.value
+                    switch outcome {
+                    case .success(let url):
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        self.deliver(id: revealID, ok: true, result: ["revealed": true], error: nil)
+                    case .failure(let reply):
+                        self.deliver(reply, id: revealID)
+                    }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "collections.create":
+            let createCollectionID = id
+            do {
+                let parsed = try EditBridge.parseCreateCollection(params)
+                mutate(createCollectionID) {
+                    EditBridge.createCollection(name: parsed.name, parentKey: parsed.parentKey)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "collections.rename":
+            let renameCollectionID = id
+            do {
+                let parsed = try EditBridge.parseRenameCollection(params)
+                mutate(renameCollectionID) {
+                    EditBridge.renameCollection(collectionKey: parsed.collectionKey, name: parsed.name)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "collections.delete":
+            let deleteCollectionID = id
+            do {
+                let collectionKey = try EditBridge.requiredString(params, key: "collectionKey", message: "请指定分类")
+                mutate(deleteCollectionID) { EditBridge.deleteCollection(collectionKey: collectionKey) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -136,11 +286,7 @@ final class QuilloreBridge: NSObject {
             let saveID = id
             do {
                 let saveRequest = try LibraryEditRequest.noteSave(from: params)
-                Task { @MainActor in
-                    let reply = await Task.detached { EditBridge.saveNote(saveRequest) }.value
-                    self.deliver(reply, id: saveID)
-                    if reply.ok { self.notifyVaultDidChange() }
-                }
+                mutate(saveID) { EditBridge.saveNote(saveRequest) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -148,17 +294,76 @@ final class QuilloreBridge: NSObject {
             let deleteID = id
             do {
                 let noteKey = try LibraryEditRequest.noteDeleteKey(from: params)
-                Task { @MainActor in
-                    let reply = await Task.detached { EditBridge.deleteNote(noteKey: noteKey) }.value
-                    self.deliver(reply, id: deleteID)
-                    if reply.ok { self.notifyVaultDidChange() }
-                }
+                mutate(deleteID) { EditBridge.deleteNote(noteKey: noteKey) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
         case "attachments.materialize":
             let attachmentKey = params["attachmentKey"] as? String ?? ""
             finish(id) { await AttachmentDownloadCenter.shared.materialize(attachmentKey: attachmentKey) }
+        case "pdf.open":
+            let openID = id
+            let attachmentKey = params["attachmentKey"] as? String ?? ""
+            let initialPage = Self.intParam(params["initialPage"])
+            let highlightEnabled = Self.boolParam(params["highlightEnabled"])
+            let highlightColor = params["highlightColor"] as? String ?? "#ffd400"
+            Task { @MainActor in
+                guard let pdfContainer = self.pdfContainer else {
+                    self.deliver(id: openID, ok: false, result: nil, error: ["message": "PDF 阅读器不可用", "category": "unexpected"])
+                    return
+                }
+                let reply = await pdfContainer.open(
+                    attachmentKey: attachmentKey,
+                    initialPage: initialPage,
+                    highlightEnabled: highlightEnabled,
+                    highlightColor: highlightColor
+                )
+                self.deliver(reply, id: openID)
+            }
+        case "pdf.layout":
+            let visible = Self.boolParam(params["visible"])
+            let x = Self.doubleParam(params["x"]) ?? 0
+            let y = Self.doubleParam(params["y"]) ?? 0
+            let width = Self.doubleParam(params["width"]) ?? 0
+            let height = Self.doubleParam(params["height"]) ?? 0
+            pdfContainer?.updateLayout(visible: visible, frame: NSRect(x: x, y: y, width: width, height: height))
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.close":
+            pdfContainer?.close()
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.goToPage":
+            let page = Self.intParam(params["page"]) ?? 1
+            pdfContainer?.goToPage(page)
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.zoom":
+            let mode = params["mode"] as? String
+            let action = params["action"] as? String
+            pdfContainer?.zoom(mode: mode, action: action)
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.outline":
+            if let pdfContainer {
+                deliver(pdfContainer.outline(), id: id)
+            } else {
+                deliver(id: id, ok: true, result: ["items": []], error: nil)
+            }
+        case "pdf.setHighlightStyle":
+            let enabled = Self.boolParam(params["enabled"])
+            let color = params["color"] as? String ?? "#ffd400"
+            pdfContainer?.setHighlightStyle(enabled: enabled, color: color)
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.syncAnnotations":
+            let syncID = id
+            Task { @MainActor in
+                await self.pdfContainer?.syncAnnotations()
+                self.deliver(id: syncID, ok: true, result: ["ok": true], error: nil)
+            }
+        case "pdf.focusAnnotation":
+            let focusID = id
+            let key = params["key"] as? String ?? ""
+            Task { @MainActor in
+                await self.pdfContainer?.focusAnnotation(key: key)
+                self.deliver(id: focusID, ok: true, result: ["ok": true], error: nil)
+            }
         case "cli.status":
             finish(id) { CLIBridge.status() }
         case "cli.install":
@@ -304,6 +509,16 @@ final class QuilloreBridge: NSObject {
         }
     }
 
+    private func mutate(_ id: Any, _ work: @escaping @Sendable () async -> SettingsReply) {
+        Task { @MainActor in
+            let reply = await Task.detached(operation: work).value
+            self.deliver(reply, id: id)
+            if reply.ok {
+                self.notifyVaultDidChange()
+            }
+        }
+    }
+
     private func deliver(_ reply: SettingsReply, id: Any) {
         let object = (try? JSONSerialization.jsonObject(with: reply.json)) as? [String: Any]
         if reply.ok {
@@ -316,6 +531,19 @@ final class QuilloreBridge: NSObject {
     /// Folder panel stays on the main thread. Network and Keychain calls do not.
     private func pickVaultDirectory() -> String? {
         pickDirectory(message: "选择文献库文件夹")
+    }
+
+    private func pickPDFFile(message: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.pdf]
+        panel.prompt = "选择"
+        panel.message = message
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 
     private func pickDirectory(message: String, startingAt: String? = nil) -> String? {
@@ -348,6 +576,22 @@ final class QuilloreBridge: NSObject {
         if let number = value as? Int { return Int64(number) }
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.int64Value }
         if let text = value as? String { return Int64(text) }
+        return nil
+    }
+
+    private static func intParam(_ value: Any?) -> Int? {
+        if let number = value as? Int { return number }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.intValue }
+        if let text = value as? String { return Int(text) }
+        return nil
+    }
+
+    private static func doubleParam(_ value: Any?) -> Double? {
+        if value == nil || value is NSNull { return nil }
+        if let number = value as? Double { return number }
+        if let number = value as? Int { return Double(number) }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.doubleValue }
+        if let text = value as? String { return Double(text) }
         return nil
     }
 

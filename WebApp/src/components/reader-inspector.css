@@ -1,0 +1,365 @@
+/* ---------- PDF outline sidebar (left) ---------- */
+
+.pdf-outline-sidebar {
+  width: 220px;
+  flex: none;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 0.5px solid var(--hairline);
+  background: var(--reader);
+}
+
+.pdf-outline-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.pdf-outline-title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.pdf-outline-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 6px 16px;
+}
+
+.pdf-outline-empty {
+  padding: 18px 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pdf-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pdf-outline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pdf-outline-toggle {
+  width: 18px;
+  height: 26px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  color: var(--text-3);
+}
+
+.pdf-outline-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.pdf-outline-spacer {
+  width: 18px;
+  height: 26px;
+  flex: none;
+}
+
+.pdf-outline-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.38;
+  text-align: left;
+}
+
+.pdf-outline-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.pdf-outline-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 550;
+}
+
+.pdf-outline-btn:disabled {
+  color: var(--text-3);
+}
+
+.pdf-outline-label {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.pdf-outline-page {
+  flex: none;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-outline-btn.active .pdf-outline-page {
+  color: var(--accent-text);
+}
+
+/* ---------- PDF right drawer (annotations + info) ---------- */
+
+.pdf-drawer-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.pdf-drawer-tabs .segmented {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.pdf-drawer-tabs .segment {
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.pdf-drawer-count {
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-drawer-tabs .segment.active .pdf-drawer-count {
+  color: var(--text-2);
+}
+
+.pdf-drawer-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+/* ---------- Zotero-grade Info Inspector ---------- */
+
+.pdf-inspector {
+  user-select: text;
+  cursor: auto;
+}
+
+.inspector-header {
+  padding-bottom: 12px;
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.inspector-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.inspector-authors {
+  margin: 6px 0 0;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.inspector-facts {
+  margin: 0;
+  padding: 2px 0;
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.inspector-facts > div {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 8px;
+  padding: 7px 0;
+  align-items: baseline;
+}
+
+.inspector-facts > div + div {
+  border-top: 0.5px solid var(--hairline);
+}
+
+.inspector-facts dt {
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.inspector-facts dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.inspector-facts .chips {
+  gap: 4px;
+}
+
+.inspector-facts .chip {
+  height: auto;
+  min-height: 20px;
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.inspector-facts .tag {
+  font-size: 11px;
+}
+
+/* Keep CollectionEditor / TagEditor popovers aligned inside the 280px drawer */
+.inspector-facts .edit-pop {
+  left: auto;
+  right: 0;
+  width: 244px;
+  max-width: calc(100vw - 32px);
+}
+
+.inspector-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  color: var(--accent-text);
+  overflow-wrap: anywhere;
+}
+
+.inspector-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.inspector-cite-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inspector-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.inspector-copy-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.inspector-abstract {
+  margin-top: 12px;
+}
+
+.inspector-abstract-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 0;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.inspector-abstract-toggle:hover {
+  color: var(--text);
+}
+
+.inspector-abstract-body {
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  font-family: var(--serif);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inspector-abstract-empty {
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* ---------- PDF toolbar polish ---------- */
+
+.pdf-zoom-pill {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-fit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+}
+
+.pdf-fit-group .pdf-tool-btn {
+  padding: 0 8px;
+}
+
+.pdf-fit-group .pdf-tool-btn.active {
+  background: var(--raised);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-raised);
+}

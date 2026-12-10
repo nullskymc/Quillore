@@ -12,11 +12,11 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
     /// the page downloads them with `attachments.materialize`.
     var missingPDFResolver: (any PDFMissingFileResolver)?
 
-    private var stopped = Set<ObjectIdentifier>()
+    private var activeTasks = Set<ObjectIdentifier>()
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let taskID = ObjectIdentifier(urlSchemeTask as AnyObject)
-        guard !stopped.contains(taskID) else { return }
+        activeTasks.insert(taskID)
         guard let url = urlSchemeTask.request.url, url.scheme?.lowercased() == Self.scheme else {
             finish(urlSchemeTask, id: taskID, error: URLError(.badURL))
             return
@@ -29,7 +29,7 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
             finish(urlSchemeTask, id: taskID, error: URLError(.fileDoesNotExist))
             return
         }
-        guard !stopped.contains(taskID) else { return }
+        guard activeTasks.contains(taskID) else { return }
         let headers = [
             "Content-Type": resource.mimeType,
             "Content-Length": String(resource.data.count),
@@ -40,27 +40,27 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
             finish(urlSchemeTask, id: taskID, error: URLError(.cannotParseResponse))
             return
         }
-        guard !stopped.contains(taskID) else { return }
+        guard activeTasks.contains(taskID) else { return }
         urlSchemeTask.didReceive(response)
         urlSchemeTask.didReceive(resource.data)
         urlSchemeTask.didFinish()
-        stopped.remove(taskID)
+        activeTasks.remove(taskID)
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
-        stopped.insert(ObjectIdentifier(urlSchemeTask as AnyObject))
+        activeTasks.remove(ObjectIdentifier(urlSchemeTask as AnyObject))
     }
 
     private func finish(_ task: any WKURLSchemeTask, id: ObjectIdentifier, error: any Error) {
-        guard !stopped.contains(id) else { return }
+        guard activeTasks.remove(id) != nil else { return }
         task.didFailWithError(error)
-        stopped.remove(id)
     }
 
     private func servePDF(_ task: any WKURLSchemeTask, id: ObjectIdentifier, url: URL) {
         let method = task.request.httpMethod?.uppercased() ?? "GET"
         let range = task.request.value(forHTTPHeaderField: "Range")
         Task { @MainActor in
+            guard self.activeTasks.contains(id) else { return }
             if method == "OPTIONS" {
                 self.complete(task, id: id, status: 204, headers: PDFScheme.corsHeaders, body: Data())
                 return
@@ -73,7 +73,7 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
             let plan = await Task.detached {
                 await PDFScheme.plan(url: url, range: range)
             }.value
-            guard !self.stopped.contains(id) else { return }
+            guard self.activeTasks.contains(id) else { return }
             switch plan {
             case .bytes(let status, let headers, let body):
                 self.complete(task, id: id, status: status, headers: headers, body: method == "HEAD" ? Data() : body)
@@ -88,7 +88,7 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private func complete(_ task: any WKURLSchemeTask, id: ObjectIdentifier, status: Int, headers: [String: String], body: Data) {
-        guard !stopped.contains(id) else { return }
+        guard activeTasks.contains(id) else { return }
         guard let url = task.request.url,
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)
         else {
@@ -99,21 +99,22 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
         if !body.isEmpty {
             task.didReceive(body)
         }
-        guard !stopped.contains(id) else { return }
+        guard activeTasks.remove(id) != nil else { return }
         task.didFinish()
-        stopped.remove(id)
     }
 
     /// Reads the requested slice with `FileHandle` and forwards each chunk. The file is not loaded whole.
     private func streamFile(_ task: any WKURLSchemeTask, id: ObjectIdentifier, file: PDFSchemeFile) async {
-        guard !stopped.contains(id), let url = task.request.url,
+        guard activeTasks.contains(id), let url = task.request.url,
               let response = HTTPURLResponse(url: url, statusCode: file.status, httpVersion: "HTTP/1.1", headerFields: file.headers)
-        else { return }
+        else {
+            activeTasks.remove(id)
+            return
+        }
         task.didReceive(response)
         if file.count <= 0 {
-            guard !stopped.contains(id) else { return }
+            guard activeTasks.remove(id) != nil else { return }
             task.didFinish()
-            stopped.remove(id)
             return
         }
         let source = file.url
@@ -144,12 +145,11 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
         for await data in chunks {
-            if stopped.contains(id) { return }
+            if !activeTasks.contains(id) { return }
             task.didReceive(data)
         }
-        guard !stopped.contains(id) else { return }
+        guard activeTasks.remove(id) != nil else { return }
         task.didFinish()
-        stopped.remove(id)
     }
 }
 

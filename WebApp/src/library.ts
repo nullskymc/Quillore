@@ -1,5 +1,35 @@
+import { signal } from "@preact/signals"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
+
+export type SortBy = "added" | "year" | "title" | "author"
+export type SortDir = "asc" | "desc"
+export type ListDensity = "card" | "compact"
+
+const SUBCOLLECTIONS_STORAGE_KEY = "quillore.includeSubcollections"
+
+function readIncludeSubcollections(): boolean {
+  try {
+    const saved = window.localStorage.getItem(SUBCOLLECTIONS_STORAGE_KEY)
+    if (saved === "false") return false
+    if (saved === "true") return true
+  } catch {
+    // Ignore storage access failures.
+  }
+  return true
+}
+
+export const includeSubcollections = signal<boolean>(readIncludeSubcollections())
+
+export function toggleIncludeSubcollections(): void {
+  const next = !includeSubcollections.value
+  includeSubcollections.value = next
+  try {
+    window.localStorage.setItem(SUBCOLLECTIONS_STORAGE_KEY, String(next))
+  } catch {
+    // Ignore storage access failures.
+  }
+}
 
 export const virtualCollections = [
   { key: "all", name: "全部文献" },
@@ -41,8 +71,67 @@ function scope(collectionKey: string): LibraryItem[] {
       .sort((left, right) => (right.lastOpenedAt ?? 0) - (left.lastOpenedAt ?? 0) || left.key.localeCompare(right.key))
   }
   if (collectionKey === "unfiled") return libraryItems.filter((item) => item.collectionKeys.length === 0)
+  if (!includeSubcollections.value) {
+    return libraryItems.filter((item) => item.collectionKeys.includes(collectionKey))
+  }
   const keys = descendantKeys(collectionKey)
   return libraryItems.filter((item) => item.collectionKeys.some((key) => keys.has(key)))
+}
+
+export type ScopedTag = {
+  tag: string
+  count: number
+}
+
+export function tagsInScope(collectionKey: string): ScopedTag[] {
+  const counts = new Map<string, number>()
+  for (const item of scope(collectionKey)) {
+    for (const tag of item.tags) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1)
+    }
+  }
+  return [...counts.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((left, right) => right.count - left.count || left.tag.localeCompare(right.tag, "zh"))
+}
+
+function addedTimestamp(item: LibraryItem, collectionKey: string): number {
+  if (collectionKey === "recent") {
+    return item.lastOpenedAt ?? item.createdAt ?? item.updatedAt ?? 0
+  }
+  return item.createdAt ?? item.updatedAt ?? 0
+}
+
+export function sortLibraryItems(items: LibraryItem[], sortBy: SortBy, sortDir: SortDir, collectionKey: string): LibraryItem[] {
+  const factor = sortDir === "asc" ? 1 : -1
+  return [...items].sort((left, right) => {
+    if (sortBy === "added") {
+      const leftTs = addedTimestamp(left, collectionKey)
+      const rightTs = addedTimestamp(right, collectionKey)
+      if (leftTs !== rightTs) return (leftTs - rightTs) * factor
+      if (left.year !== right.year) return (left.year - right.year) * factor
+      return left.key.localeCompare(right.key) * factor
+    }
+    if (sortBy === "year") {
+      const leftMissing = left.year <= 0
+      const rightMissing = right.year <= 0
+      if (leftMissing !== rightMissing) return leftMissing ? 1 : -1
+      if (left.year !== right.year) return (left.year - right.year) * factor
+      return left.title.localeCompare(right.title, "zh")
+    }
+    if (sortBy === "title") {
+      const cmp = left.title.localeCompare(right.title, "zh", { sensitivity: "base" })
+      if (cmp !== 0) return cmp * factor
+      return left.key.localeCompare(right.key)
+    }
+    const leftAuthor = left.authors[0] ?? ""
+    const rightAuthor = right.authors[0] ?? ""
+    if (!leftAuthor && rightAuthor) return 1
+    if (leftAuthor && !rightAuthor) return -1
+    const cmp = leftAuthor.localeCompare(rightAuthor, "zh", { sensitivity: "base" })
+    if (cmp !== 0) return cmp * factor
+    return (left.year - right.year) * -1 || left.title.localeCompare(right.title, "zh")
+  })
 }
 
 export function itemsFor(collectionKey: string, rawQuery: string): LibraryItem[] {

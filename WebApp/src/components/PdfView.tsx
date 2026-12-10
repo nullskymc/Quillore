@@ -1,10 +1,7 @@
-import { getDocument, GlobalWorkerOptions, TextLayer, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist"
-import { useEffect, useRef, useState } from "preact/hooks"
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
-import { mergeLineRects, normalizePdfRect } from "../annotation-geometry"
+import { signal } from "@preact/signals"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
-  annotations,
-  createAnnotation,
+  annotationSidebarOpen,
   highlightColor,
   highlightMode,
   loadAnnotations,
@@ -12,23 +9,46 @@ import {
   parseDownloadEvent,
   type PdfAnnotation,
 } from "../annotations-state"
-import { bridgeAvailable, setAttachmentDownloadListener, vaultRevision } from "../bridge"
+import {
+  bridgeAvailable,
+  callBridge,
+  setAnnotationsChangedListener,
+  setAttachmentDownloadListener,
+  setPdfErrorListener,
+  setPdfStateListener,
+  vaultRevision,
+} from "../bridge"
+import { editModalOpen } from "../edit-state"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
-import { focusedChildKey } from "../state"
-import type { Attachment, LibraryItem } from "../types"
-import { AnnotationCard, AnnotationLayer, AnnotationSidebar, AnnotationTools, DownloadPanel, SelectionMenu } from "./Annotations"
+import { conflictsOpen, focusMode, focusedChildKey, settingsOpen } from "../state"
+import type { Attachment, LibraryItem, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import { AnnotationSidebar, AnnotationTools, DownloadPanel, rightInspectorTab } from "./Annotations"
+import { ChevronIcon } from "./Icons"
+import "./reader-inspector.css"
 
-GlobalWorkerOptions.workerSrc = workerUrl
-
-type PageBox = { width: number; height: number }
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
-type MenuState = { x: number; y: number; text: string; rects: number[][]; pageIndex: number; pageHeight: number }
-type CardState = { key: string; x: number; y: number }
 
-function pdfURL(key: string): string | null {
-  if (bridgeAvailable()) return `quillore://pdf/${encodeURIComponent(key)}`
-  if (import.meta.env.DEV && __QUILLORE_DEV_PDF__) return `/pdf/${encodeURIComponent(key)}`
-  return null
+const outlineSidebarOpen = signal(false)
+
+function OutlineIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      className="icon"
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 4 H3.01 M6 4 H13" />
+      <path d="M5 8 H5.01 M8 8 H13" />
+      <path d="M5 12 H5.01 M8 12 H13" />
+    </svg>
+  )
 }
 
 function chosenPdf(item: LibraryItem): Attachment | null {
@@ -48,123 +68,340 @@ function downloadDemo(): "progress" | "failed" | null {
   return null
 }
 
+function resolveZoomMode(rawMode: unknown, rawFit: unknown): PdfZoomMode {
+  if (rawMode === "fit-width" || rawMode === "fit-page" || rawMode === "manual") return rawMode
+  return rawFit === true ? "fit-width" : "manual"
+}
+
+function parseStateEvent(payload: unknown): PdfStateEvent | null {
+  if (!payload || typeof payload !== "object") return null
+  const record = payload as Record<string, unknown>
+  const currentPage = Number(record.currentPage)
+  const pageCount = Number(record.pageCount)
+  const scale = Number(record.scale)
+  if (!Number.isFinite(currentPage) || !Number.isFinite(pageCount) || !Number.isFinite(scale)) return null
+  const zoomMode = resolveZoomMode(record.zoomMode, record.fitMode)
+  return {
+    currentPage: Math.max(1, Math.trunc(currentPage)),
+    pageCount: Math.max(0, Math.trunc(pageCount)),
+    scale: Math.max(0.1, scale),
+    fitMode: record.fitMode === true || zoomMode !== "manual",
+    zoomMode,
+  }
+}
+
+function parseOutlineNode(raw: unknown): PdfOutlineNode | null {
+  if (!raw || typeof raw !== "object") return null
+  const record = raw as Record<string, unknown>
+  const title = typeof record.title === "string" ? record.title.trim() : ""
+  if (!title) return null
+  const rawPage = record.page
+  const page = typeof rawPage === "number" && Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : null
+  const children = Array.isArray(record.children)
+    ? record.children.map(parseOutlineNode).filter((node): node is PdfOutlineNode => node !== null)
+    : []
+  return { title, page, children }
+}
+
+function parseOutlineResult(payload: unknown): PdfOutlineNode[] {
+  if (!payload || typeof payload !== "object") return []
+  const items = (payload as { items?: unknown }).items
+  if (!Array.isArray(items)) return []
+  return items.map(parseOutlineNode).filter((node): node is PdfOutlineNode => node !== null)
+}
+
+function activeOutlinePath(nodes: PdfOutlineNode[], currentPage: number, prefix = ""): string | null {
+  let active: string | null = null
+  nodes.forEach((node, index) => {
+    const path = prefix ? `${prefix}.${index}` : String(index)
+    if (node.page !== null && node.page <= currentPage) active = path
+    if (node.children.length > 0) {
+      const childActive = activeOutlinePath(node.children, currentPage, path)
+      if (childActive) active = childActive
+    }
+  })
+  return active
+}
+
+function OutlineBranch({
+  nodes,
+  depth,
+  prefix,
+  activePath,
+  collapsed,
+  onToggle,
+  onGoToPage,
+}: {
+  nodes: PdfOutlineNode[]
+  depth: number
+  prefix: string
+  activePath: string | null
+  collapsed: Set<string>
+  onToggle: (path: string) => void
+  onGoToPage: (page: number) => void
+}) {
+  const indent = Math.min(depth, 5) * 12
+  return (
+    <ul className="pdf-outline-list">
+      {nodes.map((node, index) => {
+        const path = prefix ? `${prefix}.${index}` : String(index)
+        const hasChildren = node.children.length > 0
+        const isCollapsed = collapsed.has(path)
+        const isActive = activePath === path
+        return (
+          <li key={path}>
+            <div className="pdf-outline-row" style={{ paddingLeft: `${indent}px` }}>
+              {hasChildren ? (
+                <button
+                  type="button"
+                  className="pdf-outline-toggle"
+                  aria-label={isCollapsed ? "展开子目录" : "收起子目录"}
+                  aria-expanded={!isCollapsed}
+                  onClick={() => onToggle(path)}
+                >
+                  <ChevronIcon open={!isCollapsed} size={11} />
+                </button>
+              ) : (
+                <span className="pdf-outline-spacer" aria-hidden="true" />
+              )}
+              <button
+                type="button"
+                className={isActive ? "pdf-outline-btn active" : "pdf-outline-btn"}
+                title={node.title}
+                disabled={node.page === null}
+                onClick={() => {
+                  if (node.page !== null) onGoToPage(node.page)
+                }}
+              >
+                <span className="pdf-outline-label">{node.title}</span>
+                {node.page !== null ? <span className="pdf-outline-page">{node.page}</span> : null}
+              </button>
+            </div>
+            {hasChildren && !isCollapsed ? (
+              <OutlineBranch
+                nodes={node.children}
+                depth={depth + 1}
+                prefix={path}
+                activePath={activePath}
+                collapsed={collapsed}
+                onToggle={onToggle}
+                onGoToPage={onGoToPage}
+              />
+            ) : null}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function OutlineSidebar({
+  attachmentKey,
+  items,
+  loading,
+  currentPage,
+  onGoToPage,
+}: {
+  attachmentKey: string
+  items: PdfOutlineNode[]
+  loading: boolean
+  currentPage: number
+  onGoToPage: (page: number) => void
+}) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
+
+  useEffect(() => {
+    setCollapsed(new Set())
+  }, [attachmentKey])
+
+  const activePath = useMemo(() => activeOutlinePath(items, currentPage), [items, currentPage])
+
+  const togglePath = (path: string) => {
+    setCollapsed((previous) => {
+      const next = new Set(previous)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+  }
+
+  return (
+    <aside className="pdf-outline-sidebar" aria-label="文档目录">
+      <div className="pdf-outline-head">
+        <span className="pdf-outline-title">目录</span>
+      </div>
+      <div className="pdf-outline-scroll">
+        {loading ? (
+          <p className="pdf-outline-empty">正在加载目录…</p>
+        ) : items.length === 0 ? (
+          <p className="pdf-outline-empty">这篇 PDF 没有书签目录。</p>
+        ) : (
+          <OutlineBranch
+            nodes={items}
+            depth={0}
+            prefix=""
+            activePath={activePath}
+            collapsed={collapsed}
+            onToggle={togglePath}
+            onGoToPage={onGoToPage}
+          />
+        )}
+      </div>
+    </aside>
+  )
+}
+
 export function PdfView({
   item,
-  scrollRef,
   initialPage = null,
 }: {
   item: LibraryItem
-  scrollRef: { current: HTMLElement | null }
   initialPage?: number | null
 }) {
   const attachment = chosenPdf(item)
-  const stageRef = useRef<HTMLDivElement>(null)
-  const pagesRef = useRef<HTMLDivElement>(null)
-  const docRef = useRef<PDFDocumentProxy | null>(null)
-  const [doc, setDoc] = useState<PDFDocumentProxy | null>(null)
-  const [boxes, setBoxes] = useState<PageBox[]>([])
-  const [stageWidth, setStageWidth] = useState(0)
-  const [mode, setMode] = useState<"fit" | number>("fit")
-  const [visible, setVisible] = useState<number[]>([])
+  const stageSlotRef = useRef<HTMLDivElement>(null)
+  const [pageCount, setPageCount] = useState(0)
   const [current, setCurrent] = useState(1)
+  const [scale, setScale] = useState(1)
+  const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
+  const [outline, setOutline] = useState<PdfOutlineNode[]>([])
+  const [outlineLoading, setOutlineLoading] = useState(false)
   const [phase, setPhase] = useState<Phase>("loading")
   const [message, setMessage] = useState("")
+  const [notice, setNotice] = useState("")
   const [progress, setProgress] = useState({ completed: 0, total: 0 })
   const [reloadToken, setReloadToken] = useState(0)
-  const [menu, setMenu] = useState<MenuState | null>(null)
-  const [card, setCard] = useState<CardState | null>(null)
   const demo = downloadDemo()
-
-  const url = attachment ? pdfURL(attachment.key) : null
-  const baseWidth = boxes[0]?.width ?? 612
-  const fitScale = stageWidth > 64 ? Math.min(2.5, Math.max(0.4, (stageWidth - 48) / baseWidth)) : 1
-  const scale = mode === "fit" ? fitScale : mode
-  const selecting = highlightMode.value
   const revision = vaultRevision.value
+  const modalOpen = settingsOpen.value || conflictsOpen.value || editModalOpen.value
+  const sidebarOpen = annotationSidebarOpen.value
+  const inspectorTab = rightInspectorTab.value
+  const outlineOpen = outlineSidebarOpen.value
+  const focused = focusMode.value
+  const selecting = highlightMode.value
+  const color = highlightColor.value
+  const nativeAvailable = bridgeAvailable()
 
   useEffect(() => {
-    const stage = pagesRef.current ?? stageRef.current
-    if (!stage) return
-    const observer = new ResizeObserver(() => setStageWidth(stage.clientWidth))
-    observer.observe(stage)
-    setStageWidth(stage.clientWidth)
-    return () => observer.disconnect()
-  }, [url, phase])
+    setPdfStateListener((payload) => {
+      const next = parseStateEvent(payload)
+      if (!next) return
+      setCurrent(next.currentPage)
+      setPageCount(next.pageCount)
+      setScale(next.scale)
+      setZoomMode(next.zoomMode ?? (next.fitMode ? "fit-width" : "manual"))
+    })
+    setPdfErrorListener((payload) => {
+      if (!payload || typeof payload !== "object") return
+      const text = (payload as { message?: unknown }).message
+      if (typeof text === "string" && text.trim()) {
+        setNotice(text)
+      }
+    })
+    return () => {
+      setPdfStateListener(() => {})
+      setPdfErrorListener(() => {})
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(""), 3200)
+    return () => window.clearTimeout(timer)
+  }, [notice])
 
   useEffect(() => {
     if (!attachment) return
     void loadAnnotations(attachment.key)
+    if (nativeAvailable && phase === "ready") {
+      void callBridge("pdf.syncAnnotations").catch(() => undefined)
+    }
   }, [attachment?.key, revision])
 
   useEffect(() => {
-    if (!attachment || !url || demo) return
+    if (!attachment) return
+    setAnnotationsChangedListener((payload) => {
+      if (!payload || typeof payload !== "object") return
+      const key = (payload as { attachmentKey?: unknown }).attachmentKey
+      if (key === attachment.key) {
+        void loadAnnotations(attachment.key)
+      }
+    })
+    return () => setAnnotationsChangedListener(() => {})
+  }, [attachment?.key])
+
+  useEffect(() => {
+    if (!attachment || demo) return
+    if (!nativeAvailable) {
+      setPhase("error")
+      setMessage("PDFKit 阅读器需要在 macOS 应用中使用。")
+      return
+    }
     let cancelled = false
-    let task: ReturnType<typeof getDocument> | null = null
     setPhase("loading")
     setMessage("")
-    setBoxes([])
-    setVisible([])
+    setNotice("")
+    setPageCount(0)
     setCurrent(1)
-    setMenu(null)
-    setCard(null)
+    setScale(1)
+    setZoomMode("fit-width")
+    setOutline([])
 
     void (async () => {
-      const probe = await probePDF(url)
-      if (cancelled) return
-      if (probe.kind === "missing") {
-        if (!probe.downloadable) {
-          setPhase("unavailable")
-          return
-        }
-        setPhase("downloading")
-        setProgress({ completed: 0, total: probe.total || 0 })
-        let failure = ""
-        setAttachmentDownloadListener((payload) => {
-          const event = parseDownloadEvent(payload)
-          if (!event || event.attachmentKey !== attachment.key) return
-          setProgress({ completed: event.bytesCompleted, total: event.totalBytes })
-          if (event.state === "failed") failure = event.message || "下载失败"
-        })
-        try {
-          await materializeAttachment(attachment.key)
-          if (cancelled) return
-          setReloadToken((value) => value + 1)
-        } catch (error) {
-          if (cancelled) return
-          setMessage(failure || (error instanceof Error ? error.message : "下载失败"))
-          setPhase("download-failed")
-        } finally {
-          setAttachmentDownloadListener(() => {})
-        }
-        return
-      }
-      if (probe.kind === "failed") {
-        setPhase("error")
-        setMessage(probe.message)
-        return
-      }
-      task = getDocument({ url, disableAutoFetch: true, rangeChunkSize: 65536 })
       try {
-        const loaded = await task.promise
-        if (cancelled) {
-          await loaded.cleanup()
+        const result = (await callBridge(
+          "pdf.open",
+          {
+            attachmentKey: attachment.key,
+            initialPage,
+            highlightEnabled: highlightMode.value,
+            highlightColor: highlightColor.value,
+          },
+          0,
+        )) as PdfOpenResult
+        if (cancelled) return
+
+        if (result.status === "missing") {
+          if (!result.downloadable) {
+            setPhase("unavailable")
+            return
+          }
+          setPhase("downloading")
+          setProgress({ completed: 0, total: 0 })
+          let failure = ""
+          setAttachmentDownloadListener((payload) => {
+            const event = parseDownloadEvent(payload)
+            if (!event || event.attachmentKey !== attachment.key) return
+            setProgress({ completed: event.bytesCompleted, total: event.totalBytes })
+            if (event.state === "failed") failure = event.message || "下载失败"
+          })
+          try {
+            await materializeAttachment(attachment.key)
+            if (cancelled) return
+            setReloadToken((value) => value + 1)
+          } catch (error) {
+            if (cancelled) return
+            setMessage(failure || (error instanceof Error ? error.message : "下载失败"))
+            setPhase("download-failed")
+          } finally {
+            setAttachmentDownloadListener(() => {})
+          }
           return
         }
-        docRef.current = loaded
-        setDoc(loaded)
-        const next: PageBox[] = []
-        for (let index = 1; index <= loaded.numPages; index += 1) {
-          const page = await loaded.getPage(index)
-          const viewport = page.getViewport({ scale: 1 })
-          next.push({ width: viewport.width, height: viewport.height })
-        }
-        if (cancelled) {
-          await loaded.cleanup()
+
+        if (result.status === "error") {
+          setPhase("error")
+          setMessage(result.message || "无法打开 PDF")
           return
         }
-        setBoxes(next)
-        setVisible(Array.from({ length: Math.min(3, next.length) }, (_, index) => index + 1))
-        setPhase("ready")
+
+        if (result.status === "ready") {
+          setPageCount(result.pageCount ?? 0)
+          setCurrent(result.currentPage ?? 1)
+          setScale(result.scale ?? 1)
+          setZoomMode(result.zoomMode ?? (result.fitMode === false ? "manual" : "fit-width"))
+          setPhase("ready")
+        }
       } catch (error) {
         if (cancelled) return
         setPhase("error")
@@ -174,182 +411,93 @@ export function PdfView({
 
     return () => {
       cancelled = true
-      void task?.destroy()
-      const currentDoc = docRef.current
-      docRef.current = null
-      setDoc(null)
-      if (currentDoc) void currentDoc.cleanup()
+      void callBridge("pdf.close").catch(() => undefined)
     }
-  }, [url, attachment?.key, reloadToken, demo])
+  }, [attachment?.key, reloadToken, demo, nativeAvailable])
 
   useEffect(() => {
-    if (!initialPage || boxes.length === 0) return
-    const page = Math.min(boxes.length, Math.max(1, Math.trunc(initialPage)))
-    reveal(page)
-    const timer = window.setTimeout(() => {
-      scrollRef.current?.querySelector(`[data-pdf-page="${page}"]`)?.scrollIntoView({ block: "start" })
-    }, 40)
-    return () => window.clearTimeout(timer)
-  }, [initialPage, boxes.length, url])
-
-  useEffect(() => {
-    const root = scrollRef.current
-    const stage = stageRef.current
-    if (!root || !stage || boxes.length === 0) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setVisible((prev) => {
-          const next = new Set(prev)
-          let best = 0
-          let bestRatio = 0
-          for (const entry of entries) {
-            const page = Number((entry.target as HTMLElement).dataset.pdfPage)
-            if (!page) continue
-            if (entry.isIntersecting) next.add(page)
-            else next.delete(page)
-            if (entry.isIntersecting && entry.intersectionRatio >= bestRatio) {
-              bestRatio = entry.intersectionRatio
-              best = page
-            }
-          }
-          if (best) setCurrent(best)
-          const sorted = [...next].sort((left, right) => left - right)
-          if (sorted.length === prev.length && sorted.every((page, index) => page === prev[index])) return prev
-          return sorted
-        })
-      },
-      { root, rootMargin: "900px 0px", threshold: [0, 0.25, 0.6, 1] },
-    )
-    for (const node of stage.querySelectorAll("[data-pdf-page]")) observer.observe(node)
-    return () => observer.disconnect()
-  }, [boxes, scrollRef, url, phase])
-
-  useEffect(() => {
-    const loaded = docRef.current
-    const stage = stageRef.current
-    if (!loaded || !stage || phase !== "ready") return
+    if (!nativeAvailable || phase !== "ready" || !attachment) {
+      setOutline([])
+      setOutlineLoading(false)
+      return
+    }
     let cancelled = false
-    const tasks: RenderTask[] = []
-    const layers: TextLayer[] = []
-    for (const pageNumber of visible) {
-      const host = stage.querySelector<HTMLElement>(`[data-pdf-page="${pageNumber}"] .pdf-sheet`)
-      const canvas = host?.querySelector("canvas")
-      const textHost = host?.querySelector<HTMLElement>(".textLayer")
-      if (!host || !canvas || !textHost) continue
-      const box = boxes[pageNumber - 1]
-      if (!box) continue
-      void loaded.getPage(pageNumber).then((page) => {
-        if (cancelled) return
-        const viewport = page.getViewport({ scale })
-        const output = window.devicePixelRatio || 1
-        canvas.width = Math.floor(viewport.width * output)
-        canvas.height = Math.floor(viewport.height * output)
-        canvas.style.width = `${viewport.width}px`
-        canvas.style.height = `${viewport.height}px`
-        const renderTask = page.render(output === 1 ? { canvas, viewport } : { canvas, viewport, transform: [output, 0, 0, output, 0, 0] })
-        tasks.push(renderTask)
-        textHost.replaceChildren()
-        const layer = new TextLayer({ textContentSource: page.streamTextContent(), container: textHost, viewport })
-        layers.push(layer)
-        void layer.render()
-      })
-    }
+    setOutlineLoading(true)
+    void (async () => {
+      try {
+        const result = await callBridge("pdf.outline")
+        if (!cancelled) setOutline(parseOutlineResult(result))
+      } catch {
+        if (!cancelled) setOutline([])
+      } finally {
+        if (!cancelled) setOutlineLoading(false)
+      }
+    })()
     return () => {
       cancelled = true
-      for (const task of tasks) task.cancel()
-      for (const layer of layers) layer.cancel()
     }
-  }, [visible, scale, phase, boxes])
+  }, [phase, attachment?.key, nativeAvailable])
 
-  function reveal(page: number) {
-    setCurrent(page)
-    setVisible((prev) => {
-      const next = new Set(prev)
-      next.add(page)
-      if (page > 1) next.add(page - 1)
-      if (page < boxes.length) next.add(page + 1)
-      return [...next].sort((left, right) => left - right)
-    })
-  }
+  useEffect(() => {
+    if (!nativeAvailable || phase !== "ready" || !initialPage) return
+    void callBridge("pdf.goToPage", { page: initialPage }).catch(() => undefined)
+  }, [initialPage, attachment?.key, phase, nativeAvailable])
+
+  useEffect(() => {
+    if (!nativeAvailable || phase !== "ready") return
+    void callBridge("pdf.setHighlightStyle", { enabled: selecting, color }).catch(() => undefined)
+  }, [selecting, color, phase, nativeAvailable])
+
+  useEffect(() => {
+    if (!nativeAvailable) return
+    function syncLayout() {
+      const slot = stageSlotRef.current
+      if (phase !== "ready" || modalOpen || !slot) {
+        void callBridge("pdf.layout", { visible: false }).catch(() => undefined)
+        return
+      }
+      const rect = slot.getBoundingClientRect()
+      if (rect.width < 10 || rect.height < 10) {
+        void callBridge("pdf.layout", { visible: false }).catch(() => undefined)
+        return
+      }
+      void callBridge("pdf.layout", {
+        visible: true,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+      }).catch(() => undefined)
+    }
+
+    const slot = stageSlotRef.current
+    const observer = slot ? new ResizeObserver(syncLayout) : null
+    if (slot && observer) observer.observe(slot)
+    window.addEventListener("resize", syncLayout)
+    const raf = window.requestAnimationFrame(syncLayout)
+    syncLayout()
+
+    return () => {
+      window.cancelAnimationFrame(raf)
+      window.removeEventListener("resize", syncLayout)
+      observer?.disconnect()
+    }
+  }, [phase, modalOpen, sidebarOpen, outlineOpen, focused, attachment?.key, nativeAvailable])
 
   function goToPage(target: number) {
-    if (boxes.length === 0) return
-    const page = Math.min(boxes.length, Math.max(1, target))
-    reveal(page)
-    window.requestAnimationFrame(() => {
-      scrollRef.current?.querySelector<HTMLElement>(`[data-pdf-page="${page}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" })
-    })
-  }
-
-  async function captureSelection(): Promise<MenuState | null> {
-    const loaded = docRef.current
-    const selection = window.getSelection()
-    if (!loaded || !selection || selection.isCollapsed || selection.rangeCount === 0) return null
-    const anchor = selection.anchorNode
-    const element = anchor instanceof Element ? anchor : anchor?.parentElement
-    const pageNode = element?.closest<HTMLElement>("[data-pdf-page]")
-    const sheet = pageNode?.querySelector<HTMLElement>(".pdf-sheet")
-    if (!pageNode || !sheet || !stageRef.current?.contains(pageNode)) return null
-    const pageNumber = Number(pageNode.dataset.pdfPage)
-    const box = boxes[pageNumber - 1]
-    if (!pageNumber || !box) return null
-    const bounds = sheet.getBoundingClientRect()
-    const relative = [...selection.getRangeAt(0).getClientRects()]
-      .map((rect) => ({
-        left: rect.left - bounds.left,
-        top: rect.top - bounds.top,
-        right: rect.right - bounds.left,
-        bottom: rect.bottom - bounds.top,
-      }))
-      .filter((rect) => rect.right > rect.left && rect.bottom > rect.top)
-    const merged = mergeLineRects(relative)
-    if (merged.length === 0) return null
-    const page = await loaded.getPage(pageNumber)
-    const viewport = page.getViewport({ scale })
-    const rects = merged.map((rect) => {
-      const [x1, yTop] = viewport.convertToPdfPoint(rect.left, rect.top).map(Number)
-      const [x2, yBottom] = viewport.convertToPdfPoint(rect.right, rect.bottom).map(Number)
-      return normalizePdfRect(x1, yBottom, x2, yTop)
-    })
-    const text = selection.toString().replace(/\s+/g, " ").trim()
-    if (!text) return null
-    const host = selection.getRangeAt(0).getBoundingClientRect()
-    return { x: host.left, y: host.bottom + 8, text, rects, pageIndex: pageNumber - 1, pageHeight: box.height }
-  }
-
-  async function addHighlight(source: MenuState, comment?: string) {
-    if (!attachment) return
-    const created = await createAnnotation({
-      attachmentKey: attachment.key,
-      type: "highlight",
-      color: highlightColor.value,
-      pageIndex: source.pageIndex,
-      rects: source.rects,
-      text: source.text,
-      comment,
-      pageLabel: String(source.pageIndex + 1),
-      textOffset: 0,
-      pageHeight: source.pageHeight,
-    })
-    window.getSelection()?.removeAllRanges()
-    setMenu(null)
-    if (comment !== undefined) setCard({ key: created.key, x: source.x, y: source.y })
+    if (!nativeAvailable || pageCount === 0) return
+    const page = Math.min(pageCount, Math.max(1, target))
+    void callBridge("pdf.goToPage", { page }).catch(() => undefined)
   }
 
   function jump(annotation: PdfAnnotation) {
-    const page = Math.min(boxes.length, Math.max(1, annotation.pageIndex + 1))
-    reveal(page)
-    window.setTimeout(() => {
-      const node = scrollRef.current?.querySelector<HTMLElement>(`[data-pdf-page="${page}"]`)
-      node?.scrollIntoView({ block: "center" })
-      const mark = node?.querySelector<HTMLElement>(`[data-ann="${annotation.key}"]`)
-      const rect = mark?.getBoundingClientRect()
-      setCard({
-        key: annotation.key,
-        x: rect ? rect.left : window.innerWidth - 300,
-        y: rect ? rect.bottom + 8 : 120,
-      })
-    }, 180)
+    if (!nativeAvailable) return
+    void callBridge("pdf.focusAnnotation", { key: annotation.key }).catch(() => undefined)
+  }
+
+  function setZoom(params: Record<string, unknown>) {
+    if (!nativeAvailable || phase !== "ready") return
+    void callBridge("pdf.zoom", params).catch(() => undefined)
   }
 
   if (!attachment) {
@@ -384,15 +532,6 @@ export function PdfView({
     )
   }
 
-  if (!url) {
-    return (
-      <div className="pdf-status">
-        <p>开发模式无 PDF</p>
-        <p className="muted">设置 QUILLORE_DEV_VAULT 后可在浏览器里打开库内的 PDF。</p>
-      </div>
-    )
-  }
-
   if (phase === "unavailable") {
     const state = availability(attachment)
     return (
@@ -405,7 +544,7 @@ export function PdfView({
 
   if (phase === "downloading" || phase === "download-failed") {
     return (
-      <div className="pdf-view" ref={stageRef}>
+      <div className="pdf-view">
         <DownloadPanel
           title={attachment.title || attachment.filename || "PDF"}
           phase={phase === "download-failed" ? "failed" : "downloading"}
@@ -418,44 +557,40 @@ export function PdfView({
     )
   }
 
-  const openAnnotation = card ? annotations.value.find((item) => item.key === card.key) : null
+  const showRightDrawer = phase === "ready" || (phase === "error" && inspectorTab === "info")
 
   return (
-    <div
-      className="pdf-view"
-      ref={stageRef}
-      onMouseUp={(event) => {
-        const target = event.target
-        if (target instanceof Element && target.closest(".ann-menu, .ann-card, .ann-sidebar, .pdf-tools")) return
-        void captureSelection().then((next) => {
-          if (!next) {
-            setMenu(null)
-            return
-          }
-          if (highlightMode.value) void addHighlight(next)
-          else setMenu(next)
-        })
-      }}
-    >
+    <div className="pdf-view">
       <div className="pdf-tools">
+        <button
+          type="button"
+          className={outlineOpen ? "tool-btn active" : "tool-btn"}
+          aria-pressed={outlineOpen}
+          disabled={phase !== "ready"}
+          title={outlineOpen ? "隐藏目录" : "显示目录"}
+          onClick={() => (outlineSidebarOpen.value = !outlineOpen)}
+        >
+          <OutlineIcon size={14} />
+          目录
+        </button>
         <div className="pdf-tool-group" aria-label="翻页">
           <button
             type="button"
             className="pdf-tool-btn"
             aria-label="上一页"
             title="上一页"
-            disabled={boxes.length === 0 || current <= 1}
+            disabled={pageCount === 0 || current <= 1}
             onClick={() => goToPage(current - 1)}
           >
             ‹
           </button>
-          <span className="pdf-page-pill">{boxes.length === 0 ? "—" : `${current} / ${boxes.length}`}</span>
+          <span className="pdf-page-pill">{pageCount === 0 ? "—" : `${current} / ${pageCount}`}</span>
           <button
             type="button"
             className="pdf-tool-btn"
             aria-label="下一页"
             title="下一页"
-            disabled={boxes.length === 0 || current >= boxes.length}
+            disabled={pageCount === 0 || current >= pageCount}
             onClick={() => goToPage(current + 1)}
           >
             ›
@@ -467,103 +602,75 @@ export function PdfView({
             className="pdf-tool-btn"
             aria-label="缩小"
             title="缩小"
-            onClick={() => setMode((value) => clampScale(value === "fit" ? fitScale / 1.15 : value / 1.15))}
+            disabled={phase !== "ready"}
+            onClick={() => setZoom({ action: "out" })}
           >
             −
           </button>
-          <span className="pdf-zoom-pill">{Math.round(scale * 100)}%</span>
+          <button
+            type="button"
+            className="pdf-tool-btn pdf-zoom-pill"
+            aria-label="重置缩放为 100%"
+            title="点击重置为 100%"
+            disabled={phase !== "ready"}
+            onClick={() => setZoom({ mode: "actual" })}
+          >
+            {Math.round(scale * 100)}%
+          </button>
           <button
             type="button"
             className="pdf-tool-btn"
             aria-label="放大"
             title="放大"
-            onClick={() => setMode((value) => clampScale(value === "fit" ? fitScale * 1.15 : value * 1.15))}
+            disabled={phase !== "ready"}
+            onClick={() => setZoom({ action: "in" })}
           >
             +
           </button>
         </div>
-        <button type="button" className={mode === "fit" ? "tool-btn active" : "tool-btn"} onClick={() => setMode("fit")}>
-          适合宽度
-        </button>
+        <div className="pdf-fit-group" role="group" aria-label="页面适配">
+          <button
+            type="button"
+            className={zoomMode === "fit-width" ? "pdf-tool-btn active" : "pdf-tool-btn"}
+            aria-pressed={zoomMode === "fit-width"}
+            disabled={phase !== "ready"}
+            onClick={() => setZoom({ mode: "fit-width" })}
+          >
+            适合宽度
+          </button>
+          <button
+            type="button"
+            className={zoomMode === "fit-page" ? "pdf-tool-btn active" : "pdf-tool-btn"}
+            aria-pressed={zoomMode === "fit-page"}
+            disabled={phase !== "ready"}
+            onClick={() => setZoom({ mode: "fit-page" })}
+          >
+            适合整页
+          </button>
+        </div>
+        {notice ? <span className="pdf-tool-notice">{notice}</span> : null}
         <span className="pdf-tools-spacer" />
         <AnnotationTools />
       </div>
-      {phase === "loading" ? <p className="pdf-status-inline">正在打开 PDF</p> : null}
-      {phase === "error" ? <p className="pdf-status-inline">{message}</p> : null}
       <div className="pdf-body">
-        <div className="pdf-pages" ref={pagesRef}>
-          {boxes.map((box, index) => {
-            const width = box.width * scale
-            const height = box.height * scale
-            return (
-              <div key={index + 1} className="pdf-page" data-pdf-page={index + 1} style={{ height: `${Math.ceil(height) + 16}px` }}>
-                <div className={selecting ? "pdf-sheet selecting" : "pdf-sheet"} style={{ width: `${width}px`, height: `${height}px`, "--scale-factor": String(scale) }}>
-                  <canvas />
-                  <div className="textLayer" />
-                  <AnnotationLayer doc={doc} pageNumber={index + 1} scale={scale} selecting={selecting} onOpen={(key, rect) => setCard({ key, x: rect.left, y: rect.bottom + 8 })} />
-                </div>
-              </div>
-            )
-          })}
-        </div>
-        {phase === "ready" ? <AnnotationSidebar attachmentKey={attachment.key} onJump={jump} /> : null}
+        {phase === "ready" && outlineOpen ? (
+          <OutlineSidebar
+            attachmentKey={attachment.key}
+            items={outline}
+            loading={outlineLoading}
+            currentPage={current}
+            onGoToPage={goToPage}
+          />
+        ) : null}
+        {phase === "loading" ? (
+          <div className="pdf-status-inline">正在打开 PDF…</div>
+        ) : phase === "error" ? (
+          <div className="pdf-status-inline">{message}</div>
+        ) : (
+          <div className="pdf-native-stage" ref={stageSlotRef} />
+        )}
+        {showRightDrawer ? <AnnotationSidebar item={item} attachmentKey={attachment.key} onJump={jump} /> : null}
       </div>
-      {menu ? (
-        <SelectionMenu
-          x={menu.x}
-          y={menu.y}
-          onHighlight={() => void addHighlight(menu)}
-          onComment={() => void addHighlight(menu, "")}
-          onCopy={() => {
-            void navigator.clipboard.writeText(menu.text)
-            window.getSelection()?.removeAllRanges()
-            setMenu(null)
-          }}
-        />
-      ) : null}
-      {card && openAnnotation && attachment ? (
-        <AnnotationCard attachmentKey={attachment.key} annotation={openAnnotation} x={card.x} y={card.y} onClose={() => setCard(null)} />
-      ) : null}
     </div>
   )
-}
-
-function clampScale(value: number): number {
-  return Math.min(3, Math.max(0.4, value))
-}
-
-type Probe =
-  | { kind: "ready"; total: number }
-  | { kind: "missing"; downloadable: boolean; localState: string; total: number }
-  | { kind: "failed"; message: string }
-
-async function probePDF(url: string): Promise<Probe> {
-  try {
-    const response = await fetch(url, { headers: { Range: "bytes=0-15" } })
-    if (response.ok) {
-      const total = totalBytes(response)
-      await response.body?.cancel()
-      return { kind: "ready", total }
-    }
-    const body = await response.json().catch(() => ({} as Record<string, unknown>))
-    const record = body as Record<string, unknown>
-    if (response.status === 404 && record.category === "missing") {
-      return {
-        kind: "missing",
-        downloadable: record.downloadable === true,
-        localState: typeof record.local_state === "string" ? record.local_state : "missing",
-        total: 0,
-      }
-    }
-    return { kind: "failed", message: typeof record.message === "string" ? record.message : "无法打开 PDF" }
-  } catch (error) {
-    return { kind: "failed", message: error instanceof Error ? error.message : "无法打开 PDF" }
-  }
-}
-
-function totalBytes(response: Response): number {
-  const range = response.headers.get("Content-Range")
-  const match = range?.match(/\/(\d+)\s*$/)
-  if (match) return Number(match[1]) || 0
-  return Number(response.headers.get("Content-Length")) || 0
 }

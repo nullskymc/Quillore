@@ -9,9 +9,13 @@ struct QuilloreCommand: AsyncParsableCommand {
         version: QuilloreVersion.current,
         subcommands: [
             VersionCommand.self,
+            InitCommand.self,
             MigrateZoteroCommand.self,
             ListCommand.self,
             ShowCommand.self,
+            CollectionCommand.self,
+            ItemCommand.self,
+            AttachCommand.self,
             OrganizeCommand.self,
             NoteCommand.self,
             BibCommand.self,

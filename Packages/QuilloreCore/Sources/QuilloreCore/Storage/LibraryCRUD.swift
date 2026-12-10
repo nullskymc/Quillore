@@ -1,0 +1,1366 @@
+import Foundation
+import GRDB
+import PDFKit
+
+/// Input for creating a new bibliographic item in the vault and queuing a Zotero upsert.
+public struct CreateItemInput: Codable, Equatable, Sendable {
+    public var itemType: String
+    public var title: String
+    public var authors: [String]
+    public var year: Int?
+    public var dateRaw: String?
+    public var venue: String?
+    public var publisher: String?
+    public var pages: String?
+    public var volume: String?
+    public var issue: String?
+    public var place: String?
+    public var doi: String?
+    public var arxivID: String?
+    public var url: String?
+    public var abstract: String?
+    public var collectionKeys: [String]
+    public var tags: [String]
+
+    public init(
+        itemType: String = "journalArticle",
+        title: String,
+        authors: [String] = [],
+        year: Int? = nil,
+        dateRaw: String? = nil,
+        venue: String? = nil,
+        publisher: String? = nil,
+        pages: String? = nil,
+        volume: String? = nil,
+        issue: String? = nil,
+        place: String? = nil,
+        doi: String? = nil,
+        arxivID: String? = nil,
+        url: String? = nil,
+        abstract: String? = nil,
+        collectionKeys: [String] = [],
+        tags: [String] = []
+    ) {
+        self.itemType = itemType
+        self.title = title
+        self.authors = authors
+        self.year = year
+        self.dateRaw = dateRaw
+        self.venue = venue
+        self.publisher = publisher
+        self.pages = pages
+        self.volume = volume
+        self.issue = issue
+        self.place = place
+        self.doi = doi
+        self.arxivID = arxivID
+        self.url = url
+        self.abstract = abstract
+        self.collectionKeys = collectionKeys
+        self.tags = tags
+    }
+}
+
+/// Partial update patch for an existing bibliographic item.
+/// `nil` leaves a field unchanged; an empty string clears optional metadata fields.
+public struct UpdateItemInput: Codable, Equatable, Sendable {
+    public var itemType: String?
+    public var title: String?
+    public var authors: [String]?
+    public var year: Int?
+    public var dateRaw: String?
+    public var venue: String?
+    public var publisher: String?
+    public var pages: String?
+    public var volume: String?
+    public var issue: String?
+    public var place: String?
+    public var doi: String?
+    public var arxivID: String?
+    public var url: String?
+    public var abstract: String?
+
+    public init(
+        itemType: String? = nil,
+        title: String? = nil,
+        authors: [String]? = nil,
+        year: Int? = nil,
+        dateRaw: String? = nil,
+        venue: String? = nil,
+        publisher: String? = nil,
+        pages: String? = nil,
+        volume: String? = nil,
+        issue: String? = nil,
+        place: String? = nil,
+        doi: String? = nil,
+        arxivID: String? = nil,
+        url: String? = nil,
+        abstract: String? = nil
+    ) {
+        self.itemType = itemType
+        self.title = title
+        self.authors = authors
+        self.year = year
+        self.dateRaw = dateRaw
+        self.venue = venue
+        self.publisher = publisher
+        self.pages = pages
+        self.volume = volume
+        self.issue = issue
+        self.place = place
+        self.doi = doi
+        self.arxivID = arxivID
+        self.url = url
+        self.abstract = abstract
+    }
+}
+
+/// Summary returned when creating a collection.
+public struct CreatedCollectionInfo: Codable, Equatable, Sendable {
+    public var key: String
+    public var name: String
+    public var parentKey: String?
+
+    public init(key: String, name: String, parentKey: String?) {
+        self.key = key
+        self.name = name
+        self.parentKey = parentKey
+    }
+}
+
+/// Summary returned after ingesting a source (DOI, arXiv ID, URL, or local PDF) into the vault.
+public struct IngestedItemSummary: Codable, Equatable, Sendable {
+    public var itemKey: String
+    public var title: String
+    public var duplicate: Bool
+
+    public init(itemKey: String, title: String, duplicate: Bool) {
+        self.itemKey = itemKey
+        self.title = title
+        self.duplicate = duplicate
+    }
+}
+
+extension LibraryStore {
+    /// Creates a new item in SQLite and the vault, updates FTS and collection symlinks, and queues a Zotero upsert.
+    public func createItem(_ input: CreateItemInput) throws -> String {
+        try guardProductionVault()
+        let title = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            throw LibraryError.invalidArgument("文献标题不能为空")
+        }
+        let rawType = input.itemType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemType = rawType.isEmpty ? "journalArticle" : rawType
+
+        let creators = CRUDHelpers.parseAuthors(input.authors)
+        let creatorsJSON = try LibraryCreator.jsonText(creators)
+        let firstAuthor = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
+
+        let dateRawInput = CRUDHelpers.trimmedNonEmpty(input.dateRaw)
+        let explicitYear = input.year.flatMap { $0 > 0 ? $0 : nil }
+        let year = explicitYear ?? PublicationYear.parse(dateRawInput)
+        let effectiveDateRaw = dateRawInput ?? year.map(String.init)
+
+        let venue = CRUDHelpers.trimmedNonEmpty(input.venue)
+        let publisher = CRUDHelpers.trimmedNonEmpty(input.publisher)
+        let pages = CRUDHelpers.trimmedNonEmpty(input.pages)
+        let volume = CRUDHelpers.trimmedNonEmpty(input.volume)
+        let issue = CRUDHelpers.trimmedNonEmpty(input.issue)
+        let place = CRUDHelpers.trimmedNonEmpty(input.place)
+        let doi = CRUDHelpers.trimmedNonEmpty(input.doi)
+            .map(IngestText.trimDOI)
+            .flatMap(IngestIdentity.doi)
+        let url = CRUDHelpers.trimmedNonEmpty(input.url)
+        let arxivID = IngestIdentity.arxiv(CRUDHelpers.trimmedNonEmpty(input.arxivID))
+            ?? ArxivIdentifier.parse(url: url, doi: doi, extra: nil, archiveID: nil)
+        let abstract = CRUDHelpers.trimmedNonEmpty(input.abstract)
+        let cleanedTags = CRUDHelpers.uniqueTrimmedStrings(input.tags)
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let created = try database.write { db -> (key: String, folderRelPath: String) in
+            let itemKey = try CRUDHelpers.allocateUniqueKey(db)
+
+            var resolvedCollections: [String] = []
+            var seenCollections = Set<String>()
+            for spec in input.collectionKeys {
+                let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let colKey = try Self.resolveCollectionKey(trimmed, db: db)
+                if seenCollections.insert(colKey).inserted {
+                    resolvedCollections.append(colKey)
+                }
+            }
+
+            let preferredCite = CiteKey.preferred(
+                extra: nil,
+                citationKeyField: nil,
+                authorLastName: firstAuthor,
+                year: year,
+                title: title
+            )
+            let citeKey = try uniqueCiteKey(db, preferred: preferredCite, owner: itemKey)
+            let folderRelPath = VaultPath.libraryFolderRelativePath(
+                year: year,
+                firstAuthorLastName: firstAuthor,
+                title: title,
+                zoteroKey: itemKey
+            )
+
+            var zoteroObject: [String: Any] = [
+                "collections": resolvedCollections,
+                "creators": creators.map(CRUDHelpers.zoteroCreatorDictionary),
+                "itemType": itemType,
+                "key": itemKey,
+                "relations": [String: String](),
+                "tags": cleanedTags.map { ["tag": $0, "type": 0] as [String: Any] },
+                "title": title,
+                "version": 0,
+            ]
+            if let effectiveDateRaw { zoteroObject["date"] = effectiveDateRaw }
+            if let doi { zoteroObject["DOI"] = doi }
+            if let url { zoteroObject["url"] = url }
+            if let abstract { zoteroObject["abstractNote"] = abstract }
+            if let publisher { zoteroObject["publisher"] = publisher }
+            if let pages { zoteroObject["pages"] = pages }
+            if let volume { zoteroObject["volume"] = volume }
+            if let issue { zoteroObject["issue"] = issue }
+            if let place { zoteroObject["place"] = place }
+            if let venue {
+                let venueKey = CRUDHelpers.venueFieldKey(for: itemType)
+                if venueKey != "publisher" || zoteroObject["publisher"] == nil {
+                    zoteroObject[venueKey] = venue
+                }
+            }
+            if let arxivID, itemType == "preprint" {
+                zoteroObject["archiveID"] = "arXiv:\(arxivID)"
+            }
+
+            let rawZoteroJSON = try StableJSON.string(from: zoteroObject, pretty: false)
+
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
+                    abstract, cite_key, folder_rel_path, extra, raw_zotero_json, version, sync_state,
+                    last_synced_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 'dirty', NULL, ?, ?)
+                """,
+                arguments: [
+                    itemKey,
+                    itemType,
+                    title,
+                    creatorsJSON,
+                    year,
+                    effectiveDateRaw,
+                    venue ?? publisher,
+                    doi,
+                    arxivID,
+                    url,
+                    abstract,
+                    citeKey,
+                    folderRelPath,
+                    rawZoteroJSON,
+                    now,
+                    now,
+                ]
+            )
+
+            for collectionKey in resolvedCollections {
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES (?, ?)",
+                    arguments: [collectionKey, itemKey]
+                )
+            }
+            for tag in cleanedTags {
+                try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag])
+                try db.execute(
+                    sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, 0)",
+                    arguments: [itemKey, tag]
+                )
+            }
+
+            try Self.refreshSearchIndex(db, itemKey: itemKey)
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.item.rawValue,
+                entityKey: itemKey,
+                table: "items",
+                payload: rawZoteroJSON,
+                now: now
+            )
+
+            return (itemKey, folderRelPath)
+        }
+
+        let folderURL = try VaultLayout(root: vaultRoot).url(relativePath: created.folderRelPath)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        try writeMeta(itemKey: created.key)
+        try writeNotesFile(itemKey: created.key)
+        try writeAnnotationsFile(itemKey: created.key, replacingExisting: false)
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+        return created.key
+    }
+
+    /// Updates metadata fields of an existing item, preserving unknown Zotero JSON fields, collections, tags, and version.
+    public func updateItem(key: String, patch: UpdateItemInput) throws {
+        try guardProductionVault()
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let updated = try database.write { db -> (itemKey: String, folderRelPath: String) in
+            guard let itemKey = try Self.resolveItemKey(key, db: db) else {
+                throw LibraryError.itemNotFound(key)
+            }
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
+                       abstract, folder_rel_path, raw_zotero_json, version
+                FROM items WHERE zotero_key = ?
+                """,
+                arguments: [itemKey]
+            ) else {
+                throw LibraryError.itemNotFound(key)
+            }
+
+            let existingItemType: String = row["item_type"]
+            let existingTitle: String = row["title"]
+            let existingCreatorsJSON: String = row["creators_json"]
+            let existingYear: Int? = row["year"]
+            let existingDateRaw: String? = row["date_raw"]
+            let existingVenue: String? = row["venue"]
+            let existingDOI: String? = row["doi"]
+            let existingArxivID: String? = row["arxiv_id"]
+            let existingURL: String? = row["url"]
+            let existingAbstract: String? = row["abstract"]
+            let folderRelPath: String = row["folder_rel_path"]
+            let rawJSONString: String = row["raw_zotero_json"]
+            let version: Int = row["version"]
+
+            var zoteroObject = CRUDHelpers.mutableZoteroObject(from: rawJSONString)
+
+            let newItemType: String
+            if let rawType = patch.itemType {
+                let trimmed = rawType.trimmingCharacters(in: .whitespacesAndNewlines)
+                newItemType = trimmed.isEmpty ? existingItemType : trimmed
+            } else {
+                newItemType = existingItemType
+            }
+
+            let newTitle: String
+            if let rawTitle = patch.title {
+                let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw LibraryError.invalidArgument("文献标题不能为空")
+                }
+                newTitle = trimmed
+            } else {
+                newTitle = existingTitle
+            }
+
+            let newCreatorsJSON: String
+            let zoteroCreators: [[String: Any]]
+            if let rawAuthors = patch.authors {
+                let parsed = CRUDHelpers.parseAuthors(rawAuthors)
+                newCreatorsJSON = try LibraryCreator.jsonText(parsed)
+                zoteroCreators = parsed.map(CRUDHelpers.zoteroCreatorDictionary)
+            } else {
+                newCreatorsJSON = existingCreatorsJSON
+                let parsed = LibraryCreator.parse(existingCreatorsJSON)
+                if let existingArray = zoteroObject["creators"] as? [[String: Any]], !parsed.isEmpty || existingArray.isEmpty {
+                    zoteroCreators = existingArray.isEmpty ? [] : existingArray
+                } else {
+                    zoteroCreators = parsed.map(CRUDHelpers.zoteroCreatorDictionary)
+                }
+            }
+
+            let newYear: Int?
+            let newDateRaw: String?
+            if let rawDate = patch.dateRaw {
+                let cleanedDate = CRUDHelpers.trimmedNonEmpty(rawDate)
+                newDateRaw = cleanedDate
+                if let cleanedDate {
+                    zoteroObject["date"] = cleanedDate
+                } else {
+                    zoteroObject.removeValue(forKey: "date")
+                }
+                if let explicitYear = patch.year {
+                    newYear = explicitYear > 0 ? explicitYear : nil
+                } else {
+                    newYear = PublicationYear.parse(cleanedDate)
+                }
+            } else if let explicitYear = patch.year {
+                let resolvedYear = explicitYear > 0 ? explicitYear : nil
+                newYear = resolvedYear
+                if let resolvedYear {
+                    if PublicationYear.parse(existingDateRaw) != resolvedYear {
+                        let yearText = String(resolvedYear)
+                        newDateRaw = yearText
+                        zoteroObject["date"] = yearText
+                    } else {
+                        newDateRaw = existingDateRaw
+                    }
+                } else {
+                    newDateRaw = nil
+                    zoteroObject.removeValue(forKey: "date")
+                }
+            } else {
+                newYear = existingYear
+                newDateRaw = existingDateRaw
+            }
+
+            let newVenue: String?
+            if let rawVenue = patch.venue {
+                let cleaned = CRUDHelpers.trimmedNonEmpty(rawVenue)
+                newVenue = cleaned
+                let targetKey = CRUDHelpers.venueFieldKey(for: newItemType)
+                if let cleaned {
+                    zoteroObject[targetKey] = cleaned
+                    for otherKey in CRUDHelpers.primaryVenueKeys where otherKey != targetKey {
+                        if let existingVenue, (zoteroObject[otherKey] as? String) == existingVenue {
+                            zoteroObject.removeValue(forKey: otherKey)
+                        }
+                    }
+                } else {
+                    zoteroObject.removeValue(forKey: targetKey)
+                    for otherKey in ZoteroVenue.fallbackKeys {
+                        if let existingVenue, (zoteroObject[otherKey] as? String) == existingVenue {
+                            zoteroObject.removeValue(forKey: otherKey)
+                        }
+                    }
+                }
+            } else {
+                newVenue = existingVenue
+            }
+
+            CRUDHelpers.applyOptionalStringField(patch.publisher, key: "publisher", to: &zoteroObject)
+            CRUDHelpers.applyOptionalStringField(patch.pages, key: "pages", to: &zoteroObject)
+            CRUDHelpers.applyOptionalStringField(patch.volume, key: "volume", to: &zoteroObject)
+            CRUDHelpers.applyOptionalStringField(patch.issue, key: "issue", to: &zoteroObject)
+            CRUDHelpers.applyOptionalStringField(patch.place, key: "place", to: &zoteroObject)
+
+            let newDOI: String?
+            if let rawDOI = patch.doi {
+                let cleaned = CRUDHelpers.trimmedNonEmpty(rawDOI)
+                    .map(IngestText.trimDOI)
+                    .flatMap(IngestIdentity.doi)
+                newDOI = cleaned
+                if let cleaned {
+                    zoteroObject["DOI"] = cleaned
+                } else {
+                    zoteroObject.removeValue(forKey: "DOI")
+                }
+            } else {
+                newDOI = existingDOI
+            }
+
+            let newURL: String?
+            if let rawURL = patch.url {
+                let cleaned = CRUDHelpers.trimmedNonEmpty(rawURL)
+                newURL = cleaned
+                if let cleaned {
+                    zoteroObject["url"] = cleaned
+                } else {
+                    zoteroObject.removeValue(forKey: "url")
+                }
+            } else {
+                newURL = existingURL
+            }
+
+            let newAbstract: String?
+            if let rawAbstract = patch.abstract {
+                let cleaned = CRUDHelpers.trimmedNonEmpty(rawAbstract)
+                newAbstract = cleaned
+                if let cleaned {
+                    zoteroObject["abstractNote"] = cleaned
+                } else {
+                    zoteroObject.removeValue(forKey: "abstractNote")
+                }
+            } else {
+                newAbstract = existingAbstract
+            }
+
+            let newArxivID: String?
+            if let rawArxiv = patch.arxivID {
+                let cleaned = IngestIdentity.arxiv(CRUDHelpers.trimmedNonEmpty(rawArxiv))
+                newArxivID = cleaned
+                if newItemType == "preprint" {
+                    if let cleaned {
+                        zoteroObject["archiveID"] = "arXiv:\(cleaned)"
+                    } else {
+                        zoteroObject.removeValue(forKey: "archiveID")
+                    }
+                }
+            } else {
+                newArxivID = existingArxivID
+            }
+
+            // Preserve existing collections and tags from raw_zotero_json when present; backfill if absent.
+            if zoteroObject["collections"] == nil {
+                zoteroObject["collections"] = try String.fetchAll(
+                    db,
+                    sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+                    arguments: [itemKey]
+                )
+            }
+            if zoteroObject["tags"] == nil {
+                let tagRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT tag_name, tag_type FROM item_tags WHERE item_key = ? ORDER BY tag_name",
+                    arguments: [itemKey]
+                )
+                zoteroObject["tags"] = tagRows.map { tagRow -> [String: Any] in
+                    let tagName: String = tagRow["tag_name"]
+                    let tagType: Int = tagRow["tag_type"]
+                    return ["tag": tagName, "type": tagType]
+                }
+            }
+            if zoteroObject["relations"] == nil {
+                zoteroObject["relations"] = [String: String]()
+            }
+
+            zoteroObject["key"] = itemKey
+            zoteroObject["itemType"] = newItemType
+            zoteroObject["title"] = newTitle
+            zoteroObject["creators"] = zoteroCreators
+            zoteroObject["version"] = version
+
+            let updatedRawJSON = try StableJSON.string(from: zoteroObject, pretty: false)
+
+            try db.execute(
+                sql: """
+                UPDATE items SET
+                    item_type = ?, title = ?, creators_json = ?, year = ?, date_raw = ?, venue = ?,
+                    doi = ?, arxiv_id = ?, url = ?, abstract = ?, raw_zotero_json = ?
+                WHERE zotero_key = ?
+                """,
+                arguments: [
+                    newItemType,
+                    newTitle,
+                    newCreatorsJSON,
+                    newYear,
+                    newDateRaw,
+                    newVenue,
+                    newDOI,
+                    newArxivID,
+                    newURL,
+                    newAbstract,
+                    updatedRawJSON,
+                    itemKey,
+                ]
+            )
+
+            try Self.refreshSearchIndex(db, itemKey: itemKey)
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.item.rawValue,
+                entityKey: itemKey,
+                table: "items",
+                payload: updatedRawJSON,
+                now: now
+            )
+            return (itemKey, folderRelPath)
+        }
+
+        if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: updated.folderRelPath),
+           FileManager.default.fileExists(atPath: folderURL.storagePath) {
+            try writeMeta(itemKey: updated.itemKey)
+        }
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Deletes an item and all its child records, trashes its vault folder, reprojects collections, and updates sync_outbox.
+    public func deleteItem(key: String) throws {
+        try guardProductionVault()
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let deleted = try database.write { db -> (itemKey: String, folderRelPath: String) in
+            guard let itemKey = try Self.resolveItemKey(key, db: db) else {
+                throw LibraryError.itemNotFound(key)
+            }
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT item_type, version, folder_rel_path FROM items WHERE zotero_key = ?",
+                arguments: [itemKey]
+            ) else {
+                throw LibraryError.itemNotFound(key)
+            }
+            let itemType: String = row["item_type"]
+            let version: Int = row["version"]
+            let folderRelPath: String = row["folder_rel_path"]
+
+            let attachmentKeys = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM attachments WHERE parent_item_key = ?",
+                arguments: [itemKey]
+            )
+            let noteKeys = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM notes WHERE parent_item_key = ?",
+                arguments: [itemKey]
+            )
+            let annotationKeys = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM annotations WHERE parent_item_key = ?",
+                arguments: [itemKey]
+            )
+
+            // Clean dependent rows explicitly alongside cascade constraints.
+            try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM chunks WHERE item_key = ?", arguments: [itemKey])
+            for attachmentKey in attachmentKeys {
+                try db.execute(sql: "DELETE FROM attachment_index WHERE attachment_key = ?", arguments: [attachmentKey])
+            }
+            try db.execute(sql: "DELETE FROM annotations WHERE parent_item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM notes WHERE parent_item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM attachments WHERE parent_item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM collection_items WHERE item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM item_tags WHERE item_key = ?", arguments: [itemKey])
+            try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [itemKey])
+            try db.execute(
+                sql: """
+                DELETE FROM tags WHERE NOT EXISTS (
+                    SELECT 1 FROM item_tags WHERE tag_name = tags.name
+                )
+                """
+            )
+
+            // Remove any pending outbox rows for the item and its children.
+            try db.execute(
+                sql: "DELETE FROM sync_outbox WHERE entity_type = 'item' AND entity_key = ?",
+                arguments: [itemKey]
+            )
+            for attachmentKey in attachmentKeys {
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key = ?",
+                    arguments: [attachmentKey]
+                )
+            }
+            for noteKey in noteKeys {
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'note' AND entity_key = ?",
+                    arguments: [noteKey]
+                )
+            }
+            for annotationKey in annotationKeys {
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'annotation' AND entity_key = ?",
+                    arguments: [annotationKey]
+                )
+            }
+
+            if version > 0 {
+                let payload = try StableJSON.string(
+                    from: [
+                        "itemType": itemType,
+                        "key": itemKey,
+                        "version": version,
+                    ],
+                    pretty: false
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
+                    VALUES ('item', ?, 'delete', ?, ?, ?)
+                    """,
+                    arguments: [itemKey, WriteToken.make(), payload, now]
+                )
+            }
+
+            return (itemKey, folderRelPath)
+        }
+
+        try CRUDHelpers.trashItemFolderIfInsideLibrary(vaultRoot: vaultRoot, folderRelPath: deleted.folderRelPath)
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Copies a local PDF into the item's folder, records its attachment row, and queues a Zotero attachment upsert.
+    public func attachLocalPDF(itemKey: String, sourceURL: URL) throws -> String {
+        try guardProductionVault()
+        guard sourceURL.isFileURL else {
+            throw LibraryError.invalidArgument("无效的本地 PDF 文件路径")
+        }
+        var isDirectory: ObjCBool = false
+        let sourcePath = sourceURL.storagePath
+        guard FileManager.default.fileExists(atPath: sourcePath, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              FileManager.default.isReadableFile(atPath: sourcePath) else {
+            throw LibraryError.invalidArgument("找不到或无法读取指定的 PDF 文件")
+        }
+
+        let context = try database.read { db -> (itemKey: String, folderRelPath: String, existingFilenames: Set<String>, attachmentKey: String) in
+            guard let resolvedItemKey = try Self.resolveItemKey(itemKey, db: db) else {
+                throw LibraryError.itemNotFound(itemKey)
+            }
+            guard let folderRelPath = try String.fetchOne(
+                db,
+                sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?",
+                arguments: [resolvedItemKey]
+            ) else {
+                throw LibraryError.itemNotFound(itemKey)
+            }
+            let existing = try String.fetchAll(
+                db,
+                sql: "SELECT filename FROM attachments WHERE parent_item_key = ?",
+                arguments: [resolvedItemKey]
+            )
+            let newKey = try CRUDHelpers.allocateUniqueKey(db)
+            return (resolvedItemKey, folderRelPath, Set(existing.map { $0.lowercased() }), newKey)
+        }
+
+        let folderURL = try VaultLayout(root: vaultRoot).url(relativePath: context.folderRelPath)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+
+        let destinationFilename = CRUDHelpers.choosePDFFilename(
+            sourceURL: sourceURL,
+            attachmentKey: context.attachmentKey,
+            folderURL: folderURL,
+            existingLowercased: context.existingFilenames
+        )
+        let destinationURL = folderURL.appendingPathComponent(destinationFilename)
+
+        if sourceURL.standardizedFileURL.storagePath != destinationURL.standardizedFileURL.storagePath {
+            let partialURL = folderURL.appendingPathComponent(".\(destinationFilename).\(UUID().uuidString).partial")
+            defer {
+                if FileManager.default.fileExists(atPath: partialURL.storagePath) {
+                    try? FileManager.default.removeItem(at: partialURL)
+                }
+            }
+            try FileManager.default.copyItem(at: sourceURL, to: partialURL)
+            try FileManager.default.moveItem(at: partialURL, to: destinationURL)
+        }
+
+        let sha256 = try ContentHash.sha256Hex(file: destinationURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: destinationURL.storagePath)
+        let sizeBytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let rawPages = PDFDocument(url: destinationURL)?.pageCount
+        let pageCount: Int? = (rawPages ?? 0) > 0 ? rawPages : nil
+
+        let rawTitle = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentTitle = rawTitle.isEmpty ? destinationFilename : rawTitle
+        let relPath = "\(context.folderRelPath)/\(destinationFilename)"
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let payloadObject: [String: Any] = [
+            "collections": [String](),
+            "contentType": "application/pdf",
+            "extra": "quillore_sha256: \(sha256)",
+            "filename": destinationFilename,
+            "itemType": "attachment",
+            "key": context.attachmentKey,
+            "linkMode": "imported_file",
+            "parentItem": context.itemKey,
+            "relations": [String: String](),
+            "tags": [Any](),
+            "title": attachmentTitle,
+            "version": 0,
+        ]
+        let payload = try StableJSON.string(from: payloadObject, pretty: false)
+
+        do {
+            try database.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (
+                        zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
+                        page_count, local_state, zotero_link_mode, version, sync_state, updated_at, title, url
+                    ) VALUES (?, ?, ?, 'application/pdf', ?, ?, ?, ?, 'present', 'imported_file', 0, 'dirty', ?, ?, NULL)
+                    """,
+                    arguments: [
+                        context.attachmentKey,
+                        context.itemKey,
+                        destinationFilename,
+                        relPath,
+                        sha256,
+                        sizeBytes,
+                        pageCount,
+                        now,
+                        attachmentTitle,
+                    ]
+                )
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.attachment.rawValue,
+                    entityKey: context.attachmentKey,
+                    table: "attachments",
+                    payload: payload,
+                    now: now
+                )
+            }
+        } catch {
+            if sourceURL.standardizedFileURL.storagePath != destinationURL.standardizedFileURL.storagePath {
+                try? FileManager.default.removeItem(at: destinationURL)
+            }
+            throw error
+        }
+
+        try writeMeta(itemKey: context.itemKey)
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+        return context.attachmentKey
+    }
+
+    /// Deletes an attachment, trashes its local file if present, cleans child rows, and updates sync_outbox.
+    public func deleteAttachment(attachmentKey: String) throws {
+        try guardProductionVault()
+        let trimmed = attachmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LibraryError.invalidArgument("请指定附件")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let deleted = try database.write { db -> (parentItemKey: String, relPath: String) in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT parent_item_key, rel_path, version FROM attachments WHERE zotero_key = ?",
+                arguments: [trimmed]
+            ) else {
+                throw LibraryError.invalidArgument("找不到这个附件")
+            }
+            let parentItemKey: String = row["parent_item_key"]
+            let relPath: String = row["rel_path"]
+            let version: Int = row["version"]
+
+            let annotationKeys = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM annotations WHERE attachment_key = ?",
+                arguments: [trimmed]
+            )
+
+            try db.execute(sql: "DELETE FROM attachment_index WHERE attachment_key = ?", arguments: [trimmed])
+            try db.execute(sql: "DELETE FROM chunks WHERE attachment_key = ?", arguments: [trimmed])
+            try db.execute(sql: "DELETE FROM annotations WHERE attachment_key = ?", arguments: [trimmed])
+            try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: [trimmed])
+
+            for annotationKey in annotationKeys {
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'annotation' AND entity_key = ?",
+                    arguments: [annotationKey]
+                )
+            }
+            try db.execute(
+                sql: "DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key = ?",
+                arguments: [trimmed]
+            )
+
+            if version > 0 {
+                let payload = try StableJSON.string(
+                    from: [
+                        "itemType": "attachment",
+                        "key": trimmed,
+                        "version": version,
+                    ],
+                    pretty: false
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
+                    VALUES ('attachment', ?, 'delete', ?, ?, ?)
+                    """,
+                    arguments: [trimmed, WriteToken.make(), payload, now]
+                )
+            }
+
+            return (parentItemKey, relPath)
+        }
+
+        if !deleted.relPath.isEmpty,
+           case .allowed(let fileURL) = PDFByteRange.resolve(vaultRoot: vaultRoot, relativePath: deleted.relPath),
+           FileManager.default.fileExists(atPath: fileURL.storagePath) {
+            try CRUDHelpers.trashOrRemove(at: fileURL)
+        }
+
+        if let folderRelPath = try? database.read({ db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [deleted.parentItemKey])
+        }), let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: folderRelPath),
+           FileManager.default.fileExists(atPath: folderURL.storagePath) {
+            try writeMeta(itemKey: deleted.parentItemKey)
+        }
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Resolves an attachment's local file URL inside `vaultRoot` via `PDFByteRange.resolve` if it exists on disk.
+    public func attachmentFileURL(attachmentKey: String) throws -> URL? {
+        let trimmed = attachmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let relPath: String? = try database.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT rel_path FROM attachments WHERE zotero_key = ?",
+                arguments: [trimmed]
+            )
+        }
+        guard let relPath, !relPath.isEmpty else { return nil }
+        guard case .allowed(let resolved) = PDFByteRange.resolve(vaultRoot: vaultRoot, relativePath: relPath) else {
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved.storagePath, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return nil
+        }
+        return resolved
+    }
+
+    /// Resolves an item's local vault folder URL inside `vaultRoot` if it exists on disk.
+    public func itemFolderURL(itemKey: String) throws -> URL? {
+        let trimmed = itemKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let folderRelPath: String? = try database.read { db in
+            guard let resolvedKey = try Self.resolveItemKey(trimmed, db: db) else { return nil }
+            return try String.fetchOne(
+                db,
+                sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?",
+                arguments: [resolvedKey]
+            )
+        }
+        guard let folderRelPath, !folderRelPath.isEmpty else { return nil }
+        let url = try VaultLayout(root: vaultRoot).url(relativePath: folderRelPath)
+        guard FileManager.default.fileExists(atPath: url.storagePath) else { return nil }
+        return url
+    }
+
+    /// Creates a new collection (optionally under `parentKey`), reprojects symlinks, and queues a Zotero upsert.
+    public func createCollection(name: String, parentKey: String?) throws -> CreatedCollectionInfo {
+        try guardProductionVault()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw LibraryError.invalidArgument("分类名称不能为空")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let info = try database.write { db -> CreatedCollectionInfo in
+            let resolvedParentKey: String?
+            if let rawParent = parentKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawParent.isEmpty {
+                guard let found = try String.fetchOne(
+                    db,
+                    sql: "SELECT zotero_key FROM collections WHERE zotero_key = ? COLLATE NOCASE",
+                    arguments: [rawParent]
+                ) else {
+                    throw LibraryError.collectionNotFound(rawParent)
+                }
+                resolvedParentKey = found
+            } else {
+                resolvedParentKey = nil
+            }
+
+            let key = try CRUDHelpers.allocateUniqueKey(db)
+            let parentValue: Any = resolvedParentKey ?? false
+            let payloadObject: [String: Any] = [
+                "key": key,
+                "name": trimmedName,
+                "parentCollection": parentValue,
+                "relations": [String: String](),
+                "version": 0,
+            ]
+            let payload = try StableJSON.string(from: payloadObject, pretty: false)
+
+            try db.execute(
+                sql: """
+                INSERT INTO collections (
+                    zotero_key, parent_key, name, version, sync_state, last_synced_json, updated_at
+                ) VALUES (?, ?, ?, 0, 'dirty', NULL, ?)
+                """,
+                arguments: [key, resolvedParentKey, trimmedName, now]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.collection.rawValue,
+                entityKey: key,
+                table: "collections",
+                payload: payload,
+                now: now
+            )
+
+            return CreatedCollectionInfo(key: key, name: trimmedName, parentKey: resolvedParentKey)
+        }
+
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+        return info
+    }
+
+    /// Renames an existing collection, reprojects symlinks, and queues a Zotero upsert preserving version and parentCollection.
+    public func renameCollection(key: String, name: String) throws {
+        try guardProductionVault()
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw LibraryError.collectionNotFound(key)
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw LibraryError.invalidArgument("分类名称不能为空")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        try database.write { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT zotero_key, parent_key, version FROM collections WHERE zotero_key = ? COLLATE NOCASE",
+                arguments: [trimmedKey]
+            ) else {
+                throw LibraryError.collectionNotFound(key)
+            }
+            let resolvedKey: String = row["zotero_key"]
+            let parentKey: String? = row["parent_key"]
+            let version: Int = row["version"]
+
+            let parentValue: Any = parentKey ?? false
+            let payloadObject: [String: Any] = [
+                "key": resolvedKey,
+                "name": trimmedName,
+                "parentCollection": parentValue,
+                "relations": [String: String](),
+                "version": version,
+            ]
+            let payload = try StableJSON.string(from: payloadObject, pretty: false)
+
+            try db.execute(
+                sql: "UPDATE collections SET name = ? WHERE zotero_key = ?",
+                arguments: [trimmedName, resolvedKey]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.collection.rawValue,
+                entityKey: resolvedKey,
+                table: "collections",
+                payload: payload,
+                now: now
+            )
+        }
+
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Deletes a collection and all its descendants (items remain in library), reprojects symlinks, and updates sync_outbox.
+    public func deleteCollection(key: String) throws {
+        try guardProductionVault()
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw LibraryError.collectionNotFound(key)
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        try database.write { db in
+            guard let rootKey = try String.fetchOne(
+                db,
+                sql: "SELECT zotero_key FROM collections WHERE zotero_key = ? COLLATE NOCASE",
+                arguments: [trimmedKey]
+            ) else {
+                throw LibraryError.collectionNotFound(key)
+            }
+
+            let rows = try Row.fetchAll(db, sql: "SELECT zotero_key, parent_key, version FROM collections")
+            var childrenByParent: [String: [String]] = [:]
+            var versionsByKey: [String: Int] = [:]
+            for row in rows {
+                let colKey: String = row["zotero_key"]
+                let parentKey: String? = row["parent_key"]
+                let version: Int = row["version"]
+                versionsByKey[colKey] = version
+                if let parentKey {
+                    childrenByParent[parentKey, default: []].append(colKey)
+                }
+            }
+
+            var toDelete: [String] = []
+            var visited = Set<String>()
+            var stack = [rootKey]
+            while let current = stack.popLast() {
+                guard visited.insert(current).inserted else { continue }
+                toDelete.append(current)
+                stack.append(contentsOf: childrenByParent[current] ?? [])
+            }
+
+            // Delete leaves first so parent_key references unwind cleanly.
+            for colKey in toDelete.reversed() {
+                try db.execute(
+                    sql: "DELETE FROM collection_items WHERE collection_key = ?",
+                    arguments: [colKey]
+                )
+                try db.execute(
+                    sql: "DELETE FROM collections WHERE zotero_key = ?",
+                    arguments: [colKey]
+                )
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'collection' AND entity_key = ?",
+                    arguments: [colKey]
+                )
+                let version = versionsByKey[colKey] ?? 0
+                if version > 0 {
+                    let payload = try StableJSON.string(
+                        from: [
+                            "key": colKey,
+                            "version": version,
+                        ],
+                        pretty: false
+                    )
+                    try db.execute(
+                        sql: """
+                        INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
+                        VALUES ('collection', ?, 'delete', ?, ?, ?)
+                        """,
+                        arguments: [colKey, WriteToken.make(), payload, now]
+                    )
+                }
+            }
+        }
+
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Unified ingest entry point for DOI, arXiv ID, URL, or local PDF path.
+    public static func ingestSourceIntoVault(
+        vaultRoot: URL,
+        source: String,
+        collectionKeys: [String],
+        tags: [String]
+    ) async throws -> IngestedItemSummary {
+        if VaultGuard.isProductionVault(url: vaultRoot) {
+            throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
+        }
+        try VaultWriteGuard.refuse(vaultRoot)
+
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LibraryError.invalidArgument("请输入 DOI、arXiv ID、URL 或本地 PDF 路径")
+        }
+
+        let service = IngestService(transport: URLSessionHTTPTransport())
+        let candidate = try await service.fetch(trimmed)
+
+        var downloadedURL: URL?
+        if case .remote(let remote) = candidate.pdf {
+            let tmpDir = vaultRoot
+                .appendingPathComponent(".quillore", isDirectory: true)
+                .appendingPathComponent("tmp", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let destination = tmpDir.appendingPathComponent("\(UUID().uuidString).pdf")
+            let downloaded = try await service.downloadPDF(from: remote, to: destination)
+            downloadedURL = downloaded.url
+        }
+        defer {
+            if let downloadedURL {
+                try? FileManager.default.removeItem(at: downloadedURL)
+            }
+        }
+
+        let localPDF: URL?
+        if let downloadedURL {
+            localPDF = downloadedURL
+        } else if case .local(let url) = candidate.pdf {
+            localPDF = url
+        } else {
+            localPDF = nil
+        }
+
+        let archiver = IngestArchiver(vaultRoot: vaultRoot)
+        let result = try archiver.archive(
+            candidate,
+            localPDF: localPDF,
+            collections: collectionKeys,
+            tags: tags,
+            options: IngestArchiveOptions()
+        )
+        if !result.duplicate || result.attachedToExisting {
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+        return IngestedItemSummary(
+            itemKey: result.key,
+            title: result.title,
+            duplicate: result.duplicate
+        )
+    }
+
+    private func guardProductionVault() throws {
+        if VaultGuard.isProductionVault(url: vaultRoot) {
+            throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
+        }
+        try VaultWriteGuard.refuse(vaultRoot)
+    }
+}
+
+private enum CRUDHelpers {
+    static let primaryVenueKeys = ["publicationTitle", "proceedingsTitle", "repository"]
+
+    static func trimmedNonEmpty(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func uniqueTrimmedStrings(_ values: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in values {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || !seen.insert(trimmed).inserted { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    static func parseAuthors(_ authors: [String]) -> [LibraryCreator] {
+        authors.compactMap { raw -> LibraryCreator? in
+            guard let person = IngestNames.person(raw) else { return nil }
+            return LibraryCreator(
+                firstName: person.firstName,
+                lastName: person.lastName,
+                name: person.name ?? "",
+                creatorType: person.creatorType
+            )
+        }
+    }
+
+    static func zoteroCreatorDictionary(_ creator: LibraryCreator) -> [String: Any] {
+        if !creator.name.isEmpty && creator.firstName.isEmpty && creator.lastName.isEmpty {
+            return ["creatorType": creator.creatorType, "name": creator.name]
+        }
+        return [
+            "creatorType": creator.creatorType,
+            "firstName": creator.firstName,
+            "lastName": creator.lastName,
+        ]
+    }
+
+    static func venueFieldKey(for itemType: String) -> String {
+        switch itemType {
+        case "conferencePaper":
+            return "proceedingsTitle"
+        case "preprint":
+            return "repository"
+        case "bookSection":
+            return "bookTitle"
+        case "webpage":
+            return "websiteTitle"
+        case "report":
+            return "institution"
+        case "thesis":
+            return "university"
+        case "book", "document":
+            return "publisher"
+        default:
+            return "publicationTitle"
+        }
+    }
+
+    static func mutableZoteroObject(from rawJSON: String) -> [String: Any] {
+        guard let data = rawJSON.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        if let inner = parsed["data"] as? [String: Any] {
+            return inner
+        }
+        return parsed
+    }
+
+    static func applyOptionalStringField(_ value: String?, key: String, to object: inout [String: Any]) {
+        guard let value else { return }
+        if let cleaned = trimmedNonEmpty(value) {
+            object[key] = cleaned
+        } else {
+            object.removeValue(forKey: key)
+        }
+    }
+
+    static func allocateUniqueKey(_ db: Database) throws -> String {
+        let generator = ZoteroKeyGenerator()
+        for _ in 0..<64 {
+            let key = generator.nextKey()
+            guard ZoteroKey.isValid(key) else { continue }
+            let used = try Int.fetchOne(
+                db,
+                sql: """
+                SELECT
+                    (SELECT COUNT(*) FROM items WHERE zotero_key = ?)
+                  + (SELECT COUNT(*) FROM collections WHERE zotero_key = ?)
+                  + (SELECT COUNT(*) FROM notes WHERE zotero_key = ?)
+                  + (SELECT COUNT(*) FROM attachments WHERE zotero_key = ?)
+                  + (SELECT COUNT(*) FROM annotations WHERE zotero_key = ?)
+                """,
+                arguments: [key, key, key, key, key]
+            ) ?? 1
+            if used == 0 {
+                return key
+            }
+        }
+        throw LibraryError.invalidArgument("无法分配唯一的 Zotero 键")
+    }
+
+    static func choosePDFFilename(
+        sourceURL: URL,
+        attachmentKey: String,
+        folderURL: URL,
+        existingLowercased: Set<String>
+    ) -> String {
+        func isAvailable(_ name: String) -> Bool {
+            let lower = name.lowercased()
+            if VaultPath.reservedSidecarFileNames.contains(lower) { return false }
+            if existingLowercased.contains(lower) { return false }
+            return !FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(name).storagePath)
+        }
+
+        if isAvailable("paper.pdf") {
+            return "paper.pdf"
+        }
+
+        var sanitized = VaultPath.sanitizeFileName(sourceURL.lastPathComponent)
+        if sanitized.isEmpty {
+            sanitized = "attachment.pdf"
+        } else if !sanitized.lowercased().hasSuffix(".pdf") {
+            sanitized += ".pdf"
+        }
+        if isAvailable(sanitized) {
+            return sanitized
+        }
+
+        let ns = sanitized as NSString
+        let stem = ns.deletingPathExtension
+        let ext = ns.pathExtension.isEmpty ? "pdf" : ns.pathExtension
+        let baseStem = stem.isEmpty ? "attachment" : stem
+        let keyed = "\(baseStem)-\(attachmentKey).\(ext)"
+        if isAvailable(keyed) {
+            return keyed
+        }
+        var suffix = 2
+        while true {
+            let candidate = "\(baseStem)-\(attachmentKey)-\(suffix).\(ext)"
+            if isAvailable(candidate) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    static func trashItemFolderIfInsideLibrary(vaultRoot: URL, folderRelPath: String) throws {
+        let trimmed = folderRelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try VaultPath.validateVaultRelativePath(trimmed)
+
+        let layout = VaultLayout(root: vaultRoot)
+        let libraryDir = layout.libraryDirectoryURL.standardizedFileURL.resolvingSymlinksInPath()
+        let folderURL = try layout.url(relativePath: trimmed)
+        let resolvedFolder = folderURL.standardizedFileURL.resolvingSymlinksInPath()
+        let libraryPrefix = libraryDir.storagePath.hasSuffix("/") ? libraryDir.storagePath : libraryDir.storagePath + "/"
+        guard resolvedFolder.storagePath.hasPrefix(libraryPrefix) else {
+            return
+        }
+        guard FileManager.default.fileExists(atPath: folderURL.storagePath) else {
+            return
+        }
+        try trashOrRemove(at: folderURL)
+    }
+
+    static func trashOrRemove(at url: URL) throws {
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFeatureUnsupportedError {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+}

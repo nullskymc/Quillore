@@ -240,6 +240,13 @@ public struct ItemDetail: Sendable, Equatable {
     public var year: Int?
     public var date: String?
     public var venue: String?
+    public var publisher: String? = nil
+    public var pages: String? = nil
+    public var volume: String? = nil
+    public var issue: String? = nil
+    public var place: String? = nil
+    public var proceedingsTitle: String? = nil
+    public var conferenceName: String? = nil
     public var doi: String?
     public var arxivID: String?
     public var url: String?
@@ -262,19 +269,26 @@ public struct ItemDetail: Sendable, Equatable {
             "attachments": attachments.map { $0.jsonObject() },
             "cite_key": StableJSON.value(citeKey),
             "collections": collections,
+            "conference_name": StableJSON.value(conferenceName),
             "creators": creators.map { $0.jsonObject() },
             "date": StableJSON.value(date),
             "doi": StableJSON.value(doi),
             "folder_path": folderPath,
+            "issue": StableJSON.value(issue),
             "item_key": itemKey,
             "item_type": itemType,
             "notes": ["count": noteCount, "keys": noteKeys],
+            "pages": StableJSON.value(pages),
             "pdf_path": StableJSON.value(pdfPath),
+            "place": StableJSON.value(place),
+            "proceedings_title": StableJSON.value(proceedingsTitle),
+            "publisher": StableJSON.value(publisher),
             "sync_state": syncState,
             "tags": tags,
             "title": title,
             "url": StableJSON.value(url),
             "venue": StableJSON.value(venue),
+            "volume": StableJSON.value(volume),
             "year": StableJSON.value(year),
         ]
     }
@@ -390,7 +404,7 @@ public struct AppNote: Sendable, Equatable {
 
 /// One top-level item in the app snapshot.
 /// `recent` is true when an attachment was opened in the last 30 days.
-/// `lastOpenedAt` is that time in milliseconds, or nil.
+/// `lastOpenedAt`, `createdAt`, and `updatedAt` are Unix timestamps in milliseconds, or nil.
 public struct AppLibraryItem: Sendable, Equatable {
     public var key: String
     public var title: String
@@ -407,6 +421,17 @@ public struct AppLibraryItem: Sendable, Equatable {
     public var notes: [AppNote]
     public var recent: Bool
     public var lastOpenedAt: Int64?
+    public var url: String?
+    public var dateRaw: String?
+    public var publisher: String?
+    public var pages: String?
+    public var volume: String?
+    public var issue: String?
+    public var proceedingsTitle: String?
+    public var conferenceName: String?
+    public var place: String?
+    public var createdAt: Int64?
+    public var updatedAt: Int64?
 
     public func jsonObject() -> [String: Any] {
         [
@@ -415,15 +440,26 @@ public struct AppLibraryItem: Sendable, Equatable {
             "attachments": attachments.map { $0.jsonObject() },
             "authors": authors,
             "collectionKeys": collectionKeys,
+            "conferenceName": StableJSON.value(conferenceName),
+            "createdAt": jsonInteger(createdAt),
+            "dateRaw": StableJSON.value(dateRaw),
             "doi": StableJSON.value(doi),
+            "issue": StableJSON.value(issue),
             "key": key,
             "kind": kind,
             "lastOpenedAt": jsonInteger(lastOpenedAt),
             "notes": notes.map { $0.jsonObject() },
+            "pages": StableJSON.value(pages),
+            "place": StableJSON.value(place),
+            "proceedingsTitle": StableJSON.value(proceedingsTitle),
+            "publisher": StableJSON.value(publisher),
             "recent": recent,
             "tags": tags,
             "title": title,
+            "updatedAt": jsonInteger(updatedAt),
+            "url": StableJSON.value(url),
             "venue": venue,
+            "volume": StableJSON.value(volume),
             "year": year,
         ]
     }

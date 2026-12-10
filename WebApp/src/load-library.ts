@@ -1,20 +1,9 @@
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
 import { collectionsSignal, itemsSignal, libraryPhase, parseLibrarySnapshot, vaultFolderName, vaultName } from "./library-data"
-import { focusedChildKey, selectedItemKey } from "./state"
+import { clearAllTabs, pruneTabsForItems } from "./state"
 
 function keepSelection(items: { key: string; attachments: { key: string }[]; notes: { key: string }[] }[]): void {
-  const itemKey = selectedItemKey.value
-  const childKey = focusedChildKey.value
-  if (!itemKey) return
-  const item = items.find((candidate) => candidate.key === itemKey)
-  if (!item) {
-    selectedItemKey.value = null
-    focusedChildKey.value = null
-    return
-  }
-  if (!childKey) return
-  const stillThere = item.attachments.some((attachment) => attachment.key === childKey) || item.notes.some((note) => note.key === childKey)
-  if (!stillThere) focusedChildKey.value = null
+  pruneTabsForItems(items)
 }
 
 export async function refreshLibrary(): Promise<void> {
@@ -35,8 +24,7 @@ export async function refreshLibrary(): Promise<void> {
       itemsSignal.value = []
       vaultName.value = ""
       libraryPhase.value = "unconfigured"
-      selectedItemKey.value = null
-      focusedChildKey.value = null
+      clearAllTabs()
       return
     }
     libraryPhase.value = "unconfigured"

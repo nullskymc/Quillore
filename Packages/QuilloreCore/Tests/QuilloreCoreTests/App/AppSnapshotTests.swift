@@ -207,4 +207,111 @@ struct AppSnapshotTests {
         }
         #expect(stored == now + 10)
     }
+
+    @Test func snapshotDecodesHTMLEntitiesFallsBackToPublisherAndExposesRichMetadata() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-app-rich-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(vaultRoot: root)
+        let createdSec: Int64 = 1_700_000_100
+        let updatedSec: Int64 = 1_700_000_250
+        let rawZotero = """
+        {
+          "key": "DUET0001",
+          "itemType": "conferencePaper",
+          "title": "DUET: Uncertainty-aware Exploration &amp; Exploitation &#x2013; Part &#39;I&#39;",
+          "date": "2024-08-11",
+          "publisher": "Association for Computational Linguistics &amp; Co.",
+          "pages": "101&#8211;115",
+          "volume": "3",
+          "issue": "2",
+          "proceedingsTitle": "Proceedings of ACL &amp; EMNLP",
+          "conferenceName": "ACL &quot;2024&quot;",
+          "place": "Bangkok, Thailand",
+          "url": "https://aclanthology.org/2024.acl-long.1"
+        }
+        """
+        let aclFallbackJSON = """
+        {
+          "key": "ACL00002",
+          "itemType": "conferencePaper",
+          "title": "ACL Paper Without Proceedings",
+          "proceedingsTitle": "   ",
+          "publisher": "Association for Computational Linguistics"
+        }
+        """
+        try store.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
+                    abstract, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES (?, ?, ?, '[]', 2024, ?, ?, NULL, NULL, ?, ?, 'library/duet', ?, ?, ?)
+                """,
+                arguments: [
+                    "DUET0001",
+                    "conferencePaper",
+                    "DUET: Uncertainty-aware Exploration &amp; Exploitation &lt;v1&gt; &#39;test&#39; A&nbsp;B",
+                    "2024-08-11",
+                    "",
+                    "https://aclanthology.org/2024.acl-long.1",
+                    "Abstract with &amp; and &quot;quotes&quot; &apos;here&apos;.",
+                    rawZotero,
+                    createdSec,
+                    updatedSec,
+                ]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, venue,
+                    folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES (?, ?, ?, '[]', 2024, NULL, 'library/acl', ?, 0, 0)
+                """,
+                arguments: [
+                    "ACL00002",
+                    "conferencePaper",
+                    "ACL Paper Without Proceedings",
+                    aclFallbackJSON,
+                ]
+            )
+        }
+
+        let snapshot = try store.appSnapshot()
+        let duet = try #require(snapshot.items.first { $0.key == "DUET0001" })
+        #expect(duet.title == "DUET: Uncertainty-aware Exploration & Exploitation <v1> 'test' A B")
+        #expect(duet.venue == "Proceedings of ACL & EMNLP")
+        #expect(duet.abstract == "Abstract with & and \"quotes\" 'here'.")
+        #expect(duet.url == "https://aclanthology.org/2024.acl-long.1")
+        #expect(duet.dateRaw == "2024-08-11")
+        #expect(duet.publisher == "Association for Computational Linguistics & Co.")
+        #expect(duet.pages == "101–115")
+        #expect(duet.volume == "3")
+        #expect(duet.issue == "2")
+        #expect(duet.proceedingsTitle == "Proceedings of ACL & EMNLP")
+        #expect(duet.conferenceName == "ACL \"2024\"")
+        #expect(duet.place == "Bangkok, Thailand")
+        #expect(duet.createdAt == createdSec * 1000)
+        #expect(duet.updatedAt == updatedSec * 1000)
+
+        let acl = try #require(snapshot.items.first { $0.key == "ACL00002" })
+        #expect(acl.venue == "Association for Computational Linguistics")
+        #expect(acl.createdAt == nil)
+        #expect(acl.updatedAt == nil)
+
+        let object = try #require(JSONSerialization.jsonObject(with: snapshot.jsonData()) as? [String: Any])
+        let items = try #require(object["items"] as? [[String: Any]])
+        let duetJSON = try #require(items.first { $0["key"] as? String == "DUET0001" })
+        #expect(duetJSON["url"] as? String == "https://aclanthology.org/2024.acl-long.1")
+        #expect(duetJSON["dateRaw"] as? String == "2024-08-11")
+        #expect(duetJSON["publisher"] as? String == "Association for Computational Linguistics & Co.")
+        #expect(duetJSON["pages"] as? String == "101–115")
+        #expect(duetJSON["volume"] as? String == "3")
+        #expect(duetJSON["issue"] as? String == "2")
+        #expect(duetJSON["proceedingsTitle"] as? String == "Proceedings of ACL & EMNLP")
+        #expect(duetJSON["conferenceName"] as? String == "ACL \"2024\"")
+        #expect(duetJSON["place"] as? String == "Bangkok, Thailand")
+        #expect(duetJSON["createdAt"] as? Int64 == createdSec * 1000)
+        #expect(duetJSON["updatedAt"] as? Int64 == updatedSec * 1000)
+    }
 }

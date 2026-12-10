@@ -133,8 +133,7 @@ private struct AnnotationDeleteDTO: Encodable {
 enum AnnotationBridge {
     static func list(attachmentKey: String) -> SettingsReply {
         do {
-            let store = try open()
-            let records = try store.list(attachmentKey: attachmentKey)
+            let records = try listRecords(attachmentKey: attachmentKey)
             return .success(AnnotationListDTO(annotations: records.map(AnnotationDTO.init)))
         } catch {
             return failure(error)
@@ -143,19 +142,7 @@ enum AnnotationBridge {
 
     static func create(_ request: AnnotationCreateRequest) -> SettingsReply {
         do {
-            let store = try open()
-            let record = try store.create(
-                attachmentKey: request.attachmentKey,
-                type: request.type,
-                color: request.color,
-                pageIndex: request.pageIndex,
-                rects: request.rects,
-                text: request.text,
-                comment: request.comment,
-                pageLabel: request.pageLabel,
-                textOffset: request.textOffset,
-                pageHeight: request.pageHeight
-            )
+            let record = try createRecord(request)
             return .success(AnnotationDTO(record))
         } catch {
             return failure(error)
@@ -164,8 +151,7 @@ enum AnnotationBridge {
 
     static func update(_ request: AnnotationUpdateRequest) -> SettingsReply {
         do {
-            let store = try open()
-            let record = try store.update(key: request.key, color: request.color, comment: request.comment)
+            let record = try updateRecord(request)
             return .success(AnnotationDTO(record))
         } catch {
             return failure(error)
@@ -174,12 +160,55 @@ enum AnnotationBridge {
 
     static func delete(key: String) -> SettingsReply {
         do {
-            let store = try open()
-            try store.delete(key: key)
+            try deleteRecord(key: key)
             return .success(AnnotationDeleteDTO(key: key, deleted: true))
         } catch {
             return failure(error)
         }
+    }
+
+    static func listRecords(attachmentKey: String) throws -> [StoredAnnotation] {
+        let store = try open()
+        return try store.list(attachmentKey: attachmentKey)
+    }
+
+    static func createRecord(_ request: AnnotationCreateRequest) throws -> StoredAnnotation {
+        let store = try open()
+        return try store.create(
+            attachmentKey: request.attachmentKey,
+            type: request.type,
+            color: request.color,
+            pageIndex: request.pageIndex,
+            rects: request.rects,
+            text: request.text,
+            comment: request.comment,
+            pageLabel: request.pageLabel,
+            textOffset: request.textOffset,
+            pageHeight: request.pageHeight
+        )
+    }
+
+    static func updateRecord(_ request: AnnotationUpdateRequest) throws -> StoredAnnotation {
+        let store = try open()
+        return try store.update(key: request.key, color: request.color, comment: request.comment)
+    }
+
+    static func deleteRecord(key: String) throws {
+        let store = try open()
+        try store.delete(key: key)
+    }
+
+    static func errorMessage(for error: Error) -> String {
+        if let localized = error as? LocalizedBridgeError {
+            return localized.message
+        }
+        if let annotationError = error as? AnnotationError {
+            return message(annotationError)
+        }
+        if error is SyncCommandError {
+            return "不能写入受保护的文献库"
+        }
+        return "操作失败"
     }
 
     private static func open() throws -> AnnotationStore {

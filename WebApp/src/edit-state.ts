@@ -1,8 +1,12 @@
-import { signal } from "@preact/signals"
+import { computed, signal } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
+import { closeContextMenu, contextMenuOpen } from "./components/ContextMenu"
 import { collectionsSignal, itemsSignal } from "./library-data"
-import { selectedCollectionKey } from "./state"
-import type { LibraryItem, Note } from "./types"
+import { refreshLibrary } from "./load-library"
+import { focusedChildKey, selectCollection, selectItem, selectedCollectionKey, selectedItemKey } from "./state"
+import type { Collection, LibraryItem, Note } from "./types"
+
+export { contextMenuOpen }
 
 export const itemDragType = "application/x-quillore-item"
 
@@ -33,6 +37,71 @@ export type CollectionDrop = {
 }
 
 export const collectionDrop = signal<CollectionDrop | null>(null)
+
+export type CollectionModalState =
+  | { mode: "create"; parentKey: string | null }
+  | { mode: "rename"; collection: Collection }
+  | null
+
+export const addItemModalOpen = signal(false)
+export const addItemDefaultCollection = signal<string | null>(null)
+export const editItemTarget = signal<LibraryItem | null>(null)
+export const collectionModalState = signal<CollectionModalState>(null)
+export const lastEditError = signal<string | null>(null)
+
+export const editModalOpen = computed(
+  () => addItemModalOpen.value || editItemTarget.value !== null || collectionModalState.value !== null,
+)
+
+export function anyEditModalOpen(): boolean {
+  return editModalOpen.value
+}
+
+function realCollectionOrNull(key?: string | null): string | null {
+  if (!key || virtualCollections.has(key)) return null
+  return collectionsSignal.value.some((collection) => collection.key === key) ? key : null
+}
+
+export function openAddItemModal(defaultCollectionKey?: string | null): void {
+  closeContextMenu()
+  lastEditError.value = null
+  const candidate = defaultCollectionKey === undefined ? selectedCollectionKey.value : defaultCollectionKey
+  addItemDefaultCollection.value = realCollectionOrNull(candidate)
+  addItemModalOpen.value = true
+}
+
+export function closeAddItemModal(): void {
+  addItemModalOpen.value = false
+  lastEditError.value = null
+}
+
+export function openEditItemModal(item: LibraryItem): void {
+  closeContextMenu()
+  lastEditError.value = null
+  editItemTarget.value = item
+}
+
+export function closeEditItemModal(): void {
+  editItemTarget.value = null
+  lastEditError.value = null
+}
+
+export function openCreateCollectionModal(parentKey: string | null = null): void {
+  closeContextMenu()
+  lastEditError.value = null
+  collectionModalState.value = { mode: "create", parentKey: realCollectionOrNull(parentKey) }
+}
+
+export function openRenameCollectionModal(collection: Collection): void {
+  closeContextMenu()
+  lastEditError.value = null
+  collectionModalState.value = { mode: "rename", collection }
+}
+
+export function closeCollectionModal(): void {
+  collectionModalState.value = null
+  lastEditError.value = null
+}
 
 type OrganizePatch = {
   addCollections?: string[]
@@ -228,6 +297,407 @@ export function dropItemOnCollection(itemKey: string, collectionKey: string, mov
     { addCollections: remove, removeCollections: add },
     message,
   )
+}
+
+export async function createItem(payload: Record<string, unknown>): Promise<string | null> {
+  lastEditError.value = null
+  const title = typeof payload.title === "string" ? payload.title.trim() : ""
+  if (!title) {
+    const message = "请输入文献标题"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3000)
+    return null
+  }
+  if (!bridgeAvailable()) {
+    const key = localNoteKey()
+    const now = Date.now()
+    const rawYear = typeof payload.year === "number" && Number.isFinite(payload.year) ? payload.year : Number.parseInt(String(payload.dateRaw ?? ""), 10)
+    const created: LibraryItem = {
+      key,
+      title,
+      authors: Array.isArray(payload.authors) ? payload.authors.filter((a): a is string => typeof a === "string") : [],
+      year: Number.isFinite(rawYear) ? rawYear : 0,
+      venue: typeof payload.venue === "string" ? payload.venue.trim() : "",
+      kind: typeof payload.itemType === "string" && payload.itemType.trim() ? payload.itemType.trim() : "journalArticle",
+      doi: typeof payload.doi === "string" && payload.doi.trim() ? payload.doi.trim() : null,
+      arxiv: typeof payload.arxiv === "string" && payload.arxiv.trim() ? payload.arxiv.trim() : null,
+      abstract: typeof payload.abstract === "string" ? payload.abstract.trim() : "",
+      tags: Array.isArray(payload.tags) ? payload.tags.filter((t): t is string => typeof t === "string") : [],
+      collectionKeys: Array.isArray(payload.collectionKeys) ? payload.collectionKeys.filter((c): c is string => typeof c === "string") : [],
+      attachments: [],
+      notes: [],
+      recent: false,
+      url: typeof payload.url === "string" && payload.url.trim() ? payload.url.trim() : null,
+      dateRaw: typeof payload.dateRaw === "string" && payload.dateRaw.trim() ? payload.dateRaw.trim() : null,
+      publisher: typeof payload.publisher === "string" && payload.publisher.trim() ? payload.publisher.trim() : null,
+      pages: typeof payload.pages === "string" && payload.pages.trim() ? payload.pages.trim() : null,
+      volume: typeof payload.volume === "string" && payload.volume.trim() ? payload.volume.trim() : null,
+      issue: typeof payload.issue === "string" && payload.issue.trim() ? payload.issue.trim() : null,
+      place: typeof payload.place === "string" && payload.place.trim() ? payload.place.trim() : null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    itemsSignal.value = [created, ...itemsSignal.value]
+    selectItem(key)
+    showEditToast("已新增文献")
+    return key
+  }
+  try {
+    const result = (await callBridge("items.create", payload, 20000)) as { itemKey?: unknown; key?: unknown }
+    const itemKey =
+      typeof result?.itemKey === "string" && result.itemKey
+        ? result.itemKey
+        : typeof result?.key === "string" && result.key
+          ? result.key
+          : null
+    if (!itemKey) throw new BridgeCallError("没有返回文献标识")
+    await refreshLibrary()
+    selectItem(itemKey)
+    showEditToast("已新增文献")
+    return itemKey
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3600)
+    return null
+  }
+}
+
+export async function updateItem(itemKey: string, payload: Record<string, unknown>): Promise<boolean> {
+  lastEditError.value = null
+  if (!bridgeAvailable()) {
+    const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
+    if (!existing) {
+      const message = "找不到这篇文献"
+      lastEditError.value = message
+      showEditToast(message, undefined, 3000)
+      return false
+    }
+    const dateRaw = typeof payload.dateRaw === "string" ? payload.dateRaw.trim() : existing.dateRaw
+    const parsedYear =
+      typeof payload.year === "number" && Number.isFinite(payload.year)
+        ? payload.year
+        : dateRaw
+          ? Number.parseInt(dateRaw, 10)
+          : existing.year
+    replaceItem(itemKey, {
+      ...existing,
+      title: typeof payload.title === "string" ? payload.title.trim() || existing.title : existing.title,
+      kind: typeof payload.itemType === "string" ? payload.itemType.trim() || existing.kind : existing.kind,
+      authors: Array.isArray(payload.authors) ? payload.authors.filter((a): a is string => typeof a === "string") : existing.authors,
+      dateRaw: dateRaw ?? null,
+      year: Number.isFinite(parsedYear) ? parsedYear : existing.year,
+      venue: typeof payload.venue === "string" ? payload.venue.trim() : existing.venue,
+      publisher: typeof payload.publisher === "string" ? payload.publisher.trim() || null : existing.publisher,
+      volume: typeof payload.volume === "string" ? payload.volume.trim() || null : existing.volume,
+      issue: typeof payload.issue === "string" ? payload.issue.trim() || null : existing.issue,
+      pages: typeof payload.pages === "string" ? payload.pages.trim() || null : existing.pages,
+      place: typeof payload.place === "string" ? payload.place.trim() || null : existing.place,
+      doi: typeof payload.doi === "string" ? payload.doi.trim() || null : existing.doi,
+      arxiv: typeof payload.arxiv === "string" ? payload.arxiv.trim() || null : existing.arxiv,
+      url: typeof payload.url === "string" ? payload.url.trim() || null : existing.url,
+      abstract: typeof payload.abstract === "string" ? payload.abstract.trim() : existing.abstract,
+      updatedAt: Date.now(),
+    })
+    showEditToast("已保存文献信息")
+    return true
+  }
+  try {
+    await callBridge("items.update", { itemKey, ...payload }, 20000)
+    await refreshLibrary()
+    showEditToast("已保存文献信息")
+    return true
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3600)
+    return false
+  }
+}
+
+export async function deleteItem(itemKey: string): Promise<void> {
+  const target = itemsSignal.value.find((entry) => entry.key === itemKey)
+  const title = target?.title?.trim() || "这篇文献"
+  if (!window.confirm(`确定要删除「${title}」吗？\n删除后将移除该文献及本地附件（移入废纸篓）。`)) return
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.filter((entry) => entry.key !== itemKey)
+    if (selectedItemKey.value === itemKey) {
+      selectedItemKey.value = null
+      focusedChildKey.value = null
+    }
+    showEditToast("已删除文献")
+    return
+  }
+  try {
+    await callBridge("items.delete", { itemKey }, 20000)
+    if (selectedItemKey.value === itemKey) {
+      selectedItemKey.value = null
+      focusedChildKey.value = null
+    }
+    await refreshLibrary()
+    showEditToast("已删除文献")
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function ingestItem(
+  source: string,
+  collectionKeys: string[],
+  tags: string[],
+): Promise<{ itemKey: string; title: string; duplicate?: boolean } | null> {
+  lastEditError.value = null
+  const trimmed = source.trim()
+  if (!trimmed) {
+    const message = "请输入 DOI、arXiv ID 或论文 URL"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3000)
+    return null
+  }
+  if (!bridgeAvailable()) {
+    const message = "标识符导入需要在 Quillore.app 中运行"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3200)
+    return null
+  }
+  try {
+    const result = (await callBridge(
+      "items.ingest",
+      { source: trimmed, collectionKeys, tags },
+      120000,
+    )) as { itemKey?: unknown; title?: unknown; duplicate?: unknown }
+    const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
+    if (!itemKey) throw new BridgeCallError("导入未返回文献标识")
+    const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "文献"
+    const duplicate = result?.duplicate === true
+    await refreshLibrary()
+    selectItem(itemKey)
+    showEditToast(duplicate ? `文献已在库中：${title}` : `已导入：${title}`, undefined, 2600)
+    return { itemKey, title, duplicate }
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3800)
+    return null
+  }
+}
+
+export async function importLocalPdf(collectionKeys: string[] = [], tags: string[] = []): Promise<string | null> {
+  lastEditError.value = null
+  if (!bridgeAvailable()) {
+    const message = "导入本地 PDF 需要在 Quillore.app 中运行"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3200)
+    return null
+  }
+  try {
+    const result = (await callBridge("items.importPDF", { collectionKeys, tags }, 0)) as {
+      cancelled?: unknown
+      itemKey?: unknown
+      title?: unknown
+      duplicate?: unknown
+    }
+    if (result?.cancelled === true) return null
+    const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
+    if (!itemKey) throw new BridgeCallError("导入未返回文献标识")
+    await refreshLibrary()
+    selectItem(itemKey)
+    const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "PDF"
+    showEditToast(result?.duplicate === true ? `文献已在库中：${title}` : `已导入：${title}`, undefined, 2600)
+    return itemKey
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3800)
+    return null
+  }
+}
+
+export async function attachPdfToItem(itemKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast("附加本地 PDF 需要在 Quillore.app 中运行", undefined, 3200)
+    return
+  }
+  try {
+    const result = (await callBridge("attachments.attachPDF", { itemKey }, 0)) as {
+      cancelled?: unknown
+      attachmentKey?: unknown
+    }
+    if (result?.cancelled === true) return
+    await refreshLibrary()
+    if (typeof result?.attachmentKey === "string" && result.attachmentKey && selectedItemKey.value === itemKey) {
+      focusedChildKey.value = result.attachmentKey
+    }
+    showEditToast("已附加 PDF")
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function deleteAttachment(itemKey: string, attachmentKey: string): Promise<void> {
+  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
+  const attachment = item?.attachments.find((entry) => entry.key === attachmentKey)
+  const label = attachment?.filename || attachment?.title || "这个附件"
+  if (!window.confirm(`确定要删除附件「${label}」吗？本地文件会移入废纸篓。`)) return
+  if (!bridgeAvailable()) {
+    if (item) {
+      replaceItem(itemKey, {
+        ...item,
+        attachments: item.attachments.filter((entry) => entry.key !== attachmentKey),
+      })
+    }
+    if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
+    showEditToast("已删除附件")
+    return
+  }
+  try {
+    await callBridge("attachments.delete", { attachmentKey }, 20000)
+    if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
+    await refreshLibrary()
+    showEditToast("已删除附件")
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function revealAttachment(attachmentKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast("在 Finder 中显示需要在 Quillore.app 中运行", undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("attachments.reveal", { attachmentKey }, 10000)
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function revealItemFolder(itemKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast("在 Finder 中显示需要在 Quillore.app 中运行", undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("items.reveal", { itemKey }, 10000)
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function createCollection(name: string, parentKey: string | null): Promise<string | null> {
+  lastEditError.value = null
+  const trimmed = name.trim()
+  if (!trimmed) {
+    const message = "请输入分类名称"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3000)
+    return null
+  }
+  const normalizedParent = realCollectionOrNull(parentKey)
+  if (!bridgeAvailable()) {
+    const key = localNoteKey()
+    collectionsSignal.value = [...collectionsSignal.value, { key, name: trimmed, parentKey: normalizedParent }]
+    selectCollection(key)
+    showEditToast(`已创建分类「${trimmed}」`)
+    return key
+  }
+  try {
+    const result = (await callBridge(
+      "collections.create",
+      { name: trimmed, parentKey: normalizedParent },
+      20000,
+    )) as { key?: unknown; collectionKey?: unknown }
+    const key =
+      typeof result?.key === "string" && result.key
+        ? result.key
+        : typeof result?.collectionKey === "string" && result.collectionKey
+          ? result.collectionKey
+          : null
+    if (!key) throw new BridgeCallError("没有返回分类标识")
+    await refreshLibrary()
+    selectCollection(key)
+    showEditToast(`已创建分类「${trimmed}」`)
+    return key
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3600)
+    return null
+  }
+}
+
+export async function renameCollection(collectionKey: string, name: string): Promise<boolean> {
+  lastEditError.value = null
+  const trimmed = name.trim()
+  if (!trimmed) {
+    const message = "请输入分类名称"
+    lastEditError.value = message
+    showEditToast(message, undefined, 3000)
+    return false
+  }
+  if (!bridgeAvailable()) {
+    collectionsSignal.value = collectionsSignal.value.map((entry) =>
+      entry.key === collectionKey ? { ...entry, name: trimmed } : entry,
+    )
+    showEditToast("已重命名分类")
+    return true
+  }
+  try {
+    await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)
+    await refreshLibrary()
+    showEditToast("已重命名分类")
+    return true
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3600)
+    return false
+  }
+}
+
+export async function deleteCollection(collectionKey: string): Promise<void> {
+  const collection = collectionsSignal.value.find((entry) => entry.key === collectionKey)
+  const name = collection?.name || "这个分类"
+  if (!window.confirm(`确定要删除分类「${name}」吗？\n子分类也会一并删除，但文献本身会保留在文献库中。`)) return
+
+  const removedKeys = collectDescendantKeys(collectionKey, collectionsSignal.value)
+  const shouldResetSelection = removedKeys.has(selectedCollectionKey.value)
+
+  if (!bridgeAvailable()) {
+    collectionsSignal.value = collectionsSignal.value.filter((entry) => !removedKeys.has(entry.key))
+    itemsSignal.value = itemsSignal.value.map((item) =>
+      item.collectionKeys.some((key) => removedKeys.has(key))
+        ? { ...item, collectionKeys: item.collectionKeys.filter((key) => !removedKeys.has(key)) }
+        : item,
+    )
+    if (shouldResetSelection) selectCollection("all")
+    showEditToast("已删除分类")
+    return
+  }
+
+  try {
+    await callBridge("collections.delete", { collectionKey }, 20000)
+    if (shouldResetSelection) selectCollection("all")
+    await refreshLibrary()
+    showEditToast("已删除分类")
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+function collectDescendantKeys(rootKey: string, collections: Collection[]): Set<string> {
+  const keys = new Set<string>([rootKey])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const collection of collections) {
+      if (collection.parentKey && keys.has(collection.parentKey) && !keys.has(collection.key)) {
+        keys.add(collection.key)
+        grew = true
+      }
+    }
+  }
+  return keys
 }
 
 async function changeMembership(itemKey: string, patch: OrganizePatch, undo: OrganizePatch, success?: string): Promise<void> {

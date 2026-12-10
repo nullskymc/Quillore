@@ -224,7 +224,7 @@ private func planVault(
                 citationKeyField: item.fields["citationKey"],
                 authorLastName: familyName(of: item),
                 year: PublicationYear.parse(item.fields["date"]),
-                title: item.fields["title"] ?? "Untitled"
+                title: HTMLEntities.nonEmptyDecoded(item.fields["title"]) ?? "Untitled"
             )
         )
     })
@@ -246,7 +246,7 @@ private func planVault(
 
     for item in source.items {
         let year = PublicationYear.parse(item.fields["date"])
-        let title = item.fields["title"] ?? "Untitled"
+        let title = HTMLEntities.nonEmptyDecoded(item.fields["title"]) ?? "Untitled"
         let folder = try layout.createItemFolder(
             year: year,
             firstAuthorLastName: familyName(of: item),
@@ -350,7 +350,7 @@ private func planVault(
             creators: creators,
             year: year,
             dateRaw: item.fields["date"],
-            venue: venue(item.fields),
+            venue: ZoteroVenue.extract(from: item.fields),
             doi: nonEmpty(item.fields["DOI"]),
             arxivID: ArxivIdentifier.parse(
                 url: item.fields["url"],
@@ -359,7 +359,7 @@ private func planVault(
                 archiveID: item.fields["archiveID"]
             ),
             url: nonEmpty(item.fields["url"]),
-            abstract: nonEmpty(item.fields["abstractNote"]),
+            abstract: HTMLEntities.nonEmptyDecoded(item.fields["abstractNote"]),
             citeKey: citeKeys[item.key],
             folderRelPath: folder,
             extra: item.fields["extra"],
@@ -634,13 +634,6 @@ private func libraryCreators(_ creators: [ZoteroSourceLibrary.Creator]) -> [Libr
             creatorType: creator.creatorType
         )
     }
-}
-
-private func venue(_ fields: [String: String]) -> String? {
-    for key in ["publicationTitle", "proceedingsTitle", "conferenceName", "repository"] {
-        if let value = nonEmpty(fields[key]) { return value }
-    }
-    return nil
 }
 
 private func nonEmpty(_ value: String?) -> String? {

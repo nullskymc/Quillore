@@ -81,8 +81,8 @@ App 包里带 `Contents/Helpers/quillore`（连同旁边的依赖 bundle，ad-ho
 
 ## 3. PDF 阅读与批注渲染选型
 
-- **前端渲染**：在 `WKWebView` 内集成轻量化的 `pdfjs-dist`（仅渲染可视页 + 虚拟滚动，通过 `quillore://pdf/<key>` 流式分片读取，内存远低于完整 Firefox 壳），叠一层纯 DOM/SVG 批注交互层，风格与 Liquid Glass 界面完全统一。
-- **坐标对齐**：视口矩形（原点左上）换成 PDF 点（原点左下）再写入 `position_json`。`x' = x / scale`，`y1 = pageHeight - bottom / scale`，`y2 = pageHeight - top / scale`，然后排成 `x1 < x2`、`y1 < y2` 并保留 3 位小数。`sortIndex` 为 `PPPPP|OOOOOO|TTTTT`。发给 Zotero 的 `annotationPosition` 是这段 JSON 的字符串，不含 `pageLabel`；`pageLabel` 留在本地 `position_json`，并另以 `annotationPageLabel` 推送。细节见 [zotero-sync.md](zotero-sync.md)。
+- **原生渲染**：在 `QuilloreHostView` 中嵌入 macOS 原生 `PDFKit.PDFView`，精确对齐前端预留的 `.pdf-native-stage` 区域，直接读取本地 PDF 文件；选区菜单、高亮/下划线/便签批注叠层与批注编辑气泡均由原生 AppKit/SwiftUI 弹出层承载，右侧批注侧栏与工具栏保留在 `WKWebView` (Preact) 中并通过 Bridge 双向同步。
+- **坐标对齐**：`PDFSelection` / `PDFAnnotation` 直接使用 PDF 用户空间点坐标（原点左下、y 向上）写入 `position_json`，保留 3 位小数并计算真实 `textOffset` 与 `sortIndex`（`PPPPP|OOOOOO|TTTTT`）。发给 Zotero 的 `annotationPosition` 是这段 JSON 的字符串，不含 `pageLabel`；`pageLabel` 留在本地 `position_json`，并另以 `annotationPageLabel` 推送。细节见 [zotero-sync.md](zotero-sync.md)。
 - **备选外部打开**：任意时刻支持一键用 macOS 原生 Preview / PDF Expert 打开同一本地文件（`⇧⌘O`）。
 
 ---

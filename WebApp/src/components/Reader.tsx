@@ -1,33 +1,43 @@
 import { signal } from "@preact/signals"
 import { useEffect, useRef } from "preact/hooks"
-import { approveNoteLeave, discardNoteDraft, noteDraft, noteDraftDirty } from "../edit-state"
-import { attachmentKind, attachmentKindLabel, authorFull, bibtex, citeKey, formatBytes, kindLabel } from "../library"
-import { focusMode, focusedChildKey, openChild, readerPage, readerTab, selectedItem, selectedItemKey } from "../state"
+import { approveNoteLeave, attachPdfToItem, deleteAttachment, discardNoteDraft, noteDraft, noteDraftDirty, openEditItemModal, revealAttachment } from "../edit-state"
+import { attachmentKind, attachmentKindLabel, authorFull, availability, bibtex, findItem, formatBytes, kindLabel, primaryPdf } from "../library"
+import {
+  activateTab,
+  activeTabId,
+  closeOtherTabs,
+  closeTab,
+  closeTabsToRight,
+  focusMode,
+  focusedChildKey,
+  openChild,
+  openTabs,
+  pinTab,
+  readerPage,
+  readerTab,
+  selectedItem,
+  selectedItemKey,
+  setBeforeLeaveGuard,
+  setReaderTab,
+} from "../state"
 import type { ReaderTab } from "../state"
 import type { Attachment, LibraryItem } from "../types"
+import { copyToClipboard, ItemMetadataFacts } from "./Annotations"
 import { AttachmentIcon, AvailabilityBadge } from "./Children"
+import { openContextMenu } from "./ContextMenu"
 import { EditToast } from "./EditToast"
-import { CopyIcon, DocIcon, ExternalIcon, NoteIcon, SidebarIcon } from "./Icons"
-import { CollectionEditor, TagEditor } from "./MetaEditors"
+import { CloseIcon, CopyIcon, DocIcon, ExternalIcon, NoteIcon, PenIcon, SidebarIcon } from "./Icons"
 import { NotesPane } from "./NotesPane"
 import { PdfView } from "./PdfView"
+import "./tabs.css"
+
+setBeforeLeaveGuard(approveNoteLeave)
 
 const copied = signal<string | null>(null)
 let copiedTimer = 0
 
 async function copyText(label: string, text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    const area = document.createElement("textarea")
-    area.value = text
-    area.style.position = "fixed"
-    area.style.opacity = "0"
-    document.body.append(area)
-    area.select()
-    document.execCommand("copy")
-    area.remove()
-  }
+  await copyToClipboard(text)
   copied.value = label
   window.clearTimeout(copiedTimer)
   copiedTimer = window.setTimeout(() => (copied.value = null), 1400)
@@ -41,54 +51,19 @@ const tabs: { id: ReaderTab; label: string }[] = [
 ]
 
 function Overview({ item }: { item: LibraryItem }) {
+  const abstract = item.abstract.trim()
   return (
     <>
       <dl className="facts">
-        {item.venue ? (
-          <div>
-            <dt>来源</dt>
-            <dd>{item.venue}</dd>
-          </div>
-        ) : null}
-        <div>
-          <dt>类型</dt>
-          <dd>{kindLabel(item.kind)}</dd>
-        </div>
-        <div>
-          <dt>引用键</dt>
-          <dd>
-            <span className="cite-pill mono">{citeKey(item)}</span>
-          </dd>
-        </div>
-        {item.arxiv ? (
-          <div>
-            <dt>arXiv</dt>
-            <dd>
-              <a className="link" href={`https://arxiv.org/abs/${item.arxiv}`} target="_blank" rel="noreferrer">
-                {item.arxiv}
-                <ExternalIcon size={12} />
-              </a>
-            </dd>
-          </div>
-        ) : null}
-        {item.doi ? (
-          <div>
-            <dt>DOI</dt>
-            <dd>
-              <a className="link" href={`https://doi.org/${item.doi}`} target="_blank" rel="noreferrer">
-                {item.doi}
-                <ExternalIcon size={12} />
-              </a>
-            </dd>
-          </div>
-        ) : null}
-        <CollectionEditor item={item} />
-        <TagEditor item={item} />
+        <ItemMetadataFacts item={item} variant="overview" />
       </dl>
 
       <section className="prose-block">
         <h3>
           附件<span className="h-count">{item.attachments.length}</span>
+          <button type="button" className="text-btn" onClick={() => void attachPdfToItem(item.key)}>
+            附加 PDF
+          </button>
         </h3>
         {item.attachments.length === 0 ? (
           <p className="muted block-empty">这篇文献没有附件。</p>
@@ -103,14 +78,14 @@ function Overview({ item }: { item: LibraryItem }) {
 
       <section className="prose-block">
         <h3>摘要</h3>
-        <p className="prose">{item.abstract}</p>
+        {abstract ? <p className="prose">{abstract}</p> : <p className="muted block-empty">暂无摘要。</p>}
       </section>
 
       <section className="prose-block">
         <h3>
           笔记<span className="h-count">{item.notes.length}</span>
           {item.notes.length > 0 ? (
-            <button type="button" className="text-btn" onClick={() => (readerTab.value = "notes")}>
+            <button type="button" className="text-btn" onClick={() => setReaderTab("notes")}>
               查看全部
             </button>
           ) : null}
@@ -155,6 +130,37 @@ function AttachmentCard({ itemKey, attachment }: { itemKey: string; attachment: 
       className={focused ? "attachment-card focused" : openPdf ? "attachment-card action" : "attachment-card"}
       data-child={attachment.key}
       onClick={openPdf}
+      onContextMenu={(event) => {
+        const isPdf = kind === "pdf"
+        const isLocal = availability(attachment) === "local"
+        openContextMenu(event, [
+          ...(isPdf
+            ? [
+                {
+                  type: "item" as const,
+                  label: "打开阅读",
+                  onSelect: () => openChild(itemKey, attachment.key, "attachment"),
+                },
+              ]
+            : []),
+          ...(isLocal
+            ? [
+                {
+                  type: "item" as const,
+                  label: "在 Finder 中显示",
+                  onSelect: () => void revealAttachment(attachment.key),
+                },
+              ]
+            : []),
+          { type: "separator" },
+          {
+            type: "item",
+            label: "删除附件…",
+            danger: true,
+            onSelect: () => void deleteAttachment(itemKey, attachment.key),
+          },
+        ])
+      }}
     >
       <span className={`attachment-icon kind-${kind}`}>
         <AttachmentIcon attachment={attachment} size={18} />
@@ -225,26 +231,163 @@ function EmptyReader() {
   )
 }
 
+function DocumentTabStrip({ focused }: { focused: boolean }) {
+  const tabs = openTabs.value
+  const activeId = activeTabId.value
+  const trackRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!activeId) return
+    const activeEl = trackRef.current?.querySelector(`[data-doc-tab="${activeId}"]`)
+    if (activeEl instanceof HTMLElement) {
+      activeEl.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" })
+    }
+  }, [activeId, tabs.length])
+
+  return (
+    <div className="doc-tabs" aria-label="打开的文献标签页">
+      {focused ? (
+        <button
+          type="button"
+          className="icon-btn doc-tabs-focus-btn"
+          title="显示侧栏 (⌘\)"
+          aria-label="显示侧栏与列表"
+          onClick={() => (focusMode.value = false)}
+        >
+          <SidebarIcon />
+        </button>
+      ) : null}
+      <div className="doc-tabs-track" role="tablist" aria-label="文献标签页" ref={trackRef}>
+        {tabs.map((tab, index) => {
+          const item = findItem(tab.itemKey)
+          const title = item?.title?.trim() || tab.itemKey
+          const hasPdf = item ? primaryPdf(item) !== null : false
+          const isActive = tab.id === activeId
+          const isLast = index === tabs.length - 1
+          const tabClass = [
+            "doc-tab",
+            isActive ? "active" : "",
+            !tab.pinned ? "preview" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")
+
+          return (
+            <div
+              key={tab.id}
+              data-doc-tab={tab.id}
+              role="tab"
+              aria-selected={isActive}
+              tabIndex={isActive ? 0 : -1}
+              className={tabClass}
+              title={title}
+              onClick={() => activateTab(tab.id)}
+              onDblClick={() => pinTab(tab.id)}
+              onMouseDown={(event) => {
+                if (event.button === 1) event.preventDefault()
+              }}
+              onAuxClick={(event) => {
+                if (event.button !== 1) return
+                event.preventDefault()
+                event.stopPropagation()
+                closeTab(tab.id)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault()
+                  activateTab(tab.id)
+                }
+              }}
+              onContextMenu={(event) => {
+                openContextMenu(event, [
+                  ...(!tab.pinned
+                    ? [
+                        {
+                          type: "item" as const,
+                          label: "固定标签",
+                          onSelect: () => pinTab(tab.id),
+                        },
+                        { type: "separator" as const },
+                      ]
+                    : []),
+                  {
+                    type: "item",
+                    label: "关闭标签",
+                    shortcut: "⌘W",
+                    onSelect: () => closeTab(tab.id),
+                  },
+                  {
+                    type: "item",
+                    label: "关闭其他标签",
+                    disabled: tabs.length <= 1,
+                    onSelect: () => closeOtherTabs(tab.id),
+                  },
+                  {
+                    type: "item",
+                    label: "关闭右侧标签",
+                    disabled: isLast,
+                    onSelect: () => closeTabsToRight(tab.id),
+                  },
+                ])
+              }}
+            >
+              <span className="doc-tab-icon" aria-hidden="true">
+                {tab.view === "notes" ? <NoteIcon size={11} /> : hasPdf ? <DocIcon size={11} /> : <span className="doc-tab-dot" />}
+              </span>
+              <span className="doc-tab-title">{title}</span>
+              <button
+                type="button"
+                className="doc-tab-close"
+                aria-label="关闭标签"
+                title="关闭标签 (⌘W)"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  closeTab(tab.id)
+                }}
+                onMouseDown={(event) => event.stopPropagation()}
+                onAuxClick={(event) => event.stopPropagation()}
+              >
+                <CloseIcon size={10} />
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 export function Reader() {
   const item = selectedItem.value
   const tab = readerTab.value
   const focused = focusMode.value
   const child = focusedChildKey.value
+  const hasTabs = openTabs.value.length > 0
+  const draft = noteDraft.value
   const scrollRef = useRef<HTMLDivElement>(null)
   const anchor = useRef({ key: selectedItemKey.value, tab })
+
+  useEffect(() => {
+    if (draft) pinTab(draft.itemKey)
+  }, [draft?.itemKey, draft?.noteKey])
 
   useEffect(() => {
     const nextKey = selectedItemKey.value
     const nextTab = readerTab.value
     if (anchor.current.key === nextKey && anchor.current.tab === nextTab) return
     if (noteDraftDirty()) {
-      const keep = !window.confirm("这条笔记还有未保存的修改。离开后会丢弃这些修改。")
-      if (keep) {
-        selectedItemKey.value = anchor.current.key
-        readerTab.value = anchor.current.tab
-        return
+      if (noteDraft.value && !findItem(noteDraft.value.itemKey)) {
+        discardNoteDraft()
+      } else {
+        const keep = !window.confirm("这条笔记还有未保存的修改。离开后会丢弃这些修改。")
+        if (keep) {
+          if (anchor.current.key) activateTab(anchor.current.key)
+          else selectedItemKey.value = anchor.current.key
+          setReaderTab(anchor.current.tab)
+          return
+        }
+        discardNoteDraft()
       }
-      discardNoteDraft()
     } else if (noteDraft.value && (noteDraft.value.itemKey !== nextKey || nextTab !== "notes")) {
       noteDraft.value = null
     }
@@ -261,14 +404,15 @@ export function Reader() {
   }, [item?.key, tab, child])
 
   return (
-    <main className="pane reader" aria-label="阅读">
+    <main className={hasTabs ? "pane reader has-doc-tabs" : "pane reader"} aria-label="阅读">
+      {hasTabs ? <DocumentTabStrip focused={focused} /> : null}
       <header className="pane-bar reader-bar">
-        {focused ? (
+        {focused && !hasTabs ? (
           <button type="button" className="icon-btn" title="显示侧栏 (⌘\)" aria-label="显示侧栏与列表" onClick={() => (focusMode.value = false)}>
             <SidebarIcon />
           </button>
         ) : null}
-        {focused && item ? (
+        {focused && !hasTabs && item ? (
           <span className="reader-focus-title" title={item.title}>
             {item.title}
           </span>
@@ -284,8 +428,7 @@ export function Reader() {
                 className={tab === entry.id ? "segment active" : "segment"}
                 onClick={() => {
                   if (entry.id === tab) return
-                  if (!approveNoteLeave()) return
-                  readerTab.value = entry.id
+                  setReaderTab(entry.id)
                 }}
               >
                 {entry.label}
@@ -295,15 +438,21 @@ export function Reader() {
         ) : null}
         <span className="bar-spacer" />
         {item ? (
-          <button type="button" className="tool-btn" onClick={() => void copyText("cite", bibtex(item))} title="复制 BibTeX">
-            <CopyIcon size={14} />
-            {copied.value === "cite" ? "已复制" : "复制引用"}
-          </button>
+          <>
+            <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)} title="编辑文献信息">
+              <PenIcon size={14} />
+              编辑
+            </button>
+            <button type="button" className="tool-btn" onClick={() => void copyText("cite", bibtex(item))} title="复制 BibTeX">
+              <CopyIcon size={14} />
+              {copied.value === "cite" ? "已复制" : "复制引用"}
+            </button>
+          </>
         ) : null}
       </header>
       <div className={tab === "read" ? "scroll reader-scroll reading" : "scroll reader-scroll"} ref={scrollRef}>
         {item && tab === "read" ? (
-          <PdfView item={item} scrollRef={scrollRef} initialPage={readerPage.value} />
+          <PdfView item={item} initialPage={readerPage.value} />
         ) : item ? (
           <article className="paper" data-reader={item.key}>
             <p className="kicker">

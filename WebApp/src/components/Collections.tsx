@@ -1,14 +1,28 @@
 import { signal } from "@preact/signals"
+import type { TargetedEvent } from "preact"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
-import { useEffect } from "preact/hooks"
+import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
-import { canDropOnCollection, collectionDrop, dragCarriesItem, dropItemOnCollection, itemDragType } from "../edit-state"
-import { childCollections, collectionCount } from "../library"
+import { canDropOnCollection, collectionDrop, deleteCollection, dragCarriesItem, dropItemOnCollection, itemDragType, openAddItemModal, openCreateCollectionModal, openRenameCollectionModal } from "../edit-state"
+import { childCollections, collectionCount, includeSubcollections, tagHue, tagsInScope, toggleIncludeSubcollections } from "../library"
 import { itemsSignal, libraryPhase, vaultName } from "../library-data"
-import { conflictsOpen, focusMode, noteZoteroStatus, openSettings, selectCollection, selectedCollectionKey, syncStatus, zoteroAccountName } from "../state"
-import type { SyncStatus, ZoteroAccountStatus } from "../types"
-import { BooksIcon, ChevronIcon, ClockIcon, FolderIcon, GearIcon, SidebarIcon, SyncIcon, TrayIcon } from "./Icons"
+import {
+  clearTagFilters,
+  conflictsOpen,
+  focusMode,
+  noteZoteroStatus,
+  openSettings,
+  selectCollection,
+  selectedCollectionKey,
+  selectedTags,
+  syncStatus,
+  toggleTagFilter,
+  zoteroAccountName,
+} from "../state"
+import type { Collection, SyncStatus, ZoteroAccountStatus } from "../types"
+import { openContextMenu } from "./ContextMenu"
+import { BooksIcon, ChevronIcon, ClockIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon, TrayIcon } from "./Icons"
 
 const openCollections = signal<Record<string, boolean>>({})
 
@@ -95,12 +109,14 @@ function NavRow({
   icon,
   depth,
   parent,
+  collection,
 }: {
   id: string
   name: string
   icon: JSX.Element
   depth: number
   parent: boolean
+  collection?: Collection
 }) {
   const selected = selectedCollectionKey.value === id
   const open = openCollections.value[id] !== false
@@ -110,6 +126,18 @@ function NavRow({
     <div
       className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
       style={{ paddingLeft: `${6 + depth * 14}px` }}
+      onContextMenu={
+        collection
+          ? (event) => {
+              openContextMenu(event, [
+                { type: "item", label: "新建子分类…", onSelect: () => openCreateCollectionModal(collection.key) },
+                { type: "item", label: "重命名…", onSelect: () => openRenameCollectionModal(collection) },
+                { type: "separator" },
+                { type: "item", label: "删除分类…", danger: true, onSelect: () => void deleteCollection(collection.key) },
+              ])
+            }
+          : undefined
+      }
       onDragOver={(event) => {
         if (!canDropOnCollection(id) || !dragCarriesItem(event.dataTransfer)) return
         event.preventDefault()
@@ -164,7 +192,7 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
         const open = openMap[collection.key] !== false
         return (
           <Fragment key={collection.key}>
-            <NavRow id={collection.key} name={collection.name} icon={<FolderIcon />} depth={depth} parent={isParent} />
+            <NavRow id={collection.key} name={collection.name} icon={<FolderIcon />} depth={depth} parent={isParent} collection={collection} />
             {isParent && open ? <CollectionTree parentKey={collection.key} depth={depth + 1} /> : null}
           </Fragment>
         )
@@ -173,10 +201,116 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
   )
 }
 
+function readTagPanelOpen(): boolean {
+  try {
+    return window.localStorage.getItem("quillore.tagPanelOpen") !== "false"
+  } catch {
+    return true
+  }
+}
+
+function SidebarTagPanel() {
+  const [open, setOpen] = useState(readTagPanelOpen)
+  const [tagQuery, setTagQuery] = useState("")
+  const activeTags = selectedTags.value
+  const scoped = tagsInScope(selectedCollectionKey.value)
+  const scopedSet = new Set(scoped.map((entry) => entry.tag))
+  const combined = [
+    ...activeTags.filter((tag) => !scopedSet.has(tag)).map((tag) => ({ tag, count: 0 })),
+    ...scoped,
+  ]
+  const needle = tagQuery.trim().toLowerCase()
+  const filtered = needle ? combined.filter((entry) => entry.tag.toLowerCase().includes(needle)) : combined
+
+  if (combined.length === 0) return null
+
+  function toggleOpen(): void {
+    const next = !open
+    setOpen(next)
+    try {
+      window.localStorage.setItem("quillore.tagPanelOpen", String(next))
+    } catch {
+      // Ignore storage access failures.
+    }
+  }
+
+  return (
+    <section className="tag-panel" aria-label="标签筛选">
+      <div className="tag-panel-head">
+        <button
+          type="button"
+          className="tag-panel-toggle"
+          aria-expanded={open}
+          onClick={toggleOpen}
+        >
+          <ChevronIcon open={open} size={11} />
+          <span>标签</span>
+          <span className="tag-panel-count">{combined.length}</span>
+        </button>
+        {activeTags.length > 0 ? (
+          <button
+            type="button"
+            className="tag-clear-btn"
+            title="清除已选标签筛选"
+            onClick={() => clearTagFilters()}
+          >
+            清除 ({activeTags.length})
+          </button>
+        ) : null}
+      </div>
+      {open ? (
+        <>
+          <label className="tag-search">
+            <SearchIcon size={12} />
+            <input
+              type="search"
+              placeholder="筛选标签"
+              aria-label="筛选标签"
+              value={tagQuery}
+              spellcheck={false}
+              onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && tagQuery) {
+                  event.stopPropagation()
+                  setTagQuery("")
+                }
+              }}
+            />
+          </label>
+          <div className="tag-cloud">
+            {filtered.length === 0 ? (
+              <p className="tag-empty">{combined.length === 0 ? "当前分类暂无标签" : "没有匹配的标签"}</p>
+            ) : (
+              filtered.map(({ tag, count }) => {
+                const active = activeTags.includes(tag)
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={active ? "tag-filter active" : "tag-filter"}
+                    style={{ "--tag-hue": tagHue(tag) }}
+                    aria-pressed={active}
+                    title={`${tag} (${count} 篇)`}
+                    onClick={() => toggleTagFilter(tag)}
+                  >
+                    <span className="tag-filter-name">{tag}</span>
+                    <span className="tag-filter-count">{count}</span>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </>
+      ) : null}
+    </section>
+  )
+}
+
 export function Collections() {
   void vaultRevision.value
   void openCollections.value
   void selectedCollectionKey.value
+  const recursive = includeSubcollections.value
   const version = shellVersion.value
   const account = zoteroAccountName.value
   const phase = libraryPhase.value
@@ -211,14 +345,46 @@ export function Collections() {
           <SidebarIcon />
         </button>
       </header>
-      <div className="scroll sidebar-scroll">
+      <div
+        className="scroll sidebar-scroll"
+        onContextMenu={(event) => {
+          if (event.target instanceof Element && event.target.closest("[data-collection], .nav-line, .section-head")) return
+          openContextMenu(event, [
+            { type: "item", label: "新建分类…", onSelect: () => openCreateCollectionModal(null) },
+            { type: "item", label: "新增文献…", onSelect: () => openAddItemModal(null) },
+          ])
+        }}
+      >
         <p className="section-label">文献库</p>
         {libraryRows.map((row) => (
           <NavRow key={row.key} id={row.key} name={row.name} icon={row.icon()} depth={0} parent={false} />
         ))}
-        <p className="section-label">分类</p>
+        <div className="section-head">
+          <p className="section-label">分类</p>
+          <div className="section-head-actions">
+            <button
+              type="button"
+              className={recursive ? "section-toggle active" : "section-toggle"}
+              aria-pressed={recursive}
+              title={recursive ? "已包含子分类文献（点击仅显示当前分类直属文献）" : "仅显示当前分类直属文献（点击包含子分类）"}
+              onClick={toggleIncludeSubcollections}
+            >
+              含子分类
+            </button>
+            <button
+              type="button"
+              className="section-add-btn"
+              title="新建分类"
+              aria-label="新建分类"
+              onClick={() => openCreateCollectionModal(null)}
+            >
+              <PlusIcon size={12} />
+            </button>
+          </div>
+        </div>
         <CollectionTree parentKey={null} depth={0} />
       </div>
+      <SidebarTagPanel />
       <footer className="sidebar-foot">
         <SyncStatusBlock phase={phase} count={count} account={account} version={version} />
         <button type="button" className="icon-btn settings-launch" title="设置 (⌘,)" aria-label="设置" onClick={() => openSettings()}>

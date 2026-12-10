@@ -54,6 +54,17 @@ export type LibraryItem = {
   recent: boolean
   /** Milliseconds. Null when the item has never been opened. */
   lastOpenedAt?: number | null
+  url?: string | null
+  dateRaw?: string | null
+  publisher?: string | null
+  pages?: string | null
+  volume?: string | null
+  issue?: string | null
+  proceedingsTitle?: string | null
+  conferenceName?: string | null
+  place?: string | null
+  createdAt?: number | null
+  updatedAt?: number | null
 }
 
 export type BridgeMethod =
@@ -82,6 +93,18 @@ export type BridgeMethod =
   | "sync.conflicts"
   | "sync.resolveConflict"
   | "items.organize"
+  | "items.create"
+  | "items.update"
+  | "items.delete"
+  | "items.reveal"
+  | "items.ingest"
+  | "items.importPDF"
+  | "attachments.attachPDF"
+  | "attachments.delete"
+  | "attachments.reveal"
+  | "collections.create"
+  | "collections.rename"
+  | "collections.delete"
   | "notes.save"
   | "notes.delete"
   | "attachments.materialize"
@@ -102,6 +125,43 @@ export type BridgeMethod =
   | "onboarding.openExisting"
   | "onboarding.linkedBacklog"
   | "onboarding.importLinked"
+  | "pdf.open"
+  | "pdf.layout"
+  | "pdf.close"
+  | "pdf.goToPage"
+  | "pdf.zoom"
+  | "pdf.outline"
+  | "pdf.setHighlightStyle"
+  | "pdf.syncAnnotations"
+  | "pdf.focusAnnotation"
+
+export type PdfZoomMode = "fit-width" | "fit-page" | "manual"
+
+export type PdfOutlineNode = {
+  title: string
+  page: number | null
+  children: PdfOutlineNode[]
+}
+
+export type PdfOpenResult = {
+  status: "ready" | "missing" | "error" | "cancelled"
+  downloadable?: boolean
+  localState?: string
+  message?: string
+  pageCount?: number
+  currentPage?: number
+  scale?: number
+  fitMode?: boolean
+  zoomMode?: PdfZoomMode
+}
+
+export type PdfStateEvent = {
+  currentPage: number
+  pageCount: number
+  scale: number
+  fitMode: boolean
+  zoomMode?: PdfZoomMode
+}
 
 /** `library.snapshot` result. Field names match `LibraryItem`. */
 export type LibrarySnapshot = {

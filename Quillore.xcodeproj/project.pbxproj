@@ -22,6 +22,7 @@
 		QB10000000000000000000E2 /* EditBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E2 /* EditBridge.swift */; };
 		QB10000000000000000000E3 /* CLIInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E3 /* CLIInstaller.swift */; };
 		QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F1 /* OnboardingBridge.swift */; };
+		QB10000000000000000000F2 /* NativePDFView.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F2 /* NativePDFView.swift */; };
 		QB100000000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = QA0000000000000000000002 /* QuilloreCore */; };
 /* End PBXBuildFile section */
 
@@ -43,6 +44,7 @@
 		QF10000000000000000000E2 /* EditBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditBridge.swift; sourceTree = "<group>"; };
 		QF10000000000000000000E3 /* CLIInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLIInstaller.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F1 /* OnboardingBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingBridge.swift; sourceTree = "<group>"; };
+		QF10000000000000000000F2 /* NativePDFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePDFView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -92,6 +94,7 @@
 				QF10000000000000000000E2 /* EditBridge.swift */,
 				QF10000000000000000000E3 /* CLIInstaller.swift */,
 				QF10000000000000000000F1 /* OnboardingBridge.swift */,
+				QF10000000000000000000F2 /* NativePDFView.swift */,
 			);
 			path = WebShell;
 			sourceTree = "<group>";
@@ -239,6 +242,7 @@
 				QB10000000000000000000E2 /* EditBridge.swift in Sources */,
 				QB10000000000000000000E3 /* CLIInstaller.swift in Sources */,
 				QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */,
+				QB10000000000000000000F2 /* NativePDFView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

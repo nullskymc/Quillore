@@ -147,19 +147,43 @@ extension LibraryStore {
                 arguments: [itemKey]
             ) ?? 0
             let year: Int? = row["year"]
+            let rawJSON: String? = row["raw_zotero_json"]
+            let rawFields: [String: Any] = {
+                guard let rawJSON,
+                      let data = rawJSON.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return [:]
+                }
+                return (obj["data"] as? [String: Any]) ?? obj
+            }()
+            func rawField(_ key: String) -> String? {
+                HTMLEntities.nonEmptyDecoded(rawFields[key] as? String)
+            }
+            let rawTitle: String = row["title"]
+            let storedVenue: String? = row["venue"]
+            let resolvedVenue = HTMLEntities.nonEmptyDecoded(storedVenue) ?? ZoteroVenue.extract(from: rawFields)
+            let storedAbstract: String? = row["abstract"]
+            let resolvedAbstract = HTMLEntities.nonEmptyDecoded(storedAbstract) ?? rawField("abstractNote")
             return ItemDetail(
                 itemKey: itemKey,
                 citeKey: row["cite_key"],
                 itemType: row["item_type"],
-                title: row["title"],
+                title: HTMLEntities.decode(rawTitle),
                 creators: creators,
                 year: year,
                 date: row["date_raw"],
-                venue: row["venue"],
+                venue: resolvedVenue,
+                publisher: rawField("publisher"),
+                pages: rawField("pages"),
+                volume: rawField("volume"),
+                issue: rawField("issue"),
+                place: rawField("place"),
+                proceedingsTitle: rawField("proceedingsTitle"),
+                conferenceName: rawField("conferenceName"),
                 doi: row["doi"],
                 arxivID: row["arxiv_id"],
                 url: row["url"],
-                abstract: row["abstract"],
+                abstract: resolvedAbstract,
                 folderPath: absolutePath(folder) ?? vaultRoot.storagePath,
                 pdfPath: pdf.flatMap { absolutePath($0.relPath) },
                 attachments: attachments,

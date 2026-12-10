@@ -14,6 +14,7 @@ public enum EmbeddingContract {
     public static let modelFileName = "qwen3-embedding-0.6b-s128-int8.mlmodelc"
     public static let tokenizerFileName = "tokenizer.json"
     public static let archiveFileName = "qwen3-embedding-0.6b-s128-int8.tar.gz"
+    public static let modelScopeRepo = "nullskymc/quillore-qwen3-embedding-0.6b-ane"
     public static let huggingFaceRepo = "nullskymc/quillore-qwen3-embedding-0.6b-ane"
     public static let defaultArchiveSHA256 = "a57adf0217e0e47137afe017c01c3fb687600c19861cdc32aa97a4de4484c350"
     public static let defaultArchiveBytes: Int64 = 537_152_077
@@ -55,10 +56,12 @@ public enum EmbeddingContract {
            ["https", "http", "file"].contains(scheme) {
             return url
         }
-        let rawEndpoint = environment["HF_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = (rawEndpoint?.isEmpty == false ? rawEndpoint! : "https://huggingface.co")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return URL(string: "\(base)/\(huggingFaceRepo)/resolve/main/\(archiveFileName)")!
+        if let rawEndpoint = environment["HF_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawEndpoint.isEmpty {
+            let base = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return URL(string: "\(base)/\(huggingFaceRepo)/resolve/main/\(archiveFileName)")!
+        }
+        return URL(string: "https://modelscope.cn/models/\(modelScopeRepo)/resolve/master/\(archiveFileName)")!
     }
 
     public static func isModelDirectoryReady(

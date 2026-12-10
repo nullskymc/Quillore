@@ -580,3 +580,37 @@ public final class LibraryStore: Sendable {
         return root + "/" + relative
     }
 }
+
+/// Shared Zotero venue extraction using the agreed fallback chain and HTML entity decoding.
+enum ZoteroVenue {
+    static let fallbackKeys = [
+        "publicationTitle",
+        "proceedingsTitle",
+        "conferenceName",
+        "repository",
+        "bookTitle",
+        "websiteTitle",
+        "publisher",
+        "institution",
+        "university",
+    ]
+
+    static func extract(from fields: [String: String]) -> String? {
+        for key in fallbackKeys {
+            if let value = HTMLEntities.nonEmptyDecoded(fields[key]) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    static func extract(from fields: [String: Any]) -> String? {
+        for key in fallbackKeys {
+            if let text = fields[key] as? String,
+               let value = HTMLEntities.nonEmptyDecoded(text) {
+                return value
+            }
+        }
+        return nil
+    }
+}

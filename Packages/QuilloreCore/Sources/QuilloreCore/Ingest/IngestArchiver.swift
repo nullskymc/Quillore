@@ -371,7 +371,7 @@ public struct IngestArchiver: Sendable {
         item.key = itemKey
         let creators = libraryCreators(item.creators)
         let author = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
-        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled" : item.title
+        let title = HTMLEntities.nonEmptyDecoded(item.title) ?? "Untitled"
         item.title = title
         let year = PublicationYear.parse(item.date)
         let preferred = CiteKey.preferred(
@@ -408,7 +408,7 @@ public struct IngestArchiver: Sendable {
             doi: doi,
             arxivID: arxiv,
             url: item.url,
-            abstract: item.abstractNote,
+            abstract: HTMLEntities.nonEmptyDecoded(item.abstractNote),
             extra: item.extra,
             rawJSON: raw,
             collectionKeys: collectionKeys,
@@ -560,12 +560,7 @@ public struct IngestArchiver: Sendable {
     }
 
     private func venue(_ item: ZoteroItemData) -> String? {
-        for key in ["publicationTitle", "proceedingsTitle", "conferenceName", "repository"] {
-            if let value = item.fields[key], !value.isEmpty {
-                return value
-            }
-        }
-        return nil
+        ZoteroVenue.extract(from: item.fields)
     }
 
     private func libraryCreators(_ creators: [ZoteroCreator]) -> [LibraryCreator] {

@@ -65,10 +65,10 @@ private func fieldSnapshots(store: LibraryStore, row: OutboxEntry) throws -> (ba
                 arguments: [row.entityKey]
             )
             let local = ItemFieldSnapshot(
-                title: item["title"],
+                title: HTMLEntities.decode(item["title"]),
                 year: year.map(String.init),
                 doi: item["doi"],
-                venue: item["venue"],
+                venue: (item["venue"] as String?).flatMap(HTMLEntities.nonEmptyDecoded),
                 tags: tags,
                 modifiedAt: modified
             )
@@ -101,10 +101,10 @@ private func snapshot(from raw: String?, fallback: ItemFieldSnapshot) -> ItemFie
     let date = fields["date"] as? String
     let tags = (fields["tags"] as? [[String: Any]])?.compactMap { $0["tag"] as? String } ?? fallback.tags
     return ItemFieldSnapshot(
-        title: (fields["title"] as? String) ?? fallback.title,
+        title: (fields["title"] as? String).map(HTMLEntities.decode) ?? fallback.title,
         year: PublicationYear.parse(date).map(String.init) ?? fallback.year,
         doi: (fields["DOI"] as? String) ?? fallback.doi,
-        venue: (fields["publicationTitle"] as? String) ?? (fields["proceedingsTitle"] as? String) ?? fallback.venue,
+        venue: ZoteroVenue.extract(from: fields) ?? fallback.venue,
         tags: tags,
         noteMarkdown: fallback.noteMarkdown,
         modifiedAt: fallback.modifiedAt

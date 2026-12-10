@@ -229,6 +229,11 @@ private enum ZoteroRemote {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    static func decodedString(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        return HTMLEntities.nonEmptyDecoded(text)
+    }
+
     static func int(_ value: Any?) -> Int? {
         if let int = value as? Int { return int }
         if let number = value as? NSNumber { return number.intValue }
@@ -292,15 +297,12 @@ private enum ZoteroRemote {
     }
 
     static func venue(_ fields: [String: Any]) -> String? {
-        for key in ["publicationTitle", "proceedingsTitle", "conferenceName", "repository"] {
-            if let value = string(fields[key]) { return value }
-        }
-        return nil
+        ZoteroVenue.extract(from: fields)
     }
 
     static func snapshot(_ fields: [String: Any], note: String, modified: Date) -> ItemFieldSnapshot {
         ItemFieldSnapshot(
-            title: string(fields["title"]) ?? string(fields["name"]) ?? "",
+            title: decodedString(fields["title"]) ?? decodedString(fields["name"]) ?? "",
             year: PublicationYear.parse(string(fields["date"])).map(String.init),
             doi: string(fields["DOI"]),
             venue: venue(fields),
@@ -452,7 +454,7 @@ private func upsertItem(
 ) throws {
     let creators = ZoteroRemote.creators(data.fields["creators"])
     let author = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
-    let title = ZoteroRemote.string(data.fields["title"]) ?? "Untitled"
+    let title = ZoteroRemote.decodedString(data.fields["title"]) ?? "Untitled"
     let year = PublicationYear.parse(ZoteroRemote.string(data.fields["date"]))
     let remoteTags = ZoteroRemote.tags(data.fields["tags"])
     let remoteCollections = ZoteroRemote.stringArray(data.fields["collections"])
@@ -513,7 +515,7 @@ private func upsertItem(
                         archiveID: ZoteroRemote.string(data.fields["archiveID"])
                     ),
                     ZoteroRemote.string(data.fields["url"]),
-                    ZoteroRemote.string(data.fields["abstractNote"]),
+                    ZoteroRemote.decodedString(data.fields["abstractNote"]),
                     existingCite == nil ? try uniqueCiteKey(db, preferred: cite, owner: data.key) : cite,
                     ZoteroRemote.string(data.fields["extra"]),
                     data.raw,
@@ -554,7 +556,7 @@ private func upsertItem(
                     archiveID: ZoteroRemote.string(data.fields["archiveID"])
                 ),
                 ZoteroRemote.string(data.fields["url"]),
-                ZoteroRemote.string(data.fields["abstractNote"]),
+                ZoteroRemote.decodedString(data.fields["abstractNote"]),
                 try uniqueCiteKey(db, preferred: cite, owner: data.key),
                 folder,
                 ZoteroRemote.string(data.fields["extra"]),
@@ -589,10 +591,10 @@ private func mergeDirtyItem(
     let localCollections = try String.fetchAll(db, sql: "SELECT collection_key FROM collection_items WHERE item_key = ?", arguments: [data.key])
     let year: Int? = row["year"]
     let local = ItemFieldSnapshot(
-        title: row["title"],
+        title: HTMLEntities.decode(row["title"]),
         year: year.map(String.init),
         doi: row["doi"],
-        venue: row["venue"],
+        venue: (row["venue"] as String?).flatMap(HTMLEntities.nonEmptyDecoded),
         tags: localTags,
         modifiedAt: localDate
     )

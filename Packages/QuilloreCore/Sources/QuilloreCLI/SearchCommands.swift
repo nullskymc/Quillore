@@ -21,7 +21,7 @@ private enum SearchCLI {
         try FileHandle.standardOutput.write(contentsOf: data)
     }
 
-    static func fail(_ error: Error) -> ExitCode {
+    static func fail(_ error: Error, json: Bool = false) -> ExitCode {
         let message: String
         let code: Int32
         switch error {
@@ -49,7 +49,7 @@ private enum SearchCLI {
             code = 2
         case let library as LibraryError:
             switch library {
-            case .vaultNotFound, .databaseNotFound, .itemNotFound:
+            case .vaultNotFound, .databaseNotFound, .itemNotFound, .collectionNotFound:
                 message = library.description
                 code = 4
             default:
@@ -63,7 +63,14 @@ private enum SearchCLI {
             message = String(describing: error)
             code = 1
         }
-        try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
+        if json {
+            let object: [String: Any] = ["error": ["code": Int(code), "message": message]]
+            if let data = try? StableJSON.data(from: object, pretty: true) {
+                try? FileHandle.standardOutput.write(contentsOf: data)
+            }
+        } else {
+            try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
+        }
         return ExitCode(code)
     }
 
@@ -114,10 +121,10 @@ struct SearchCommand: AsyncParsableCommand {
     func run() async throws {
         do {
             if top < 1 {
-                try? FileHandle.standardError.write(contentsOf: Data("--top must be >= 1\n".utf8))
-                throw ExitCode(2)
+                throw LibraryError.invalidArgument("--top must be >= 1")
             }
-            if !quiet {
+            let silent = quiet || json
+            if !silent {
                 try? FileHandle.standardError.write(contentsOf: Data("searching \(mode.rawValue)\n".utf8))
             }
             let store = try LibraryCLI.open(vault)
@@ -137,7 +144,7 @@ struct SearchCommand: AsyncParsableCommand {
                     year: year
                 )
             } else {
-                if !quiet {
+                if !silent {
                     try? FileHandle.standardError.write(contentsOf: Data("loading embedding model\n".utf8))
                 }
                 let embedder = try await CoreMLEmbedder.load()
@@ -171,7 +178,7 @@ struct SearchCommand: AsyncParsableCommand {
         } catch let code as ExitCode {
             throw code
         } catch {
-            throw SearchCLI.fail(error)
+            throw SearchCLI.fail(error, json: json)
         }
     }
 }
@@ -214,21 +221,28 @@ struct ReadCommand: AsyncParsableCommand {
             // Result only.
         }
         do {
-            let url: URL
             if id.contains("/") {
-                url = SearchCLI.expand(id)
+                let url = SearchCLI.expand(id)
+                try emit(url, libraryTarget: nil)
             } else {
-                url = try await resolveLibraryPDF()
+                let target = try await resolveLibraryPDF()
+                try emit(target.fileURL, libraryTarget: target)
             }
-            try emit(url)
         } catch let code as ExitCode {
             throw code
         } catch {
-            throw SearchCLI.fail(error)
+            throw SearchCLI.fail(error, json: json)
         }
     }
 
-    private func resolveLibraryPDF() async throws -> URL {
+    private struct LibraryPDFTarget {
+        var store: LibraryStore
+        var itemKey: String
+        var attachmentKey: String
+        var fileURL: URL
+    }
+
+    private func resolveLibraryPDF() async throws -> LibraryPDFTarget {
         let store = try LibraryCLI.open(vault)
         let detail = try store.show(id: id)
         guard let pdf = primaryPDF(in: detail) else {
@@ -237,7 +251,7 @@ struct ReadCommand: AsyncParsableCommand {
         if let path = pdf.path {
             let file = URL(fileURLWithPath: path)
             if FileManager.default.fileExists(atPath: file.path(percentEncoded: false)), pdf.localState != "missing" {
-                return file
+                return LibraryPDFTarget(store: store, itemKey: detail.itemKey, attachmentKey: pdf.key, fileURL: file)
             }
         }
         guard let materializer = try await AttachmentMaterializer.make(
@@ -245,9 +259,10 @@ struct ReadCommand: AsyncParsableCommand {
             transport: URLSessionHTTPTransport(),
             keychain: QuilloreCredentials.production()
         ) else {
-            throw LibraryError.invalidArgument("附件不在本地，且未配置 BlobStore")
+            throw LibraryError.invalidArgument("Attachment is not downloaded locally and no BlobStore is configured")
         }
-        return try await materializer.materialize(attachmentKey: pdf.key, onProgress: nil)
+        let file = try await materializer.materialize(attachmentKey: pdf.key, onProgress: nil)
+        return LibraryPDFTarget(store: store, itemKey: detail.itemKey, attachmentKey: pdf.key, fileURL: file)
     }
 
     private func primaryPDF(in detail: ItemDetail) -> AttachmentDetail? {
@@ -264,7 +279,7 @@ struct ReadCommand: AsyncParsableCommand {
         return pdfs.min { $0.key < $1.key }
     }
 
-    private func emit(_ url: URL) throws {
+    private func emit(_ url: URL, libraryTarget: LibraryPDFTarget?) throws {
         let document = try QuilloreSearch.read(
             url: url,
             pages: pages,
@@ -276,8 +291,8 @@ struct ReadCommand: AsyncParsableCommand {
             pages: document.pages,
             outline: document.outline,
             truncated: document.truncated,
-            annotations: annotations ? loadAnnotations(beside: url) : nil,
-            notes: notes ? loadNotes(beside: url) : nil
+            annotations: annotations ? loadAnnotations(beside: url, libraryTarget: libraryTarget) : nil,
+            notes: notes ? loadNotes(beside: url, libraryTarget: libraryTarget) : nil
         )
         if json {
             try SearchCLI.writeJSON(output)
@@ -290,25 +305,84 @@ struct ReadCommand: AsyncParsableCommand {
                 print("--- page \(page.page) ---")
                 print(page.text)
             }
-            if let notes = output.notes {
+            if let notes = output.notes, !notes.isEmpty {
                 print("--- notes ---")
                 print(notes)
             }
         }
     }
 
-    private func loadAnnotations(beside url: URL) -> [AnnotationRecord] {
-        let sidecar = url.deletingPathExtension().appendingPathExtension("annotations.json")
-        guard let data = try? Data(contentsOf: sidecar),
-              let records = try? JSONDecoder().decode([AnnotationRecord].self, from: data) else {
-            return []
+    private func loadAnnotations(beside url: URL, libraryTarget: LibraryPDFTarget?) -> [AnnotationRecord] {
+        if let target = libraryTarget,
+           let stored = try? AnnotationStore(library: target.store).list(attachmentKey: target.attachmentKey) {
+            return stored.map {
+                AnnotationRecord(
+                    key: $0.key,
+                    page: $0.pageIndex + 1,
+                    text: $0.text ?? "",
+                    comment: $0.comment,
+                    color: $0.color
+                )
+            }
         }
-        return records
+        let candidates = [
+            url.deletingLastPathComponent().appendingPathComponent("annotations.json"),
+            url.deletingPathExtension().appendingPathExtension("annotations.json"),
+        ]
+        for sidecar in candidates {
+            guard let data = try? Data(contentsOf: sidecar) else { continue }
+            if let decoded = decodeAnnotationsSidecar(data) {
+                return decoded
+            }
+        }
+        return []
     }
 
-    private func loadNotes(beside url: URL) -> String {
-        let sidecar = url.deletingPathExtension().appendingPathExtension("notes.md")
-        return (try? String(contentsOf: sidecar, encoding: .utf8)) ?? ""
+    private func decodeAnnotationsSidecar(_ data: Data) -> [AnnotationRecord]? {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let rows: [[String: Any]]
+        if let array = raw as? [[String: Any]] {
+            rows = array
+        } else if let dict = raw as? [String: Any], let array = dict["annotations"] as? [[String: Any]] {
+            rows = array
+        } else {
+            return nil
+        }
+        return rows.compactMap { row -> AnnotationRecord? in
+            guard let key = row["key"] as? String else { return nil }
+            let page: Int
+            if let p = row["page"] as? Int {
+                page = p
+            } else if let idx = row["pageIndex"] as? Int {
+                page = idx + 1
+            } else {
+                page = 1
+            }
+            return AnnotationRecord(
+                key: key,
+                page: page,
+                text: (row["text"] as? String) ?? "",
+                comment: row["comment"] as? String,
+                color: row["color"] as? String
+            )
+        }
+    }
+
+    private func loadNotes(beside url: URL, libraryTarget: LibraryPDFTarget?) -> String {
+        if let target = libraryTarget,
+           let doc = try? target.store.notes(id: target.itemKey) {
+            return doc.fileText
+        }
+        let candidates = [
+            url.deletingLastPathComponent().appendingPathComponent("notes.md"),
+            url.deletingPathExtension().appendingPathExtension("notes.md"),
+        ]
+        for sidecar in candidates {
+            if let text = try? String(contentsOf: sidecar, encoding: .utf8) {
+                return text
+            }
+        }
+        return ""
     }
 
     private func printOutline(_ entries: [OutlineEntry], indent: Int) {
@@ -335,27 +409,29 @@ private struct AnnotationRecord: Codable, Equatable {
     var page: Int
     var text: String
     var comment: String?
+    var color: String?
 }
 
 enum AnnotateAction: String, ExpressibleByArgument {
     case list
     case add
+    case update
     case delete
 }
 
 struct AnnotateCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "annotate",
-        abstract: "List, add, or delete a Zotero-compatible PDF highlight."
+        abstract: "List, add, update, or delete a Zotero-compatible PDF highlight."
     )
 
     @Argument(help: "Item key, citation key, arXiv id, or PDF attachment key.")
     var id: String
 
-    @Argument(help: "list, add, or delete.")
+    @Argument(help: "list, add, update, or delete.")
     var action: AnnotateAction
 
-    @Argument(help: "Annotation key for delete.")
+    @Argument(help: "Annotation key for update or delete.")
     var annKey: String?
 
     @Option(name: .long, help: "1-based page number. Required for add.")
@@ -364,11 +440,11 @@ struct AnnotateCommand: ParsableCommand {
     @Option(name: .long, help: "Quotation to highlight. Required for add. PDFKit locates it on the page.")
     var text: String?
 
-    @Option(name: .long, help: "Optional comment stored with the highlight.")
+    @Option(name: .long, help: "Optional comment stored with the highlight (add or update).")
     var comment: String?
 
-    @Option(name: .long, help: "Highlight color as #rrggbb. Default #ffd400.")
-    var color: String = "#ffd400"
+    @Option(name: .long, help: "Highlight color as #rrggbb (default #ffd400 on add; optional on update).")
+    var color: String?
 
     @Flag(name: .long, help: "Also append the quotation to the item note.")
     var toNote: Bool = false
@@ -416,7 +492,7 @@ struct AnnotateCommand: ParsableCommand {
                 let record = try annotations.create(
                     attachmentKey: target.attachmentKey,
                     type: "highlight",
-                    color: color,
+                    color: color ?? "#ffd400",
                     pageIndex: located.pageIndex,
                     rects: located.rects,
                     text: text,
@@ -438,6 +514,20 @@ struct AnnotateCommand: ParsableCommand {
                 } else if !quiet {
                     print(record.key)
                 }
+            case .update:
+                guard let annKey, !annKey.isEmpty else {
+                    throw AnnotationError.notFound("")
+                }
+                guard color != nil || comment != nil else {
+                    throw AnnotationError.invalid("update requires --color and/or --comment")
+                }
+                _ = try annotations.resolvePDF(id: id)
+                let updated = try annotations.update(key: annKey, color: color, comment: comment)
+                if json {
+                    try LibraryCLI.writeJSONObject(Self.object(updated))
+                } else if !quiet {
+                    print(updated.key)
+                }
             case .delete:
                 guard let annKey, !annKey.isEmpty else {
                     throw AnnotationError.notFound("")
@@ -455,7 +545,7 @@ struct AnnotateCommand: ParsableCommand {
         } catch let error as AnnotationError {
             throw fail(error)
         } catch {
-            throw SearchCLI.fail(error)
+            throw SearchCLI.fail(error, json: json)
         }
     }
 

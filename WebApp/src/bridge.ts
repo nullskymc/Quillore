@@ -21,6 +21,26 @@ let syncStatusImpl = (_payload: unknown): void => {}
 let attachmentDownloadImpl = (_payload: unknown): void => {}
 let onboardingProgressImpl = (_payload: unknown): void => {}
 let modelProgressImpl = (_payload: unknown): void => {}
+let pdfStateImpl = (_payload: unknown): void => {}
+let annotationsChangedImpl = (_payload: unknown): void => {}
+let pdfShortcutImpl = (_payload: unknown): void => {}
+let pdfErrorImpl = (_payload: unknown): void => {}
+
+export function setPdfStateListener(handler: (payload: unknown) => void): void {
+  pdfStateImpl = handler
+}
+
+export function setAnnotationsChangedListener(handler: (payload: unknown) => void): void {
+  annotationsChangedImpl = handler
+}
+
+export function setPdfShortcutListener(handler: (payload: unknown) => void): void {
+  pdfShortcutImpl = handler
+}
+
+export function setPdfErrorListener(handler: (payload: unknown) => void): void {
+  pdfErrorImpl = handler
+}
 
 export function setModelProgressListener(handler: (payload: unknown) => void): void {
   modelProgressImpl = handler
@@ -169,6 +189,10 @@ window.quillore = {
       if (event === "attachment.download") attachmentDownloadImpl(payload)
       if (event === "onboarding.progress") onboardingProgressImpl(payload)
       if (event === "model.progress") modelProgressImpl(payload)
+      if (event === "pdf.state") pdfStateImpl(payload)
+      if (event === "annotations.changed") annotationsChangedImpl(payload)
+      if (event === "pdf.shortcut") pdfShortcutImpl(payload)
+      if (event === "pdf.error") pdfErrorImpl(payload)
       return
     }
     if (event?.type === "vaultDidChange") vaultRevision.value += 1

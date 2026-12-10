@@ -20,8 +20,7 @@ mkdir -p "${DEST}"
 rsync -a --delete "${SRC}/" "${DEST}/"
 
 # The shell serves this tree from quillore://app/, so the module script stays a
-# module: the bundle uses import.meta (pdf.js worker URL), which is a syntax error
-# in a classic script and leaves the window blank.
+# module (Vite ES modules).
 if ! grep -q '<script type="module"' "${DEST}/index.html"; then
   echo "error: bundled WebApp/index.html has no module script." >&2
   exit 1

@@ -630,12 +630,12 @@ public struct ZoteroSyncEngine: Sendable {
         let data = object["data"] as? [String: Any] ?? object
         var snapshot = local
         if let title = data["title"] as? String {
-            snapshot.title = title
+            snapshot.title = HTMLEntities.decode(title)
         }
         if let doi = data["DOI"] as? String {
             snapshot.doi = doi
         }
-        if let venue = (data["publicationTitle"] as? String) ?? (data["proceedingsTitle"] as? String) ?? (data["conferenceName"] as? String) {
+        if let venue = ZoteroVenue.extract(from: data) {
             snapshot.venue = venue
         }
         if let date = data["date"] as? String {
