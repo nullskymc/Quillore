@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quillore — 本地优先的学术文献库</title>
+<meta name="description" content="Quillore is a local-first academic library for macOS that syncs with Zotero.">
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fbfbfd; --card: #fff; --line: #e5e5ea; --accent: #2f6fde; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #111113; --card: #1c1c1f; --line: #2c2c30; --accent: #6ea0ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 88px 24px 64px; }
+  .mark { width: 56px; height: 56px; border-radius: 14px; background: linear-gradient(145deg, #7fb2ff, #2f6fde 60%, #1c3f9e); box-shadow: 0 8px 24px rgba(47,111,222,.28), inset 0 1px 0 rgba(255,255,255,.45); display: grid; place-items: center; color: #fff; font: 600 28px/1 "New York", Georgia, serif; }
+  h1 { font: 600 44px/1.1 "New York", Georgia, "Songti SC", serif; letter-spacing: -.01em; margin: 28px 0 12px; }
+  .lead { font-size: 19px; color: var(--muted); margin: 0 0 40px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 6px; }
+  .card p { margin: 0; font-size: 14px; color: var(--muted); }
+  footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); display: flex; gap: 18px; flex-wrap: wrap; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark" aria-hidden="true">Q</div>
+  <h1>Quillore</h1>
+  <p class="lead">本地优先的 macOS 学术文献库。<br>A local-first academic library for macOS.</p>
+  <div class="grid">
+    <section class="card">
+      <h2>本地优先 · Local-first</h2>
+      <p>文献、笔记和检索索引都保存在你自己的 Mac 上。Your papers, notes and search index live on your own Mac.</p>
+    </section>
+    <section class="card">
+      <h2>与 Zotero 同步 · Zotero sync</h2>
+      <p>条目、分类、标签、笔记和批注与你的 Zotero 账户双向同步。Items, collections, tags, notes and annotations sync both ways.</p>
+    </section>
+    <section class="card">
+      <h2>你自己的 Google Drive · Your own Drive</h2>
+      <p>可选把 PDF 附件存到你自己的 Google Drive，只访问 Quillore 创建的文件。Optionally store PDFs in your own Drive, limited to files Quillore creates.</p>
+    </section>
+  </div>
+  <footer>
+    <a href="/privacy">隐私政策 Privacy Policy</a>
+    <a href="mailto:i@mail.nullskymc.site">联系 Contact</a>
+    <span>© 2026 Quillore</span>
+  </footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,260 @@
+import { collectionsSignal, itemsSignal } from "./library-data"
+import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
+
+export const virtualCollections = [
+  { key: "all", name: "全部文献" },
+  { key: "recent", name: "最近阅读" },
+  { key: "unfiled", name: "未归类" },
+] as const
+
+export function childCollections(parentKey: string | null): Collection[] {
+  return collectionsSignal.value.filter((collection) => collection.parentKey === parentKey)
+}
+
+export function collectionName(key: string): string {
+  const virtual = virtualCollections.find((collection) => collection.key === key)
+  if (virtual) return virtual.name
+  return collectionsSignal.value.find((collection) => collection.key === key)?.name ?? "文献"
+}
+
+function descendantKeys(key: string): Set<string> {
+  const keys = new Set<string>([key])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const collection of collectionsSignal.value) {
+      if (collection.parentKey && keys.has(collection.parentKey) && !keys.has(collection.key)) {
+        keys.add(collection.key)
+        grew = true
+      }
+    }
+  }
+  return keys
+}
+
+function scope(collectionKey: string): LibraryItem[] {
+  const libraryItems = itemsSignal.value
+  if (collectionKey === "all") return libraryItems
+  if (collectionKey === "recent") {
+    return libraryItems
+      .filter((item) => item.recent)
+      .sort((left, right) => (right.lastOpenedAt ?? 0) - (left.lastOpenedAt ?? 0) || left.key.localeCompare(right.key))
+  }
+  if (collectionKey === "unfiled") return libraryItems.filter((item) => item.collectionKeys.length === 0)
+  const keys = descendantKeys(collectionKey)
+  return libraryItems.filter((item) => item.collectionKeys.some((key) => keys.has(key)))
+}
+
+export function itemsFor(collectionKey: string, rawQuery: string): LibraryItem[] {
+  const scoped = scope(collectionKey)
+  const query = rawQuery.trim().toLowerCase()
+  if (!query) return scoped
+  return scoped.filter((item) => haystack(item).includes(query))
+}
+
+export function collectionCount(key: string): number {
+  return itemsFor(key, "").length
+}
+
+export function findItem(key: string): LibraryItem | null {
+  return itemsSignal.value.find((item) => item.key === key) ?? null
+}
+
+function haystack(item: LibraryItem): string {
+  return [
+    item.title,
+    item.authors.join(" "),
+    item.venue,
+    item.tags.join(" "),
+    String(item.year),
+    ...item.attachments.map((attachment) => `${attachment.title} ${attachment.filename ?? ""}`),
+    ...item.notes.map((note) => `${note.title} ${note.markdown}`),
+  ]
+    .join("\n")
+    .toLowerCase()
+}
+
+export type AttachmentKind = "pdf" | "snapshot" | "epub" | "link" | "file"
+
+export function attachmentKind(attachment: Attachment): AttachmentKind {
+  if (attachment.linkMode === "linked_url") return "link"
+  const type = attachment.contentType.toLowerCase()
+  if (type === "application/pdf") return "pdf"
+  if (type === "application/epub+zip") return "epub"
+  if (type.startsWith("text/html") || attachment.linkMode === "imported_url") return "snapshot"
+  return "file"
+}
+
+export function attachmentKindLabel(kind: AttachmentKind): string {
+  switch (kind) {
+    case "pdf":
+      return "PDF"
+    case "snapshot":
+      return "网页快照"
+    case "epub":
+      return "EPUB"
+    case "link":
+      return "链接"
+    case "file":
+      return "文件"
+  }
+}
+
+export type Availability = "local" | "cloud" | "downloading" | "missing" | "link"
+
+/** Where the bytes are: on this Mac, fetchable from the blob store, or gone. */
+export function availability(attachment: Attachment): Availability {
+  if (attachment.linkMode === "linked_url") return "link"
+  if (attachment.localState === "present" || attachment.localState === "dirty") return "local"
+  if (attachment.localState === "downloading") return "downloading"
+  return attachment.remoteBackend ? "cloud" : "missing"
+}
+
+export function availabilityLabel(state: Availability): string {
+  switch (state) {
+    case "local":
+      return "已在本地"
+    case "cloud":
+      return "在云端，打开时下载"
+    case "downloading":
+      return "正在下载"
+    case "missing":
+      return "文件缺失"
+    case "link":
+      return "外部链接"
+  }
+}
+
+/** First PDF, which is the reader's default and the list row's status. */
+export function primaryPdf(item: LibraryItem): Attachment | null {
+  return item.attachments.find((attachment) => attachmentKind(attachment) === "pdf") ?? null
+}
+
+/** "2 PDF · 1 网页快照 · 1 链接", in a fixed kind order. */
+export function attachmentSummary(item: LibraryItem): string[] {
+  const counts = new Map<AttachmentKind, number>()
+  for (const attachment of item.attachments) {
+    const kind = attachmentKind(attachment)
+    counts.set(kind, (counts.get(kind) ?? 0) + 1)
+  }
+  const order: AttachmentKind[] = ["pdf", "snapshot", "epub", "file", "link"]
+  return order
+    .filter((kind) => counts.has(kind))
+    .map((kind) => {
+      const count = counts.get(kind) ?? 0
+      const label = attachmentKindLabel(kind)
+      return count > 1 ? `${count} ${label}` : label
+    })
+}
+
+export function formatBytes(bytes: number | null): string | null {
+  if (bytes === null || !Number.isFinite(bytes)) return null
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function kindLabel(kind: ItemKind): string {
+  switch (kind) {
+    case "preprint":
+      return "预印本"
+    case "conferencePaper":
+      return "会议论文"
+    case "journalArticle":
+      return "期刊论文"
+    case "book":
+      return "图书"
+    case "bookSection":
+      return "书章节"
+    case "thesis":
+      return "学位论文"
+    case "report":
+      return "报告"
+    case "webpage":
+      return "网页"
+    case "presentation":
+      return "演示"
+    default:
+      return kind
+  }
+}
+
+export function authorShort(authors: string[]): string {
+  if (authors.length === 0) return "佚名"
+  const family = authors[0]?.split(/\s+/).filter(Boolean).at(-1) ?? authors[0]
+  return authors.length > 1 ? `${family} 等` : family
+}
+
+export function authorFull(authors: string[]): string {
+  if (authors.length === 0) return "佚名"
+  return authors.join(", ")
+}
+
+export function collectionPath(key: string): string {
+  const names: string[] = []
+  let current = collectionsSignal.value.find((collection) => collection.key === key)
+  while (current) {
+    names.unshift(current.name)
+    const parentKey: string | null = current.parentKey
+    current = parentKey ? collectionsSignal.value.find((collection) => collection.key === parentKey) : undefined
+  }
+  return names.join(" / ")
+}
+
+/** Stable hue per tag, so the same tag keeps its colour across views. */
+export function tagHue(tag: string): number {
+  let hash = 0
+  for (const char of tag.toLowerCase()) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
+  return hash % 360
+}
+
+const stopWords = new Set(["a", "an", "the", "on", "of", "for", "in", "to", "and", "with", "via", "do", "we", "is", "are"])
+
+function familyName(author: string): string {
+  return author.split(/\s+/).filter(Boolean).at(-1) ?? author
+}
+
+function asciiWord(word: string): string {
+  return word.normalize("NFKD").replace(/[^A-Za-z0-9]/g, "")
+}
+
+export function citeKey(item: LibraryItem): string {
+  const family = asciiWord(item.authors[0] ? familyName(item.authors[0]) : "Unknown") || "Unknown"
+  const word =
+    item.title
+      .split(/[\s:\-–—]+/)
+      .map(asciiWord)
+      .find((candidate) => candidate && !stopWords.has(candidate.toLowerCase())) ?? ""
+  const cap = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+  return `${cap(family)}${item.year || ""}${cap(word)}`
+}
+
+function bibEscape(text: string): string {
+  return text.replace(/([&%$#_{}])/g, "\\$1").replace(/~/g, "\\textasciitilde{}").replace(/\^/g, "\\textasciicircum{}")
+}
+
+export function bibtex(item: LibraryItem): string {
+  const type = item.kind === "journalArticle" ? "article" : item.kind === "conferencePaper" ? "inproceedings" : "misc"
+  const authors = item.authors
+    .map((author) => {
+      const parts = author.split(/\s+/).filter(Boolean)
+      if (parts.length < 2) return `{${bibEscape(author)}}`
+      const family = parts.pop() as string
+      return `${bibEscape(family)}, ${bibEscape(parts.join(" "))}`
+    })
+    .join(" and ")
+  const fields: [string, string][] = [
+    ["author", authors],
+    ["title", `{${bibEscape(item.title)}}`],
+    ["year", item.year ? String(item.year) : ""],
+  ]
+  if (type === "article") fields.push(["journal", bibEscape(item.venue)])
+  else if (type === "inproceedings") fields.push(["booktitle", bibEscape(item.venue)])
+  if (item.doi) fields.push(["doi", item.doi])
+  if (item.arxiv) fields.push(["eprint", item.arxiv], ["archivePrefix", "arXiv"])
+  const body = fields
+    .filter(([, value]) => value)
+    .map(([name, value]) => `  ${name} = {${value}}`)
+    .join(",\n")
+  return `@${type}{${citeKey(item)},\n${body}\n}`
+}

@@ -1,0 +1,118 @@
+import Foundation
+
+/// HTML notes from Zotero and the Markdown written back into `notes.html_raw`.
+enum NoteText {
+    static func markdown(from html: String) -> String {
+        let prepared = preprocess(html)
+        let converted = NoteMarkup.htmlToMarkdown(prepared)
+        return decodeNumericEntities(converted)
+    }
+
+    static func html(from markdown: String) -> String {
+        NoteMarkup.markdownToHTML(markdown)
+    }
+
+    /// First non-empty line of Markdown, without a leading heading or list marker.
+    static func title(from markdown: String) -> String? {
+        for raw in markdown.split(whereSeparator: \.isNewline) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("<!--") { continue }
+            while line.hasPrefix("#") {
+                line.removeFirst()
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                line = String(line.dropFirst(2))
+            }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty {
+                return line
+            }
+        }
+        return nil
+    }
+
+    /// `notes.md` body. Empty when there are no notes.
+    static func notesFile(notes: [(key: String, markdown: String)]) -> String {
+        guard !notes.isEmpty else { return "" }
+        let blocks = notes.map { note in
+            "<!-- quillore-note: \(note.key) -->\n\(note.markdown)"
+        }
+        return blocks.joined(separator: "\n\n") + "\n"
+    }
+
+    private static func preprocess(_ html: String) -> String {
+        var text = replaceAnchors(html)
+        // Zotero wraps list text on its own line. Keep the marker and the text together.
+        text = text.replacingOccurrences(of: "(?i)<li[^>]*>\\s+", with: "<li>", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+</li>", with: "</li>", options: .regularExpression)
+        let pairs = [
+            ("(?i)<strong[^>]*>", "**"),
+            ("(?i)</strong>", "**"),
+            ("(?i)<b[^>]*>", "**"),
+            ("(?i)</b>", "**"),
+            ("(?i)<em[^>]*>", "*"),
+            ("(?i)</em>", "*"),
+            ("(?i)<i[^>]*>", "*"),
+            ("(?i)</i>", "*"),
+            ("(?i)<h4[^>]*>", "#### "),
+            ("(?i)</h4>", "\n\n"),
+            ("(?i)<h5[^>]*>", "##### "),
+            ("(?i)</h5>", "\n\n"),
+            ("(?i)<h6[^>]*>", "###### "),
+            ("(?i)</h6>", "\n\n"),
+        ]
+        for (pattern, replacement) in pairs {
+            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return text
+    }
+
+    private static func replaceAnchors(_ html: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?i)<a\s+[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#,
+            options: [.dotMatchesLineSeparators]
+        ) else {
+            return html
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        let matches = regex.matches(in: html, options: [], range: range)
+        var result = html
+        for match in matches.reversed() {
+            guard let whole = Range(match.range, in: result),
+                  let hrefRange = Range(match.range(at: 1), in: result),
+                  let textRange = Range(match.range(at: 2), in: result) else {
+                continue
+            }
+            let href = String(result[hrefRange])
+            let label = String(result[textRange])
+            result.replaceSubrange(whole, with: "[\(label)](\(href))")
+        }
+        return result
+    }
+
+    private static func decodeNumericEntities(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"&#(x[0-9A-Fa-f]+|\d+);"#) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        let matches = regex.matches(in: text, options: [], range: range)
+        var result = text
+        for match in matches.reversed() {
+            guard let whole = Range(match.range, in: result),
+                  let bodyRange = Range(match.range(at: 1), in: result) else {
+                continue
+            }
+            let body = String(result[bodyRange])
+            let scalar: UInt32?
+            if body.lowercased().hasPrefix("x") {
+                scalar = UInt32(body.dropFirst(), radix: 16)
+            } else {
+                scalar = UInt32(body)
+            }
+            guard let scalar, let unicode = UnicodeScalar(scalar) else { continue }
+            result.replaceSubrange(whole, with: String(Character(unicode)))
+        }
+        return result
+    }
+}

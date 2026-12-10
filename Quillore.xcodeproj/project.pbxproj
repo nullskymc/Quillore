@@ -1,0 +1,388 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		QB1000000000000000000001 /* QuilloreApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000001 /* QuilloreApp.swift */; };
+		QB1000000000000000000003 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000003 /* Assets.xcassets */; };
+		QB10000000000000000000C1 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000C1 /* AppIcon.icon */; };
+		QB1000000000000000000004 /* Fallback.html in Resources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000004 /* Fallback.html */; };
+		QB1000000000000000000005 /* QuilloreHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000005 /* QuilloreHostView.swift */; };
+		QB1000000000000000000006 /* QuilloreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000006 /* QuilloreBridge.swift */; };
+		QB1000000000000000000007 /* QuilloreSchemeHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000007 /* QuilloreSchemeHandler.swift */; };
+		QB1000000000000000000008 /* VaultDidChangeCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000008 /* VaultDidChangeCenter.swift */; };
+		QB1000000000000000000009 /* WebContentLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF1000000000000000000009 /* WebContentLocator.swift */; };
+		QB100000000000000000000B /* BackgroundSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF100000000000000000000B /* BackgroundSync.swift */; };
+		QB100000000000000000000D /* BridgeHandlers.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF100000000000000000000D /* BridgeHandlers.swift */; };
+		QB10000000000000000000E1 /* AnnotationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E1 /* AnnotationBridge.swift */; };
+		QB10000000000000000000E2 /* EditBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E2 /* EditBridge.swift */; };
+		QB10000000000000000000E3 /* CLIInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E3 /* CLIInstaller.swift */; };
+		QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F1 /* OnboardingBridge.swift */; };
+		QB100000000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = QA0000000000000000000002 /* QuilloreCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		QF0000000000000000000001 /* Quillore.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Quillore.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		QF1000000000000000000001 /* QuilloreApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuilloreApp.swift; sourceTree = "<group>"; };
+		QF1000000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		QF1000000000000000000003 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		QF10000000000000000000C1 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		QF1000000000000000000004 /* Fallback.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = Fallback.html; sourceTree = "<group>"; };
+		QF1000000000000000000005 /* QuilloreHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuilloreHostView.swift; sourceTree = "<group>"; };
+		QF1000000000000000000006 /* QuilloreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuilloreBridge.swift; sourceTree = "<group>"; };
+		QF1000000000000000000007 /* QuilloreSchemeHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuilloreSchemeHandler.swift; sourceTree = "<group>"; };
+		QF1000000000000000000008 /* VaultDidChangeCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultDidChangeCenter.swift; sourceTree = "<group>"; };
+		QF1000000000000000000009 /* WebContentLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebContentLocator.swift; sourceTree = "<group>"; };
+		QF100000000000000000000B /* BackgroundSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundSync.swift; sourceTree = "<group>"; };
+		QF100000000000000000000D /* BridgeHandlers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeHandlers.swift; sourceTree = "<group>"; };
+		QF10000000000000000000E1 /* AnnotationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationBridge.swift; sourceTree = "<group>"; };
+		QF10000000000000000000E2 /* EditBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditBridge.swift; sourceTree = "<group>"; };
+		QF10000000000000000000E3 /* CLIInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLIInstaller.swift; sourceTree = "<group>"; };
+		QF10000000000000000000F1 /* OnboardingBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingBridge.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		QS1000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				QB100000000000000000000A /* QuilloreCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		QG0000000000000000000000 = {
+			isa = PBXGroup;
+			children = (
+				QG1000000000000000000001 /* Quillore */,
+				QG1000000000000000000009 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		QG1000000000000000000001 /* Quillore */ = {
+			isa = PBXGroup;
+			children = (
+				QF1000000000000000000001 /* QuilloreApp.swift */,
+				QF1000000000000000000002 /* Info.plist */,
+				QF1000000000000000000003 /* Assets.xcassets */,
+				QF10000000000000000000C1 /* AppIcon.icon */,
+				QG1000000000000000000003 /* Resources */,
+				QG1000000000000000000002 /* WebShell */,
+			);
+			path = Quillore;
+			sourceTree = "<group>";
+		};
+		QG1000000000000000000002 /* WebShell */ = {
+			isa = PBXGroup;
+			children = (
+				QF1000000000000000000005 /* QuilloreHostView.swift */,
+				QF1000000000000000000006 /* QuilloreBridge.swift */,
+				QF1000000000000000000007 /* QuilloreSchemeHandler.swift */,
+				QF1000000000000000000008 /* VaultDidChangeCenter.swift */,
+				QF1000000000000000000009 /* WebContentLocator.swift */,
+				QF100000000000000000000B /* BackgroundSync.swift */,
+				QF100000000000000000000D /* BridgeHandlers.swift */,
+				QF10000000000000000000E1 /* AnnotationBridge.swift */,
+				QF10000000000000000000E2 /* EditBridge.swift */,
+				QF10000000000000000000E3 /* CLIInstaller.swift */,
+				QF10000000000000000000F1 /* OnboardingBridge.swift */,
+			);
+			path = WebShell;
+			sourceTree = "<group>";
+		};
+		QG1000000000000000000003 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				QF1000000000000000000004 /* Fallback.html */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		QG1000000000000000000009 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				QF0000000000000000000001 /* Quillore.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		QT1000000000000000000001 /* Quillore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = QL1000000000000000000001 /* Build configuration list for PBXNativeTarget "Quillore" */;
+			buildPhases = (
+				QS1000000000000000000001 /* Sources */,
+				QS1000000000000000000002 /* Frameworks */,
+				QS1000000000000000000003 /* Resources */,
+				QS1000000000000000000004 /* Copy Web Dist */,
+				QS1000000000000000000005 /* Embed CLI */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Quillore;
+			packageProductDependencies = (
+				QA0000000000000000000002 /* QuilloreCore */,
+			);
+			productName = Quillore;
+			productReference = QF0000000000000000000001 /* Quillore.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		QP1000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					QT1000000000000000000001 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = QL0000000000000000000001 /* Build configuration list for PBXProject "Quillore" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = QG0000000000000000000000;
+			packageReferences = (
+				QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */,
+			);
+			productRefGroup = QG1000000000000000000009 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				QT1000000000000000000001 /* Quillore */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		QS1000000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				QB1000000000000000000003 /* Assets.xcassets in Resources */,
+				QB10000000000000000000C1 /* AppIcon.icon in Resources */,
+				QB1000000000000000000004 /* Fallback.html in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		QS1000000000000000000004 /* Copy Web Dist */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Copy Web Dist";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/WebApp/index.html",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"${SRCROOT}/Quillore/Scripts/copy-web-dist.sh\"\n";
+		};
+		QS1000000000000000000005 /* Embed CLI */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Embed CLI";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/quillore",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"${SRCROOT}/Quillore/Scripts/embed-cli.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		QS1000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				QB1000000000000000000001 /* QuilloreApp.swift in Sources */,
+				QB1000000000000000000005 /* QuilloreHostView.swift in Sources */,
+				QB1000000000000000000006 /* QuilloreBridge.swift in Sources */,
+				QB1000000000000000000007 /* QuilloreSchemeHandler.swift in Sources */,
+				QB1000000000000000000008 /* VaultDidChangeCenter.swift in Sources */,
+				QB1000000000000000000009 /* WebContentLocator.swift in Sources */,
+				QB100000000000000000000B /* BackgroundSync.swift in Sources */,
+				QB100000000000000000000D /* BridgeHandlers.swift in Sources */,
+				QB10000000000000000000E1 /* AnnotationBridge.swift in Sources */,
+				QB10000000000000000000E2 /* EditBridge.swift in Sources */,
+				QB10000000000000000000E3 /* CLIInstaller.swift in Sources */,
+				QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		QC0000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		QC0000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		QC1000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Quillore/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Quillore;
+				INFOPLIST_KEY_CFBundleIconName = AppIcon;
+				INFOPLIST_KEY_CFBundleName = Quillore;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				INFOPLIST_KEY_NSHighResolutionCapable = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "© 2026 Quillore";
+				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nullskymc.quillore;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		QC1000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Quillore/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Quillore;
+				INFOPLIST_KEY_CFBundleIconName = AppIcon;
+				INFOPLIST_KEY_CFBundleName = Quillore;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				INFOPLIST_KEY_NSHighResolutionCapable = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "© 2026 Quillore";
+				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nullskymc.quillore;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		QL0000000000000000000001 /* Build configuration list for PBXProject "Quillore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				QC0000000000000000000001 /* Debug */,
+				QC0000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		QL1000000000000000000001 /* Build configuration list for PBXNativeTarget "Quillore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				QC1000000000000000000001 /* Debug */,
+				QC1000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/QuilloreCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		QA0000000000000000000002 /* QuilloreCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */;
+			productName = QuilloreCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = QP1000000000000000000001 /* Project object */;
+}

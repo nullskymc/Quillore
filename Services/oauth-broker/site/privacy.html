@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>隐私政策 Privacy Policy — Quillore</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fbfbfd; --line: #e5e5ea; --accent: #2f6fde; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #111113; --line: #2c2c30; --accent: #6ea0ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.7 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 72px 24px 64px; }
+  h1 { font: 600 36px/1.15 "New York", Georgia, "Songti SC", serif; margin: 0 0 6px; }
+  h2 { font-size: 18px; margin: 36px 0 8px; }
+  .meta { color: var(--muted); font-size: 14px; margin: 0 0 32px; }
+  .en { color: var(--muted); }
+  ul { padding-left: 1.2em; }
+  li { margin: 4px 0; }
+  code { font: 14px ui-monospace, "SF Mono", Menlo, monospace; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>隐私政策 <span class="en">Privacy Policy</span></h1>
+  <p class="meta">生效日期 Effective date: 2026-12-09 · <a href="/">Quillore</a></p>
+
+  <h2>概述 · Overview</h2>
+  <p>Quillore 是运行在你 Mac 上的本地优先文献库。你的文献、PDF、笔记和检索索引保存在你自己的设备上，以及你自己选择连接的 Zotero 账户和 Google Drive 中。我们不运营存放你数据的服务器。</p>
+  <p class="en">Quillore is a local-first library that runs on your Mac. Your references, PDFs, notes and search index are stored on your own device and in the Zotero account and Google Drive you choose to connect. We do not operate servers that store your data.</p>
+
+  <h2>Google Drive 权限 · Google Drive access</h2>
+  <ul>
+    <li>Quillore 只申请 <code>https://www.googleapis.com/auth/drive.file</code> 权限，只能访问 Quillore 自己创建或你用它打开的文件，无法查看网盘中的其他文件。<br><span class="en">Quillore requests only the <code>drive.file</code> scope. It can access only files that Quillore creates or that you open with it, and cannot see anything else in your Drive.</span></li>
+    <li>Quillore 用这个权限上传、下载、移动和删除它为你保存的 PDF 附件，仅此而已。<br><span class="en">This access is used solely to upload, download, move and delete the PDF attachments Quillore stores for you.</span></li>
+    <li>OAuth 令牌只保存在你的 Mac 上（<code>~/.config/quillore/credentials.json</code>，文件权限 0600）。<br><span class="en">OAuth tokens are stored only on your Mac (<code>~/.config/quillore/credentials.json</code>, file mode 0600).</span></li>
+  </ul>
+
+  <h2>令牌中转服务 · Token relay</h2>
+  <p>为了不把 OAuth 客户端密钥打包进应用，Quillore 在登录和刷新令牌时，会把令牌请求发到本站的 <code>/oauth/google/token</code>，由它补上客户端密钥后转发给 Google，并把 Google 的响应原样返回给你的 Mac。该服务：</p>
+  <ul>
+    <li>不存储任何授权码、访问令牌、刷新令牌或文件内容；</li>
+    <li>只记录不含令牌的运行日志（时间、请求类型、状态码、耗时），用于排查故障和防止滥用；</li>
+    <li>无法访问你的 Google Drive 文件。</li>
+  </ul>
+  <p class="en">So that the OAuth client secret is not shipped inside the app, Quillore sends token requests to <code>/oauth/google/token</code> on this site during sign-in and refresh. The relay adds the client secret, forwards the request to Google, and returns Google's response unchanged to your Mac. It stores no authorization codes, access tokens, refresh tokens or file contents; it keeps only token-free operational logs (time, grant type, status code, latency) for troubleshooting and abuse prevention; and it has no access to your Drive files.</p>
+
+  <h2>数据使用 · Use of data</h2>
+  <p>我们不出售、不出租、不与第三方共享你的数据，不将其用于广告，也不用于训练任何人工智能或机器学习模型。Quillore 对通过 Google API 获得的信息的使用和传输，遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>，包括其中的 Limited Use 要求。</p>
+  <p class="en">We do not sell, rent or share your data with third parties, use it for advertising, or use it to train any AI or machine learning models. Quillore's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+  <h2>撤销与删除 · Revocation and deletion</h2>
+  <ul>
+    <li>在 Quillore 设置中退出 Google Drive 会删除你 Mac 上保存的令牌。<br><span class="en">Signing out of Google Drive in Quillore's settings deletes the tokens stored on your Mac.</span></li>
+    <li>你可以随时在 <a href="https://myaccount.google.com/permissions">https://myaccount.google.com/permissions</a> 撤销 Quillore 的访问权限。<br><span class="en">You can revoke Quillore's access at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</span></li>
+    <li>Quillore 创建的 PDF 保存在你自己的 Google Drive 中，你可以直接在 Drive 里删除。<br><span class="en">PDFs created by Quillore remain in your own Google Drive, where you can delete them directly.</span></li>
+  </ul>
+
+  <h2>联系 · Contact</h2>
+  <p><a href="mailto:i@mail.nullskymc.site">i@mail.nullskymc.site</a></p>
+
+  <footer>© 2026 Quillore</footer>
+</main>
+</body>
+</html>

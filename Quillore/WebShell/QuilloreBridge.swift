@@ -1,0 +1,775 @@
+import AppKit
+import Foundation
+import QuilloreCore
+import WebKit
+
+/// Page script posts `{ id, method, params }` to `webkit.messageHandlers.quillore`.
+/// Native answers by evaluating `window.quillore.__reply({ id, ok, result, error })`.
+///
+/// The bootstrap installs `window.quillore` only when the page has not set it.
+/// That native object has a no-op `onVaultDidChange`, `call(method, params)`, and
+/// `__pending` (a Map of id → `{ resolve, reject }`). `__reply` is attached even
+/// when the page later replaces the object, and it resolves `__pending` or `pending`
+/// on that object before the native map. An existing `__reply` is left in place.
+@MainActor
+final class QuilloreBridge: NSObject {
+    static let handlerName = "quillore"
+
+    weak var webView: WKWebView?
+
+    func receive(_ message: WKScriptMessage) {
+        guard message.name == Self.handlerName else { return }
+        let body: [String: Any]
+        if let dictionary = message.body as? [String: Any] {
+            body = dictionary
+        } else if let text = message.body as? String,
+                  let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            body = object
+        } else {
+            deliver(id: NSNull(), ok: false, result: nil, error: ["message": "Invalid request"])
+            return
+        }
+
+        let id = Self.bridgeID(body["id"])
+        let method = body["method"] as? String ?? ""
+        let params = body["params"] as? [String: Any] ?? [:]
+        switch method {
+        case "version":
+            deliver(id: id, ok: true, result: ["version": QuilloreVersion.current], error: nil)
+        case "ping":
+            deliver(id: id, ok: true, result: ["pong": true], error: nil)
+        case "settings.get":
+            finish(id) { SettingsBridge.snapshot() }
+        case "settings.chooseVault":
+            let requestID = id
+            Task { @MainActor in
+                guard let path = self.pickVaultDirectory() else {
+                    self.deliver(id: requestID, ok: true, result: ["cancelled": true], error: nil)
+                    return
+                }
+                let box = await Task.detached { SettingsBridge.chooseVault(path) }.value
+                self.deliver(box, id: requestID)
+                if box.ok,
+                   let object = try? JSONSerialization.jsonObject(with: box.json) as? [String: Any],
+                   (object["cancelled"] as? Bool) != true {
+                    self.notifyVaultDidChange()
+                }
+            }
+        case "sync.configureZotero":
+            let apiKey = params["apiKey"] as? String ?? ""
+            finish(id) { await SettingsBridge.configureZotero(apiKey: apiKey) }
+        case "sync.zoteroStatus":
+            let verify = Self.boolParam(params["verify"])
+            finish(id) { await SettingsBridge.zoteroStatus(verify: verify) }
+        case "sync.disconnectZotero":
+            finish(id) { SettingsBridge.disconnectZotero() }
+        case "system.openExternal":
+            deliver(SettingsBridge.openExternal(params["url"] as? String ?? ""), id: id)
+        case "system.revealInFinder":
+            deliver(FinderBridge.reveal(params["path"] as? String ?? ""), id: id)
+        case "search.query":
+            let request = SearchQueryRequest(params)
+            finish(id) { await SearchBridge.query(request) }
+        case "settings.blobConfig":
+            finish(id) { BlobSettingsBridge.load() }
+        case "settings.saveBlobConfig":
+            let request = BlobSaveRequest(params)
+            finish(id) { BlobSettingsBridge.save(request) }
+        case "settings.chooseBlobDirectory":
+            let requestID = id
+            Task { @MainActor in
+                guard let path = self.pickDirectory(message: "选择本地附件文件夹") else {
+                    self.deliver(.success(BlobDirectoryChoice(cancelled: true, path: nil)), id: requestID)
+                    return
+                }
+                self.deliver(.success(BlobDirectoryChoice(cancelled: false, path: path)), id: requestID)
+            }
+        case "settings.googleDriveStatus":
+            finish(id) { GoogleDriveSettingsBridge.status() }
+        case "settings.saveGoogleDriveClient":
+            let request = GoogleClientRequest(params)
+            finish(id) { GoogleDriveSettingsBridge.saveClient(request) }
+        case "settings.clearGoogleDriveClient":
+            finish(id) { GoogleDriveSettingsBridge.clearClient() }
+        case "sync.googleDriveLogin":
+            finish(id) { await GoogleDriveSettingsBridge.login() }
+        case "sync.googleDriveCancel":
+            deliver(GoogleDriveSettingsBridge.cancel(), id: id)
+        case "sync.googleDriveLogout":
+            finish(id) { await GoogleDriveSettingsBridge.logout() }
+        case "sync.status":
+            finish(id) { await BackgroundSync.shared.statusReply() }
+        case "sync.runNow":
+            finish(id) { await BackgroundSync.shared.runNow() }
+        case "sync.conflicts":
+            finish(id) { SyncConflictBridge.list() }
+        case "sync.resolveConflict":
+            let conflictID = Self.int64Param(params["id"]) ?? -1
+            let choice = params["choice"] as? String ?? ""
+            finish(id) { await SyncConflictBridge.resolve(id: conflictID, choice: choice) }
+        case "library.snapshot":
+            let requestID = id
+            Task { @MainActor in
+                let box = await Task.detached { LibraryBridge.snapshot() }.value
+                switch box {
+                case .success(let data):
+                    let object = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                    self.deliver(id: requestID, ok: true, result: object, error: nil)
+                case .failure(let message):
+                    self.deliver(id: requestID, ok: false, result: nil, error: ["message": message, "category": "vault"])
+                }
+            }
+        case "items.organize":
+            let organizeID = id
+            do {
+                let organizeRequest = try LibraryEditRequest.organize(from: params)
+                Task { @MainActor in
+                    let reply = await Task.detached { EditBridge.organize(organizeRequest) }.value
+                    self.deliver(reply, id: organizeID)
+                    if reply.ok { self.notifyVaultDidChange() }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "notes.save":
+            let saveID = id
+            do {
+                let saveRequest = try LibraryEditRequest.noteSave(from: params)
+                Task { @MainActor in
+                    let reply = await Task.detached { EditBridge.saveNote(saveRequest) }.value
+                    self.deliver(reply, id: saveID)
+                    if reply.ok { self.notifyVaultDidChange() }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "notes.delete":
+            let deleteID = id
+            do {
+                let noteKey = try LibraryEditRequest.noteDeleteKey(from: params)
+                Task { @MainActor in
+                    let reply = await Task.detached { EditBridge.deleteNote(noteKey: noteKey) }.value
+                    self.deliver(reply, id: deleteID)
+                    if reply.ok { self.notifyVaultDidChange() }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.materialize":
+            let attachmentKey = params["attachmentKey"] as? String ?? ""
+            finish(id) { await AttachmentDownloadCenter.shared.materialize(attachmentKey: attachmentKey) }
+        case "cli.status":
+            finish(id) { CLIBridge.status() }
+        case "cli.install":
+            let force = Self.boolParam(params["force"])
+            finish(id) { CLIBridge.install(force: force) }
+        case "cli.uninstall":
+            finish(id) { CLIBridge.uninstall() }
+        case "annotations.list":
+            let listKey = params["attachmentKey"] as? String ?? ""
+            finish(id) { AnnotationBridge.list(attachmentKey: listKey) }
+        case "annotations.create":
+            let createRequest = AnnotationCreateRequest(params)
+            let createID = id
+            Task { @MainActor in
+                let reply = await Task.detached { AnnotationBridge.create(createRequest) }.value
+                self.deliver(reply, id: createID)
+                if reply.ok { self.notifyVaultDidChange() }
+            }
+        case "annotations.update":
+            let updateRequest = AnnotationUpdateRequest(params)
+            let updateID = id
+            Task { @MainActor in
+                let reply = await Task.detached { AnnotationBridge.update(updateRequest) }.value
+                self.deliver(reply, id: updateID)
+                if reply.ok { self.notifyVaultDidChange() }
+            }
+        case "annotations.delete":
+            let deleteKey = params["key"] as? String ?? ""
+            let annotationDeleteID = id
+            Task { @MainActor in
+                let reply = await Task.detached { AnnotationBridge.delete(key: deleteKey) }.value
+                self.deliver(reply, id: annotationDeleteID)
+                if reply.ok { self.notifyVaultDidChange() }
+            }
+        case "onboarding.inspect":
+            finish(id) { OnboardingBridge.inspect() }
+        case "onboarding.linkedBacklog":
+            finish(id) { OnboardingBridge.linkedBacklog() }
+        case "onboarding.importLinked":
+            let linkedID = id
+            let pick = Self.boolParam(params["pick"])
+            let start = params["start"] as? String
+            let relay = OnboardingProgressRelay()
+            relay.bridge = self
+            Task { @MainActor in
+                var folder: String?
+                if pick {
+                    guard let chosen = self.pickDirectory(message: "选择放着 PDF 或 zotero 目录的文件夹", startingAt: start) else {
+                        self.deliver(id: linkedID, ok: true, result: ["cancelled": true], error: nil)
+                        return
+                    }
+                    folder = chosen
+                }
+                let box = await Task.detached {
+                    OnboardingBridge.importLinked(folder: folder) { relay.send(phase: "linking", completed: $0, total: $1) }
+                }.value
+                self.deliver(box, id: linkedID)
+                if box.ok { self.notifyVaultDidChange() }
+            }
+        case "onboarding.chooseLocation":
+            let locationID = id
+            let start = params["path"] as? String
+            Task { @MainActor in
+                guard let path = self.pickDirectory(message: "选择文献库的位置", startingAt: start) else {
+                    self.deliver(
+                        .success(OnboardingLocationChoice(cancelled: true, path: nil, empty: true, freeBytes: nil)),
+                        id: locationID
+                    )
+                    return
+                }
+                let box = await Task.detached { OnboardingBridge.describeLocation(path) }.value
+                self.deliver(box, id: locationID)
+            }
+        case "onboarding.createEmpty":
+            let createPath = params["path"] as? String ?? ""
+            let createID = id
+            Task { @MainActor in
+                let box = await Task.detached { OnboardingBridge.createEmpty(path: createPath) }.value
+                self.deliver(box, id: createID)
+                if box.ok { self.notifyVaultDidChange() }
+            }
+        case "onboarding.openExisting":
+            let openID = id
+            Task { @MainActor in
+                guard let path = self.pickDirectory(message: "打开已有文献库") else {
+                    self.deliver(.success(VaultChoiceResult.cancelledChoice), id: openID)
+                    return
+                }
+                let box = await Task.detached { OnboardingBridge.openExisting(path: path) }.value
+                self.deliver(box, id: openID)
+                if box.ok { self.notifyVaultDidChange() }
+            }
+        default:
+            let text = method.isEmpty ? "Unknown method" : "Unknown method: \(method)"
+            deliver(id: id, ok: false, result: nil, error: ["message": text])
+        }
+    }
+
+    private var vaultNotify: DispatchWorkItem?
+
+    /// Pushes `{type:"vaultDidChange"}` after 300ms, collapsing bursts into one event.
+    func notifyVaultDidChange() {
+        vaultNotify?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.evaluate(
+                    "window.quillore&&typeof window.quillore.__event===\"function\"&&window.quillore.__event({type:\"vaultDidChange\"})"
+                )
+            }
+        }
+        vaultNotify = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    static func installScripts(on controller: WKUserContentController, bridge: QuilloreBridge) {
+        controller.add(WeakScriptMessageHandler(bridge), name: handlerName)
+        controller.addUserScript(WKUserScript(
+            source: bootstrap,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        controller.addUserScript(WKUserScript(
+            source: bootstrapEnd,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+    }
+
+    private func finish(_ id: Any, _ work: @escaping @Sendable () async -> SettingsReply) {
+        Task { @MainActor in
+            let reply = await Task.detached(operation: work).value
+            self.deliver(reply, id: id)
+        }
+    }
+
+    private func deliver(_ reply: SettingsReply, id: Any) {
+        let object = (try? JSONSerialization.jsonObject(with: reply.json)) as? [String: Any]
+        if reply.ok {
+            deliver(id: id, ok: true, result: object ?? [:], error: nil)
+        } else {
+            deliver(id: id, ok: false, result: nil, error: object ?? ["message": "操作失败", "category": "unexpected"])
+        }
+    }
+
+    /// Folder panel stays on the main thread. Network and Keychain calls do not.
+    private func pickVaultDirectory() -> String? {
+        pickDirectory(message: "选择文献库文件夹")
+    }
+
+    private func pickDirectory(message: String, startingAt: String? = nil) -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.message = message
+        if let startingAt, !startingAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var url = URL(fileURLWithPath: (startingAt as NSString).expandingTildeInPath, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) || !isDirectory.boolValue {
+                url = url.deletingLastPathComponent()
+            }
+            panel.directoryURL = url
+        } else {
+            let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            if let current = try? store.vaultRoot(), !current.isEmpty {
+                panel.directoryURL = URL(fileURLWithPath: current, isDirectory: true)
+            }
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return url.path
+    }
+
+    private static func int64Param(_ value: Any?) -> Int64? {
+        if let number = value as? Int64 { return number }
+        if let number = value as? Int { return Int64(number) }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.int64Value }
+        if let text = value as? String { return Int64(text) }
+        return nil
+    }
+
+    private static func boolParam(_ value: Any?) -> Bool {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        return false
+    }
+
+    private func deliver(id: Any, ok: Bool, result: [String: Any]?, error: [String: Any]?) {
+        let payload: [String: Any] = [
+            "id": id,
+            "ok": ok,
+            "result": result ?? NSNull(),
+            "error": error ?? NSNull(),
+        ]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        evaluate("window.quillore&&typeof window.quillore.__reply===\"function\"&&window.quillore.__reply(\(json))")
+    }
+
+    func emit(name: String, payload: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8),
+              let nameData = try? JSONSerialization.data(withJSONObject: [name]),
+              let nameJSON = String(data: nameData, encoding: .utf8),
+              nameJSON.count >= 2
+        else { return }
+        let literal = String(nameJSON.dropFirst().dropLast())
+        evaluate("window.quillore&&typeof window.quillore.__event===\"function\"&&window.quillore.__event(\(literal),\(json))")
+    }
+
+    private func evaluate(_ script: String) {
+        guard let webView else { return }
+        Task { @MainActor in
+            _ = try? await webView.evaluateJavaScript(script)
+        }
+    }
+
+    private static func bridgeID(_ value: Any?) -> Any {
+        switch value {
+        case nil, is NSNull:
+            return NSNull()
+        case let text as String:
+            return text
+        case let number as NSNumber:
+            return number
+        default:
+            return String(describing: value!)
+        }
+    }
+}
+
+@MainActor
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: QuilloreBridge?
+
+    init(_ target: QuilloreBridge) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.receive(message)
+    }
+}
+
+extension QuilloreBridge {
+    /// Runs before page scripts. Does not replace a `window.quillore` the page already created.
+    static let bootstrap = #"""
+    (function () {
+      var pending = new Map();
+      var current = window.quillore && typeof window.quillore === "object" ? window.quillore : null;
+      var token = Symbol.for("quillore.native.bind");
+
+      function take(bucket, id) {
+        if (!(bucket instanceof Map) || id == null) return null;
+        if (bucket.has(id)) return { bucket: bucket, key: id };
+        var text = String(id);
+        if (text !== id && bucket.has(text)) return { bucket: bucket, key: text };
+        return null;
+      }
+
+      function dispatch(target, response) {
+        if (!response) return;
+        var id = response.id;
+        var found = take(target && target.__pending, id)
+          || take(target && target.pending, id)
+          || take(pending, id);
+        if (!found) return;
+        var entry = found.bucket.get(found.key);
+        found.bucket.delete(found.key);
+        if (!entry) return;
+        if (response.ok) entry.resolve(response.result);
+        else entry.reject(response.error == null ? { message: "bridge error" } : response.error);
+      }
+
+      function bind(target) {
+        if (!target || typeof target !== "object") return;
+        if (typeof target.onVaultDidChange !== "function") {
+          target.onVaultDidChange = function () {};
+        }
+        if (typeof target.__event !== "function") {
+          target.__event = function (event) {
+            if (event && event.type === "vaultDidChange" && typeof target.onVaultDidChange === "function") {
+              target.onVaultDidChange();
+            }
+          };
+        }
+        if (typeof target.__reply === "function") return;
+        function reply(response) { dispatch(target, response); }
+        reply.__quilloreNative = true;
+        target.__reply = reply;
+      }
+
+      function call(method, params) {
+        var id = (globalThis.crypto && typeof crypto.randomUUID === "function")
+          ? crypto.randomUUID()
+          : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+        return new Promise(function (resolve, reject) {
+          pending.set(id, { resolve: resolve, reject: reject });
+          window.webkit.messageHandlers.quillore.postMessage({
+            id: id,
+            method: method,
+            params: params === undefined ? {} : params
+          });
+        });
+      }
+
+      function installNative() {
+        var nativeBridge = {
+          onVaultDidChange: function () {},
+          __pending: pending,
+          call: call
+        };
+        bind(nativeBridge);
+        return nativeBridge;
+      }
+
+      if (!current) current = installNative();
+      else bind(current);
+
+      window[token] = function (target) {
+        if (!target || typeof target !== "object") {
+          if (!current) current = installNative();
+          bind(current);
+          return;
+        }
+        current = target;
+        bind(target);
+      };
+
+      try {
+        Object.defineProperty(window, "quillore", {
+          configurable: true,
+          enumerable: true,
+          get: function () { return current; },
+          set: function (value) {
+            if (!value || typeof value !== "object") {
+              current = installNative();
+              return;
+            }
+            current = value;
+            bind(current);
+          }
+        });
+      } catch (error) {
+        bind(current);
+      }
+    })();
+    """#
+
+    /// After page scripts, fill in a missing no-op and `__reply` without replacing the page object.
+    static let bootstrapEnd = #"""
+    (function () {
+      var bind = window[Symbol.for("quillore.native.bind")];
+      if (typeof bind !== "function") return;
+      var existing = window.quillore;
+      if (!existing || typeof existing !== "object") {
+        bind(null);
+        return;
+      }
+      bind(existing);
+    })();
+    """#
+}
+
+struct SettingsReply: Sendable {
+    var ok: Bool
+    var json: Data
+
+    static func success(_ value: some Encodable) -> SettingsReply {
+        guard let json = try? QuilloreJSON.encode(value) else {
+            return failure(ZoteroCredentialError.unexpected("操作失败"))
+        }
+        return SettingsReply(ok: true, json: json)
+    }
+
+    static func failure(_ error: Error) -> SettingsReply {
+        let message: String
+        let category: String
+        if error is CancellationError {
+            message = "已取消 Google Drive 登录"
+            category = "cancelled"
+        } else if let error = error as? ZoteroCredentialError {
+            message = error.message
+            category = error.category
+        } else if let error = error as? QuilloreUserConfigError {
+            message = error.description
+            category = "unexpected"
+        } else if error is VaultBlobConfigError {
+            message = "附件存储配置无法读取"
+            category = "unexpected"
+        } else if error is SyncCommandError {
+            message = "不能写入受保护的文献库"
+            category = "unexpected"
+        } else if let error = error as? GoogleDriveAuthError {
+            message = error.message
+            category = googleCategory(error)
+        } else if let error = error as? AppSearchError {
+            message = error.description
+            category = error.category
+        } else if let error = error as? SyncConflictError {
+            message = error.description
+            category = error.category
+        } else if let error = error as? LocalizedBridgeError {
+            message = error.message
+            category = error.category
+        } else if let error = error as? CLILinkError {
+            switch error {
+            case .needsConfirmation:
+                message = "该位置已有其他文件。确认后才会替换成指向本 App 的链接。"
+                category = "needsConfirmation"
+            case .bundledCLIMissing:
+                message = "App 里没有找到命令行工具"
+                category = "notFound"
+            case .notOurLink:
+                message = "只能移除指向本 App 的链接"
+                category = "unexpected"
+            case .io(let text):
+                message = text
+                category = "unexpected"
+            }
+        } else if let error = error as? BlobStoreError {
+            (message, category) = blobFailure(error)
+        } else if let error = error as? BlobStoreFactoryError {
+            switch error {
+            case .googleDriveNotSignedIn:
+                message = "未登录 Google Drive"
+                category = "invalidKey"
+            case .unknownBackend:
+                message = "无法识别附件存储"
+                category = "unexpected"
+            }
+        } else if error is ZoteroAuthError {
+            message = "尚未配置 Zotero，无法下载附件"
+            category = "invalidKey"
+        } else if error is URLError {
+            message = "无法下载附件"
+            category = "network"
+        } else {
+            message = "操作失败"
+            category = "unexpected"
+        }
+        let object = ["message": message, "category": category]
+        let json = (try? JSONSerialization.data(withJSONObject: object)) ?? Data(#"{"message":"操作失败","category":"unexpected"}"#.utf8)
+        return SettingsReply(ok: false, json: json)
+    }
+
+    private static func blobFailure(_ error: BlobStoreError) -> (String, String) {
+        switch error {
+        case .objectNotFound:
+            return ("找不到可下载的附件", "notFound")
+        case .checksumMismatch:
+            return ("附件校验没有通过", "unexpected")
+        case .invalidObjectKey:
+            return ("附件标识不正确", "invalidFormat")
+        case .refusedProductionVault:
+            return ("不能写入受保护的文献库", "unexpected")
+        case .notADirectory:
+            return ("附件存储路径不是文件夹", "unexpected")
+        case .unauthorized:
+            return ("附件存储拒绝了凭据", "invalidKey")
+        case .unexpectedStatus(_, let status, _):
+            let category = (status == 401 || status == 403) ? "invalidKey" : "network"
+            return ("附件存储返回了 HTTP \(status)", category)
+        case .missingUploadLocation:
+            return ("附件上传没有返回地址", "network")
+        case .io:
+            return ("附件没有下载完成", "unexpected")
+        }
+    }
+
+    private static func googleCategory(_ error: GoogleDriveAuthError) -> String {
+        switch error {
+        case .missingClientID, .invalidVerifierLength:
+            return "invalidFormat"
+        case .accessDenied:
+            return "cancelled"
+        case .timedOut, .tokenRequestFailed, .loopbackFailed, .rootFolderFailed, .brokerUnavailable:
+            return "network"
+        case .reauthenticationRequired, .stateMismatch, .missingAuthorizationCode, .authorizationFailed:
+            return "invalidKey"
+        case .invalidTokenResponse:
+            return "unexpected"
+        }
+    }
+}
+
+extension SettingsReply: Error {}
+
+private struct OpenedExternalURL: Encodable {
+    var opened: Bool
+}
+
+/// Keychain and network work for the settings bridge. Not isolated to the main actor.
+private enum SettingsBridge {
+    static func snapshot() -> SettingsReply {
+        do {
+            let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            let snapshot = SettingsSnapshot(
+                appVersion: QuilloreVersion.current,
+                vault: VaultInspector.inspect(try store.vaultRoot()),
+                zotero: try ZoteroCredentialCenter.production().status()
+            )
+            return .success(snapshot)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func chooseVault(_ path: String) -> SettingsReply {
+        do {
+            let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            try store.setVaultRoot(path)
+            let choice = VaultChoiceResult.chosen(VaultInspector.inspect(try store.vaultRoot()))
+            return .success(choice)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func configureZotero(apiKey: String) async -> SettingsReply {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(ZoteroCredentialError.invalidFormat)
+        }
+        do {
+            let account = try await ZoteroCredentialCenter.production().verifyAndSave(apiKey: trimmed)
+            return .success(account)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func zoteroStatus(verify: Bool) async -> SettingsReply {
+        do {
+            let center = ZoteroCredentialCenter.production()
+            let account: ZoteroAccountSnapshot
+            if verify {
+                account = try await center.verifyStored()
+            } else {
+                account = try center.status()
+            }
+            return .success(account)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func disconnectZotero() -> SettingsReply {
+        do {
+            let center = ZoteroCredentialCenter.production()
+            try center.disconnect()
+            return .success(ZoteroAccountSnapshot.disconnected)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func openExternal(_ urlString: String) -> SettingsReply {
+        guard let url = ExternalURLPolicy.allowedURL(urlString) else {
+            return .failure(ZoteroCredentialError.unexpected("只能打开受信任的 https 链接"))
+        }
+        guard NSWorkspace.shared.open(url) else {
+            return .failure(ZoteroCredentialError.unexpected("无法打开链接"))
+        }
+        return .success(OpenedExternalURL(opened: true))
+    }
+}
+
+/// Vault path for the shell. A debug build may point at a fixture with `QUILLORE_VAULT_OVERRIDE`
+/// and never writes `~/.config/quillore/config.json`.
+enum QuilloreVaultRoot {
+    static func currentPath() -> String? {
+        #if DEBUG
+        if let override = ProcessInfo.processInfo.environment["QUILLORE_VAULT_OVERRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return QuilloreUserConfigStore.absolutePath(override)
+        }
+        #endif
+        let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+        guard let raw = try? store.vaultRoot() else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return QuilloreUserConfigStore.absolutePath(trimmed)
+    }
+}
+
+private enum LibrarySnapshotBox: Sendable {
+    case success(Data)
+    case failure(String)
+}
+
+private enum LibraryBridge {
+    static func snapshot() -> LibrarySnapshotBox {
+        guard let path = QuilloreVaultRoot.currentPath() else {
+            return .failure("尚未连接文献库")
+        }
+        let inspected = VaultInspector.inspect(path)
+        guard inspected.exists, inspected.isVault else {
+            return .failure("文献库无效，找不到数据库")
+        }
+        do {
+            let snapshot = try LibraryStore.appSnapshot(vaultRoot: URL(fileURLWithPath: path, isDirectory: true))
+            return .success(try snapshot.jsonData())
+        } catch {
+            return .failure("无法读取文献库")
+        }
+    }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "quillore-webapp",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Quillore literature reader hosted in one macOS WKWebView.",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5174 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 5174 --strictPort"
+  },
+  "dependencies": {
+    "@preact/signals": "^2.3.0",
+    "pdfjs-dist": "^6.5.438",
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "typescript": "~5.8.2",
+    "vite": "^6.3.5"
+  }
+}

@@ -1,0 +1,289 @@
+.onboard {
+  height: 100%;
+  overflow: auto;
+  background:
+    radial-gradient(900px 420px at 50% -10%, var(--accent-soft), transparent 70%),
+    var(--window);
+  color: var(--text);
+}
+
+.onboard-wrap {
+  width: min(560px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 72px 0 56px;
+}
+
+.onboard-kicker {
+  margin: 0 0 8px;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.onboard h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+
+.onboard-lead {
+  margin: 10px 0 0;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.onboard-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 28px;
+}
+
+.onboard-choice {
+  display: block;
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--raised);
+  box-shadow: var(--shadow-raised);
+  text-align: left;
+  cursor: default;
+}
+
+.onboard-choice:hover:not(:disabled) {
+  box-shadow: var(--shadow-raised), 0 0 0 1px var(--accent-ring);
+}
+
+.onboard-choice:disabled {
+  opacity: 0.55;
+}
+
+.onboard-choice.recommended {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--raised));
+  box-shadow: var(--shadow-raised), inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.onboard-choice-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.onboard-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--reader);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.onboard-choice-copy,
+.onboard-note,
+.onboard-path-label {
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.onboard-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.onboard-stat {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--well);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.onboard-missing {
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.onboard-error {
+  margin-top: 14px;
+  color: color-mix(in srgb, #c4362c 78%, var(--text));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.onboard-card {
+  margin-top: 22px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.onboard-path {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--well);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.onboard-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.onboard-space {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.onboard-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 22px;
+}
+
+.onboard .tool-btn {
+  border-radius: 7px;
+  background: var(--well);
+}
+
+.onboard-actions .tool-btn {
+  background: var(--well);
+}
+
+.onboard-actions .tool-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.onboard-progress-label {
+  margin-top: 18px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.onboard-track {
+  height: 6px;
+  margin-top: 12px;
+  border-radius: 999px;
+  background: var(--well);
+  overflow: hidden;
+}
+
+.onboard-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.onboard-phases {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.onboard-phases li {
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.onboard-phases li.done,
+.onboard-phases li.current {
+  color: var(--text);
+}
+
+.onboard-phases li.current {
+  font-weight: 650;
+}
+
+.onboard-phase-mark {
+  display: inline-block;
+  width: 18px;
+  color: var(--accent-text);
+}
+
+.onboard-track.indeterminate .onboard-fill {
+  width: 32%;
+  animation: onboard-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes onboard-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(320%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .onboard-track.indeterminate .onboard-fill {
+    width: 100%;
+    animation: none;
+    opacity: 0.45;
+  }
+}
+
+.onboard-form {
+  margin-top: 18px;
+}
+
+.onboard-form .settings-card + .settings-card {
+  margin-top: 10px;
+}
+
+.onboard-connected {
+  margin-top: 14px;
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.onboard-files {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+.onboard-files li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.onboard-files li.more {
+  color: var(--text-3);
+}
+
+.onboard-skip {
+  margin-right: auto;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.onboard-skip:hover:not(:disabled) {
+  color: var(--text);
+}

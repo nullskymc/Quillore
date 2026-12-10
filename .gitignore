@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+.derived*/
+DerivedData/
+*.xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# WebApp (Preact / Vite)
+WebApp/node_modules/
+WebApp/dist/
+WebApp/.vite/
+
+# Local test vaults / credentials / logs
+.quillore-test-vault/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.local
+*.log
+
+# Python
+__pycache__/
+*.pyc

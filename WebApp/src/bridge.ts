@@ -1,0 +1,187 @@
+import { signal } from "@preact/signals"
+import type { BridgeMethod, BridgeRequest, BridgeResponse } from "./types"
+
+/**
+ * Native shell contract:
+ *   request  { id, method, params? }
+ *   response { id, ok, result?, error?: { message, category? } }
+ * JS posts to webkit.messageHandlers.quillore.
+ * Swift resolves by calling window.quillore.__reply(response).
+ * Swift refreshes by calling window.quillore.onVaultDidChange().
+ * The settings menu calls window.quillore.openSettings().
+ */
+
+type Pending = {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+}
+
+let openSettingsImpl = (): void => {}
+let syncStatusImpl = (_payload: unknown): void => {}
+let attachmentDownloadImpl = (_payload: unknown): void => {}
+let onboardingProgressImpl = (_payload: unknown): void => {}
+
+export function setOnboardingProgressListener(handler: (payload: unknown) => void): void {
+  onboardingProgressImpl = handler
+}
+
+export function setAttachmentDownloadListener(handler: (payload: unknown) => void): void {
+  attachmentDownloadImpl = handler
+}
+
+export function setSyncStatusListener(handler: (payload: unknown) => void): void {
+  syncStatusImpl = handler
+}
+
+export function setOpenSettingsHandler(handler: () => void): void {
+  openSettingsImpl = handler
+}
+
+export class BridgeCallError extends Error {
+  category?: string
+
+  constructor(message: string, category?: string) {
+    super(message)
+    this.name = "BridgeCallError"
+    this.category = category
+  }
+}
+
+const pending = new Map<string, Pending>()
+
+export const vaultRevision = signal(0)
+export const shellVersion = signal<string | null>(null)
+
+declare global {
+  interface Window {
+    webkit?: {
+      messageHandlers?: {
+        quillore?: { postMessage(message: BridgeRequest): void }
+      }
+    }
+    quillore: {
+      __reply(response: BridgeResponse): void
+      __event(event: { type?: string } | string, payload?: unknown): void
+      onVaultDidChange(): void
+      openSettings(): void
+    }
+  }
+}
+
+function messageHandler(): { postMessage(message: BridgeRequest): void } | undefined {
+  return window.webkit?.messageHandlers?.quillore
+}
+
+export function bridgeAvailable(): boolean {
+  return typeof messageHandler()?.postMessage === "function"
+}
+
+function nextId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID()
+  return `q-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+export function formatVersion(result: unknown): string {
+  if (typeof result === "string") return result.trim()
+  if (typeof result === "number" && Number.isFinite(result)) return String(result)
+  if (result && typeof result === "object") {
+    const record = result as Record<string, unknown>
+    for (const key of ["version", "appVersion", "value"]) {
+      const value = record[key]
+      if (typeof value === "string" && value.trim()) return value.trim()
+      if (typeof value === "number" && Number.isFinite(value)) return String(value)
+    }
+  }
+  return ""
+}
+
+export function callBridge(method: BridgeMethod, params?: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
+  const handler = messageHandler()
+  if (!handler) return Promise.reject(new BridgeCallError("quillore bridge is not available"))
+
+  const id = nextId()
+  const request: BridgeRequest = params ? { id, method, params } : { id, method }
+  const limited = timeoutMs > 0 && Number.isFinite(timeoutMs)
+
+  return new Promise((resolve, reject) => {
+    const timer = limited
+      ? window.setTimeout(() => {
+          if (!pending.delete(id)) return
+          reject(new BridgeCallError("请求超时，请重试"))
+        }, timeoutMs)
+      : 0
+
+    const clear = () => {
+      if (limited) window.clearTimeout(timer)
+    }
+
+    pending.set(id, {
+      resolve: (value) => {
+        clear()
+        resolve(value)
+      },
+      reject: (error) => {
+        clear()
+        reject(error)
+      },
+    })
+
+    try {
+      handler.postMessage(request)
+    } catch (error) {
+      clear()
+      pending.delete(id)
+      reject(error instanceof Error ? error : new BridgeCallError(String(error)))
+    }
+  })
+}
+
+function errorFrom(error: unknown): Error {
+  if (typeof error === "string" && error.trim()) return new BridgeCallError(error)
+  if (error && typeof error === "object") {
+    const record = error as { message?: unknown; category?: unknown }
+    const message = typeof record.message === "string" && record.message.trim() ? record.message : "操作失败"
+    const category = typeof record.category === "string" ? record.category : undefined
+    return new BridgeCallError(message, category)
+  }
+  return new BridgeCallError("操作失败")
+}
+
+function reply(response: BridgeResponse): void {
+  if (!response || typeof response.id !== "string") return
+  const waiter = pending.get(response.id)
+  if (!waiter) return
+  pending.delete(response.id)
+  if (response.ok) waiter.resolve(response.result)
+  else waiter.reject(errorFrom(response.error))
+}
+
+window.quillore = {
+  __reply: reply,
+  __event(event, payload) {
+    if (typeof event === "string") {
+      if (event === "sync.status") syncStatusImpl(payload)
+      if (event === "attachment.download") attachmentDownloadImpl(payload)
+      if (event === "onboarding.progress") onboardingProgressImpl(payload)
+      return
+    }
+    if (event?.type === "vaultDidChange") vaultRevision.value += 1
+  },
+  onVaultDidChange() {
+    vaultRevision.value += 1
+  },
+  openSettings() {
+    openSettingsImpl()
+  },
+}
+
+export async function loadShellVersion(): Promise<void> {
+  if (!bridgeAvailable()) return
+  try {
+    const result = await callBridge("version")
+    const text = formatVersion(result)
+    shellVersion.value = text || null
+  } catch {
+    shellVersion.value = null
+  }
+}

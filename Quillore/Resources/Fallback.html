@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quillore</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    place-items: center;
+    background: canvas;
+    color: canvastext;
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  }
+  main { text-align: center; }
+  h1 {
+    margin: 0 0 8px;
+    font-size: 28px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+  }
+  p {
+    margin: 0;
+    min-height: 1.2em;
+    opacity: 0.62;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Quillore</h1>
+  <p id="version"></p>
+</main>
+<script>
+(function () {
+  var node = document.getElementById("version");
+  var bridge = window.quillore;
+  if (!bridge || typeof bridge.call !== "function") return;
+  bridge.call("version").then(function (result) {
+    if (result && result.version) node.textContent = String(result.version);
+  }).catch(function () {});
+})();
+</script>
+</body>
+</html>

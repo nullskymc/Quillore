@@ -1,0 +1,743 @@
+import Foundation
+
+public struct GoogleDriveConfiguration: Sendable, Equatable {
+    public var accessToken: String
+    public var rootFolderId: String
+    /// Public Drive API host. Tests inject their own host. This is not a client id.
+    public var apiBaseURL: URL
+    public var uploadBaseURL: URL
+
+    public init(
+        accessToken: String,
+        rootFolderId: String,
+        apiBaseURL: URL = URL(string: "https://www.googleapis.com")!,
+        uploadBaseURL: URL = URL(string: "https://www.googleapis.com/upload")!
+    ) {
+        self.accessToken = accessToken
+        self.rootFolderId = rootFolderId
+        self.apiBaseURL = apiBaseURL
+        self.uploadBaseURL = uploadBaseURL
+    }
+}
+
+/// Drive v3 blob store.
+///
+/// Pass `tokenProvider` for OAuth refresh, or a configuration access token for tests.
+/// This type does not embed a client id and does not open a browser. Uploads use
+/// resumable sessions and read the file one chunk at a time.
+public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
+    public static let keychainService = "com.nullskymc.quillore.gdrive"
+    public let backendKind = "gdrive"
+    public let configuration: GoogleDriveConfiguration
+    public let transfer: GoogleDriveTransferOptions
+    private let tokens: any GoogleDriveAccessTokenProviding
+    private let transport: any HTTPTransport
+    private let client: ResilientHTTPClient
+    private let sleeper: any RetrySleeper
+    private let clock: any SyncClock
+    private let cacheLock = NSLock()
+    private var folderIDs: [String: String] = [:]
+
+    public init(
+        configuration: GoogleDriveConfiguration,
+        transport: any HTTPTransport,
+        sleeper: any RetrySleeper = ImmediateRetrySleeper(),
+        tokenProvider: (any GoogleDriveAccessTokenProviding)? = nil,
+        transfer: GoogleDriveTransferOptions = .standard,
+        clock: any SyncClock = SystemSyncClock()
+    ) throws {
+        if let tokenProvider {
+            self.tokens = tokenProvider
+        } else {
+            if configuration.accessToken.isEmpty {
+                throw BlobBackendConfigurationError.missingCredentials(backend: "gdrive", field: "accessToken")
+            }
+            self.tokens = GoogleDriveStaticAccessToken(token: configuration.accessToken)
+        }
+        if configuration.rootFolderId.isEmpty {
+            throw BlobBackendConfigurationError.missingCredentials(backend: "gdrive", field: "rootFolderId")
+        }
+        self.configuration = configuration
+        self.transfer = transfer
+        self.transport = transport
+        self.sleeper = sleeper
+        self.clock = clock
+        self.client = ResilientHTTPClient(transport: transport, sleeper: sleeper, policy: .blob)
+    }
+
+    public static func production(
+        keychain: any KeychainStore,
+        transport: any HTTPTransport,
+        sleeper: any RetrySleeper = ImmediateRetrySleeper()
+    ) throws -> GoogleDriveBlobStore {
+        let service = keychainService
+        func required(_ account: String) throws -> String {
+            guard let value = try keychain.copyPassword(service: service, account: account), !value.isEmpty else {
+                throw BlobBackendConfigurationError.missingCredentials(backend: "gdrive", field: account)
+            }
+            return value
+        }
+        let configuration = GoogleDriveConfiguration(
+            accessToken: try required(GoogleDriveKeychainAccount.accessToken),
+            rootFolderId: try required(GoogleDriveKeychainAccount.rootFolderId)
+        )
+        return try GoogleDriveBlobStore(configuration: configuration, transport: transport, sleeper: sleeper)
+    }
+
+    public func healthCheck() async throws {
+        let url = try filesURL(path: configuration.rootFolderId, query: [URLQueryItem(name: "fields", value: "id,name")])
+        let response = try await send(method: "GET", url: url, body: nil)
+        try accept(response, allowing: [200])
+    }
+
+    public func stat(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
+        try BlobObjectKey.validate(objectKey)
+        if let providerId, !providerId.isEmpty {
+            let url = try filesURL(
+                path: providerId,
+                query: [URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties")]
+            )
+            let response = try await send(method: "GET", url: url, body: nil)
+            if response.statusCode == 404 {
+                return nil
+            }
+            try accept(response, allowing: [200])
+            return try descriptor(objectKey: objectKey, json: response.body)
+        }
+        let query = "appProperties has { key='quillore_object_key' and value='\(escapeQuery(objectKey))' } and trashed = false"
+        let files = try await listFiles(query: query)
+        guard let file = files.first else { return nil }
+        return try descriptor(objectKey: objectKey, file: file)
+    }
+
+    public func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
+        try BlobObjectKey.validate(objectKey)
+        let digest = try GoogleDriveFileDigest.compute(file: localURL)
+        guard digest.sha256.caseInsensitiveCompare(sha256) == .orderedSame else {
+            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256.lowercased(), actual: digest.sha256)
+        }
+        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: digest.byteCount))
+        let engine = GoogleDriveResumableUpload(
+            chunkSize: transfer.chunkSize,
+            maxAttempts: transfer.maxResumeAttempts,
+            contentType: contentType,
+            sleeper: sleeper,
+            resumeDirectory: transfer.resumeDirectory,
+            objectKey: objectKey,
+            totalBytes: digest.byteCount
+        )
+        let transmit: @Sendable (HTTPRequest, Int64?, Int) async throws -> HTTPResponse = { [self] request, offset, length in
+            try await self.transmitUpload(request, fileURL: localURL, offset: offset, length: length)
+        }
+        let body = try await uploadBody(
+            engine: engine,
+            localDigest: digest,
+            objectKey: objectKey,
+            contentType: contentType,
+            onProgress: onProgress,
+            transmit: transmit
+        )
+        let descriptor = try completeUpload(
+            data: body,
+            objectKey: objectKey,
+            sha256: digest.sha256,
+            md5: digest.md5,
+            totalBytes: digest.byteCount
+        )
+        onProgress?(BlobTransferProgress(bytesCompleted: descriptor.sizeBytes, totalBytes: descriptor.sizeBytes))
+        return descriptor
+    }
+
+    public func get(
+        objectKey: String,
+        providerId: String?,
+        to localURL: URL,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
+        try BlobObjectKey.validate(objectKey)
+        if VaultGuard.isProductionVault(url: localURL) || VaultGuard.isProductionVault(url: localURL.deletingLastPathComponent()) {
+            throw BlobStoreError.refusedProductionVault(VaultGuard.productionVaultPath)
+        }
+        let fileID: String
+        var expectedSHA: String?
+        var knownSize: Int64?
+        if let providerId, !providerId.isEmpty {
+            fileID = providerId
+        } else if let existing = try await stat(objectKey: objectKey, providerId: nil), let provider = existing.providerId {
+            fileID = provider
+            expectedSHA = existing.sha256
+            if existing.sizeBytes > 0 {
+                knownSize = existing.sizeBytes
+            }
+        } else {
+            throw BlobStoreError.objectNotFound(objectKey: objectKey)
+        }
+
+        let parent = localURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let partial = parent.appendingPathComponent(".\(localURL.lastPathComponent).\(UUID().uuidString).partial")
+        FileManager.default.createFile(atPath: partial.path, contents: nil)
+        var committed = false
+        defer {
+            if !committed {
+                try? FileManager.default.removeItem(at: partial)
+            }
+        }
+
+        let digest = GoogleDriveIncrementalDigest()
+        let mediaURL = try filesURL(path: fileID, query: [URLQueryItem(name: "alt", value: "media")])
+        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: knownSize ?? 0))
+        let response = try await download(
+            url: mediaURL,
+            fileID: fileID,
+            objectKey: objectKey,
+            partial: partial,
+            knownSize: knownSize,
+            digest: digest,
+            onProgress: onProgress
+        )
+        if response.statusCode == 404 {
+            throw BlobStoreError.objectNotFound(objectKey: objectKey)
+        }
+        let finished = digest.finish()
+        if let streamedSize = try? partial.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(streamedSize) != finished.count {
+            throw BlobStoreError.io("Downloaded byte count does not match the hashed bytes for \(objectKey)")
+        }
+        if let knownSize, finished.count != knownSize {
+            throw BlobStoreError.io("Download size mismatch for \(objectKey): expected \(knownSize), got \(finished.count)")
+        }
+        if let length = response.intHeader("Content-Length"), knownSize == nil || knownSize! <= Int64(transfer.downloadChunkSize), Int64(length) != finished.count {
+            throw BlobStoreError.io("Download size mismatch for \(objectKey): expected \(length), got \(finished.count)")
+        }
+        if let expectedSHA, !expectedSHA.isEmpty, finished.sha256.caseInsensitiveCompare(expectedSHA) != .orderedSame {
+            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: expectedSHA.lowercased(), actual: finished.sha256)
+        }
+        if let hashHeader = response.header("X-Goog-Hash"), !GoogleDriveChecksum.md5MatchesXGoogHash(hashHeader, actualHex: finished.md5) {
+            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: "md5", actual: finished.md5)
+        }
+        try commitDownload(partial: partial, to: localURL)
+        committed = true
+        onProgress?(BlobTransferProgress(bytesCompleted: finished.count, totalBytes: finished.count))
+        return BlobDescriptor(
+            objectKey: objectKey,
+            sizeBytes: finished.count,
+            etag: nil,
+            sha256: finished.sha256,
+            providerId: fileID,
+            modifiedAt: nil
+        )
+    }
+
+    public func move(from oldKey: String, providerId: String?, to newKey: String) async throws -> BlobDescriptor {
+        guard let existing = try await stat(objectKey: oldKey, providerId: providerId), let fileID = existing.providerId ?? providerId else {
+            throw BlobStoreError.objectNotFound(objectKey: oldKey)
+        }
+        try BlobObjectKey.validate(newKey)
+        let parent = try await ensureParentFolder(objectKey: newKey)
+        let fileName = newKey.split(separator: "/").last.map(String.init) ?? newKey
+        let infoURL = try filesURL(path: fileID, query: [URLQueryItem(name: "fields", value: "id,parents")])
+        let info = try await send(method: "GET", url: infoURL, body: nil)
+        try accept(info, allowing: [200])
+        let parents = (try jsonObject(info.body)["parents"] as? [String]) ?? []
+        var query = [
+            URLQueryItem(name: "addParents", value: parent),
+            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties"),
+        ]
+        if let remove = parents.first {
+            query.append(URLQueryItem(name: "removeParents", value: remove))
+        }
+        let patchURL = try filesURL(path: fileID, query: query)
+        let body = try JSONSerialization.data(withJSONObject: ["name": fileName], options: [.sortedKeys])
+        let response = try await send(method: "PATCH", url: patchURL, body: body)
+        try accept(response, allowing: [200])
+        return try descriptor(objectKey: newKey, json: response.body, fallbackSHA256: existing.sha256, fallbackSize: existing.sizeBytes)
+    }
+
+    public func delete(objectKey: String, providerId: String?) async throws {
+        try BlobObjectKey.validate(objectKey)
+        let fileID: String
+        if let providerId, !providerId.isEmpty {
+            fileID = providerId
+        } else if let existing = try await stat(objectKey: objectKey, providerId: nil), let provider = existing.providerId {
+            fileID = provider
+        } else {
+            return
+        }
+        let url = try filesURL(path: fileID, query: [])
+        let response = try await send(method: "DELETE", url: url, body: nil)
+        if response.statusCode == 404 {
+            return
+        }
+        try accept(response, allowing: [200, 204])
+    }
+
+    public func list(prefix: String) async throws -> [BlobDescriptor] {
+        let query: String
+        if prefix.isEmpty {
+            query = "trashed = false and appProperties has { key='quillore_object_key' }"
+        } else {
+            query = "trashed = false and appProperties has { key='quillore_object_key' and value contains '\(escapeQuery(prefix))' }"
+        }
+        let files = try await listFiles(query: query)
+        var descriptors: [BlobDescriptor] = []
+        for file in files {
+            guard let key = file.appProperties?["quillore_object_key"], key.hasPrefix(prefix) else { continue }
+            descriptors.append(try descriptor(objectKey: key, file: file))
+        }
+        return descriptors.sorted { $0.objectKey < $1.objectKey }
+    }
+
+    private func uploadBody(
+        engine: GoogleDriveResumableUpload,
+        localDigest: GoogleDriveFileDigest,
+        objectKey: String,
+        contentType: String,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?,
+        transmit: @Sendable (HTTPRequest, Int64?, Int) async throws -> HTTPResponse
+    ) async throws -> Data {
+        if let saved = try GoogleDriveUploadCheckpointStore.load(
+            directory: transfer.resumeDirectory,
+            objectKey: objectKey,
+            sha256: localDigest.sha256,
+            totalBytes: localDigest.byteCount,
+            now: clock.now(),
+            lifetime: transfer.sessionLifetime
+        ), let sessionURL = URL(string: saved.sessionURI) {
+            do {
+                switch try await engine.probe(sessionURL: sessionURL, transmit: transmit) {
+                case .finished(let body):
+                    return body
+                case .offset(let offset):
+                    return try await engine.transfer(sessionURL: sessionURL, from: offset, onProgress: onProgress, transmit: transmit)
+                }
+            } catch is GoogleDriveSessionExpired {
+                // The expired session was removed. Start another one below.
+            }
+        }
+        let sessionURL = try await openUploadSession(
+            objectKey: objectKey,
+            contentType: contentType,
+            totalBytes: localDigest.byteCount,
+            sha256: localDigest.sha256
+        )
+        return try await engine.transfer(sessionURL: sessionURL, from: 0, onProgress: onProgress, transmit: transmit)
+    }
+
+    private func openUploadSession(objectKey: String, contentType: String, totalBytes: Int64, sha256: String) async throws -> URL {
+        let existing = try await stat(objectKey: objectKey, providerId: nil)
+        let parent = try await ensureParentFolder(objectKey: objectKey)
+        let fileName = objectKey.split(separator: "/").last.map(String.init) ?? objectKey
+        var properties = [
+            "quillore_sha256": sha256,
+            "quillore_object_key": objectKey,
+        ]
+        if let zoteroKey = ZoteroObjectKey.zoteroKey(in: objectKey) {
+            properties["quillore_zotero_key"] = zoteroKey
+        }
+        var metadata: [String: Any] = [
+            "name": fileName,
+            "appProperties": properties,
+        ]
+        let fileID = existing?.providerId
+        if fileID == nil {
+            metadata["parents"] = [parent]
+        }
+        let body = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
+        let response = try await send(
+            method: fileID == nil ? "POST" : "PATCH",
+            url: try uploadStartURL(fileID: fileID),
+            headers: [
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": contentType,
+                "X-Upload-Content-Length": String(totalBytes),
+            ],
+            body: body
+        )
+        try accept(response, allowing: [200, 201])
+        guard let location = response.header("Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let sessionURL = URL(string: location), sessionURL.scheme != nil else {
+            throw BlobStoreError.missingUploadLocation
+        }
+        let checkpoint = GoogleDriveUploadCheckpoint(
+            objectKey: objectKey,
+            sha256: sha256,
+            sessionURI: sessionURL.absoluteString,
+            totalBytes: totalBytes,
+            createdAt: clock.now()
+        )
+        try GoogleDriveUploadCheckpointStore.save(checkpoint, directory: transfer.resumeDirectory)
+        return sessionURL
+    }
+
+    private func uploadStartURL(fileID: String?) throws -> URL {
+        let root = configuration.uploadBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let suffix: String
+        if let fileID {
+            suffix = "/drive/v3/files/\(AWSSigV4.encodeURI(fileID, encodeSlash: true))"
+        } else {
+            suffix = "/drive/v3/files"
+        }
+        guard var components = URLComponents(string: root + suffix) else {
+            throw BlobStoreError.io("Invalid Drive upload URL")
+        }
+        components.queryItems = [
+            URLQueryItem(name: "uploadType", value: "resumable"),
+            URLQueryItem(name: "fields", value: "id,name,size,md5Checksum,modifiedTime,appProperties"),
+        ]
+        guard let url = components.url else {
+            throw BlobStoreError.io("Invalid Drive upload URL")
+        }
+        return url
+    }
+
+    private func transmitUpload(_ request: HTTPRequest, fileURL: URL, offset: Int64?, length: Int) async throws -> HTTPResponse {
+        if let offset, length > 0, let streaming = transport as? GoogleDriveStreamingTransport {
+            return try await sendStreamingChunk(streaming, request: request, fileURL: fileURL, offset: UInt64(offset), length: length)
+        }
+        var request = request
+        if let offset, length > 0 {
+            let data = try GoogleDriveFileDigest.readChunk(file: fileURL, offset: offset, length: length)
+            request.body = data
+            request.headers["Content-Length"] = String(data.count)
+        } else if request.body == nil {
+            request.body = Data()
+        }
+        return try await sendOnce(request)
+    }
+
+    private func sendStreamingChunk(
+        _ streaming: any GoogleDriveStreamingTransport,
+        request: HTTPRequest,
+        fileURL: URL,
+        offset: UInt64,
+        length: Int
+    ) async throws -> HTTPResponse {
+        let token = try await tokens.accessToken()
+        var first = request
+        first.body = nil
+        first.headers["Authorization"] = "Bearer \(token)"
+        let response = try await streaming.uploadFileChunk(first, fileURL: fileURL, offset: offset, length: length)
+        if response.statusCode != 401 {
+            return response
+        }
+        let refreshed = try await tokens.forceRefresh()
+        var second = request
+        second.body = nil
+        second.headers["Authorization"] = "Bearer \(refreshed)"
+        return try await streaming.uploadFileChunk(second, fileURL: fileURL, offset: offset, length: length)
+    }
+
+    private func completeUpload(data: Data, objectKey: String, sha256: String, md5: String, totalBytes: Int64) throws -> BlobDescriptor {
+        let file = try decodeFile(data)
+        guard let sizeText = file.size, let size = Int64(sizeText), size == totalBytes else {
+            throw BlobStoreError.io("Drive upload size mismatch for \(objectKey): expected \(totalBytes), got \(file.size ?? "missing")")
+        }
+        let remoteSHA = file.appProperties?["quillore_sha256"] ?? ""
+        guard remoteSHA.caseInsensitiveCompare(sha256) == .orderedSame else {
+            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256, actual: remoteSHA.lowercased())
+        }
+        if let remoteMD5 = file.md5Checksum?.trimmingCharacters(in: .whitespacesAndNewlines), !remoteMD5.isEmpty {
+            guard remoteMD5.caseInsensitiveCompare(md5) == .orderedSame else {
+                throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: md5, actual: remoteMD5.lowercased())
+            }
+        }
+        return try descriptor(objectKey: objectKey, file: file, fallbackSHA256: sha256, fallbackSize: totalBytes)
+    }
+
+    private func download(
+        url: URL,
+        fileID: String,
+        objectKey: String,
+        partial: URL,
+        knownSize: Int64?,
+        digest: GoogleDriveIncrementalDigest,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> HTTPResponse {
+        if let streaming = transport as? GoogleDriveStreamingTransport {
+            return try await streamingDownload(streaming, url: url, partial: partial, digest: digest, onProgress: onProgress, knownSize: knownSize)
+        }
+        if let knownSize, knownSize > Int64(transfer.downloadChunkSize) {
+            try await rangedDownload(fileID: fileID, objectKey: objectKey, partial: partial, knownSize: knownSize, digest: digest, onProgress: onProgress)
+            return HTTPResponse(statusCode: 200)
+        }
+        let response = try await send(method: "GET", url: url, body: nil)
+        if response.statusCode == 404 {
+            return response
+        }
+        try accept(response, allowing: [200])
+        try writeDownload(response.body, to: partial, digest: digest)
+        onProgress?(BlobTransferProgress(bytesCompleted: Int64(response.body.count), totalBytes: Int64(response.body.count)))
+        return response
+    }
+
+    private func streamingDownload(
+        _ streaming: any GoogleDriveStreamingTransport,
+        url: URL,
+        partial: URL,
+        digest: GoogleDriveIncrementalDigest,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?,
+        knownSize: Int64?
+    ) async throws -> HTTPResponse {
+        func once(_ token: String) async throws -> HTTPResponse {
+            digest.reset()
+            FileManager.default.createFile(atPath: partial.path, contents: nil)
+            let request = HTTPRequest(method: "GET", url: url, headers: ["Authorization": "Bearer \(token)"], body: nil)
+            return try await streaming.downloadToFile(request, fileURL: partial) { data in
+                digest.update(data)
+                let received = digest.byteCount
+                onProgress?(BlobTransferProgress(bytesCompleted: received, totalBytes: knownSize ?? received))
+            }
+        }
+        let token = try await tokens.accessToken()
+        let first = try await once(token)
+        if first.statusCode != 401 {
+            return first
+        }
+        let refreshed = try await tokens.forceRefresh()
+        return try await once(refreshed)
+    }
+
+    private func rangedDownload(
+        fileID: String,
+        objectKey: String,
+        partial: URL,
+        knownSize: Int64,
+        digest: GoogleDriveIncrementalDigest,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws {
+        let handle = try FileHandle(forWritingTo: partial)
+        defer { try? handle.close() }
+        var offset: Int64 = 0
+        while offset < knownSize {
+            let length = min(Int64(transfer.downloadChunkSize), knownSize - offset)
+            let end = offset + length - 1
+            let url = try filesURL(path: fileID, query: [URLQueryItem(name: "alt", value: "media")])
+            let response = try await send(method: "GET", url: url, headers: ["Range": "bytes=\(offset)-\(end)"], body: nil)
+            if response.statusCode == 404 {
+                throw BlobStoreError.objectNotFound(objectKey: objectKey)
+            }
+            if response.statusCode == 200 && offset == 0 {
+                try handle.write(contentsOf: response.body)
+                digest.update(response.body)
+                onProgress?(BlobTransferProgress(bytesCompleted: Int64(response.body.count), totalBytes: knownSize))
+                return
+            }
+            try accept(response, allowing: [206])
+            if response.body.isEmpty {
+                throw BlobStoreError.io("Empty Drive range for \(objectKey)")
+            }
+            try handle.write(contentsOf: response.body)
+            digest.update(response.body)
+            offset += Int64(response.body.count)
+            onProgress?(BlobTransferProgress(bytesCompleted: min(offset, knownSize), totalBytes: knownSize))
+        }
+    }
+
+    private func writeDownload(_ data: Data, to url: URL, digest: GoogleDriveIncrementalDigest) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        var offset = 0
+        let step = 1024 * 1024
+        while offset < data.count {
+            let end = min(offset + step, data.count)
+            let slice = data.subdata(in: offset..<end)
+            try handle.write(contentsOf: slice)
+            digest.update(slice)
+            offset = end
+        }
+    }
+
+    private func commitDownload(partial: URL, to destination: URL) throws {
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: partial)
+            } else {
+                try FileManager.default.moveItem(at: partial, to: destination)
+            }
+        } catch {
+            throw BlobStoreError.io(error.localizedDescription)
+        }
+    }
+
+    private func ensureParentFolder(objectKey: String) async throws -> String {
+        let parts = objectKey.split(separator: "/").map(String.init).dropLast()
+        var parent = configuration.rootFolderId
+        var walked: [String] = []
+        for part in parts {
+            walked.append(part)
+            let relative = walked.joined(separator: "/")
+            if let cached = cachedFolder(relative) {
+                parent = cached
+                continue
+            }
+            let query = "name = '\(escapeQuery(part))' and mimeType = 'application/vnd.google-apps.folder' and '\(escapeQuery(parent))' in parents and trashed = false"
+            let existing = try await listFiles(query: query)
+            if let found = existing.first {
+                storeFolder(relative, id: found.id)
+                parent = found.id
+                continue
+            }
+            let body = try JSONSerialization.data(withJSONObject: [
+                "name": part,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent],
+            ], options: [.sortedKeys])
+            let url = try filesURL(path: "", query: [])
+            let response = try await send(method: "POST", url: url, headers: ["Content-Type": "application/json; charset=UTF-8"], body: body)
+            try accept(response, allowing: [200, 201])
+            let created = try decodeFile(response.body)
+            storeFolder(relative, id: created.id)
+            parent = created.id
+        }
+        return parent
+    }
+
+    private func listFiles(query: String) async throws -> [DriveFile] {
+        var pageToken: String?
+        var files: [DriveFile] = []
+        repeat {
+            var queryItems = [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,size,md5Checksum,modifiedTime,appProperties)"),
+                URLQueryItem(name: "pageSize", value: "100"),
+                URLQueryItem(name: "spaces", value: "drive"),
+            ]
+            if let pageToken {
+                queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
+            }
+            let url = try filesURL(path: "", query: queryItems)
+            let response = try await send(method: "GET", url: url, body: nil)
+            try accept(response, allowing: [200])
+            let page = try JSONDecoder().decode(DriveList.self, from: response.body)
+            files.append(contentsOf: page.files ?? [])
+            pageToken = page.nextPageToken
+        } while pageToken != nil
+        return files
+    }
+
+    private func filesURL(path: String, query: [URLQueryItem]) throws -> URL {
+        let base = configuration.apiBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let suffix = path.isEmpty ? "/drive/v3/files" : "/drive/v3/files/\(AWSSigV4.encodeURI(path, encodeSlash: true))"
+        guard var components = URLComponents(string: base + suffix) else {
+            throw BlobStoreError.io("Invalid Drive URL")
+        }
+        if !query.isEmpty {
+            components.queryItems = query
+        }
+        guard let url = components.url else {
+            throw BlobStoreError.io("Invalid Drive URL")
+        }
+        return url
+    }
+
+    private func send(method: String, url: URL, headers: [String: String] = [:], body: Data?) async throws -> HTTPResponse {
+        try await perform(HTTPRequest(method: method, url: url, headers: headers, body: body), resilient: true)
+    }
+
+    private func sendOnce(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try await perform(request, resilient: false)
+    }
+
+    private func perform(_ request: HTTPRequest, resilient: Bool) async throws -> HTTPResponse {
+        let token = try await tokens.accessToken()
+        let first = try await dispatch(request, token: token, resilient: resilient)
+        if first.statusCode != 401 {
+            return first
+        }
+        let refreshed = try await tokens.forceRefresh()
+        return try await dispatch(request, token: refreshed, resilient: resilient)
+    }
+
+    private func dispatch(_ request: HTTPRequest, token: String, resilient: Bool) async throws -> HTTPResponse {
+        var request = request
+        request.headers["Authorization"] = "Bearer \(token)"
+        if resilient {
+            return try await client.send(request)
+        }
+        return try await transport.send(request)
+    }
+
+    private func accept(_ response: HTTPResponse, allowing: Set<Int>) throws {
+        if response.statusCode == 401 || response.statusCode == 403 {
+            throw BlobStoreError.unauthorized(backendKind)
+        }
+        guard allowing.contains(response.statusCode) else {
+            throw BlobStoreError.unexpectedStatus(backend: backendKind, status: response.statusCode, detail: truncateDetail(response.body))
+        }
+    }
+
+    private func descriptor(objectKey: String, json: Data, fallbackSHA256: String? = nil, fallbackSize: Int64? = nil) throws -> BlobDescriptor {
+        try descriptor(objectKey: objectKey, file: decodeFile(json), fallbackSHA256: fallbackSHA256, fallbackSize: fallbackSize)
+    }
+
+    private func descriptor(objectKey: String, file: DriveFile, fallbackSHA256: String? = nil, fallbackSize: Int64? = nil) throws -> BlobDescriptor {
+        let size = file.size.flatMap(Int64.init) ?? fallbackSize ?? 0
+        return BlobDescriptor(
+            objectKey: objectKey,
+            sizeBytes: size,
+            etag: file.md5Checksum,
+            sha256: fallbackSHA256 ?? file.appProperties?["quillore_sha256"],
+            providerId: file.id,
+            modifiedAt: file.modifiedTime.flatMap(SyncTime.parseInternetDate)
+        )
+    }
+
+    private func decodeFile(_ data: Data) throws -> DriveFile {
+        do {
+            return try JSONDecoder().decode(DriveFile.self, from: data)
+        } catch {
+            throw BlobStoreError.io("Drive file JSON: \(error.localizedDescription)")
+        }
+    }
+
+    private func jsonObject(_ data: Data) throws -> [String: Any] {
+        (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    private func cachedFolder(_ relative: String) -> String? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return folderIDs[relative]
+    }
+
+    private func storeFolder(_ relative: String, id: String) {
+        cacheLock.lock()
+        folderIDs[relative] = id
+        cacheLock.unlock()
+    }
+
+    private func escapeQuery(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+    }
+}
+
+enum ZoteroObjectKey {
+    static func zoteroKey(in objectKey: String) -> String? {
+        guard let open = objectKey.lastIndex(of: "["), let close = objectKey.lastIndex(of: "]"), open < close else {
+            return nil
+        }
+        let key = String(objectKey[objectKey.index(after: open)..<close])
+        return ZoteroKey.isValid(key) ? key : nil
+    }
+}
+
+private struct DriveList: Decodable {
+    var nextPageToken: String?
+    var files: [DriveFile]?
+}
+
+private struct DriveFile: Decodable {
+    var id: String
+    var name: String?
+    var size: String?
+    var md5Checksum: String?
+    var modifiedTime: String?
+    var appProperties: [String: String]?
+}

@@ -1,0 +1,20 @@
+quillore.nullskymc.site {
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	handle /oauth/google/* {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	handle {
+		root * /srv/quillore-site
+		try_files {path} {path}.html
+		file_server
+	}
+}

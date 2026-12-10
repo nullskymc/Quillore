@@ -1,0 +1,192 @@
+import GRDB
+import XCTest
+@testable import QuilloreCore
+
+final class StorageDatabaseTests: XCTestCase {
+    private var roots: [URL] = []
+
+    override func tearDown() {
+        for root in roots {
+            try? FileManager.default.removeItem(at: root)
+        }
+        roots.removeAll()
+        super.tearDown()
+    }
+
+    func testApplySchemaAddsAttachmentTitleAndURLToAnOlderVault() throws {
+        let databaseURL = try makeDatabaseURL()
+        let old = try DatabaseQueue(path: databaseURL.storagePath)
+        try old.write { database in
+            try database.execute(
+                sql: """
+                CREATE TABLE attachments (
+                    zotero_key TEXT PRIMARY KEY,
+                    parent_item_key TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    content_type TEXT NOT NULL DEFAULT 'application/pdf',
+                    rel_path TEXT NOT NULL,
+                    sha256 TEXT,
+                    size_bytes INTEGER,
+                    page_count INTEGER,
+                    local_state TEXT NOT NULL DEFAULT 'missing',
+                    remote_backend TEXT,
+                    remote_object_key TEXT,
+                    remote_provider_id TEXT,
+                    remote_etag TEXT,
+                    zotero_link_mode TEXT NOT NULL DEFAULT 'linked_url',
+                    version INTEGER NOT NULL DEFAULT 0,
+                    sync_state TEXT NOT NULL DEFAULT 'synced',
+                    last_accessed_at INTEGER,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            try database.execute(
+                sql: "INSERT INTO attachments (zotero_key, parent_item_key, filename, rel_path, updated_at) VALUES ('AAAAAAAA', 'BBBBBBBB', 'paper.pdf', 'library/x/paper.pdf', 0)"
+            )
+        }
+        try old.close()
+
+        let store = try DatabaseStore(path: databaseURL)
+        try store.applySchema()
+        try store.applySchema()
+
+        try store.read { database in
+            let names = try Row.fetchAll(database, sql: "PRAGMA table_info(attachments)").map { $0["name"] as String }
+            XCTAssertEqual(names.suffix(5), ["last_accessed_at", "updated_at", "title", "url", "linked_path"])
+            XCTAssertEqual(try String.fetchOne(database, sql: "SELECT filename FROM attachments"), "paper.pdf")
+        }
+    }
+
+    func testApplySchemaIsIdempotentAndInstallsDocumentedTables() throws {
+        let databaseURL = try makeDatabaseURL()
+        let store = try DatabaseStore(path: databaseURL)
+        try store.applySchema()
+
+        let reader = try DatabaseQueue(path: databaseURL.storagePath)
+        try reader.write { database in
+            try database.execute(
+                sql: """
+                INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
+                VALUES ('8WZPBSM7', 'Tent', 'Wang', 'adaptation', 'note', 'tta')
+                """
+            )
+        }
+
+        try store.applySchema()
+
+        try reader.read { database in
+            let journal = try String.fetchOne(database, sql: "PRAGMA journal_mode")
+            XCTAssertEqual(journal?.lowercased(), "wal")
+
+            let names = Set(try String.fetchAll(database, sql: "SELECT name FROM sqlite_master"))
+            let tables = [
+                "sync_state",
+                "collections",
+                "items",
+                "collection_items",
+                "tags",
+                "item_tags",
+                "attachments",
+                "notes",
+                "annotations",
+                "chunks",
+                "sync_outbox",
+            ]
+            for table in tables {
+                XCTAssertTrue(names.contains(table), "missing table \(table)")
+                let count = try Int.fetchOne(
+                    database,
+                    sql: "SELECT COUNT(*) FROM sqlite_master WHERE name = ? AND type = 'table'",
+                    arguments: [table]
+                )
+                XCTAssertEqual(count, 1, table)
+            }
+            XCTAssertTrue(names.contains("fts_items"))
+
+            let indexes = [
+                "idx_items_year",
+                "idx_items_cite_key",
+                "idx_items_arxiv",
+                "idx_attachments_parent",
+                "idx_attachments_sha256",
+                "idx_annotations_attachment",
+                "idx_chunks_item",
+                "idx_chunks_attachment",
+            ]
+            for index in indexes {
+                XCTAssertTrue(names.contains(index), "missing index \(index)")
+            }
+
+            let expectedColumns: [String: [String]] = [
+                "sync_state": ["key", "value", "updated_at"],
+                "collections": ["zotero_key", "parent_key", "name", "version", "sync_state", "last_synced_json", "updated_at"],
+                "items": [
+                    "zotero_key", "item_type", "title", "creators_json", "year", "date_raw", "venue", "doi",
+                    "arxiv_id", "url", "abstract", "cite_key", "folder_rel_path", "extra", "raw_zotero_json",
+                    "version", "sync_state", "last_synced_json", "created_at", "updated_at",
+                ],
+                "collection_items": ["collection_key", "item_key"],
+                "tags": ["name"],
+                "item_tags": ["item_key", "tag_name", "tag_type"],
+                "attachments": [
+                    "zotero_key", "parent_item_key", "filename", "content_type", "rel_path", "sha256",
+                    "size_bytes", "page_count", "local_state", "remote_backend", "remote_object_key",
+                    "remote_provider_id", "remote_etag", "zotero_link_mode", "version", "sync_state",
+                    "last_accessed_at", "updated_at", "title", "url", "linked_path",
+                ],
+                "notes": ["zotero_key", "parent_item_key", "title", "markdown", "html_raw", "version", "sync_state", "last_synced_json", "updated_at"],
+                "annotations": [
+                    "zotero_key", "attachment_key", "parent_item_key", "annotation_type", "color", "page_index",
+                    "text", "comment", "position_json", "sort_index", "version", "sync_state", "last_synced_json",
+                    "updated_at",
+                ],
+                "chunks": ["chunk_id", "item_key", "attachment_key", "attachment_sha256", "page_num", "chunk_index", "text_content", "embedding"],
+                "sync_outbox": ["id", "entity_type", "entity_key", "operation", "write_token", "payload_json", "attempts", "last_error", "created_at"],
+                "fts_items": ["item_key", "title", "creators", "abstract", "notes", "tags"],
+            ]
+            for (table, columns) in expectedColumns {
+                let rows = try Row.fetchAll(database, sql: "PRAGMA table_info(\(table))")
+                let actual = rows.compactMap { row -> String? in
+                    let name: String? = row["name"]
+                    return name
+                }
+                XCTAssertEqual(actual, columns, table)
+            }
+
+            let chunkRows = try Row.fetchAll(database, sql: "PRAGMA table_info(chunks)")
+            let embedding = try XCTUnwrap(chunkRows.first { row in
+                let name: String? = row["name"]
+                return name == "embedding"
+            })
+            let embeddingType: String? = embedding["type"]
+            let embeddingNotNull: Int64? = embedding["notnull"]
+            XCTAssertEqual(embeddingType?.uppercased(), "BLOB")
+            XCTAssertEqual(embeddingNotNull, 1)
+
+            let ftsSQL = try String.fetchOne(
+                database,
+                sql: "SELECT sql FROM sqlite_master WHERE name = 'fts_items'"
+            )
+            XCTAssertTrue(ftsSQL?.contains("fts5") == true)
+            XCTAssertTrue(ftsSQL?.contains("unicode61") == true)
+
+            let match = try String.fetchOne(
+                database,
+                sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH 'Tent'"
+            )
+            XCTAssertEqual(match, "8WZPBSM7")
+        }
+    }
+
+    private func makeDatabaseURL() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuilloreStorage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        roots.append(root)
+        let resolved = root.resolvingSymlinksInPath().storagePath
+        XCTAssertFalse(resolved.contains("QuilloreVault"))
+        XCTAssertFalse(resolved.contains("/Zotero"))
+        return root.appendingPathComponent("library.sqlite")
+    }
+}

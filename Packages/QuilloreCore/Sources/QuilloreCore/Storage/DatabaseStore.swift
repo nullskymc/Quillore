@@ -1,0 +1,237 @@
+import Foundation
+import GRDB
+
+/// SQLite library at `.quillore/library.sqlite`.
+///
+/// Every connection uses WAL, `foreign_keys = ON`, and a 5 second busy timeout.
+/// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items`, and
+/// `chunks.embedding`) and can be called again without dropping data.
+public final class DatabaseStore: Sendable {
+    public let path: URL
+    private let databaseQueue: DatabaseQueue
+
+    public init(path: URL) throws {
+        self.path = path
+        let parent = path.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = true
+        configuration.busyMode = .timeout(5)
+        configuration.prepareDatabase { database in
+            try database.execute(sql: "PRAGMA journal_mode = WAL")
+            try database.execute(sql: "PRAGMA foreign_keys = ON")
+            try database.execute(sql: "PRAGMA busy_timeout = 5000")
+        }
+        databaseQueue = try DatabaseQueue(path: path.storagePath, configuration: configuration)
+    }
+
+    /// Creates the documented schema if it is missing. Existing tables are left in place.
+    public func applySchema() throws {
+        try databaseQueue.write { database in
+            for statement in Self.schemaStatements {
+                try database.execute(sql: statement)
+            }
+            for (table, column, definition) in Self.addedColumns where try !database.columns(in: table).contains(where: { $0.name == column }) {
+                try database.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) \(definition)")
+            }
+        }
+    }
+
+    /// Columns added after the first vaults were written. `applySchema()` adds any that are missing.
+    static let addedColumns: [(table: String, column: String, definition: String)] = [
+        ("attachments", "title", "TEXT"),
+        ("attachments", "url", "TEXT"),
+        ("attachments", "linked_path", "TEXT"),
+    ]
+
+    /// Runs `body` inside a read transaction on `library.sqlite`.
+    public func read<T>(_ body: (Database) throws -> T) throws -> T {
+        try databaseQueue.read(body)
+    }
+
+    /// Runs `body` inside a single write transaction on `library.sqlite`.
+    public func write<T>(_ body: (Database) throws -> T) throws -> T {
+        try databaseQueue.write(body)
+    }
+
+    /// DDL from `docs/storage-and-vault.md` section 2, made idempotent with `IF NOT EXISTS`.
+    static let schemaStatements: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS collections (
+            zotero_key TEXT PRIMARY KEY,
+            parent_key TEXT REFERENCES collections(zotero_key) ON DELETE SET NULL,
+            name TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 0,
+            sync_state TEXT NOT NULL DEFAULT 'synced',
+            last_synced_json TEXT,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS items (
+            zotero_key TEXT PRIMARY KEY,
+            item_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            creators_json TEXT NOT NULL DEFAULT '[]',
+            year INTEGER,
+            date_raw TEXT,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            url TEXT,
+            abstract TEXT,
+            cite_key TEXT,
+            folder_rel_path TEXT NOT NULL,
+            extra TEXT,
+            raw_zotero_json TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 0,
+            sync_state TEXT NOT NULL DEFAULT 'synced',
+            last_synced_json TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_items_year ON items(year)",
+        "CREATE INDEX IF NOT EXISTS idx_items_cite_key ON items(cite_key)",
+        "CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id)",
+        """
+        CREATE TABLE IF NOT EXISTS collection_items (
+            collection_key TEXT NOT NULL REFERENCES collections(zotero_key) ON DELETE CASCADE,
+            item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            PRIMARY KEY (collection_key, item_key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tags (
+            name TEXT PRIMARY KEY
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS item_tags (
+            item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            tag_name TEXT NOT NULL REFERENCES tags(name) ON DELETE CASCADE,
+            tag_type INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (item_key, tag_name)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS attachments (
+            zotero_key TEXT PRIMARY KEY,
+            parent_item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT 'application/pdf',
+            rel_path TEXT NOT NULL,
+            sha256 TEXT,
+            size_bytes INTEGER,
+            page_count INTEGER,
+            local_state TEXT NOT NULL DEFAULT 'missing',
+            remote_backend TEXT,
+            remote_object_key TEXT,
+            remote_provider_id TEXT,
+            remote_etag TEXT,
+            zotero_link_mode TEXT NOT NULL DEFAULT 'linked_url',
+            version INTEGER NOT NULL DEFAULT 0,
+            sync_state TEXT NOT NULL DEFAULT 'synced',
+            last_accessed_at INTEGER,
+            updated_at INTEGER NOT NULL,
+            title TEXT,
+            url TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_attachments_parent ON attachments(parent_item_key)",
+        "CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256)",
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            zotero_key TEXT PRIMARY KEY,
+            parent_item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            title TEXT,
+            markdown TEXT NOT NULL DEFAULT '',
+            html_raw TEXT,
+            version INTEGER NOT NULL DEFAULT 0,
+            sync_state TEXT NOT NULL DEFAULT 'synced',
+            last_synced_json TEXT,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS annotations (
+            zotero_key TEXT PRIMARY KEY,
+            attachment_key TEXT NOT NULL REFERENCES attachments(zotero_key) ON DELETE CASCADE,
+            parent_item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            annotation_type TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT '#ffd400',
+            page_index INTEGER NOT NULL,
+            text TEXT,
+            comment TEXT,
+            position_json TEXT NOT NULL,
+            sort_index TEXT,
+            version INTEGER NOT NULL DEFAULT 0,
+            sync_state TEXT NOT NULL DEFAULT 'synced',
+            last_synced_json TEXT,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_annotations_attachment ON annotations(attachment_key, page_index)",
+        """
+        CREATE TABLE IF NOT EXISTS chunks (
+            chunk_id TEXT PRIMARY KEY,
+            item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            attachment_key TEXT NOT NULL REFERENCES attachments(zotero_key) ON DELETE CASCADE,
+            attachment_sha256 TEXT NOT NULL,
+            page_num INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            text_content TEXT NOT NULL,
+            embedding BLOB NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_key)",
+        "CREATE INDEX IF NOT EXISTS idx_chunks_attachment ON chunks(attachment_key)",
+        """
+        CREATE TABLE IF NOT EXISTS attachment_index (
+            attachment_key TEXT PRIMARY KEY REFERENCES attachments(zotero_key) ON DELETE CASCADE,
+            content_sha256 TEXT NOT NULL,
+            embedder_id TEXT NOT NULL,
+            indexed_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(
+            item_key UNINDEXED,
+            title,
+            creators,
+            abstract,
+            notes,
+            tags,
+            tokenize = 'unicode61'
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS sync_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            write_token TEXT NOT NULL,
+            payload_json TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at INTEGER NOT NULL
+        )
+        """,
+    ]
+}
+
+extension URL {
+    /// Filesystem path without percent-encoding. Storage paths are passed to SQLite and POSIX calls.
+    var storagePath: String {
+        path(percentEncoded: false)
+    }
+}

@@ -1,0 +1,28 @@
+import ArgumentParser
+import QuilloreCore
+
+@main
+struct QuilloreCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "quillore",
+        abstract: "Local-first academic library.",
+        version: QuilloreVersion.current,
+        subcommands: [
+            VersionCommand.self,
+            MigrateZoteroCommand.self,
+            ListCommand.self,
+            ShowCommand.self,
+            OrganizeCommand.self,
+            NoteCommand.self,
+            BibCommand.self,
+            SearchCommand.self,
+            IndexCommand.self,
+            ReadCommand.self,
+            AnnotateCommand.self,
+            SyncCommand.self,
+            AuthCommand.self,
+            IngestCommand.self,
+            DoctorCommand.self,
+        ]
+    )
+}

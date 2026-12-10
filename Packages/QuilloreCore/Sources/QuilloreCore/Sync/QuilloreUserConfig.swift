@@ -1,0 +1,231 @@
+import Foundation
+
+public enum QuilloreUserConfigError: Error, Equatable, Sendable, CustomStringConvertible {
+    case invalidDocument
+
+    public var description: String { "配置文件不是 JSON 对象" }
+}
+
+/// `~/.config/quillore/config.json`. The directory is injectable so tests never touch the real file.
+/// Only `vaultRoot` is written. Other keys already in the file are kept. Secrets do not belong here.
+public struct QuilloreUserConfigStore: Sendable {
+    public let directory: URL
+    public var fileURL: URL { directory.appendingPathComponent("config.json") }
+
+    public init(directory: URL) {
+        self.directory = directory
+    }
+
+    public static func defaultDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("quillore", isDirectory: true)
+    }
+
+    public func vaultRoot() throws -> String? {
+        let object = try readObject()
+        guard let value = object["vaultRoot"] as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public func setVaultRoot(_ path: String) throws {
+        var object = try readObject()
+        object["vaultRoot"] = Self.absolutePath(path)
+        try writeObject(object)
+    }
+
+    public static func absolutePath(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        var standardized = URL(fileURLWithPath: expanded).standardized.path
+        if standardized.count > 1, standardized.hasSuffix("/") {
+            standardized.removeLast()
+        }
+        return standardized
+    }
+
+    private func readObject() throws -> [String: Any] {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: fileURL.path) else { return [:] }
+        let data = try Data(contentsOf: fileURL)
+        if data.isEmpty { return [:] }
+        let json: Any
+        do {
+            json = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw QuilloreUserConfigError.invalidDocument
+        }
+        guard let object = json as? [String: Any] else {
+            throw QuilloreUserConfigError.invalidDocument
+        }
+        return object
+    }
+
+    /// Writes a temp file in the same directory, then renames it over `config.json`.
+    private func writeObject(_ object: [String: Any]) throws {
+        var data = try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        if data.last != 0x0A {
+            data.append(0x0A)
+        }
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(".config-\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: temporary)
+            if fileManager.fileExists(atPath: fileURL.path) {
+                _ = try fileManager.replaceItemAt(fileURL, withItemAt: temporary)
+            } else {
+                try fileManager.moveItem(at: temporary, to: fileURL)
+            }
+        } catch {
+            if fileManager.fileExists(atPath: temporary.path) {
+                try? fileManager.removeItem(at: temporary)
+            }
+            throw error
+        }
+    }
+}
+
+public struct VaultSnapshot: Codable, Equatable, Sendable {
+    public var path: String?
+    public var exists: Bool
+    public var isVault: Bool
+    public var cachePolicy: String?
+    public var activeBlobBackend: String?
+
+    public init(path: String?, exists: Bool, isVault: Bool, cachePolicy: String?, activeBlobBackend: String?) {
+        self.path = path
+        self.exists = exists
+        self.isVault = isVault
+        self.cachePolicy = cachePolicy
+        self.activeBlobBackend = activeBlobBackend
+    }
+
+    public static let unset = VaultSnapshot(path: nil, exists: false, isVault: false, cachePolicy: nil, activeBlobBackend: nil)
+}
+
+/// Read-only look at a vault root. A Quillore vault has `.quillore/library.sqlite`.
+/// `cachePolicy` and `activeBlobBackend` come from `.quillore/config.json` and are not modified.
+public enum VaultInspector {
+    public static func inspect(_ root: String?) -> VaultSnapshot {
+        guard let root else { return .unset }
+        let trimmed = root.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .unset }
+        let path = QuilloreUserConfigStore.absolutePath(trimmed)
+        let rootURL = URL(fileURLWithPath: path, isDirectory: true)
+        let exists = FileManager.default.fileExists(atPath: path)
+        let quillore = rootURL.appendingPathComponent(".quillore", isDirectory: true)
+        let database = quillore.appendingPathComponent("library.sqlite")
+        let isVault = FileManager.default.fileExists(atPath: database.path)
+        var cachePolicy: String?
+        var activeBlobBackend: String?
+        let configURL = quillore.appendingPathComponent("config.json")
+        if let data = try? Data(contentsOf: configURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let value = object["cachePolicy"] as? String {
+                let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedValue.isEmpty { cachePolicy = trimmedValue }
+            }
+            if let value = object["activeBlobBackend"] as? String {
+                let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedValue.isEmpty { activeBlobBackend = trimmedValue }
+            }
+        }
+        return VaultSnapshot(
+            path: path,
+            exists: exists,
+            isVault: isVault,
+            cachePolicy: cachePolicy,
+            activeBlobBackend: activeBlobBackend
+        )
+    }
+}
+
+public struct SettingsSnapshot: Codable, Equatable, Sendable {
+    public var appVersion: String
+    public var vault: VaultSnapshot
+    public var zotero: ZoteroAccountSnapshot
+
+    public init(appVersion: String, vault: VaultSnapshot, zotero: ZoteroAccountSnapshot) {
+        self.appVersion = appVersion
+        self.vault = vault
+        self.zotero = zotero
+    }
+}
+
+/// Result of the folder panel. Cancellation is only `{ "cancelled": true }`.
+public struct VaultChoiceResult: Equatable, Sendable {
+    public var cancelled: Bool
+    public var vault: VaultSnapshot?
+
+    public init(cancelled: Bool, vault: VaultSnapshot?) {
+        self.cancelled = cancelled
+        self.vault = vault
+    }
+
+    public static let cancelledChoice = VaultChoiceResult(cancelled: true, vault: nil)
+
+    public static func chosen(_ vault: VaultSnapshot) -> VaultChoiceResult {
+        VaultChoiceResult(cancelled: false, vault: vault)
+    }
+}
+
+extension VaultChoiceResult: Encodable {
+    private enum CodingKeys: String, CodingKey {
+        case cancelled
+        case path
+        case exists
+        case isVault
+        case cachePolicy
+        case activeBlobBackend
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(cancelled, forKey: .cancelled)
+        guard !cancelled, let vault else { return }
+        if let path = vault.path {
+            try container.encode(path, forKey: .path)
+        } else {
+            try container.encodeNil(forKey: .path)
+        }
+        try container.encode(vault.exists, forKey: .exists)
+        try container.encode(vault.isVault, forKey: .isVault)
+        if let cachePolicy = vault.cachePolicy {
+            try container.encode(cachePolicy, forKey: .cachePolicy)
+        } else {
+            try container.encodeNil(forKey: .cachePolicy)
+        }
+        if let activeBlobBackend = vault.activeBlobBackend {
+            try container.encode(activeBlobBackend, forKey: .activeBlobBackend)
+        } else {
+            try container.encodeNil(forKey: .activeBlobBackend)
+        }
+    }
+}
+
+public enum ExternalURLPolicy {
+    public static let allowedHosts: Set<String> = [
+        "www.zotero.org",
+        "zotero.org",
+        "arxiv.org",
+        "doi.org",
+    ]
+
+    /// `https` only, exact host match, no userinfo.
+    public static func allowedURL(_ string: String) -> URL? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host?.lowercased(),
+              allowedHosts.contains(host),
+              let url = components.url
+        else { return nil }
+        return url
+    }
+}
