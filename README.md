@@ -46,9 +46,10 @@ Quillore is a local-first academic reference manager and PDF reader built native
 
 Download the latest `Quillore-*.dmg` from [GitHub Releases](https://github.com/nullskymc/Quillore/releases) and drag **Quillore.app** into your **Applications** folder.
 
-> **First-launch note**: Current builds are ad-hoc signed and not yet Apple-notarized. If macOS reports that the app cannot be verified or is damaged, clear the quarantine attribute in Terminal and open it again:
+> **First-launch note**: Because Quillore is currently built without an Apple Developer signing certificate or notarization, macOS Gatekeeper may report that the app cannot be verified or is damaged. Clear quarantine and self-sign it locally in Terminal before opening:
 > ```bash
 > xattr -cr /Applications/Quillore.app
+> codesign --force --deep --sign - /Applications/Quillore.app
 > ```
 
 ### 2. First-Run Setup Wizard

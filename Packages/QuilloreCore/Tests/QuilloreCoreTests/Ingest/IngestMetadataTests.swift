@@ -124,7 +124,7 @@ private let natureCrossref = """
     #expect(candidate.provenance.chain == ["arxiv"])
     #expect(candidate.warnings.isEmpty)
     #expect(candidate.needsReview == false)
-    #expect(transport.recorded().first?.header("User-Agent") == "Quillore/0.1.0")
+    #expect(transport.recorded().first?.header("User-Agent") == "Quillore/\(QuilloreVersion.current)")
     #expect(transport.recorded().first?.header("Accept")?.contains("atom+xml") == true)
 
     let decoded = try JSONDecoder().decode(ZoteroItemData.self, from: try item.encodedJSON())
@@ -180,7 +180,7 @@ private let natureCrossref = """
     #expect(candidate.provenance == IngestProvenance(source: .crossref, redirected: false, chain: ["crossref"]))
     #expect(candidate.identifiers.doi == "10.1038/nature14539")
     let request = transport.recorded()[0]
-    #expect(request.header("User-Agent") == "Quillore/0.1.0 (mailto:papers@example.com)")
+    #expect(request.header("User-Agent") == "Quillore/\(QuilloreVersion.current) (mailto:papers@example.com)")
     #expect(request.url.absoluteString.contains("mailto=papers@example.com"))
     #expect(request.url.absoluteString.contains("nature14539"))
 }

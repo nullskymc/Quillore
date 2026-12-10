@@ -46,9 +46,10 @@ Quillore 是一套专为 macOS 打造的本地优先（Local-First）学术文�
 
 前往 [GitHub Releases](https://github.com/nullskymc/Quillore/releases) 下载最新的 `Quillore-*.dmg`，打开后将 **Quillore.app** 拖入「应用程序」文件夹。
 
-> **首次打开提示**：当前版本暂未进行 Apple 公证签名。如果 macOS 提示“无法验证开发者”或“文件已损坏”，请在终端执行以下命令后重新打开：
+> **首次打开提示**：由于目前没有 Apple 开发者签名证书与公证（Notarization），首次打开时 macOS 可能会提示“无法验证开发者”或“文件已损坏”。请在终端清除隔离属性并在本机自签名后重新打开：
 > ```bash
 > xattr -cr /Applications/Quillore.app
+> codesign --force --deep --sign - /Applications/Quillore.app
 > ```
 
 ### 2. 首次启动向导
