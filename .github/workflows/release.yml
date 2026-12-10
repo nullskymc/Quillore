@@ -1,0 +1,102 @@
+# Release build: triggered only on version tags (v*).
+# Example:
+#   git tag v0.1.0 && git push origin v0.1.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and publish (macOS arm64)
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: WebApp/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$XCODE_APP" ]; then
+            echo "No Xcode found on runner" >&2
+            exit 1
+          fi
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+          swift --version
+
+      - name: Build WebApp
+        working-directory: WebApp
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run OAuth Broker tests
+        working-directory: Services/oauth-broker
+        run: python3 -m unittest test_broker.py -v
+
+      - name: Run QuilloreCore tests
+        run: make test
+
+      - name: Build Quillore.app (Release)
+        run: |
+          xcodebuild \
+            -project Quillore.xcodeproj \
+            -scheme Quillore \
+            -configuration Release \
+            -derivedDataPath .derived \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -destination 'platform=macOS,arch=arm64' \
+            build
+
+      - name: Package DMG
+        run: |
+          DMG="Quillore-${{ github.ref_name }}.dmg"
+          STAGING="$(mktemp -d)"
+          cp -R .derived/Build/Products/Release/Quillore.app "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname Quillore -srcfolder "$STAGING" -ov -format UDZO "$DMG"
+          MOUNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
+          test -x "$MOUNT/Quillore.app/Contents/MacOS/Quillore"
+          test -x "$MOUNT/Quillore.app/Contents/Helpers/quillore"
+          test -f "$MOUNT/Quillore.app/Contents/Resources/WebApp/index.html"
+          test -L "$MOUNT/Applications"
+          hdiutil detach "$MOUNT" >/dev/null
+          rm -rf "$STAGING" "$MOUNT"
+          ls -lh "$DMG"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Quillore-${{ github.ref_name }}.dmg
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quillore-${{ github.ref_name }}
+          path: Quillore-${{ github.ref_name }}.dmg
+          if-no-files-found: error

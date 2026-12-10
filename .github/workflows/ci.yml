@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webapp:
+    name: WebApp typecheck & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: WebApp/package-lock.json
+
+      - name: Install dependencies
+        working-directory: WebApp
+        run: npm ci
+
+      - name: Typecheck & build WebApp
+        working-directory: WebApp
+        run: npm run build
+
+  oauth-broker:
+    name: OAuth Broker tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run unit tests
+        working-directory: Services/oauth-broker
+        run: python3 -m unittest test_broker.py -v
+
+  native:
+    name: macOS Swift tests & Xcode build
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: WebApp/package-lock.json
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)"
+          test -n "$XCODE_APP"
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+          swift --version
+
+      - name: Build WebApp
+        working-directory: WebApp
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run QuilloreCore tests
+        run: make test
+
+      - name: Build Quillore.app (Release)
+        run: |
+          xcodebuild \
+            -project Quillore.xcodeproj \
+            -scheme Quillore \
+            -configuration Release \
+            -derivedDataPath .derived \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -destination 'platform=macOS,arch=arm64' \
+            build
+
+      - name: Verify app bundle & embedded CLI
+        run: |
+          APP=".derived/Build/Products/Release/Quillore.app"
+          test -x "$APP/Contents/MacOS/Quillore"
+          test -x "$APP/Contents/Helpers/quillore"
+          test -f "$APP/Contents/Resources/WebApp/index.html"
+          "$APP/Contents/Helpers/quillore" --version
