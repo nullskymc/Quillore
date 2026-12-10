@@ -1,6 +1,5 @@
 import Foundation
 import GRDB
-import NaturalLanguage
 
 public enum SearchMode: String, Sendable, Codable, CaseIterable {
     case hybrid
@@ -59,10 +58,10 @@ public struct RRFConfig: Equatable, Sendable {
     public var maxPassagesPerPaper: Int
 
     public init(
-        k: Double = 60,
+        k: Double = 4,
         denseWeight: Double = 1.0,
-        bodyBM25Weight: Double = 1.0,
-        metaBM25Weight: Double = 0.7,
+        bodyBM25Weight: Double = 0.18,
+        metaBM25Weight: Double = 0.10,
         denseCandidateLimit: Int = 200,
         bodyCandidateLimit: Int = 200,
         metaCandidateLimit: Int = 50,
@@ -187,9 +186,8 @@ public struct VaultSearch: Sendable {
         let limit = max(1, top)
         let isFiltered = collection != nil || tag != nil || year != nil
 
-        // INTEGRATE: replace with SearchTextTokenizer.ftsMatchQuery
-        let ftsMatch = LocalQueryTokenizer.ftsMatchQuery(from: cleaned)
-        let fallbackKeywords = LocalQueryTokenizer.queryKeywords(from: cleaned)
+        let ftsMatch = SearchTextTokenizer.ftsMatchQuery(from: cleaned)
+        let fallbackKeywords = SearchTextTokenizer.queryKeywords(from: cleaned)
 
         let hits: [SearchHit] = try store.database.read { database in
             let items = try fetchFilteredItems(database, collection: collection, tag: tag, year: year)
@@ -258,8 +256,12 @@ public struct VaultSearch: Sendable {
                         }
                         return lhs < rhs
                     }
+                    var currentDenseRank = 1
                     for (index, itemKey) in denseRankOrder.enumerated() {
-                        densePaperRank[itemKey] = index + 1
+                        if index > 0, bestDenseScore[denseRankOrder[index - 1]] != bestDenseScore[itemKey] {
+                            currentDenseRank = index + 1
+                        }
+                        densePaperRank[itemKey] = currentDenseRank
                     }
                 }
             }
@@ -303,8 +305,12 @@ public struct VaultSearch: Sendable {
                     }
                     return lhs < rhs
                 }
+                var currentBodyRank = 1
                 for (index, itemKey) in bodyRankOrder.enumerated() {
-                    bodyPaperRank[itemKey] = index + 1
+                    if index > 0, bestBodyBM25[bodyRankOrder[index - 1]] != bestBodyBM25[itemKey] {
+                        currentBodyRank = index + 1
+                    }
+                    bodyPaperRank[itemKey] = currentBodyRank
                 }
             }
 
@@ -899,208 +905,4 @@ public struct VaultSearch: Sendable {
     private static func round4(_ value: Double) -> Double {
         (value * 10_000).rounded() / 10_000
     }
-}
-
-// INTEGRATE: replace with SearchTextTokenizer.ftsMatchQuery
-internal enum LocalQueryTokenizer {
-    /// Segments CJK words with `NLTokenizer(.word)` while preserving ASCII words, hyphens,
-    /// underscores, and alphanumerics. Mirrors `SearchTextTokenizer.tokenizeForIndex`.
-    static func tokenizeForIndex(_ text: String) -> String {
-        guard !text.isEmpty else { return "" }
-        var output: [String] = []
-        var buffer = ""
-        var bufferIsCJK = false
-
-        func flush() {
-            guard !buffer.isEmpty else { return }
-            if bufferIsCJK {
-                let words = segmentCJK(buffer)
-                output.append(contentsOf: words)
-            } else {
-                let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    output.append(trimmed)
-                }
-            }
-            buffer.removeAll(keepingCapacity: true)
-        }
-
-        for scalar in text.unicodeScalars {
-            let cjk = isCJKScalar(scalar)
-            if buffer.isEmpty {
-                bufferIsCJK = cjk
-                buffer.unicodeScalars.append(scalar)
-            } else if cjk == bufferIsCJK {
-                buffer.unicodeScalars.append(scalar)
-            } else {
-                flush()
-                bufferIsCJK = cjk
-                buffer.unicodeScalars.append(scalar)
-            }
-        }
-        flush()
-        return output.joined(separator: " ")
-    }
-
-    /// Builds a safe, quoted, OR-joined FTS5 MATCH query from mixed CJK/ASCII input.
-    /// Guarantees special characters (`C++`, `foo-bar`, `"quotes"`, `NOT`, `AND`, etc.)
-    /// never cause FTS5 syntax errors or silently produce an empty query when searchable text exists.
-    static func ftsMatchQuery(from query: String) -> String? {
-        let rawTokens = extractRawTokens(from: query)
-        guard !rawTokens.isEmpty else { return nil }
-
-        // Apply English stopword / short-ASCII filtering only when non-stopword tokens remain,
-        // so queries consisting solely of e.g. "NOT", "AND", or "C++" still search safely.
-        let filtered = rawTokens.filter { token in
-            if token.isCJK {
-                return true
-            }
-            let lower = token.value.lowercased()
-            return lower.count >= 2 && !stopwords.contains(lower)
-        }
-        let chosen = filtered.isEmpty ? rawTokens : filtered
-
-        var seen = Set<String>()
-        var quotedTerms: [String] = []
-        for token in chosen {
-            guard let escaped = sanitizeForFTS5Phrase(token.value) else { continue }
-            let dedupeKey = escaped.lowercased()
-            if seen.insert(dedupeKey).inserted {
-                quotedTerms.append("\"\(escaped)\"")
-            }
-        }
-        guard !quotedTerms.isEmpty else { return nil }
-        return quotedTerms.joined(separator: " OR ")
-    }
-
-    static func queryKeywords(from query: String) -> [String] {
-        let raw = extractRawTokens(from: query)
-        var seen = Set<String>()
-        var result: [String] = []
-        for token in raw {
-            let lower = token.value.lowercased()
-            if !token.isCJK && (lower.count < 2 || stopwords.contains(lower)) {
-                continue
-            }
-            if seen.insert(lower).inserted {
-                result.append(lower)
-            }
-        }
-        return result
-    }
-
-    private struct Token {
-        var value: String
-        var isCJK: Bool
-    }
-
-    private static func extractRawTokens(from query: String) -> [Token] {
-        var tokens: [Token] = []
-        var cjkRun = ""
-        var asciiRun = ""
-
-        func flushCJK() {
-            guard !cjkRun.isEmpty else { return }
-            let words = segmentCJK(cjkRun)
-            for word in words {
-                tokens.append(Token(value: word, isCJK: true))
-            }
-            // Also retain compact multi-char CJK runs so legacy un-segmented `fts_items` rows still match.
-            if words.count > 1, cjkRun.count >= 2, cjkRun.count <= 12 {
-                tokens.append(Token(value: cjkRun, isCJK: true))
-            }
-            cjkRun.removeAll(keepingCapacity: true)
-        }
-
-        func flushASCII() {
-            guard !asciiRun.isEmpty else { return }
-            let pieces = asciiRun.split { char in
-                !(char.isLetter || char.isNumber || char == "-" || char == "_")
-            }
-            for piece in pieces {
-                let cleaned = String(piece).trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
-                if !cleaned.isEmpty, cleaned.unicodeScalars.contains(where: isWordScalar) {
-                    tokens.append(Token(value: cleaned, isCJK: false))
-                }
-            }
-            asciiRun.removeAll(keepingCapacity: true)
-        }
-
-        for scalar in query.unicodeScalars {
-            if isCJKScalar(scalar) {
-                flushASCII()
-                cjkRun.unicodeScalars.append(scalar)
-            } else {
-                flushCJK()
-                asciiRun.unicodeScalars.append(scalar)
-            }
-        }
-        flushCJK()
-        flushASCII()
-        return tokens
-    }
-
-    private static func segmentCJK(_ text: String) -> [String] {
-        let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = text
-        var words: [String] = []
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let piece = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !piece.isEmpty, piece.unicodeScalars.contains(where: isWordScalar) {
-                words.append(piece)
-            }
-            return true
-        }
-        if words.isEmpty {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, trimmed.unicodeScalars.contains(where: isWordScalar) {
-                return [trimmed]
-            }
-        }
-        return words
-    }
-
-    private static func sanitizeForFTS5Phrase(_ raw: String) -> String? {
-        var cleaned = ""
-        cleaned.reserveCapacity(raw.count)
-        for scalar in raw.unicodeScalars {
-            if scalar == "\"" || scalar.value < 32 {
-                continue
-            }
-            cleaned.unicodeScalars.append(scalar)
-        }
-        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.unicodeScalars.contains(where: isWordScalar) else {
-            return nil
-        }
-        return trimmed
-    }
-
-    private static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
-        scalar.properties.isAlphabetic || scalar.properties.numericType != nil
-    }
-
-    private static func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x3400...0x4DBF,
-             0x4E00...0x9FFF,
-             0xF900...0xFAFF,
-             0x20000...0x2A6DF,
-             0x2A700...0x2B73F,
-             0x2B740...0x2B81F,
-             0x2B820...0x2CEAF,
-             0x3040...0x309F,
-             0x30A0...0x30FF,
-             0xAC00...0xD7AF:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static let stopwords: Set<String> = [
-        "the", "and", "for", "with", "from", "that", "this", "using", "based",
-        "into", "how", "can", "are", "what", "when", "where", "which", "without",
-        "not", "model", "models", "paper", "method", "approach", "via",
-    ]
 }

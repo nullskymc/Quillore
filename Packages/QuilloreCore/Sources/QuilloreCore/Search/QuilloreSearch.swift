@@ -10,7 +10,8 @@ public enum QuilloreSearch {
         top: Int = 5,
         collection: String? = nil,
         tag: String? = nil,
-        year: String? = nil
+        year: String? = nil,
+        matrix: VectorMatrix? = nil
     ) throws -> SearchResponse {
         let yearRange = try year.map { try YearRange.parse($0) }
         return try VaultSearch(store: store).search(
@@ -20,7 +21,8 @@ public enum QuilloreSearch {
             top: top,
             collection: collection,
             tag: tag,
-            year: yearRange
+            year: yearRange,
+            matrix: matrix
         )
     }
 

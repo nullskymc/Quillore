@@ -50,8 +50,24 @@ public enum SearchTextTokenizer {
     /// CJK chars) and builds an OR-joined quoted FTS5 MATCH string, or returns nil if no searchable
     /// tokens exist.
     public static func ftsMatchQuery(from query: String) -> String? {
+        let terms = extractQueryTerms(from: query)
+        guard !terms.isEmpty else { return nil }
+        let quotedTerms = terms.map { term in
+            let escaped = term.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }
+        return quotedTerms.joined(separator: " OR ")
+    }
+
+    /// Lowercased query keywords derived with the same segmentation and stopword filtering as
+    /// `ftsMatchQuery(from:)`, used for fallback snippet selection on metadata-only matches.
+    public static func queryKeywords(from query: String) -> [String] {
+        extractQueryTerms(from: query).map { $0.lowercased() }
+    }
+
+    private static func extractQueryTerms(from query: String) -> [String] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty else { return [] }
 
         var rawTokens: [(text: String, isCJK: Bool)] = []
         for run in splitRuns(trimmed) {
@@ -66,7 +82,7 @@ public enum SearchTextTokenizer {
             }
         }
 
-        guard !rawTokens.isEmpty else { return nil }
+        guard !rawTokens.isEmpty else { return [] }
 
         let filtered = rawTokens.filter { token in
             if token.isCJK {
@@ -80,21 +96,18 @@ public enum SearchTextTokenizer {
 
         let chosen = filtered.isEmpty ? rawTokens : filtered
         var seen: Set<String> = []
-        var quotedTerms: [String] = []
-        quotedTerms.reserveCapacity(min(chosen.count, maxQueryTerms))
+        var terms: [String] = []
+        terms.reserveCapacity(min(chosen.count, maxQueryTerms))
 
         for token in chosen {
             let dedupKey = token.isCJK ? token.text : token.text.lowercased()
             guard seen.insert(dedupKey).inserted else { continue }
-            let escaped = token.text.replacingOccurrences(of: "\"", with: "\"\"")
-            quotedTerms.append("\"\(escaped)\"")
-            if quotedTerms.count >= maxQueryTerms {
+            terms.append(token.text)
+            if terms.count >= maxQueryTerms {
                 break
             }
         }
-
-        guard !quotedTerms.isEmpty else { return nil }
-        return quotedTerms.joined(separator: " OR ")
+        return terms
     }
 
     private struct TextRun {

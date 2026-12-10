@@ -16,11 +16,12 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
 
 ## Core Workflow
 
-1. **Search papers** (ANE hybrid semantic + FTS5):
+1. **Search papers** (ANE v2 hybrid search: Accelerate dense `VectorMatrix` + full-page `fts_chunks` body BM25 + `fts_items` metadata BM25 with CJK `NLTokenizer` segmentation & 3-way paper-level RRF):
    ```bash
    quillore search "<query>" --top 8 --json
    ```
    Optional filters: `--col "<col>"`, `--tag "<tag>"`, `--year 2023-2026`, `--mode hybrid|semantic|lexical`.
+   Each JSON hit includes `item_key`, `cite_key`, `title`, `year`, `score`, `dense_score`, `lexical_score`, `folder_path`, `page_num`, `text`, and `passages` (up to 3 ranked evidence passages with `page_num`, `score`, `text`, covering all pages including tables and appendices).
 
 2. **Browse collections & metadata**:
    ```bash
@@ -84,7 +85,7 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
    quillore sync zotero --pull-only --json    # or --push-only
    quillore doctor --json                     # library health check (add --fix to repair collection symlinks)
    quillore init <emptyDir> --json            # initialize a new empty vault
-   quillore index --json                      # incrementally index local PDFs
+   quillore index --json                      # incrementally index PDFs (full-page Chunker v2 + fts_chunks; add --rebuild to re-index all)
    quillore model status --json               # ANE embedding model status
    quillore auth zotero status --json         # Zotero credential status
    ```

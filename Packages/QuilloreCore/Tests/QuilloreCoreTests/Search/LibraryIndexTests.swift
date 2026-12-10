@@ -253,12 +253,23 @@ final class LibraryIndexTests: XCTestCase {
         )
         XCTAssertEqual(response.results.map(\.itemKey), ["Z", "A", "B", "M"])
         XCTAssertEqual(response.results.map(\.pageNum), [1, 1, 1, 2])
-        XCTAssertEqual(response.results[0].score, 1.02, accuracy: 0.0001)
+        let cfg = RRFConfig()
+        let expectedZLexical = ((cfg.bodyBM25Weight / (cfg.k + 1.0)) * 10_000).rounded() / 10_000
+        let expectedZScore = (((cfg.denseWeight / (cfg.k + 1.0)) + (cfg.bodyBM25Weight / (cfg.k + 1.0))) * 10_000).rounded() / 10_000
+        let expectedAScore = ((cfg.denseWeight / (cfg.k + 1.0)) * 10_000).rounded() / 10_000
+        XCTAssertEqual(response.results[0].score, expectedZScore, accuracy: 0.0001)
         XCTAssertEqual(response.results[0].denseScore, 1, accuracy: 0.0001)
-        XCTAssertEqual(response.results[0].lexicalScore, 0.02, accuracy: 0.0001)
-        XCTAssertEqual(response.results[1].score, 1, accuracy: 0.0001)
+        XCTAssertEqual(response.results[0].lexicalScore, expectedZLexical, accuracy: 0.0001)
+        XCTAssertEqual(response.results[0].passages.count, 1)
+        XCTAssertEqual(response.results[0].passages[0].pageNum, 1)
+        XCTAssertEqual(response.results[1].score, expectedAScore, accuracy: 0.0001)
+        XCTAssertEqual(response.results[1].denseScore, 1, accuracy: 0.0001)
+        XCTAssertEqual(response.results[1].lexicalScore, 0, accuracy: 0.0001)
         XCTAssertEqual(response.results.filter { $0.itemKey == "M" }.count, 1)
         XCTAssertTrue(response.results[3].text.contains("BESTSNIPPET"))
+        XCTAssertEqual(response.results[3].passages.count, 2)
+        XCTAssertEqual(response.results[3].passages[0].pageNum, 2)
+        XCTAssertTrue(response.results[3].passages[0].text.contains("BESTSNIPPET"))
         XCTAssertTrue(response.results[0].folderPath.hasSuffix("library/Z"))
         XCTAssertEqual(response.results[0].citeKey, "Zed2020")
         XCTAssertEqual(response.mode, "hybrid")
@@ -268,6 +279,7 @@ final class LibraryIndexTests: XCTestCase {
         XCTAssertFalse(json.contains("pdf_path"))
         XCTAssertTrue(json.contains("\"folder_path\""))
         XCTAssertTrue(json.contains("\"page_num\""))
+        XCTAssertTrue(json.contains("\"passages\""))
 
         let byYear = try QuilloreSearch.search(
             query: "qqq",
@@ -739,6 +751,7 @@ final class LibraryIndexTests: XCTestCase {
         vector: [Float]
     ) throws {
         let blob = VectorMath.float32Data(VectorMath.l2Normalize(vector))
+        let chunkID = ChunkIdentifier.make(attachmentKey: attachment, pageNumber: page, chunkIndex: index)
         try database.execute(
             sql: """
             INSERT INTO chunks (
@@ -747,7 +760,7 @@ final class LibraryIndexTests: XCTestCase {
             ) VALUES (?, ?, ?, 'stored', ?, ?, ?, ?)
             """,
             arguments: [
-                ChunkIdentifier.make(attachmentKey: attachment, pageNumber: page, chunkIndex: index),
+                chunkID,
                 item,
                 attachment,
                 page,
@@ -755,6 +768,14 @@ final class LibraryIndexTests: XCTestCase {
                 text,
                 blob,
             ]
+        )
+        let rowID = database.lastInsertedRowID
+        try database.execute(
+            sql: """
+            INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented)
+            VALUES (?, ?, ?, ?)
+            """,
+            arguments: [rowID, chunkID, item, SearchTextTokenizer.tokenizeForIndex(text)]
         )
     }
 

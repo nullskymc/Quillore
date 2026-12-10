@@ -10,30 +10,39 @@
 直接复用已验证的 Apple Neural Engine 编译模型（位于 `/Volumes/Data/AcademicService/models/qwen3_ane/`）：
 - **模型**：`qwen3-embedding-0.6b-s128-int8.mlmodelc`
 - **分词器**：`tokenizer.json`（通过 `huggingface/swift-transformers` 原生加载，无需 Python）
-- **推理约束**（严格对齐现有 [build_vector_index.py](file:///Volumes/Data/AcademicService/build_vector_index.py) 与 [ane_mcp_server.py](file:///Volumes/Data/AcademicService/tools/ane_mcp_server.py)）：
+- **推理约束**（`EmbeddingContract` v2，`embedder_id = qwen3-embedding-0.6b-s128-int8-v2`）：
   - `computeUnits = .cpuAndNeuralEngine`
-  - `SEQ_LEN = 128`，`PAD_ID = 151643`（`<|endoftext|>`），**左填充（Left-Padding）**
-  - 查询指令前缀：`Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:`
+  - `SEQ_LEN = 128`，`PAD_ID = EOS_ID = 151643`（`<|endoftext|>`），**左填充（Left-Padding）**
+  - **EOS 强制保留**：分词时使用 `addSpecialTokens: false`，内容最多保留 127 个 token，末尾固定追加 `151643`（`EOS`），再左填充至 128，保证 Qwen3-Embedding 末位池化始终落在 `<|endoftext|>` 上
+  - 查询指令前缀（`academicQueryPrefix`）：`Instruct: Given an academic research query, retrieve relevant passages from scientific papers that answer the query\nQuery:`（同时保留 `defaultQueryPrefix` 常量）
+  - **零装箱直写/直读**：`CoreMLEmbedder` 直接通过 `withUnsafeMutableBytes` / `withUnsafeBytes` 读写 `MLMultiArray`（兼容 `Float16` `[1, 1024]` 与 `Float32` 输出），避免 `NSNumber` 逐元素装箱
   - 输出向量做 **L2 归一化**，以 `Float32` 二进制 `BLOB` 存入 `.quillore/library.sqlite` 的 `chunks` 表
-- **零常驻内存策略**：模型仅在执行 `search`（semantic/hybrid）或增量建索引时按需加载，调用结束立即释放实例，平时 **0 MB 常驻内存**。
+- **按需加载与闲置释放策略**：CLI 单次调用结束后释放模型；App 侧由 `QuilloreSearchService` 缓存模型与 `VectorMatrix`（通过 SQLite `PRAGMA data_version` 自动感知外部写入并失效），闲置超时后自动释放回 **0 MB 常驻内存**。
 
-### 1.2 PDF 提取与切块（`PDFKit`）
-- 使用 macOS 原生 `PDFKit` 提取正文。块写入 `library.sqlite` 的 `chunks`。
-- **块 ID** = SHA-256(UTF-8 `attachmentKey|page|chunk`)，小写十六进制。`page` 为 1-based 页码，`chunk` 为该页窗口序号。
-- **切块参数**（`Chunker` 默认值，对齐现有 Python 索引器，而不是「前 20 页」）：
-  - 只取前 **12** 页（`defaultMaxPages`）
-  - 窗口 **400** 字符，步长 **260**
-  - 每页最多 **2400** 字符；短于 50 字符的页、短于 40 字符的窗口丢掉
-  - 除第 1 页第 1 个窗口外，嵌入文本前加清洗后的标题
-- 是否跳过由 `attachment_index` 决定：`attachment_key`、`content_sha256`、`embedder_id`、`indexed_at`。这张表出现之前的行，仍用 `chunks.attachment_sha256` 比对。
+### 1.2 PDF 提取与切块（`PDFKit` + Chunker v2）
+- 使用 macOS 原生 `PDFKit` 提取正文，块写入 `library.sqlite` 的 `chunks` 表，同时经 `SearchTextTokenizer.tokenizeForIndex(_:)` 分词后以 `rowid` 对齐写入 `fts_chunks`（删除 `chunks` 时由 `trg_chunks_after_delete` 自动级联清理）。
+- **块 ID** = SHA-256(UTF-8 `attachmentKey|page|chunk`)，小写十六进制。`page` 为 1-based 页码，`chunk` 为该页块序号。
+- **Chunker v2 参数**：
+  - **全页覆盖**：移除旧版前 12 页与每页 2400 字符上限，覆盖完整正文、实验表格与附录
+  - **句子级装包 + token 预算**：利用真实分词器（`embedder.tokenCount(for:)`，无分词器时退回保守估算）+ `NLTokenizer(.sentence)` 按句装包，每块正文上限 **96 tokens**、相邻块重叠 **16 tokens**；标题前缀截断至最多 **24 tokens**，确保所有块编码后严格 ≤ 127 个内容 token（+1 个 EOS = 128，零静默截断）；超长单句（如大表格/公式/无标点中文）自动硬切分
+  - **参考文献跳过与附录恢复**：仅在论文后半段（`pageIndex >= max(1, Int(pages.count * 0.4))`）识别 `References` / `Bibliography` / `参考文献` 标题并跳过条目（含作者缩写行保护，避免误触发），遇到 `Appendix` / `Supplementary` / 字母分节（如 `A. Additional Experiments`）或 `附录` 时恢复索引
+- 是否跳过由 `attachment_index` 决定：`attachment_key`、`content_sha256`、`embedder_id`、`indexed_at`。`--rebuild` 还会统一刷新全部 `fts_items` 分词索引并清理孤立 `fts_chunks` 行。
 
-### 1.3 混合检索打分
-实现在 `Search/SearchService.swift` 调用的 `Search/HybridSearch.swift`（`VaultSearch`）。
+### 1.3 混合检索打分（Hybrid Search v2）
+实现在 `Search/SearchService.swift`、`Search/VectorMatrix.swift`、`Search/SearchTextTokenizer.swift` 与 `Search/HybridSearch.swift`（`VaultSearch`）。
 
 1. **过滤**：`--col`（含子分类）、`--tag`、`--year` 先缩小条目集合。
-2. **候选**是两路的并集：有 `chunks` 的条目，以及 `fts_items` 命中的条目。`fts_items` 索引的是题名、作者、摘要、笔记、标签，不是块正文。
-3. **混合分** = 该条目最佳块的 cosine + `0.02 × min(关键词命中数, 4)`。关键词是查询里长度大于 2 的 ASCII token，去掉停用词；命中看这块正文、摘要和题名里有没有这个词。没有块、但 FTS 命中的条目只拿关键词加分。
-4. **词法模式**（`--mode lexical`）的分数是 **`-bm25`**。语义模式只用 cosine。
+2. **中英文统一分词（`SearchTextTokenizer`）**：对 CJK 片段使用 `NLTokenizer(.word)` 分词，保留英文单词、连字符与数字，构建安全引用的 FTS5 `OR` 查询（屏蔽 `NOT` / `AND` / `NEAR` / 引号 / 符号导致的 FTS5 语法错误）。`fts_chunks`（正文块）与 `fts_items`（题名、作者、摘要、笔记、标签）使用同一套分词。
+3. **三路召回 + Accelerate 矩阵检索**：
+   - **Dense（向量）**：`VectorMatrix` 以连续行主序 `Float32` 矩阵仅加载 `(chunk_id, item_key, embedding)`（不加载 `text_content`），调用 Accelerate `vDSP_mmul` 一次完成全库余弦点积并保留 Top-K（预留 Matryoshka `activeDimension` 前缀接口）。
+   - **Body BM25**：在 `fts_chunks` 上执行 FTS5 BM25 检索。
+   - **Meta BM25**：在 `fts_items` 上执行 FTS5 BM25 检索，保证无 PDF 块或标题精确匹配的条目也能被召回。
+4. **论文级去重 + 三路加权 RRF 融合**：
+   - 三路先按 `item_key` 去重得到论文级排名，消除长论文块多带来的偏置。
+   - 默认 `RRFConfig(k: 4, denseWeight: 1.0, bodyBM25Weight: 0.18, metaBM25Weight: 0.10)`：
+     - `hybrid` 综合分 = `denseWeight/(k+r_dense) + bodyBM25Weight/(k+r_body) + metaBM25Weight/(k+r_meta)`；`dense_score` 上报最佳块余弦，`lexical_score` 上报词法 RRF 分。
+     - `semantic` 仅用向量余弦；`lexical` 融合 `fts_chunks` 与 `fts_items` 的 RRF 分（不再加载嵌入模型）。
+5. **惰性多段水合（`passages`）**：仅对最终 Top-N 论文批量回表读取最多 3 段最佳证据片段（`passages`），并保留顶层 `page_num` / `text` 以完全兼容既有契约。
 
 前端搜索栏默认混合，可切「混合 / 语义 / 关键词」，走桥 `search.query`（`query`、`mode`、`top`、`collectionKey`）。没有 chunks 或嵌入模型加载失败时，这次查询退回词法，并在 `warning` 里说明。
 
@@ -99,7 +108,7 @@
 {
   "query": "entropy minimization test-time adaptation",
   "mode": "hybrid",
-  "took_ms": 142,
+  "took_ms": 18,
   "results": [
     {
       "item_key": "8WZPBSM7",
@@ -108,16 +117,23 @@
       "year": 2021,
       "folder_path": "/Volumes/Data/QuilloreVault/library/2021_Wang_Tent [8WZPBSM7]",
       "page_num": 2,
-      "score": 0.8412,
+      "score": 0.256,
       "dense_score": 0.8012,
-      "lexical_score": 0.04,
-      "text": "We propose test-time entropy minimization (Tent) to reduce generalization error..."
+      "lexical_score": 0.056,
+      "text": "We propose test-time entropy minimization (Tent) to reduce generalization error...",
+      "passages": [
+        {
+          "page_num": 2,
+          "score": 0.236,
+          "text": "We propose test-time entropy minimization (Tent) to reduce generalization error..."
+        }
+      ]
     }
   ]
 }
 ```
 
-字段名以 CLI 的 `jsonObject()` 为准：`folder_path`、`page_num`、`text`、`lexical_score`。App 桥 `search.query` 的形状不同，是 `itemKey`、`page`、`snippet`、`attachmentKey`、`elapsedMs`、`warning`。
+字段名以 CLI 的 `jsonObject()` 为准：`folder_path`、`page_num`、`text`、`dense_score`、`lexical_score`、`passages`（每篇最多 3 段证据片段，含 `page_num`、`score`、`text`）。App 桥 `search.query` 的形状不同，是 `itemKey`、`page`、`snippet`、`attachmentKey`、`elapsedMs`、`warning`。
 
 ---
 

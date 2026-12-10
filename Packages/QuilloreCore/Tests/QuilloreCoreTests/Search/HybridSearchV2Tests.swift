@@ -185,10 +185,13 @@ struct HybridSearchV2Tests {
         let shortHit = response.results[0]
         let longHit = response.results[1]
 
-        // SHORT: dense rank 2 (1/62) + body rank 1 (1/61) + meta rank 1 (0.7/61)
-        let expectedShortScore = (1.0 / 62.0) + (1.0 / 61.0) + (0.7 / 61.0)
-        // LONG: dense rank 1 (1/61) only — NOT 50x!
-        let expectedLongScore = 1.0 / 61.0
+        // SHORT: dense rank 2 + body rank 1 + meta rank 1
+        let cfg = RRFConfig()
+        let expectedShortScore = (cfg.denseWeight / (cfg.k + 2.0))
+            + (cfg.bodyBM25Weight / (cfg.k + 1.0))
+            + (cfg.metaBM25Weight / (cfg.k + 1.0))
+        // LONG: dense rank 1 only — NOT 50x!
+        let expectedLongScore = cfg.denseWeight / (cfg.k + 1.0)
 
         #expect(abs(shortHit.score - round4(expectedShortScore)) < 1e-4)
         #expect(abs(longHit.score - round4(expectedLongScore)) < 1e-4)
@@ -546,16 +549,10 @@ struct HybridSearchV2Tests {
             .appendingPathComponent("quillore-v2-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = try LibraryStore(vaultRoot: root)
-        if withFTSChunks {
+        if !withFTSChunks {
             try store.database.write { db in
-                try db.execute(sql: """
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
-                    chunk_id UNINDEXED,
-                    item_key UNINDEXED,
-                    text_segmented,
-                    tokenize = 'unicode61'
-                )
-                """)
+                try db.execute(sql: "DROP TRIGGER IF EXISTS trg_chunks_after_delete")
+                try db.execute(sql: "DROP TABLE IF EXISTS fts_chunks")
             }
         }
         return VaultFixture(root: root, store: store)
@@ -613,7 +610,7 @@ struct HybridSearchV2Tests {
             let rowID = db.lastInsertedRowID
             try db.execute(
                 sql: "INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented) VALUES (?, ?, ?, ?)",
-                arguments: [rowID, id, item, LocalQueryTokenizer.tokenizeForIndex(text)]
+                arguments: [rowID, id, item, SearchTextTokenizer.tokenizeForIndex(text)]
             )
         }
     }
@@ -621,7 +618,7 @@ struct HybridSearchV2Tests {
     private func insertFTSItem(_ db: Database, itemKey: String, title: String, abstract: String) throws {
         try db.execute(
             sql: "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags) VALUES (?, ?, '', ?, '', '')",
-            arguments: [itemKey, LocalQueryTokenizer.tokenizeForIndex(title), LocalQueryTokenizer.tokenizeForIndex(abstract)]
+            arguments: [itemKey, SearchTextTokenizer.tokenizeForIndex(title), SearchTextTokenizer.tokenizeForIndex(abstract)]
         )
     }
 

@@ -464,6 +464,19 @@ public enum SearchEval {
 
         let effectiveEmbedder: any TextEmbedder = embedder ?? EvalUnusedEmbedder()
         let fetchTop = max(top, 10)
+        let preloadedMatrix: VectorMatrix?
+        if needsVector {
+            preloadedMatrix = try store.database.read { database in
+                let firstBytes = try Int.fetchOne(
+                    database,
+                    sql: "SELECT length(embedding) FROM chunks LIMIT 1"
+                ) ?? (EmbeddingContract.vectorDimension * MemoryLayout<Float>.size)
+                let dimension = max(1, firstBytes / MemoryLayout<Float>.size)
+                return try VectorMatrix.load(from: database, dimension: dimension)
+            }
+        } else {
+            preloadedMatrix = nil
+        }
 
         if warmup, let first = queries.first {
             let warmupMode: SearchMode
@@ -482,7 +495,8 @@ public enum SearchEval {
                 top: fetchTop,
                 collection: first.collection,
                 tag: first.tag,
-                year: first.year
+                year: first.year,
+                matrix: warmupMode == .lexical ? nil : preloadedMatrix
             )
         }
 
@@ -493,6 +507,9 @@ public enum SearchEval {
             let modeEmbedder: any TextEmbedder = (mode == .lexical || chunkCount == 0)
                 ? EvalUnusedEmbedder()
                 : effectiveEmbedder
+            let modeMatrix: VectorMatrix? = (mode == .lexical || chunkCount == 0)
+                ? nil
+                : preloadedMatrix
             var queryResults: [EvalQueryResult] = []
             queryResults.reserveCapacity(queries.count)
 
@@ -506,7 +523,8 @@ public enum SearchEval {
                     top: fetchTop,
                     collection: item.collection,
                     tag: item.tag,
-                    year: item.year
+                    year: item.year,
+                    matrix: modeMatrix
                 )
                 let duration = start.duration(to: clock.now)
                 let elapsedMs = Double(duration.components.seconds) * 1000.0
