@@ -28,6 +28,7 @@ struct QuilloreCommand: AsyncParsableCommand {
             AuthCommand.self,
             IngestCommand.self,
             DoctorCommand.self,
+            EvalCommand.self,
         ]
     )
 }
