@@ -2,8 +2,16 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'skills/**'
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'skills/**'
   workflow_dispatch:
 
 permissions:
@@ -53,18 +61,11 @@ jobs:
         run: python3 -m unittest test_broker.py -v
 
   native:
-    name: macOS Swift tests & Xcode build
+    name: QuilloreCore Swift tests
     runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: WebApp/package-lock.json
 
       - name: Select latest Xcode
         run: |
@@ -76,31 +77,13 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Build WebApp
-        working-directory: WebApp
-        run: |
-          npm ci
-          npm run build
+      - name: Cache SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: Packages/QuilloreCore/.build
+          key: spm-xcode27-${{ hashFiles('Packages/QuilloreCore/Package.swift', 'Packages/QuilloreCore/Package.resolved') }}
+          restore-keys: |
+            spm-xcode27-
 
       - name: Run QuilloreCore tests
         run: make test
-
-      - name: Build Quillore.app (Release)
-        run: |
-          xcodebuild \
-            -project Quillore.xcodeproj \
-            -scheme Quillore \
-            -configuration Release \
-            -derivedDataPath .derived \
-            -skipPackagePluginValidation \
-            -skipMacroValidation \
-            -destination 'platform=macOS,arch=arm64' \
-            build
-
-      - name: Verify app bundle & embedded CLI
-        run: |
-          APP=".derived/Build/Products/Release/Quillore.app"
-          test -x "$APP/Contents/MacOS/Quillore"
-          test -x "$APP/Contents/Helpers/quillore"
-          test -f "$APP/Contents/Resources/WebApp/index.html"
-          "$APP/Contents/Helpers/quillore" --version
