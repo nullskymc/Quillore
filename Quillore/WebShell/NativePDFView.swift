@@ -705,21 +705,36 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     }
 
     func outline() -> SettingsReply {
-        guard let document = pdfView.document ?? currentDocument,
-              let root = document.outlineRoot else {
+        guard let document = pdfView.document ?? currentDocument else {
             return .success(PDFOutlineReplyDTO(items: []))
         }
-        var remainingNodes = 500
-        var visited = Set<ObjectIdentifier>()
-        let items = Self.collectOutlineChildren(
-            of: root,
-            in: document,
-            depth: 1,
-            maxDepth: 8,
-            remainingNodes: &remainingNodes,
-            visited: &visited
-        )
-        return .success(PDFOutlineReplyDTO(items: items))
+        if let root = document.outlineRoot {
+            var remainingNodes = 500
+            var visited = Set<ObjectIdentifier>()
+            let items = Self.collectOutlineChildren(
+                of: root,
+                in: document,
+                depth: 1,
+                maxDepth: 8,
+                remainingNodes: &remainingNodes,
+                visited: &visited
+            )
+            if !items.isEmpty {
+                return .success(PDFOutlineReplyDTO(items: items))
+            }
+        }
+        let fallback = DocumentReader.extractOutline(from: document).entries
+        return .success(PDFOutlineReplyDTO(items: Self.convertOutlineEntries(fallback)))
+    }
+
+    private static func convertOutlineEntries(_ entries: [OutlineEntry]) -> [PDFOutlineNodeDTO] {
+        entries.map { entry in
+            PDFOutlineNodeDTO(
+                title: entry.title,
+                page: entry.page,
+                children: convertOutlineEntries(entry.children)
+            )
+        }
     }
 
     func setHighlightStyle(enabled: Bool, color: String) {

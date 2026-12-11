@@ -34,7 +34,13 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
    ```bash
    quillore read <id> --pages 1-3 --json
    ```
-   Optional: `--outline`, `--notes`, `--annotations`, `--max-chars 12000`. Also accepts a local PDF path containing `/`.
+   Optional: `--outline` (returns PDF bookmark tree or heuristic section outline with `outline_source`: `"pdf" | "inferred" | "none"`; omitted when `--outline` is not passed), `--notes`, `--annotations`, `--max-chars 12000`. Also accepts a local PDF path containing `/`.
+
+   For complex equations, figures, or dense multi-column tables, render specific pages to PNG images for visual inspection:
+   ```bash
+   quillore render <id> --pages 4-5 --dpi 150 --json
+   ```
+   Optional: `--out <dir>`. Renders to a temporary directory by default and outputs `image_path`, `width`, `height` per page.
 
 4. **Notes & PDF annotations**:
    ```bash

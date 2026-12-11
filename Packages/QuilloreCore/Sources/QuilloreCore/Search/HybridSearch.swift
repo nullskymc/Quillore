@@ -223,28 +223,39 @@ public struct VaultSearch: Sendable {
                             dimension: queryVector.count
                         )
                     }
-                    let topDense = try activeMatrix.topChunks(
+                    let passagesCap = max(1, config.maxPassagesPerPaper)
+                    let topDensePapers = try activeMatrix.topPapers(
                         query: queryVector,
                         allowedItemKeys: filterKeys,
-                        limit: config.denseCandidateLimit
+                        paperLimit: config.denseCandidateLimit,
+                        maxPassagesPerPaper: passagesCap
                     )
+                    var allPassages: [ScoredChunkID] = []
+                    for paper in topDensePapers {
+                        allPassages.append(contentsOf: paper.passages)
+                    }
+                    allPassages.sort { lhs, rhs in
+                        if lhs.score != rhs.score { return lhs.score > rhs.score }
+                        return lhs.chunkID < rhs.chunkID
+                    }
+                    var globalRankByChunkID: [String: Int] = [:]
+                    globalRankByChunkID.reserveCapacity(allPassages.count)
+                    for (idx, chunk) in allPassages.enumerated() {
+                        globalRankByChunkID[chunk.chunkID] = idx + 1
+                    }
+
                     var denseRankOrder: [String] = []
-                    for (idx, scored) in topDense.enumerated() {
-                        guard itemByKey[scored.itemKey] != nil else { continue }
-                        let chunkRank = idx + 1
-                        if bestDenseScore[scored.itemKey] == nil {
-                            bestDenseScore[scored.itemKey] = scored.score
-                            denseRankOrder.append(scored.itemKey)
-                        }
-                        var existing = densePassagesByItem[scored.itemKey] ?? []
-                        if existing.count < config.maxPassagesPerPaper,
-                           !existing.contains(where: { $0.chunkID == scored.chunkID }) {
-                            existing.append(DensePassageCandidate(
-                                chunkID: scored.chunkID,
-                                denseScore: scored.score,
-                                rank: chunkRank
-                            ))
-                            densePassagesByItem[scored.itemKey] = existing
+                    denseRankOrder.reserveCapacity(topDensePapers.count)
+                    for paper in topDensePapers {
+                        guard itemByKey[paper.itemKey] != nil else { continue }
+                        bestDenseScore[paper.itemKey] = paper.bestScore
+                        denseRankOrder.append(paper.itemKey)
+                        densePassagesByItem[paper.itemKey] = paper.passages.map { chunk in
+                            DensePassageCandidate(
+                                chunkID: chunk.chunkID,
+                                denseScore: chunk.score,
+                                rank: globalRankByChunkID[chunk.chunkID] ?? 1
+                            )
                         }
                     }
                     // Break exact score ties by itemKey deterministically when assigning paper ranks.
@@ -275,7 +286,8 @@ public struct VaultSearch: Sendable {
                     database,
                     match: ftsMatch,
                     allowedItemKeys: filterKeys,
-                    limit: config.bodyCandidateLimit
+                    paperLimit: config.bodyCandidateLimit,
+                    maxPassagesPerPaper: max(1, config.maxPassagesPerPaper)
                 )
                 var bestBodyBM25: [String: Double] = [:]
                 var bodyRankOrder: [String] = []
@@ -615,82 +627,79 @@ public struct VaultSearch: Sendable {
         _ database: Database,
         match: String,
         allowedItemKeys: Set<String>?,
-        limit: Int
+        paperLimit: Int,
+        maxPassagesPerPaper: Int
     ) throws -> [BodyChunkMatch] {
-        guard limit > 0 else { return [] }
-        if let allowedItemKeys {
-            guard !allowedItemKeys.isEmpty else { return [] }
-            if allowedItemKeys.count <= 500 {
-                let sorted = allowedItemKeys.sorted()
-                let placeholders = Array(repeating: "?", count: sorted.count).joined(separator: ", ")
-                var args: [any DatabaseValueConvertible] = [match]
-                args.append(contentsOf: sorted)
-                args.append(limit)
-                let rows = try Row.fetchAll(
-                    database,
-                    sql: """
-                    SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
-                    FROM fts_chunks
-                    WHERE fts_chunks MATCH ? AND item_key IN (\(placeholders))
-                    ORDER BY rank, chunk_id
-                    LIMIT ?
-                    """,
-                    arguments: StatementArguments(args)
-                )
-                return rows.map { row in
-                    BodyChunkMatch(
-                        chunkID: row["chunk_id"],
-                        itemKey: row["item_key"],
-                        bm25: row["rank"]
-                    )
-                }
-            } else {
-                let cursor = try Row.fetchCursor(
-                    database,
-                    sql: """
-                    SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
-                    FROM fts_chunks
-                    WHERE fts_chunks MATCH ?
-                    ORDER BY rank, chunk_id
-                    """,
-                    arguments: [match]
-                )
-                var results: [BodyChunkMatch] = []
-                results.reserveCapacity(limit)
-                while let row = try cursor.next() {
-                    let itemKey: String = row["item_key"]
-                    guard allowedItemKeys.contains(itemKey) else { continue }
-                    results.append(BodyChunkMatch(
-                        chunkID: row["chunk_id"],
-                        itemKey: itemKey,
-                        bm25: row["rank"]
-                    ))
-                    if results.count >= limit {
-                        break
-                    }
-                }
-                return results
-            }
+        guard paperLimit > 0, maxPassagesPerPaper > 0 else { return [] }
+        if let allowedItemKeys, allowedItemKeys.isEmpty {
+            return []
+        }
+
+        let sql: String
+        let args: StatementArguments
+        let filterInSwift: Bool
+        if let allowedItemKeys, allowedItemKeys.count <= 500 {
+            let sorted = allowedItemKeys.sorted()
+            let placeholders = Array(repeating: "?", count: sorted.count).joined(separator: ", ")
+            var rawArgs: [any DatabaseValueConvertible] = [match]
+            rawArgs.append(contentsOf: sorted)
+            sql = """
+            SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
+            FROM fts_chunks
+            WHERE fts_chunks MATCH ? AND item_key IN (\(placeholders))
+            ORDER BY rank, chunk_id
+            """
+            args = StatementArguments(rawArgs)
+            filterInSwift = false
         } else {
-            let rows = try Row.fetchAll(
-                database,
-                sql: """
-                SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
-                FROM fts_chunks
-                WHERE fts_chunks MATCH ?
-                ORDER BY rank, chunk_id
-                LIMIT ?
-                """,
-                arguments: [match, limit]
-            )
-            return rows.map { row in
-                BodyChunkMatch(
-                    chunkID: row["chunk_id"],
-                    itemKey: row["item_key"],
-                    bm25: row["rank"]
-                )
+            sql = """
+            SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
+            FROM fts_chunks
+            WHERE fts_chunks MATCH ?
+            ORDER BY rank, chunk_id
+            """
+            args = [match]
+            filterInSwift = allowedItemKeys != nil
+        }
+
+        let cursor = try Row.fetchCursor(database, sql: sql, arguments: args)
+        var results: [BodyChunkMatch] = []
+        var seenCountByItem: [String: Int] = [:]
+        var fullItemsCount = 0
+        var scannedRows = 0
+        let maxScanRows = max(paperLimit * maxPassagesPerPaper * 40, 10_000)
+
+        while let row = try cursor.next() {
+            scannedRows += 1
+            if scannedRows > maxScanRows {
+                break
+            }
+            let itemKey: String = row["item_key"]
+            if filterInSwift, let allowedItemKeys, !allowedItemKeys.contains(itemKey) {
+                continue
+            }
+            let existingCount = seenCountByItem[itemKey] ?? 0
+            if existingCount == 0 && seenCountByItem.count >= paperLimit {
+                continue
+            }
+            if existingCount >= maxPassagesPerPaper {
+                continue
+            }
+            results.append(BodyChunkMatch(
+                chunkID: row["chunk_id"],
+                itemKey: itemKey,
+                bm25: row["rank"]
+            ))
+            let updatedCount = existingCount + 1
+            seenCountByItem[itemKey] = updatedCount
+            if updatedCount == maxPassagesPerPaper {
+                fullItemsCount += 1
+                if seenCountByItem.count >= paperLimit && fullItemsCount >= paperLimit {
+                    break
+                }
             }
         }
+        return results
     }
 
     private func fetchMetaBM25Items(

@@ -1,4 +1,5 @@
 import ArgumentParser
+import CryptoKit
 import Foundation
 import QuilloreCore
 
@@ -183,6 +184,63 @@ struct SearchCommand: AsyncParsableCommand {
     }
 }
 
+private struct ResolvedPDFTarget {
+    var store: LibraryStore?
+    var itemKey: String?
+    var attachmentKey: String?
+    var fileURL: URL
+
+    static func resolve(id: String, vault: String?) async throws -> ResolvedPDFTarget {
+        if id.contains("/") {
+            return ResolvedPDFTarget(store: nil, itemKey: nil, attachmentKey: nil, fileURL: SearchCLI.expand(id))
+        }
+        let store = try LibraryCLI.open(vault)
+        let detail = try store.show(id: id)
+        guard let pdf = primaryPDF(in: detail) else {
+            throw LibraryError.invalidArgument("No PDF attachment for \(id)")
+        }
+        if let path = pdf.path {
+            let file = URL(fileURLWithPath: path)
+            if FileManager.default.fileExists(atPath: file.path(percentEncoded: false)), pdf.localState != "missing" {
+                return ResolvedPDFTarget(
+                    store: store,
+                    itemKey: detail.itemKey,
+                    attachmentKey: pdf.key,
+                    fileURL: file
+                )
+            }
+        }
+        guard let materializer = try await AttachmentMaterializer.make(
+            vaultRoot: store.vaultRoot,
+            transport: URLSessionHTTPTransport(),
+            keychain: QuilloreCredentials.production()
+        ) else {
+            throw LibraryError.invalidArgument("Attachment is not downloaded locally and no BlobStore is configured")
+        }
+        let file = try await materializer.materialize(attachmentKey: pdf.key, onProgress: nil)
+        return ResolvedPDFTarget(
+            store: store,
+            itemKey: detail.itemKey,
+            attachmentKey: pdf.key,
+            fileURL: file
+        )
+    }
+
+    private static func primaryPDF(in detail: ItemDetail) -> AttachmentDetail? {
+        let pdfs = detail.attachments.filter { attachment in
+            let type = attachment.contentType.lowercased()
+            if type == "application/pdf" || type.hasPrefix("application/pdf;") {
+                return true
+            }
+            return attachment.filename.lowercased().hasSuffix(".pdf")
+        }
+        if let paper = pdfs.first(where: { $0.filename == "paper.pdf" }) {
+            return paper
+        }
+        return pdfs.min { $0.key < $1.key }
+    }
+}
+
 struct ReadCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "read",
@@ -192,7 +250,7 @@ struct ReadCommand: AsyncParsableCommand {
     @Argument(help: "Item id (Zotero key, cite key, or arXiv id) or a local path when it contains /.")
     var id: String
 
-    @Flag(name: .long, help: "Include the PDF outline.")
+    @Flag(name: .long, help: "Include the PDF outline (with heuristic section fallback when PDF bookmarks are absent).")
     var outline: Bool = false
 
     @Option(name: .long, help: "1-based pages, for example 1-3 or 2,4.")
@@ -221,13 +279,8 @@ struct ReadCommand: AsyncParsableCommand {
             // Result only.
         }
         do {
-            if id.contains("/") {
-                let url = SearchCLI.expand(id)
-                try emit(url, libraryTarget: nil)
-            } else {
-                let target = try await resolveLibraryPDF()
-                try emit(target.fileURL, libraryTarget: target)
-            }
+            let target = try await ResolvedPDFTarget.resolve(id: id, vault: vault)
+            try emit(target)
         } catch let code as ExitCode {
             throw code
         } catch {
@@ -235,51 +288,8 @@ struct ReadCommand: AsyncParsableCommand {
         }
     }
 
-    private struct LibraryPDFTarget {
-        var store: LibraryStore
-        var itemKey: String
-        var attachmentKey: String
-        var fileURL: URL
-    }
-
-    private func resolveLibraryPDF() async throws -> LibraryPDFTarget {
-        let store = try LibraryCLI.open(vault)
-        let detail = try store.show(id: id)
-        guard let pdf = primaryPDF(in: detail) else {
-            throw LibraryError.invalidArgument("No PDF attachment for \(id)")
-        }
-        if let path = pdf.path {
-            let file = URL(fileURLWithPath: path)
-            if FileManager.default.fileExists(atPath: file.path(percentEncoded: false)), pdf.localState != "missing" {
-                return LibraryPDFTarget(store: store, itemKey: detail.itemKey, attachmentKey: pdf.key, fileURL: file)
-            }
-        }
-        guard let materializer = try await AttachmentMaterializer.make(
-            vaultRoot: store.vaultRoot,
-            transport: URLSessionHTTPTransport(),
-            keychain: QuilloreCredentials.production()
-        ) else {
-            throw LibraryError.invalidArgument("Attachment is not downloaded locally and no BlobStore is configured")
-        }
-        let file = try await materializer.materialize(attachmentKey: pdf.key, onProgress: nil)
-        return LibraryPDFTarget(store: store, itemKey: detail.itemKey, attachmentKey: pdf.key, fileURL: file)
-    }
-
-    private func primaryPDF(in detail: ItemDetail) -> AttachmentDetail? {
-        let pdfs = detail.attachments.filter { attachment in
-            let type = attachment.contentType.lowercased()
-            if type == "application/pdf" || type.hasPrefix("application/pdf;") {
-                return true
-            }
-            return attachment.filename.lowercased().hasSuffix(".pdf")
-        }
-        if let paper = pdfs.first(where: { $0.filename == "paper.pdf" }) {
-            return paper
-        }
-        return pdfs.min { $0.key < $1.key }
-    }
-
-    private func emit(_ url: URL, libraryTarget: LibraryPDFTarget?) throws {
+    private func emit(_ target: ResolvedPDFTarget) throws {
+        let url = target.fileURL
         let document = try QuilloreSearch.read(
             url: url,
             pages: pages,
@@ -289,17 +299,21 @@ struct ReadCommand: AsyncParsableCommand {
         let output = ReadOutput(
             path: document.path,
             pages: document.pages,
-            outline: document.outline,
+            outline: outline ? document.outline : nil,
+            outlineSource: outline ? document.outlineSource?.rawValue : nil,
             truncated: document.truncated,
-            annotations: annotations ? loadAnnotations(beside: url, libraryTarget: libraryTarget) : nil,
-            notes: notes ? loadNotes(beside: url, libraryTarget: libraryTarget) : nil
+            annotations: annotations ? loadAnnotations(beside: url, target: target) : nil,
+            notes: notes ? loadNotes(beside: url, target: target) : nil
         )
         if json {
             try SearchCLI.writeJSON(output)
         } else {
             print(output.path)
-            if outline {
-                printOutline(output.outline, indent: 0)
+            if outline, let entries = output.outline {
+                if let source = output.outlineSource {
+                    print("outline_source: \(source)")
+                }
+                printOutline(entries, indent: 0)
             }
             for page in output.pages {
                 print("--- page \(page.page) ---")
@@ -312,9 +326,10 @@ struct ReadCommand: AsyncParsableCommand {
         }
     }
 
-    private func loadAnnotations(beside url: URL, libraryTarget: LibraryPDFTarget?) -> [AnnotationRecord] {
-        if let target = libraryTarget,
-           let stored = try? AnnotationStore(library: target.store).list(attachmentKey: target.attachmentKey) {
+    private func loadAnnotations(beside url: URL, target: ResolvedPDFTarget) -> [AnnotationRecord] {
+        if let store = target.store,
+           let attachmentKey = target.attachmentKey,
+           let stored = try? AnnotationStore(library: store).list(attachmentKey: attachmentKey) {
             return stored.map {
                 AnnotationRecord(
                     key: $0.key,
@@ -368,9 +383,10 @@ struct ReadCommand: AsyncParsableCommand {
         }
     }
 
-    private func loadNotes(beside url: URL, libraryTarget: LibraryPDFTarget?) -> String {
-        if let target = libraryTarget,
-           let doc = try? target.store.notes(id: target.itemKey) {
+    private func loadNotes(beside url: URL, target: ResolvedPDFTarget) -> String {
+        if let store = target.store,
+           let itemKey = target.itemKey,
+           let doc = try? store.notes(id: itemKey) {
             return doc.fileText
         }
         let candidates = [
@@ -395,13 +411,95 @@ struct ReadCommand: AsyncParsableCommand {
     }
 }
 
+struct RenderCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "render",
+        abstract: "Render PDF pages to PNG images for visual inspection of equations, figures, and tables."
+    )
+
+    @Argument(help: "Item id (Zotero key, cite key, or arXiv id) or a local path when it contains /.")
+    var id: String
+
+    @Option(name: .long, help: "1-based pages, for example 4 or 4-5,19.")
+    var pages: String
+
+    @Option(name: .long, help: "Output resolution in DPI (72-300, default 150).")
+    var dpi: Int = 150
+
+    @Option(name: .long, help: "Output directory for PNG images (defaults to a temporary directory).")
+    var out: String?
+
+    @Flag(name: .long, help: "Print stable JSON.")
+    var json: Bool = false
+
+    @Option(name: .long, help: "Vault root. Defaults to vaultRoot in ~/.config/quillore/config.json.")
+    var vault: String?
+
+    @Flag(name: .long, help: "Suppress progress logs.")
+    var quiet: Bool = false
+
+    func run() async throws {
+        if quiet {
+            // Result only.
+        }
+        do {
+            guard dpi >= 72 && dpi <= 300 else {
+                throw LibraryError.invalidArgument("--dpi must be between 72 and 300")
+            }
+            let target = try await ResolvedPDFTarget.resolve(id: id, vault: vault)
+            let outputDir: URL
+            if let out {
+                outputDir = SearchCLI.expand(out)
+            } else {
+                let bucket = target.itemKey ?? Self.shortHash(target.fileURL.path)
+                outputDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("quillore-renders", isDirectory: true)
+                    .appendingPathComponent(bucket, isDirectory: true)
+            }
+            let result = try QuilloreSearch.render(
+                url: target.fileURL,
+                pages: pages,
+                dpi: dpi,
+                outputDirectory: outputDir
+            )
+            if json {
+                try SearchCLI.writeJSON(result)
+            } else if !quiet {
+                for rendered in result.pages {
+                    print("p.\(rendered.page)\t\(rendered.width)x\(rendered.height)\t\(rendered.imagePath)")
+                }
+            }
+        } catch let code as ExitCode {
+            throw code
+        } catch {
+            throw SearchCLI.fail(error, json: json)
+        }
+    }
+
+    private static func shortHash(_ value: String) -> String {
+        let digest = SHA256.hash(data: Data(value.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 private struct ReadOutput: Encodable {
     var path: String
     var pages: [ReadPage]
-    var outline: [OutlineEntry]
+    var outline: [OutlineEntry]?
+    var outlineSource: String?
     var truncated: Bool
     var annotations: [AnnotationRecord]?
     var notes: String?
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case pages
+        case outline
+        case outlineSource = "outline_source"
+        case truncated
+        case annotations
+        case notes
+    }
 }
 
 private struct AnnotationRecord: Codable, Equatable {

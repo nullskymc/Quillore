@@ -40,6 +40,20 @@ public enum QuilloreSearch {
         )
     }
 
+    public static func render(
+        url: URL,
+        pages: String,
+        dpi: Int = 150,
+        outputDirectory: URL
+    ) throws -> RenderDocument {
+        try DocumentReader.render(
+            url: url,
+            pages: pages,
+            dpi: dpi,
+            outputDirectory: outputDirectory
+        )
+    }
+
     public static func appendNote(_ text: String, to noteURL: URL) throws {
         try NoteWriter.append(text: text, to: noteURL)
     }

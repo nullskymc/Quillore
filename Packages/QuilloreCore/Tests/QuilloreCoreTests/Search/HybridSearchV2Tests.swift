@@ -533,6 +533,87 @@ struct HybridSearchV2Tests {
         #expect(filtered.results[0].denseScore > 0.99)
     }
 
+    @Test func topPapersAndPerPaperAggregationPreventDenseAndBM25Starvation() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        let dom1 = VectorMath.l2Normalize([0.95, 0.3122, 0, 0])
+        let dom2 = VectorMath.l2Normalize([0.90, 0.4359, 0, 0])
+        let dom3 = VectorMath.l2Normalize([0.85, 0.5268, 0, 0])
+        let fourth = VectorMath.l2Normalize([0.70, 0.7141, 0, 0])
+
+        try fixture.store.database.write { db in
+            for (idx, item) in [("D1", dom1), ("D2", dom2), ("D3", dom3)] {
+                try insertItem(db, key: idx, title: "Dominant Paper \(idx)", abstract: "null space projection")
+                try insertAttachment(db, key: "A\(idx)", item: idx)
+                for c in 0..<100 {
+                    try insertChunk(
+                        db,
+                        id: "\(idx)-c\(String(format: "%03d", c))",
+                        item: idx,
+                        attachment: "A\(idx)",
+                        page: c / 10 + 1,
+                        index: c % 10,
+                        text: "null space projection editing chunk \(c)",
+                        vector: item,
+                        insertFTS: true
+                    )
+                }
+                try insertFTSItem(db, itemKey: idx, title: "Dominant Paper \(idx)", abstract: "null space projection")
+            }
+
+            try insertItem(db, key: "FOURTH", title: "Fourth Related Paper", abstract: "model editing")
+            try insertAttachment(db, key: "AFOURTH", item: "FOURTH")
+            try insertChunk(
+                db,
+                id: "fourth-c000",
+                item: "FOURTH",
+                attachment: "AFOURTH",
+                page: 1,
+                index: 0,
+                text: "null space projection editing baseline",
+                vector: fourth,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "FOURTH", title: "Fourth Related Paper", abstract: "model editing")
+        }
+
+        // Verify VectorMatrix.topPapers directly (with activeDimension & masking)
+        let matrix = try fixture.store.database.read { db in
+            try VectorMatrix.load(from: db, dimension: 4)
+        }
+        let topPapers = try matrix.topPapers(query: queryVec, paperLimit: 10, maxPassagesPerPaper: 2)
+        #expect(topPapers.map(\.itemKey) == ["D1", "D2", "D3", "FOURTH"])
+        #expect(topPapers[0].passages.count == 2)
+        #expect(topPapers[3].passages.count == 1)
+        #expect(abs(topPapers[3].bestScore - 0.70) < 1e-4)
+
+        let masked = try matrix.topPapers(query: queryVec, allowedItemKeys: ["D2", "FOURTH"], paperLimit: 5, maxPassagesPerPaper: 3, activeDimension: 2)
+        #expect(masked.map(\.itemKey) == ["D2", "FOURTH"])
+
+        // Even with denseCandidateLimit = 200 and bodyCandidateLimit = 200 (< 300 dominant chunks),
+        // FOURTH must retain its true denseScore and lexicalScore instead of dropping to dense_score = 0.
+        let cfg = RRFConfig(denseCandidateLimit: 200, bodyCandidateLimit: 200, maxPassagesPerPaper: 3)
+        let response = try VaultSearch(store: fixture.store).search(
+            query: "null space projection editing",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .hybrid,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil,
+            matrix: matrix,
+            config: cfg
+        )
+
+        #expect(response.results.map(\.itemKey) == ["D1", "D2", "D3", "FOURTH"])
+        let fourthHit = try #require(response.results.first { $0.itemKey == "FOURTH" })
+        #expect(fourthHit.denseScore > 0.69)
+        #expect(fourthHit.lexicalScore > 0)
+        #expect(fourthHit.passages.count == 1)
+    }
+
     // MARK: - Test Helpers
 
     private struct VaultFixture {
