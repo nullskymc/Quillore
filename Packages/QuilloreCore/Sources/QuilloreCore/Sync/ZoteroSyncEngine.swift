@@ -750,11 +750,12 @@ public struct ZoteroSyncEngine: Sendable {
             var body: [String: Any]?
             if let bodyJSON = payload.bodyJSON, let bodyData = bodyJSON.data(using: .utf8),
                let parsed = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
-                body = parsed
+                body = ZoteroItemSchema.sanitizeOutboxObject(parsed, entityType: row.entityType)
             }
             return Mutation(version: payload.version, object: body, base: payload.base, local: payload.local)
         }
-        return Mutation(version: jsonInt(object["version"]) ?? 0, object: object, base: nil, local: nil)
+        let sanitized = ZoteroItemSchema.sanitizeOutboxObject(object, entityType: row.entityType)
+        return Mutation(version: jsonInt(sanitized["version"]) ?? 0, object: sanitized, base: nil, local: nil)
     }
 
     private func writeOne(
@@ -820,7 +821,11 @@ public struct ZoteroSyncEngine: Sendable {
         if let title = merge.title { object["title"] = title }
         if let year = merge.year { object["date"] = year }
         if let doi = merge.doi { object["DOI"] = doi }
-        if let venue = merge.venue { object["publicationTitle"] = venue }
+        if let venue = merge.venue {
+            let itemType = (object["itemType"] as? String) ?? ""
+            let venueKey = ZoteroItemSchema.venueFieldKey(for: itemType)
+            object[venueKey] = venue
+        }
         object["tags"] = merge.tags.retained.sorted().map { ["tag": $0, "type": 0] }
         if case .resolved(let markdown) = merge.note {
             let isNote = (object["itemType"] as? String) == "note" || (local?["itemType"] as? String) == "note"
@@ -829,7 +834,7 @@ public struct ZoteroSyncEngine: Sendable {
             }
         }
         object["version"] = version
-        return object
+        return ZoteroItemSchema.sanitizeItemObject(object)
     }
 
     private func remoteVersion(_ data: Data) -> Int? {

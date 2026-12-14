@@ -55,20 +55,58 @@ public enum AppSearchError: Error, Equatable, Sendable, CustomStringConvertible 
     }
 }
 
+public enum SearchExecutionSource: String, Codable, Equatable, Sendable {
+    case local
+    case remote
+    case localLexicalFallback
+}
+
+public struct SearchServiceResult: Equatable, Sendable {
+    public var response: SearchResponse
+    public var warning: String?
+    public var source: SearchExecutionSource
+
+    public init(response: SearchResponse, warning: String?, source: SearchExecutionSource) {
+        self.response = response
+        self.warning = warning
+        self.source = source
+    }
+}
+
+public struct SearchServiceStatus: Equatable, Sendable {
+    public var modelLoaded: Bool
+    public var matrixLoaded: Bool
+    public var idleSeconds: Int
+
+    public init(modelLoaded: Bool, matrixLoaded: Bool, idleSeconds: Int) {
+        self.modelLoaded = modelLoaded
+        self.matrixLoaded = matrixLoaded
+        self.idleSeconds = idleSeconds
+    }
+}
+
 /// Loads the embedding model and chunk `VectorMatrix` on the first semantic or hybrid query,
 /// reuses them across later queries (invalidating the matrix automatically via SQLite
 /// `PRAGMA data_version` on external writes), and drops both after `idle` with no queries.
+/// When a remote search host is configured, hybrid/semantic searches route to `RemoteSearchClient`
+/// and automatically fall back to local lexical (FTS5) search on timeout or host failure.
 public actor QuilloreSearchService {
-    public static let shared = QuilloreSearchService()
+    public static let shared = QuilloreSearchService(
+        remoteConfigurationProvider: { RemoteSearchConfiguration.load() }
+    )
 
     private let loadEmbedder: @Sendable () async throws -> LoadedEmbedder
     private let matrixDimension: Int
     private let onMatrixLoad: (@Sendable () async -> Void)?
     private let idle: Duration
+    private let remoteConfigurationProvider: @Sendable () -> RemoteSearchConfiguration?
+    private let remoteTransportFactory: @Sendable (TimeInterval) -> any HTTPTransport
 
     private var embedder: LoadedEmbedder?
+    private var embedderLoadTask: Task<LoadedEmbedder, Error>?
     private var cachedStore: (vaultRoot: URL, fileNumber: UInt64?, store: LibraryStore)?
     private var cachedMatrix: (vaultRoot: URL, dataVersion: Int64, matrix: VectorMatrix)?
+    private var cachedRemoteTransport: (timeout: TimeInterval, transport: any HTTPTransport)?
     private var epoch = 0
     private var releaseTask: Task<Void, Never>?
 
@@ -82,7 +120,9 @@ public actor QuilloreSearchService {
             let location = EmbeddingContract.modelLocation()
             return try await CoreMLEmbedder.load(modelURL: location.model, tokenizerURL: location.tokenizer)
         },
-        idle: Duration = .seconds(60)
+        idle: Duration = .seconds(60),
+        remoteConfigurationProvider: (@Sendable () -> RemoteSearchConfiguration?)? = nil,
+        remoteTransportFactory: (@Sendable (TimeInterval) -> any HTTPTransport)? = nil
     ) {
         self.loadEmbedder = {
             let created = try await loadEmbedder()
@@ -91,21 +131,180 @@ public actor QuilloreSearchService {
         self.matrixDimension = EmbeddingContract.vectorDimension
         self.onMatrixLoad = nil
         self.idle = idle
+        self.remoteConfigurationProvider = remoteConfigurationProvider ?? { nil }
+        self.remoteTransportFactory = remoteTransportFactory ?? { timeout in
+            URLSessionHTTPTransport(timeout: timeout, resourceTimeout: timeout)
+        }
     }
 
     internal init(
         loadTextEmbedder: @escaping @Sendable () async throws -> any TextEmbedder,
+        releaseTextEmbedder: (@Sendable (any TextEmbedder) -> Void)? = nil,
         matrixDimension: Int = EmbeddingContract.vectorDimension,
         onMatrixLoad: (@Sendable () async -> Void)? = nil,
-        idle: Duration = .seconds(60)
+        idle: Duration = .seconds(60),
+        remoteConfigurationProvider: (@Sendable () -> RemoteSearchConfiguration?)? = nil,
+        remoteTransportFactory: (@Sendable (TimeInterval) -> any HTTPTransport)? = nil
     ) {
         self.loadEmbedder = {
             let created = try await loadTextEmbedder()
-            return LoadedEmbedder(instance: created, release: {})
+            return LoadedEmbedder(instance: created, release: { releaseTextEmbedder?(created) })
         }
         self.matrixDimension = matrixDimension
         self.onMatrixLoad = onMatrixLoad
         self.idle = idle
+        self.remoteConfigurationProvider = remoteConfigurationProvider ?? { nil }
+        self.remoteTransportFactory = remoteTransportFactory ?? { timeout in
+            URLSessionHTTPTransport(timeout: timeout, resourceTimeout: timeout)
+        }
+    }
+
+    public var status: SearchServiceStatus {
+        SearchServiceStatus(
+            modelLoaded: embedder != nil,
+            matrixLoaded: cachedMatrix != nil,
+            idleSeconds: max(0, Int(idle.components.seconds))
+        )
+    }
+
+    public func search(
+        vaultRoot: URL,
+        query: String,
+        mode: SearchMode = .hybrid,
+        top: Int = 8,
+        collection: String? = nil,
+        tag: String? = nil,
+        year: String? = nil,
+        fallbackToLocalLexicalOnEmbedderError: Bool = true
+    ) async throws -> SearchServiceResult {
+        let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { throw SearchError.emptyQuery }
+
+        let limit = max(1, top)
+        let yearRange = try year.map { try YearRange.parse($0) }
+        let normalizedRoot = vaultRoot.standardizedFileURL
+
+        if let remoteConfig = remoteConfigurationProvider(), remoteConfig.isEnabled, mode != .lexical {
+            let started = Date()
+            let transport = borrowRemoteTransport(timeout: remoteConfig.timeout)
+            let client = RemoteSearchClient(configuration: remoteConfig, transport: transport)
+            let params = RemoteSearchParams(
+                query: cleaned,
+                mode: mode,
+                top: limit,
+                collection: collection,
+                tag: tag,
+                year: year
+            )
+            do {
+                let remoteResult = try await client.search(params)
+                let localized = localizeFolderPaths(remoteResult.searchResponse, vaultRoot: normalizedRoot)
+                return SearchServiceResult(
+                    response: localized,
+                    warning: remoteResult.warning,
+                    source: .remote
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as RemoteSearchError {
+                let store = try borrowStore(vaultRoot: normalizedRoot)
+                let fallback = try VaultSearch(store: store).search(
+                    query: cleaned,
+                    embedder: IdleEmbedder(),
+                    mode: .lexical,
+                    top: limit,
+                    collection: collection,
+                    tag: tag,
+                    year: yearRange,
+                    matrix: nil
+                )
+                let elapsed = max(0, Int(Date().timeIntervalSince(started) * 1000))
+                let timedFallback = SearchResponse(
+                    query: fallback.query,
+                    mode: fallback.mode,
+                    tookMs: max(elapsed, fallback.tookMs),
+                    results: fallback.results
+                )
+                return SearchServiceResult(
+                    response: timedFallback,
+                    warning: Self.remoteFallbackWarning(error),
+                    source: .localLexicalFallback
+                )
+            } catch {
+                let store = try borrowStore(vaultRoot: normalizedRoot)
+                let fallback = try VaultSearch(store: store).search(
+                    query: cleaned,
+                    embedder: IdleEmbedder(),
+                    mode: .lexical,
+                    top: limit,
+                    collection: collection,
+                    tag: tag,
+                    year: yearRange,
+                    matrix: nil
+                )
+                let elapsed = max(0, Int(Date().timeIntervalSince(started) * 1000))
+                let timedFallback = SearchResponse(
+                    query: fallback.query,
+                    mode: fallback.mode,
+                    tookMs: max(elapsed, fallback.tookMs),
+                    results: fallback.results
+                )
+                return SearchServiceResult(
+                    response: timedFallback,
+                    warning: Self.remoteFallbackWarning(error),
+                    source: .localLexicalFallback
+                )
+            }
+        }
+
+        epoch += 1
+        releaseTask?.cancel()
+        releaseTask = nil
+
+        let store = try borrowStore(vaultRoot: normalizedRoot)
+        let chunkCount = try store.database.read { database in
+            try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM chunks") ?? 0
+        }
+
+        var warning: String?
+        var used = mode
+        let activeEmbedder: any TextEmbedder
+        if mode == .lexical || chunkCount == 0 {
+            activeEmbedder = IdleEmbedder()
+        } else {
+            do {
+                activeEmbedder = try await borrowEmbedder()
+            } catch let error as EmbedderError {
+                guard fallbackToLocalLexicalOnEmbedderError else {
+                    throw error
+                }
+                used = .lexical
+                activeEmbedder = IdleEmbedder()
+                warning = Self.fallbackWarning(error)
+            }
+        }
+
+        let matrix: VectorMatrix?
+        if used != .lexical && chunkCount > 0 {
+            matrix = try await borrowMatrix(vaultRoot: normalizedRoot, store: store)
+        } else {
+            matrix = nil
+        }
+
+        let response = try VaultSearch(store: store).search(
+            query: cleaned,
+            embedder: activeEmbedder,
+            mode: used,
+            top: limit,
+            collection: collection,
+            tag: tag,
+            year: yearRange,
+            matrix: matrix
+        )
+        if self.embedder != nil || self.cachedMatrix != nil || self.cachedStore != nil {
+            scheduleRelease()
+        }
+        return SearchServiceResult(response: response, warning: warning, source: .local)
     }
 
     public func query(
@@ -120,20 +319,6 @@ public actor QuilloreSearchService {
         let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw AppSearchError.emptyQuery }
         let started = Date()
-        epoch += 1
-        releaseTask?.cancel()
-        releaseTask = nil
-
-        let normalizedRoot = vaultRoot.standardizedFileURL
-        let store = try borrowStore(vaultRoot: normalizedRoot)
-        let chunkCount: Int
-        do {
-            chunkCount = try store.database.read { database in
-                try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM chunks") ?? 0
-            }
-        } catch {
-            throw AppSearchError.failed
-        }
 
         let limit = min(50, max(1, top))
         let collection = collectionKey.flatMap { value -> String? in
@@ -141,58 +326,45 @@ public actor QuilloreSearchService {
             if trimmed.isEmpty || trimmed == "all" || trimmed == "recent" || trimmed == "unfiled" { return nil }
             return trimmed
         }
-        let yearRange: YearRange?
+
+        let result: SearchServiceResult
         do {
-            yearRange = try year.map { try YearRange.parse(String($0)) }
-        } catch {
-            throw AppSearchError.failed
-        }
-
-        var warning: String?
-        var used = mode
-        let activeEmbedder: any TextEmbedder
-        if mode == .lexical || chunkCount == 0 {
-            activeEmbedder = IdleEmbedder()
-        } else {
-            do {
-                activeEmbedder = try await borrowEmbedder()
-            } catch let error as EmbedderError {
-                used = .lexical
-                activeEmbedder = IdleEmbedder()
-                warning = Self.fallbackWarning(error)
-            }
-        }
-
-        let matrix: VectorMatrix?
-        if used != .lexical && chunkCount > 0 {
-            do {
-                matrix = try await borrowMatrix(vaultRoot: normalizedRoot, store: store)
-            } catch {
-                throw AppSearchError.failed
-            }
-        } else {
-            matrix = nil
-        }
-
-        let response: SearchResponse
-        do {
-            response = try VaultSearch(store: store).search(
+            result = try await search(
+                vaultRoot: vaultRoot,
                 query: cleaned,
-                embedder: activeEmbedder,
-                mode: used,
+                mode: mode,
                 top: limit,
                 collection: collection,
                 tag: tag,
-                year: yearRange,
-                matrix: matrix
+                year: year.map(String.init),
+                fallbackToLocalLexicalOnEmbedderError: true
             )
+        } catch let error as AppSearchError {
+            throw error
+        } catch let error as LibraryError {
+            switch error {
+            case .vaultNotFound, .databaseNotFound:
+                throw AppSearchError.invalidVault
+            default:
+                throw AppSearchError.failed
+            }
         } catch is SearchError {
             throw AppSearchError.failed
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw AppSearchError.failed
         }
-        let attachments = try pdfKeys(store: store, itemKeys: response.results.map(\.itemKey))
-        let hits = response.results.map { hit in
+
+        let normalizedRoot = vaultRoot.standardizedFileURL
+        let attachments: [String: String]
+        if let store = try? borrowStore(vaultRoot: normalizedRoot) {
+            attachments = (try? pdfKeys(store: store, itemKeys: result.response.results.map(\.itemKey))) ?? [:]
+        } else {
+            attachments = [:]
+        }
+
+        let hits = result.response.results.map { hit in
             AppSearchHit(
                 itemKey: hit.itemKey,
                 score: hit.score,
@@ -201,16 +373,20 @@ public actor QuilloreSearchService {
                 attachmentKey: attachments[hit.itemKey]
             )
         }
-        if self.embedder != nil || self.cachedMatrix != nil || self.cachedStore != nil {
-            scheduleRelease()
-        }
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-        return AppSearchResponse(results: hits, mode: used.rawValue, elapsedMs: max(elapsed, 0), warning: warning)
+        return AppSearchResponse(
+            results: hits,
+            mode: result.response.mode,
+            elapsedMs: max(elapsed, 0),
+            warning: result.warning
+        )
     }
 
     public func invalidateEmbedder() {
         releaseTask?.cancel()
         releaseTask = nil
+        embedderLoadTask?.cancel()
+        embedderLoadTask = nil
         embedder?.release()
         embedder = nil
         cachedMatrix = nil
@@ -219,6 +395,55 @@ public actor QuilloreSearchService {
 
     internal var hasCachedMatrix: Bool {
         cachedMatrix != nil
+    }
+
+    private func borrowRemoteTransport(timeout: TimeInterval) -> any HTTPTransport {
+        if let cachedRemoteTransport, cachedRemoteTransport.timeout == timeout {
+            return cachedRemoteTransport.transport
+        }
+        let transport = remoteTransportFactory(timeout)
+        cachedRemoteTransport = (timeout, transport)
+        return transport
+    }
+
+    private func localizeFolderPaths(_ response: SearchResponse, vaultRoot: URL) -> SearchResponse {
+        guard !response.results.isEmpty, let store = try? borrowStore(vaultRoot: vaultRoot) else {
+            return response
+        }
+        let keys = Array(Set(response.results.map(\.itemKey)))
+        guard let relativeByItem = try? store.database.read({ database -> [String: String] in
+            var map: [String: String] = [:]
+            let batchSize = 500
+            var index = 0
+            while index < keys.count {
+                let end = min(index + batchSize, keys.count)
+                let batch = Array(keys[index..<end])
+                let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                let rows = try Row.fetchAll(
+                    database,
+                    sql: "SELECT zotero_key, folder_rel_path FROM items WHERE zotero_key IN (\(placeholders))",
+                    arguments: StatementArguments(batch)
+                )
+                for row in rows {
+                    let key: String = row["zotero_key"]
+                    let relPath: String = row["folder_rel_path"]
+                    map[key] = relPath
+                }
+                index = end
+            }
+            return map
+        }) else {
+            return response
+        }
+        var localized = response
+        localized.results = response.results.map { hit in
+            var copy = hit
+            if let rel = relativeByItem[hit.itemKey] {
+                copy.folderPath = store.absolutePath(rel) ?? store.vaultRoot.storagePath
+            }
+            return copy
+        }
+        return localized
     }
 
     private func borrowStore(vaultRoot: URL) throws -> LibraryStore {
@@ -268,9 +493,32 @@ public actor QuilloreSearchService {
 
     private func borrowEmbedder() async throws -> any TextEmbedder {
         if let embedder { return embedder.instance }
-        let created = try await loadEmbedder()
-        embedder = created
-        return created.instance
+        if let existing = embedderLoadTask {
+            let created = try await existing.value
+            return self.embedder?.instance ?? created.instance
+        }
+        let loader = loadEmbedder
+        let task = Task<LoadedEmbedder, Error> {
+            try await loader()
+        }
+        embedderLoadTask = task
+        do {
+            let created = try await task.value
+            if embedderLoadTask == task {
+                embedderLoadTask = nil
+            }
+            if task.isCancelled {
+                created.release()
+                throw CancellationError()
+            }
+            self.embedder = created
+            return created.instance
+        } catch {
+            if embedderLoadTask == task {
+                embedderLoadTask = nil
+            }
+            throw error
+        }
     }
 
     private func scheduleRelease() {
@@ -288,7 +536,7 @@ public actor QuilloreSearchService {
     }
 
     private func release(ifEpoch stamp: Int) {
-        guard stamp == epoch else { return }
+        guard stamp == epoch, embedderLoadTask == nil else { return }
         embedder?.release()
         embedder = nil
         cachedMatrix = nil
@@ -333,6 +581,22 @@ public actor QuilloreSearchService {
         default:
             return "嵌入模型无法加载，已改为关键词检索。"
         }
+    }
+
+    private static func remoteFallbackWarning(_ error: Error) -> String {
+        if let remoteError = error as? RemoteSearchError {
+            switch remoteError {
+            case .timeout:
+                return "远程语义检索主机响应超时，已自动降级为本地关键词检索。"
+            case .unauthorized:
+                return "远程语义检索鉴权失败，已自动降级为本地关键词检索。"
+            case .unreachable:
+                return "远程语义检索主机不可达，已自动降级为本地关键词检索。"
+            case .httpError, .rpcError, .invalidResponse:
+                return "远程语义检索服务异常，已自动降级为本地关键词检索。"
+            }
+        }
+        return "远程语义检索不可用，已自动降级为本地关键词检索。"
     }
 }
 

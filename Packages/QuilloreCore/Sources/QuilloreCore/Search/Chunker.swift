@@ -103,7 +103,7 @@ public struct Chunker: Sendable {
         guard !pages.isEmpty else { return [] }
 
         let truncatedTitle = prepareTruncatedTitle()
-        let referenceStartPageIndex = max(1, Int(Double(pages.count) * 0.4))
+        let referenceStartPageIndex = min(4, max(1, Int(Double(pages.count) * 0.25)))
         var inReferences = false
         var chunks: [TextChunk] = []
 
@@ -517,7 +517,11 @@ public struct Chunker: Sendable {
         kept.reserveCapacity(lines.count)
 
         for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLine = String(line)
+            if EmbeddingContract.isGarbledControlText(rawLine) {
+                continue
+            }
+            let trimmed = EmbeddingContract.stripControlCharacters(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
             if !inReferences {
                 if allowReferencesStart && Self.isReferencesHeading(trimmed) {
                     inReferences = true

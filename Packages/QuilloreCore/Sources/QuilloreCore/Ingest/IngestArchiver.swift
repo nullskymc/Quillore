@@ -484,8 +484,7 @@ public struct IngestArchiver: Sendable {
             key: key,
             parent: parent,
             title: remote.title,
-            url: remote.url,
-            sha256: file.sha256
+            url: remote.url
         )
         try db.execute(
             sql: """
@@ -510,11 +509,10 @@ public struct IngestArchiver: Sendable {
         return (key, file)
     }
 
-    private func attachmentJSON(key: String, parent: String, title: String, url: String?, sha256: String) throws -> String {
+    private func attachmentJSON(key: String, parent: String, title: String, url: String?) throws -> String {
         var object: [String: Any] = [
             "collections": [String](),
             "contentType": "application/pdf",
-            "extra": "quillore_sha256: \(sha256)",
             "filename": "paper.pdf",
             "itemType": "attachment",
             "key": key,

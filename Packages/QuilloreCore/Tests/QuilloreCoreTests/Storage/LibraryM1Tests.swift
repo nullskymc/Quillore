@@ -234,7 +234,10 @@ struct LibraryM1Tests {
         #expect(try store.resolveItemKey("no-such-item") == nil)
         #expect(try store.resolveCollectionKey("COLLVIS1") == "COLLVIS1")
         #expect(try store.resolveCollectionKey("Test-Time Intelligence (TTI · TTA · TTT)/01 Vision TTA") == "COLLVIS1")
+        #expect(try store.resolveCollectionKey("Test-Time Intelligence (TTI / TTA / TTT)/01 Vision TTA") == "COLLVIS1")
         #expect(try store.resolveCollectionKey("01 Vision TTA") == "COLLVIS1")
+        #expect(try store.resolveCollectionKey("vision tta") == "COLLVIS1")
+        #expect(try store.resolveCollectionKey("Vision") == "COLLVIS1")
         do {
             _ = try store.resolveCollectionKey("Shared")
             Issue.record("Shared should be ambiguous")

@@ -109,7 +109,7 @@ sequenceDiagram
 ```
 
 - **不上传 PDF 二进制到 Zotero**。对 Zotero 的 `/items/{key}/file` 只有下载（把 Connector 留下的 `imported_file` 转存到本地再交给 BlobStore）。Quillore 自己入库的 PDF 不占 Zotero 存储额度。
-- 附件 `extra` 写一行 `quillore_sha256: <hex>`。另一台 Mac Pull 到元数据后，按 BlobStore 取真实 PDF。
+- 附件 SHA-256 仅保存在本地 SQLite `attachments.sha256` 与 BlobStore 元数据（不写入 Zotero 附件元数据）；另一台 Mac Pull 到元数据后，按 BlobStore `objectKey` 对账并取回真实 PDF。
 
 ---
 

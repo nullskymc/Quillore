@@ -184,6 +184,101 @@ struct SearchServiceTests {
         try await Task.sleep(for: .milliseconds(160))
         #expect(await service.hasCachedMatrix == false)
     }
+
+    @Test func concurrentColdQueriesShareSingleEmbedderLoad() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-concurrent-load-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try LibraryStore(vaultRoot: root)
+        let dim = EmbeddingContract.vectorDimension
+        var v1 = [Float](repeating: 0, count: dim)
+        v1[0] = 1
+        try store.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0001', 'preprint', 'Concurrent Paper', 'library/ITEM0001', '{}', 1, 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00001', 'ITEM0001', 'paper.pdf', 'application/pdf', 'library/ITEM0001/paper.pdf', 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c1', 'ITEM0001', 'ATT00001', 'abc', 1, 0, 'concurrent passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v1)]
+            )
+        }
+
+        let loads = LoadCounter()
+        let queryVector = v1
+        let service = QuilloreSearchService(
+            loadTextEmbedder: {
+                await loads.add()
+                try await Task.sleep(for: .milliseconds(80))
+                return ReleasableTestEmbedder(vector: queryVector)
+            },
+            releaseTextEmbedder: { embedder in
+                (embedder as? ReleasableTestEmbedder)?.release()
+            },
+            idle: .seconds(60)
+        )
+
+        let results = try await withThrowingTaskGroup(of: SearchServiceResult.self) { group in
+            for idx in 0..<4 {
+                group.addTask {
+                    try await service.search(vaultRoot: root, query: "query \(idx)", mode: .semantic, top: 3)
+                }
+            }
+            var collected: [SearchServiceResult] = []
+            for try await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        #expect(results.count == 4)
+        #expect(results.allSatisfy { $0.response.results.first?.itemKey == "ITEM0001" })
+        #expect(await loads.count == 1)
+
+        // Follow-up query must still succeed without EmbedderError.released.
+        let followUp = try await service.search(vaultRoot: root, query: "follow up", mode: .semantic, top: 3)
+        #expect(followUp.response.results.first?.itemKey == "ITEM0001")
+        #expect(await loads.count == 1)
+    }
+}
+
+private final class ReleasableTestEmbedder: TextEmbedder, @unchecked Sendable {
+    let vector: [Float]
+    private let lock = NSLock()
+    private var released = false
+
+    init(vector: [Float]) {
+        self.vector = vector
+    }
+
+    func release() {
+        lock.withLock {
+            released = true
+        }
+    }
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        let isReleased = lock.withLock { released }
+        if isReleased {
+            throw EmbedderError.released
+        }
+        return vector
+    }
 }
 
 private struct FixedTestEmbedder: TextEmbedder {

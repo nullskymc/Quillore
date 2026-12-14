@@ -5,7 +5,7 @@ import XCTest
 
 final class ANEParityTests: XCTestCase {
     func testEmbeddingContractV2Constants() {
-        XCTAssertEqual(EmbeddingContract.embedderID, "qwen3-embedding-0.6b-s128-int8-v2")
+        XCTAssertEqual(EmbeddingContract.embedderID, "qwen3-embedding-0.6b-s128-int8-v3")
         XCTAssertEqual(EmbeddingContract.sequenceLength, 128)
         XCTAssertEqual(EmbeddingContract.padTokenID, 151643)
         XCTAssertEqual(EmbeddingContract.eosTokenID, 151643)
@@ -126,7 +126,7 @@ final class ANEParityTests: XCTestCase {
         }
         defer { embedder.release() }
 
-        XCTAssertEqual(embedder.embedderID, "qwen3-embedding-0.6b-s128-int8-v2")
+        XCTAssertEqual(embedder.embedderID, "qwen3-embedding-0.6b-s128-int8-v3")
         let count = embedder.tokenCount(for: "entropy minimization for source-free domain adaptation")
         XCTAssertNotNil(count)
         XCTAssertGreaterThan(count ?? 0, 3)

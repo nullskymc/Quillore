@@ -226,15 +226,21 @@ extension LibraryStore {
             if let issue { zoteroObject["issue"] = issue }
             if let place { zoteroObject["place"] = place }
             if let venue {
-                let venueKey = CRUDHelpers.venueFieldKey(for: itemType)
+                let venueKey = ZoteroItemSchema.venueFieldKey(for: itemType)
                 if venueKey != "publisher" || zoteroObject["publisher"] == nil {
                     zoteroObject[venueKey] = venue
                 }
             }
-            if let arxivID, itemType == "preprint" {
+            if let arxivID, ZoteroItemSchema.allows(field: "archiveID", itemType: itemType) {
                 zoteroObject["archiveID"] = "arXiv:\(arxivID)"
             }
+            zoteroObject = ZoteroItemSchema.sanitizeItemObject(
+                zoteroObject,
+                itemType: itemType
+            )
 
+            let resolvedExtra = CRUDHelpers.trimmedNonEmpty(zoteroObject["extra"] as? String)
+            let resolvedVenue = ZoteroVenue.extract(from: zoteroObject)
             let rawZoteroJSON = try StableJSON.string(from: zoteroObject, pretty: false)
 
             try db.execute(
@@ -243,7 +249,7 @@ extension LibraryStore {
                     zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
                     abstract, cite_key, folder_rel_path, extra, raw_zotero_json, version, sync_state,
                     last_synced_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 'dirty', NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'dirty', NULL, ?, ?)
                 """,
                 arguments: [
                     itemKey,
@@ -252,13 +258,14 @@ extension LibraryStore {
                     creatorsJSON,
                     year,
                     effectiveDateRaw,
-                    venue ?? publisher,
+                    resolvedVenue,
                     doi,
                     arxivID,
                     url,
                     abstract,
                     citeKey,
                     folderRelPath,
+                    resolvedExtra,
                     rawZoteroJSON,
                     now,
                     now,
@@ -413,7 +420,7 @@ extension LibraryStore {
             if let rawVenue = patch.venue {
                 let cleaned = CRUDHelpers.trimmedNonEmpty(rawVenue)
                 newVenue = cleaned
-                let targetKey = CRUDHelpers.venueFieldKey(for: newItemType)
+                let targetKey = ZoteroItemSchema.venueFieldKey(for: newItemType)
                 if let cleaned {
                     zoteroObject[targetKey] = cleaned
                     for otherKey in CRUDHelpers.primaryVenueKeys where otherKey != targetKey {
@@ -481,15 +488,20 @@ extension LibraryStore {
             }
 
             let newArxivID: String?
+            var explicitArxivForSanitize: String?
             if let rawArxiv = patch.arxivID {
                 let cleaned = IngestIdentity.arxiv(CRUDHelpers.trimmedNonEmpty(rawArxiv))
                 newArxivID = cleaned
-                if newItemType == "preprint" {
+                if ZoteroItemSchema.allows(field: "archiveID", itemType: newItemType) {
                     if let cleaned {
                         zoteroObject["archiveID"] = "arXiv:\(cleaned)"
                     } else {
                         zoteroObject.removeValue(forKey: "archiveID")
                     }
+                } else if let cleaned, newItemType != existingItemType {
+                    explicitArxivForSanitize = cleaned
+                } else if cleaned == nil {
+                    zoteroObject.removeValue(forKey: "archiveID")
                 }
             } else {
                 newArxivID = existingArxivID
@@ -525,13 +537,23 @@ extension LibraryStore {
             zoteroObject["creators"] = zoteroCreators
             zoteroObject["version"] = version
 
+            zoteroObject = ZoteroItemSchema.sanitizeItemObject(
+                zoteroObject,
+                itemType: newItemType,
+                explicitArxivID: explicitArxivForSanitize
+            )
+
+            let resolvedVenue = patch.venue != nil
+                ? newVenue
+                : (newItemType != existingItemType ? ZoteroVenue.extract(from: zoteroObject) : existingVenue)
+            let resolvedExtra = CRUDHelpers.trimmedNonEmpty(zoteroObject["extra"] as? String)
             let updatedRawJSON = try StableJSON.string(from: zoteroObject, pretty: false)
 
             try db.execute(
                 sql: """
                 UPDATE items SET
                     item_type = ?, title = ?, creators_json = ?, year = ?, date_raw = ?, venue = ?,
-                    doi = ?, arxiv_id = ?, url = ?, abstract = ?, raw_zotero_json = ?
+                    doi = ?, arxiv_id = ?, url = ?, abstract = ?, extra = ?, raw_zotero_json = ?
                 WHERE zotero_key = ?
                 """,
                 arguments: [
@@ -540,11 +562,12 @@ extension LibraryStore {
                     newCreatorsJSON,
                     newYear,
                     newDateRaw,
-                    newVenue,
+                    resolvedVenue,
                     newDOI,
                     newArxivID,
                     newURL,
                     newAbstract,
+                    resolvedExtra,
                     updatedRawJSON,
                     itemKey,
                 ]
@@ -745,7 +768,6 @@ extension LibraryStore {
         let payloadObject: [String: Any] = [
             "collections": [String](),
             "contentType": "application/pdf",
-            "extra": "quillore_sha256: \(sha256)",
             "filename": destinationFilename,
             "itemType": "attachment",
             "key": context.attachmentKey,
@@ -1225,27 +1247,6 @@ private enum CRUDHelpers {
             "firstName": creator.firstName,
             "lastName": creator.lastName,
         ]
-    }
-
-    static func venueFieldKey(for itemType: String) -> String {
-        switch itemType {
-        case "conferencePaper":
-            return "proceedingsTitle"
-        case "preprint":
-            return "repository"
-        case "bookSection":
-            return "bookTitle"
-        case "webpage":
-            return "websiteTitle"
-        case "report":
-            return "institution"
-        case "thesis":
-            return "university"
-        case "book", "document":
-            return "publisher"
-        default:
-            return "publicationTitle"
-        }
     }
 
     static func mutableZoteroObject(from rawJSON: String) -> [String: Any] {

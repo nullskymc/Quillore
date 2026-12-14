@@ -276,6 +276,41 @@ public enum AttachmentFileSync {
         return true
     }
 
+    static func discoverRemoteDescriptor(
+        for row: AttachmentRecord,
+        blobStore: any BlobStore
+    ) async throws -> BlobDescriptor? {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func appendCandidate(_ candidate: String) {
+            guard !candidate.isEmpty, seen.insert(candidate).inserted else { return }
+            candidates.append(candidate)
+        }
+
+        appendCandidate(row.relPath)
+
+        let folder = (row.relPath as NSString).deletingLastPathComponent
+        if !folder.isEmpty,
+           let rawTitle = row.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty {
+            let sanitized = VaultPath.sanitizeFileName(rawTitle)
+            if !sanitized.isEmpty && !VaultPath.reservedSidecarFileNames.contains(sanitized.lowercased()) {
+                appendCandidate("\(folder)/\(sanitized)")
+                if LibraryStore.isPDF(contentType: row.contentType, filename: row.filename),
+                   !sanitized.lowercased().hasSuffix(".pdf") {
+                    appendCandidate("\(folder)/\(sanitized).pdf")
+                }
+            }
+        }
+
+        for candidate in candidates {
+            if let descriptor = try await blobStore.stat(objectKey: candidate, providerId: nil) {
+                return descriptor
+            }
+        }
+        return nil
+    }
+
     private static func discoverIfNeeded(
         _ row: AttachmentRecord,
         library: LibraryStore,
@@ -287,7 +322,7 @@ public enum AttachmentFileSync {
         guard row.localState == "missing" else { return false }
         guard AttachmentCatalog.blank(row.remoteBackend) && AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
         guard LibraryStore.isPDF(contentType: row.contentType, filename: row.filename) else { return false }
-        guard let descriptor = try await blobStore.stat(objectKey: row.relPath, providerId: nil) else { return false }
+        guard let descriptor = try await discoverRemoteDescriptor(for: row, blobStore: blobStore) else { return false }
         if dryRun {
             report.discovered += 1
             return false
@@ -524,6 +559,7 @@ struct AttachmentRecord: Sendable, Equatable {
     var key: String
     var parentItemKey: String
     var filename: String
+    var title: String?
     var contentType: String
     var relPath: String
     var sha256: String?
@@ -543,7 +579,7 @@ enum AttachmentCatalog {
             try Row.fetchAll(
                 db,
                 sql: """
-                SELECT zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
+                SELECT zotero_key, parent_item_key, filename, title, content_type, rel_path, sha256, size_bytes,
                        local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
                        zotero_link_mode, last_accessed_at
                 FROM attachments
@@ -558,7 +594,7 @@ enum AttachmentCatalog {
             try Row.fetchOne(
                 db,
                 sql: """
-                SELECT zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
+                SELECT zotero_key, parent_item_key, filename, title, content_type, rel_path, sha256, size_bytes,
                        local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
                        zotero_link_mode, last_accessed_at
                 FROM attachments
@@ -622,10 +658,13 @@ enum AttachmentCatalog {
     }
 
     static func markDiscovered(_ library: LibraryStore, key: String, descriptor: BlobDescriptor, backend: String, now: Int64) throws {
+        let adoptedFilename = (descriptor.objectKey as NSString).lastPathComponent
         try library.database.write { db in
             try db.execute(
                 sql: """
                 UPDATE attachments SET
+                    filename = CASE WHEN local_state = 'missing' THEN ? ELSE filename END,
+                    rel_path = CASE WHEN local_state = 'missing' THEN ? ELSE rel_path END,
                     remote_backend = ?,
                     remote_object_key = ?,
                     remote_provider_id = ?,
@@ -636,6 +675,8 @@ enum AttachmentCatalog {
                 WHERE zotero_key = ?
                 """,
                 arguments: [
+                    adoptedFilename,
+                    descriptor.objectKey,
                     backend,
                     descriptor.objectKey,
                     descriptor.providerId,
@@ -763,6 +804,7 @@ enum AttachmentCatalog {
             key: row["zotero_key"],
             parentItemKey: row["parent_item_key"],
             filename: row["filename"],
+            title: row["title"],
             contentType: row["content_type"],
             relPath: row["rel_path"],
             sha256: row["sha256"],

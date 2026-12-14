@@ -612,7 +612,11 @@ private func mergeDirtyItem(
     if let title = merge.title { fields["title"] = title }
     if let year = merge.year { fields["date"] = year }
     if let doi = merge.doi { fields["DOI"] = doi }
-    if let venue = merge.venue { fields["publicationTitle"] = venue }
+    if let venue = merge.venue {
+        let venueKey = ZoteroItemSchema.venueFieldKey(for: data.itemType)
+        fields[venueKey] = venue
+    }
+    fields = ZoteroItemSchema.sanitizeItemObject(fields, itemType: data.itemType)
     let keptTags = merge.tags.retained.sorted()
     fields["tags"] = keptTags.map { name in
         ["tag": name, "type": remoteTags.first { $0.name == name }?.type ?? 0]

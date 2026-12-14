@@ -336,7 +336,7 @@ public protocol BlobStore: Sendable {
 - **`full`**：同步时把远端 PDF 拉到本地 `library/`。
 - **`on_demand`**：打开或 CLI 读取时，若 `local_state == 'missing'` 且远端可取，通过 `BlobStore.get` 落到本地，并把 `local_state` 改成 `present`、更新 `last_accessed_at`。
 - **LRU**：本地 PDF 总字节超过 `maxCacheGB` 时，按 `last_accessed_at` 从旧到新删本地副本并标 `missing`。候选必须同时满足：`local_state == 'present'`、已有远端 backend 与 object key、库里的 `sha256` 与文件一致。`dirty`、还没备份到远端、或哈希对不上的文件不会被清掉。
-- 附件条目的 `extra` 里记一行 `quillore_sha256: <hex>`。Google Drive 的 `appProperties.quillore_sha256` 是同一份哈希，给冷启动对账用。
+- 附件 SHA-256 仅记在本地 SQLite `attachments.sha256`（不写入 Zotero 附件的 `extra` 字段，因为 Zotero API 的 `attachment` 类型没有 `extra`）。Google Drive 的 `appProperties.quillore_sha256` 是同一份哈希，给冷启动对账用。
 
 打开 PDF 时若本地没有文件，`quillore://pdf/<attachmentKey>` 立刻返回 **404**，JSON 为 `{"category":"missing","local_state":"...","downloadable":true|false}`，不在 scheme handler 里阻塞下载。前端再调桥 `attachments.materialize`，进度用事件 `attachment.download`。
 

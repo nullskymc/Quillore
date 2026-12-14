@@ -422,6 +422,23 @@ struct IngestJSONKey: CodingKey, Hashable {
 /// Official Zotero item fields (schema served by `https://api.zotero.org/schema`).
 /// Title is stored on `ZoteroItemData.title`, not in `fields`.
 public enum ZoteroItemSchema {
+    public static let structuralKeys: Set<String> = [
+        "key",
+        "version",
+        "itemType",
+        "title",
+        "creators",
+        "tags",
+        "collections",
+        "relations",
+        "dateAdded",
+        "dateModified",
+    ]
+
+    public static func hasSchema(for itemType: String) -> Bool {
+        fieldTable[itemType] != nil
+    }
+
     public static func allows(field: String, itemType: String) -> Bool {
         fields(for: itemType).contains(field)
     }
@@ -436,6 +453,124 @@ public enum ZoteroItemSchema {
 
     public static func creatorTypes(for itemType: String) -> Set<String> {
         creatorTable[itemType] ?? ["author", "contributor"]
+    }
+
+    public static func venueFieldKey(for itemType: String) -> String {
+        switch itemType {
+        case "conferencePaper":
+            return "proceedingsTitle"
+        case "preprint":
+            return "repository"
+        case "bookSection":
+            return "bookTitle"
+        case "webpage":
+            return "websiteTitle"
+        case "report":
+            return "institution"
+        case "thesis":
+            return "university"
+        case "book", "document":
+            return "publisher"
+        default:
+            return "publicationTitle"
+        }
+    }
+
+    /// Strips invalid fields from a Zotero attachment payload (`attachment` has no `extra` field).
+    public static func sanitizeAttachmentObject(_ object: [String: Any]) -> [String: Any] {
+        var result = object
+        result.removeValue(forKey: "extra")
+        return result
+    }
+
+    /// Filters a Zotero item `data` dictionary against the target `itemType` whitelist and
+    /// migrates non-empty `archiveID` into `extra` when the target type does not allow `archiveID`.
+    public static func sanitizeItemObject(
+        _ object: [String: Any],
+        itemType overrideType: String? = nil,
+        explicitArxivID: String? = nil
+    ) -> [String: Any] {
+        var result = object
+        let resolvedType = (overrideType ?? (result["itemType"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !resolvedType.isEmpty {
+            result["itemType"] = resolvedType
+        }
+        if resolvedType == "attachment" {
+            return sanitizeAttachmentObject(result)
+        }
+        if resolvedType == "note" || resolvedType == "annotation" || resolvedType.isEmpty {
+            return result
+        }
+
+        let explicitArxiv = explicitArxivID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedExplicit = explicitArxiv.flatMap { $0.isEmpty ? nil : ArxivIdentifier.normalize($0) }
+
+        if allows(field: "archiveID", itemType: resolvedType) {
+            if let normalizedExplicit {
+                result["archiveID"] = "arXiv:\(normalizedExplicit)"
+            }
+        } else if hasSchema(for: resolvedType) || normalizedExplicit != nil || result["archiveID"] != nil {
+            let existingArchive = (result["archiveID"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateArchive = normalizedExplicit.map { "arXiv:\($0)" }
+                ?? (existingArchive?.isEmpty == false ? existingArchive : nil)
+
+            if let candidateArchive,
+               !hasSchema(for: resolvedType) || allows(field: "extra", itemType: resolvedType) {
+                result["extra"] = mergingArchiveID(candidateArchive, intoExtra: result["extra"] as? String)
+            }
+            result.removeValue(forKey: "archiveID")
+        }
+
+        if hasSchema(for: resolvedType) {
+            let allowed = fields(for: resolvedType)
+            for key in Array(result.keys) where !structuralKeys.contains(key) && !allowed.contains(key) {
+                result.removeValue(forKey: key)
+            }
+        }
+        return result
+    }
+
+    /// Sanitizes any outbox Zotero JSON object (item or attachment).
+    public static func sanitizeOutboxObject(_ object: [String: Any], entityType: String) -> [String: Any] {
+        if entityType == "attachment" || (object["itemType"] as? String) == "attachment" {
+            return sanitizeAttachmentObject(object)
+        }
+        if entityType == "item" {
+            return sanitizeItemObject(object)
+        }
+        return object
+    }
+
+    private static func mergingArchiveID(_ archiveValue: String, intoExtra existingExtra: String?) -> String {
+        let trimmedExtra = existingExtra?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedArchive = archiveValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedArchive.isEmpty else { return trimmedExtra }
+
+        let lineToAppend: String
+        if let parsedArchive = ArxivIdentifier.parse(url: nil, doi: nil, extra: nil, archiveID: trimmedArchive) {
+            if !trimmedExtra.isEmpty,
+               let existingParsed = ArxivIdentifier.parse(url: nil, doi: nil, extra: trimmedExtra, archiveID: nil),
+               existingParsed == parsedArchive {
+                return trimmedExtra
+            }
+            lineToAppend = "arXiv:\(parsedArchive)"
+        } else {
+            let existingLines = trimmedExtra
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if existingLines.contains(where: { $0.caseInsensitiveCompare(trimmedArchive) == .orderedSame }) {
+                return trimmedExtra
+            }
+            lineToAppend = trimmedArchive
+        }
+
+        if trimmedExtra.isEmpty {
+            return lineToAppend
+        }
+        return trimmedExtra + "\n" + lineToAppend
     }
 
     private static let fieldTable: [String: Set<String>] = [

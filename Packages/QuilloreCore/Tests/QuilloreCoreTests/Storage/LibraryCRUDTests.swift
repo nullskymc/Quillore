@@ -240,6 +240,129 @@ struct LibraryCRUDTests {
         }
     }
 
+    @Test func updateItemTypeTransitionFiltersDisallowedFieldsAndMigratesArchiveIDToExtra() throws {
+        let vault = try TempVault()
+        defer { vault.cleanup() }
+
+        // 1. Preprint with non-empty archiveID, repository, genre -> conferencePaper
+        let preprintKey = try vault.store.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Scaling Test Paper",
+            authors: ["Alice Smith"],
+            year: 2026,
+            venue: "arXiv",
+            arxivID: "2609.01679"
+        ))
+        try vault.store.database.write { db in
+            let raw = try String.fetchOne(db, sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [preprintKey]) ?? "{}"
+            var obj = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            obj["genre"] = "preprint"
+            obj["extra"] = "Citation Key: Smith2026Scaling"
+            obj["version"] = 7
+            let seeded = try StableJSON.string(from: obj, pretty: false)
+            try db.execute(
+                sql: "UPDATE items SET extra = 'Citation Key: Smith2026Scaling', raw_zotero_json = ?, version = 7, sync_state = 'synced' WHERE zotero_key = ?",
+                arguments: [seeded, preprintKey]
+            )
+            try db.execute(sql: "DELETE FROM sync_outbox")
+        }
+
+        try vault.store.updateItem(key: preprintKey, patch: UpdateItemInput(
+            itemType: "conferencePaper",
+            venue: "ICLR 2027",
+            pages: "100-112"
+        ))
+
+        let confRow = try #require(try vault.store.database.read { db in
+            try Row.fetchOne(db, sql: "SELECT item_type, venue, extra, raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [preprintKey])
+        })
+        #expect((confRow["item_type"] as String) == "conferencePaper")
+        #expect((confRow["venue"] as String?) == "ICLR 2027")
+        let confExtra = try #require(confRow["extra"] as String?)
+        #expect(confExtra.contains("Citation Key: Smith2026Scaling"))
+        #expect(confExtra.contains("arXiv:2609.01679"))
+
+        let confJSON = try #require(JSONSerialization.jsonObject(with: Data((confRow["raw_zotero_json"] as String).utf8)) as? [String: Any])
+        #expect(confJSON["itemType"] as? String == "conferencePaper")
+        #expect(confJSON["proceedingsTitle"] as? String == "ICLR 2027")
+        #expect(confJSON["pages"] as? String == "100-112")
+        #expect(confJSON["archiveID"] == nil)
+        #expect(confJSON["repository"] == nil)
+        #expect(confJSON["genre"] == nil)
+        #expect(confJSON["extra"] as? String == confExtra)
+
+        let confOutbox = try vault.outbox(entityType: "item", entityKey: preprintKey)
+        #expect(confOutbox.count == 1)
+        let confOutboxObj = try #require(JSONSerialization.jsonObject(with: Data((confOutbox[0].payloadJSON ?? "{}").utf8)) as? [String: Any])
+        #expect(confOutboxObj["archiveID"] == nil)
+        #expect(confOutboxObj["repository"] == nil)
+        #expect(confOutboxObj["genre"] == nil)
+        #expect((confOutboxObj["extra"] as? String)?.contains("arXiv:2609.01679") == true)
+
+        // 2. Preprint with empty archiveID "" and arXiv already in extra -> journalArticle (no duplicate arXiv line)
+        let journalKey = try vault.store.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Already In Extra",
+            venue: "arXiv"
+        ))
+        try vault.store.database.write { db in
+            let raw = try String.fetchOne(db, sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [journalKey]) ?? "{}"
+            var obj = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            obj["archiveID"] = ""
+            obj["extra"] = "arXiv:2501.02497"
+            let seeded = try StableJSON.string(from: obj, pretty: false)
+            try db.execute(
+                sql: "UPDATE items SET extra = 'arXiv:2501.02497', raw_zotero_json = ?, sync_state = 'synced' WHERE zotero_key = ?",
+                arguments: [seeded, journalKey]
+            )
+            try db.execute(sql: "DELETE FROM sync_outbox")
+        }
+
+        try vault.store.updateItem(key: journalKey, patch: UpdateItemInput(
+            itemType: "journalArticle",
+            venue: "TMLR"
+        ))
+
+        let jRow = try #require(try vault.store.database.read { db in
+            try Row.fetchOne(db, sql: "SELECT extra, raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [journalKey])
+        })
+        #expect((jRow["extra"] as String?) == "arXiv:2501.02497")
+        let jObj = try #require(JSONSerialization.jsonObject(with: Data((jRow["raw_zotero_json"] as String).utf8)) as? [String: Any])
+        #expect(jObj["archiveID"] == nil)
+        #expect(jObj["repository"] == nil)
+        #expect(jObj["publicationTitle"] as? String == "TMLR")
+        #expect(jObj["extra"] as? String == "arXiv:2501.02497")
+
+        // 3. createItem filters disallowed fields (e.g. pages/publisher on preprint) and stores arXiv in extra for non-preprint
+        let filteredPreprintKey = try vault.store.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Filtered Preprint",
+            venue: "arXiv",
+            publisher: "ShouldBeFiltered",
+            pages: "1-5",
+            arxivID: "2401.09999"
+        ))
+        let fpRaw = try #require(try vault.store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [filteredPreprintKey])
+        })
+        let fpObj = try #require(JSONSerialization.jsonObject(with: Data(fpRaw.utf8)) as? [String: Any])
+        #expect(fpObj["publisher"] == nil)
+        #expect(fpObj["pages"] == nil)
+        #expect(fpObj["archiveID"] as? String == "arXiv:2401.09999")
+
+        let nonPreprintArxivKey = try vault.store.createItem(CreateItemInput(
+            itemType: "conferencePaper",
+            title: "Conference With Arxiv",
+            venue: "NeurIPS",
+            arxivID: "2402.01234"
+        ))
+        let npRaw = try #require(try vault.store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [nonPreprintArxivKey])
+        })
+        let npObj = try #require(JSONSerialization.jsonObject(with: Data(npRaw.utf8)) as? [String: Any])
+        #expect(npObj["archiveID"] == nil)
+    }
+
     @Test func deleteItemHandlesLocalOnlyAndSyncedVersionsAndTrashesFolder() throws {
         let vault = try TempVault()
         defer { vault.cleanup() }
@@ -348,6 +471,7 @@ struct LibraryCRUDTests {
         #expect(attObj["linkMode"] as? String == "imported_file")
         #expect(attObj["filename"] as? String == "paper.pdf")
         #expect(attObj["contentType"] as? String == "application/pdf")
+        #expect(attObj["extra"] == nil)
         #expect(attObj["version"] as? Int == 0)
 
         // Collection symlink projected

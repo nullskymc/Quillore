@@ -480,3 +480,26 @@ export function TerminalIcon(props: IconProps) {
     </Svg>
   )
 }
+
+export function ServerIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.75" y="3" width="12.5" height="4.75" rx="1.3" />
+      <rect x="2.75" y="10.25" width="12.5" height="4.75" rx="1.3" />
+      <circle cx="5.25" cy="5.38" r="0.65" fill="currentColor" stroke="none" />
+      <circle cx="5.25" cy="12.62" r="0.65" fill="currentColor" stroke="none" />
+      <path d="M8.5 5.38 H12.75 M8.5 12.62 H12.75" />
+    </Svg>
+  )
+}
+
+export function CpuIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="4.75" y="4.75" width="8.5" height="8.5" rx="1.6" />
+      <rect x="7" y="7" width="4" height="4" rx="0.6" />
+      <path d="M7 2.5 V4.75 M11 2.5 V4.75 M7 13.25 V15.5 M11 13.25 V15.5" />
+      <path d="M2.5 7 H4.75 M2.5 11 H4.75 M13.25 7 H15.5 M13.25 11 H15.5" />
+    </Svg>
+  )
+}

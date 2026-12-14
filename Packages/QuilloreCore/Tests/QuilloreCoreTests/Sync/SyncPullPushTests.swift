@@ -237,6 +237,93 @@ final class SyncPullPushTests: XCTestCase {
         XCTAssertTrue(requests.contains { $0.header(ZoteroHTTP.apiKeyHeader) == "test-api-key" })
     }
 
+    func testPushSanitizesLegacyBrokenItemAndAttachmentOutboxPayloads() async throws {
+        let root = try makeVault()
+        let store = try LibraryStore(vaultRoot: root)
+        let itemKeyBroken = "VN6J7MEX"
+        let attKeyBroken = "ATTK8899"
+        let brokenItemRaw = """
+        {"archiveID":"arXiv:2609.01679","collections":[],"creators":[],"extra":"Citation Key: Wang2026Test","genre":"preprint","itemType":"conferencePaper","key":"\(itemKeyBroken)","proceedingsTitle":"ICLR 2027","relations":{},"repository":"arXiv","tags":[],"title":"Legacy Broken Item","version":3}
+        """
+        let wrappedItemPayload = String(
+            decoding: try SyncJSON.encoder().encode(OutboxMutationPayload(
+                version: 3,
+                bodyJSON: brokenItemRaw,
+                base: syncSnapshot(title: "Legacy Broken Item"),
+                local: syncSnapshot(title: "Legacy Broken Item")
+            )),
+            as: UTF8.self
+        )
+        let brokenAttachmentPayload = """
+        {"collections":[],"contentType":"application/pdf","extra":"quillore_sha256: deadbeef","filename":"paper.pdf","itemType":"attachment","key":"\(attKeyBroken)","linkMode":"imported_file","parentItem":"\(itemKeyBroken)","relations":{},"tags":[],"title":"paper.pdf","version":0}
+        """
+        try store.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, folder_rel_path, extra, raw_zotero_json,
+                    version, sync_state, created_at, updated_at
+                ) VALUES (?, 'conferencePaper', 'Legacy Broken Item', '[]', 'library/VN6J7MEX', 'Citation Key: Wang2026Test', ?, 3, 'dirty', 1, 1)
+                """,
+                arguments: [itemKeyBroken, brokenItemRaw]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, sha256, local_state,
+                    zotero_link_mode, version, sync_state, updated_at
+                ) VALUES (?, ?, 'paper.pdf', 'application/pdf', 'library/VN6J7MEX/paper.pdf', 'deadbeef', 'present', 'imported_file', 0, 'dirty', 1)
+                """,
+                arguments: [attKeyBroken, itemKeyBroken]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, attempts, last_error, created_at)
+                VALUES ('item', ?, 'upsert', ?, ?, 5, '''archiveID'' is not a valid field for type ''conferencePaper''', 1)
+                """,
+                arguments: [itemKeyBroken, String(repeating: "a", count: 32), wrappedItemPayload]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, attempts, last_error, created_at)
+                VALUES ('attachment', ?, 'upsert', ?, ?, 139, '''extra'' is not a valid field for type ''attachment''', 1)
+                """,
+                arguments: [attKeyBroken, String(repeating: "b", count: 32), brokenAttachmentPayload]
+            )
+        }
+
+        let transport = ScriptedHTTPTransport([
+            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "20"], text: #"{"successful":{"0":{"key":"\#(itemKeyBroken)","version":4}},"unchanged":{},"failed":{}}"#),
+            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "21"], text: #"{"successful":{"0":{"key":"\#(attKeyBroken)","version":1}},"unchanged":{},"failed":{}}"#),
+        ])
+        let report = try await sync(root: root, transport: transport, pull: false, pushBatchSize: 50)
+        XCTAssertEqual(report.pushed, 2)
+
+        let requests = transport.recorded()
+        XCTAssertEqual(requests.count, 2)
+        let itemPosted = try XCTUnwrap((try JSONSerialization.jsonObject(with: requests[0].body ?? Data()) as? [[String: Any]])?.first)
+        XCTAssertEqual(itemPosted["itemType"] as? String, "conferencePaper")
+        XCTAssertNil(itemPosted["archiveID"])
+        XCTAssertNil(itemPosted["repository"])
+        XCTAssertNil(itemPosted["genre"])
+        let postedExtra = try XCTUnwrap(itemPosted["extra"] as? String)
+        XCTAssertTrue(postedExtra.contains("Citation Key: Wang2026Test"))
+        XCTAssertTrue(postedExtra.contains("arXiv:2609.01679"))
+
+        let attPosted = try XCTUnwrap((try JSONSerialization.jsonObject(with: requests[1].body ?? Data()) as? [[String: Any]])?.first)
+        XCTAssertEqual(attPosted["itemType"] as? String, "attachment")
+        XCTAssertNil(attPosted["extra"])
+
+        let repairedRow = try XCTUnwrap(try store.database.read { db in
+            try Row.fetchOne(db, sql: "SELECT extra, raw_zotero_json, last_synced_json, sync_state FROM items WHERE zotero_key = ?", arguments: [itemKeyBroken])
+        })
+        XCTAssertEqual(repairedRow["sync_state"] as String, "synced")
+        XCTAssertTrue((repairedRow["extra"] as String? ?? "").contains("arXiv:2609.01679"))
+        let storedRaw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((repairedRow["raw_zotero_json"] as String).utf8)) as? [String: Any])
+        XCTAssertNil(storedRaw["archiveID"])
+        XCTAssertNil(storedRaw["repository"])
+    }
+
     func testPreconditionFailurePullsMergesAndRetries() async throws {
         let root = try makeVault()
         let outbox = try SyncOutbox(databaseURL: root.appendingPathComponent(".quillore/library.sqlite"))

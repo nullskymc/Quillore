@@ -514,24 +514,66 @@ extension LibraryStore {
             return match.key
         }
         let paths = collections.map { collection in
-            (collection, sanitizedPath(of: collection.key, in: byKey))
+            (collection: collection, path: sanitizedPath(of: collection.key, in: byKey))
         }
+        let normalizedPathQuery = query.replacingOccurrences(of: " / ", with: " · ")
+
         if query.contains("/") {
-            let pathMatches = paths.filter { $0.1 == query }
-            if pathMatches.count == 1 { return pathMatches[0].0.key }
-            if pathMatches.count > 1 {
-                throw LibraryError.ambiguousCollection(query: query, candidates: pathMatches.map(\.1).sorted())
+            let exactPathMatches = paths.filter { $0.path == query || $0.path == normalizedPathQuery }
+            if exactPathMatches.count == 1 { return exactPathMatches[0].collection.key }
+            if exactPathMatches.count > 1 {
+                throw LibraryError.ambiguousCollection(query: query, candidates: exactPathMatches.map(\.path).sorted())
             }
         }
-        let nameMatches = collections.filter { collection in
-            collection.name == query || VaultPath.sanitizeCollectionName(collection.name) == query || paths.first { $0.0.key == collection.key }?.1 == query
+
+        let exactCaseSensitive = paths.filter { entry in
+            entry.collection.name == query
+                || VaultPath.sanitizeCollectionName(entry.collection.name) == query
+                || entry.path == query
+                || entry.path == normalizedPathQuery
         }
-        if nameMatches.count == 1 { return nameMatches[0].key }
-        if nameMatches.isEmpty {
-            throw LibraryError.collectionNotFound(query)
+        if exactCaseSensitive.count == 1 { return exactCaseSensitive[0].collection.key }
+        if exactCaseSensitive.count > 1 {
+            throw LibraryError.ambiguousCollection(query: query, candidates: exactCaseSensitive.map(\.path).sorted())
         }
-        let candidates = nameMatches.map { sanitizedPath(of: $0.key, in: byKey) }.sorted()
-        throw LibraryError.ambiguousCollection(query: query, candidates: candidates)
+
+        let exactCaseInsensitive = paths.filter { entry in
+            entry.collection.name.caseInsensitiveCompare(query) == .orderedSame
+                || VaultPath.sanitizeCollectionName(entry.collection.name).caseInsensitiveCompare(query) == .orderedSame
+                || entry.path.caseInsensitiveCompare(query) == .orderedSame
+                || entry.path.caseInsensitiveCompare(normalizedPathQuery) == .orderedSame
+        }
+        if exactCaseInsensitive.count == 1 { return exactCaseInsensitive[0].collection.key }
+        if exactCaseInsensitive.count > 1 {
+            throw LibraryError.ambiguousCollection(query: query, candidates: exactCaseInsensitive.map(\.path).sorted())
+        }
+
+        let nameSubstrings = paths.filter { entry in
+            entry.collection.name.localizedCaseInsensitiveContains(query)
+                || VaultPath.sanitizeCollectionName(entry.collection.name).localizedCaseInsensitiveContains(query)
+        }
+        if nameSubstrings.count == 1 { return nameSubstrings[0].collection.key }
+        if nameSubstrings.count > 1 {
+            throw LibraryError.ambiguousCollection(query: query, candidates: nameSubstrings.map(\.path).sorted())
+        }
+
+        let queryTokens = query
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if !queryTokens.isEmpty {
+            let tokenMatches = paths.filter { entry in
+                queryTokens.allSatisfy { token in
+                    entry.path.localizedCaseInsensitiveContains(token)
+                        || entry.collection.name.localizedCaseInsensitiveContains(token)
+                }
+            }
+            if tokenMatches.count == 1 { return tokenMatches[0].collection.key }
+            if tokenMatches.count > 1 {
+                throw LibraryError.ambiguousCollection(query: query, candidates: tokenMatches.map(\.path).sorted())
+            }
+        }
+
+        throw LibraryError.collectionNotFound(query)
     }
 
     private static func collectionSubtree(_ key: String, db: Database) throws -> Set<String> {

@@ -32,12 +32,15 @@ DEST="${DEST_DIR}/quillore"
 # file under Contents as a nested code object, and a stamp file is not signed.
 STAMP="${DERIVED_FILE_DIR}/quillore-cli-stamp"
 
+CLI_INFO_PLIST="${PKG}/Sources/QuilloreCLI/Info.plist"
+
 echo "note: building quillore CLI (${SWIFT_CONFIG}) into ${SCRATCH}"
 xcrun swift build \
   --package-path "${PKG}" \
   -c "${SWIFT_CONFIG}" \
   --product quillore \
-  --scratch-path "${SCRATCH}"
+  --scratch-path "${SCRATCH}" \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "${CLI_INFO_PLIST}"
 
 BIN=""
 if [ -x "${SCRATCH}/${SWIFT_CONFIG}/quillore" ]; then
@@ -55,7 +58,7 @@ BIN="${PRODUCT_DIR}/quillore"
 
 source_hash() {
   {
-    shasum -a 256 "${BIN}"
+    shasum -a 256 "${BIN}" "${CLI_INFO_PLIST}"
     find "${PRODUCT_DIR}" -maxdepth 1 -name '*.bundle' -type d | sort | while read -r bundle; do
       find "${bundle}" -type f | sort | while read -r file; do
         shasum -a 256 "${file}"
@@ -81,7 +84,7 @@ else
     cp -R "${bundle}" "${DEST_DIR}/${name}"
     codesign --force --sign - "${DEST_DIR}/${name}"
   done
-  codesign --force --sign - "${DEST}"
+  codesign --force --sign - -i com.nullskymc.quillore.cli "${DEST}"
   printf '%s\n' "${HASH}" > "${STAMP}"
 fi
 

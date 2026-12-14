@@ -120,27 +120,34 @@ public actor AttachmentMaterializer: PDFMissingFileResolver {
         guard let row = try AttachmentCatalog.fetch(library, key: key) else {
             throw BlobStoreError.objectNotFound(objectKey: key)
         }
-        let destination = try VaultLayout(root: vaultRoot).url(relativePath: row.relPath)
+        var objectKey = row.relPath
+        var destination = try VaultLayout(root: vaultRoot).url(relativePath: row.relPath)
+        var providerId = row.remoteProviderId
         let now = Int64(Date().timeIntervalSince1970.rounded())
         let used: any BlobStore
         if let store, !AttachmentCatalog.blank(row.remoteBackend) || !AttachmentCatalog.blank(row.remoteObjectKey) {
             used = store
-            let objectKey = AttachmentCatalog.blank(row.remoteObjectKey) ? row.relPath : row.remoteObjectKey!
+            objectKey = AttachmentCatalog.blank(row.remoteObjectKey) ? row.relPath : row.remoteObjectKey!
             _ = try await AttachmentBytes.download(
                 blobStore: store,
                 objectKey: objectKey,
-                providerId: row.remoteProviderId,
+                providerId: providerId,
                 destination: destination,
                 expectedSHA256: row.sha256,
                 onProgress: { progress.emit($0) }
             )
         } else if let store, LibraryStore.isPDF(contentType: row.contentType, filename: row.filename),
-                  let descriptor = try await store.stat(objectKey: row.relPath, providerId: nil) {
+                  let descriptor = try await AttachmentFileSync.discoverRemoteDescriptor(for: row, blobStore: store) {
             used = store
+            objectKey = descriptor.objectKey
+            providerId = descriptor.providerId ?? row.remoteProviderId
+            if descriptor.objectKey != row.relPath {
+                destination = try VaultLayout(root: vaultRoot).url(relativePath: descriptor.objectKey)
+            }
             try AttachmentCatalog.markDiscovered(library, key: key, descriptor: descriptor, backend: store.backendKind, now: now)
             _ = try await AttachmentBytes.download(
                 blobStore: store,
-                objectKey: row.relPath,
+                objectKey: objectKey,
                 providerId: descriptor.providerId,
                 destination: destination,
                 expectedSHA256: row.sha256 ?? descriptor.sha256,
@@ -188,11 +195,11 @@ public actor AttachmentMaterializer: PDFMissingFileResolver {
             library,
             key: key,
             descriptor: BlobDescriptor(
-                objectKey: row.relPath,
+                objectKey: objectKey,
                 sizeBytes: size,
                 etag: nil,
                 sha256: digest,
-                providerId: row.remoteProviderId,
+                providerId: providerId,
                 modifiedAt: nil
             ),
             backend: used.backendKind,

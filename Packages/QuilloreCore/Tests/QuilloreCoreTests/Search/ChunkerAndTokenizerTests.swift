@@ -145,6 +145,36 @@ final class ChunkerAndTokenizerTests: XCTestCase {
         XCTAssertTrue(allText.contains("超参数设置和实验复现步骤"))
     }
 
+    func testChunkerFiltersLongAppendixPaperReferencesAndStripsGarbledNULNoise() {
+        var pages: [String] = [
+            "1 Introduction\nTest-time adaptation adapts language agents to unfamiliar tool environments without full retraining.",
+            "2 Method\nWe introduce syntactic alignment and dynamics grounding for robust multi-turn tool use.",
+            "3 Experiments\nEvaluations across WebArena and AppWorld confirm consistent gains over zero-shot baselines.",
+            "4 Analysis\nAblation studies demonstrate low computational overhead per trajectory.",
+            "5 Related Work\nPrior work explored entropy minimization and pseudo-labeling.",
+            "6 Conclusion\nCombining lightweight alignment with world modeling improves generalization.",
+            "7 Discussion\nFuture work includes adaptive meta-controllers for dynamic environments.",
+            "8 Limitations\nDynamics extraction incurs extra environment rollouts during initialization.",
+            // Page 9 of 28 (32% of total pages, earlier than 40%): must still skip References!
+            "REFERENCES\nRoss Taylor, Ruan Silva, Rui Hou, Saghar Hosseini, Sahana Chennabasappa, Sanjay Singh, Sean Bell, Sergey Edunov.\n[1] Someone et al. Preprint 2025. https://arxiv.org/abs/2501.00001",
+            "Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad Al-Dahle.",
+        ]
+        // 18 appendix pages (pages 11-28)
+        pages.append("A. Additional Details\nAppendix A details the prompt templates and clean projection equations.\n\u{0000}2\u{0000}I\u{0000}I\u{0000}\u{0000}F\u{0000}H\u{0000}\u{0010}\nClean prose after garbled figure axis text.")
+        for i in 12...28 {
+            pages.append("Appendix Section \(i) reports extended per-task results on benchmark split \(i).")
+        }
+
+        let chunks = Chunker(title: "Test-Time Agent Paper").chunk(pages: pages, attachmentKey: "LONG28")
+        let allText = chunks.map(\.text).joined(separator: "\n")
+        XCTAssertFalse(allText.contains("Ross Taylor"))
+        XCTAssertFalse(allText.contains("Aaron Grattafiori"))
+        XCTAssertFalse(allText.contains("\u{0000}"))
+        XCTAssertFalse(allText.contains("2IIFH"))
+        XCTAssertTrue(allText.contains("Clean prose after garbled figure axis text"))
+        XCTAssertTrue(allText.contains("Appendix Section 28"))
+    }
+
     // MARK: - SearchTextTokenizer
 
     func testTokenizeForIndexPreservesASCIIAndSegmentsCJK() {

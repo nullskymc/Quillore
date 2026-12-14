@@ -480,3 +480,374 @@ enum ModelBridge {
         return reply
     }
 }
+
+struct RemoteSearchClientSaveRequest: Sendable {
+    var policy: String
+    var url: String
+    var timeoutSeconds: Double
+    var token: String?
+    var clearToken: Bool
+
+    init(_ params: [String: Any]) {
+        policy = (params["policy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "off"
+        url = (params["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let num = params["timeoutSeconds"] as? Double {
+            timeoutSeconds = num
+        } else if let num = params["timeoutSeconds"] as? Int {
+            timeoutSeconds = Double(num)
+        } else if let num = params["timeoutSeconds"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            timeoutSeconds = num.doubleValue
+        } else if let text = params["timeoutSeconds"] as? String, let parsed = Double(text) {
+            timeoutSeconds = parsed
+        } else {
+            timeoutSeconds = RemoteSearchConfiguration.defaultTimeout
+        }
+        if let rawToken = params["token"] as? String {
+            let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            token = trimmed.isEmpty ? nil : trimmed
+        } else {
+            token = nil
+        }
+        clearToken = (params["clearToken"] as? Bool) ?? false
+    }
+}
+
+struct RemoteSearchHostEnableRequest: Sendable {
+    var host: String
+    var port: Int
+    var idleTimeoutSeconds: Int
+
+    init(_ params: [String: Any]) {
+        let rawHost = (params["host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.0.0"
+        host = rawHost.isEmpty ? "0.0.0.0" : rawHost
+        if let value = params["port"] as? Int {
+            port = value
+        } else if let value = params["port"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() {
+            port = value.intValue
+        } else if let text = params["port"] as? String, let parsed = Int(text) {
+            port = parsed
+        } else {
+            port = 7420
+        }
+        if let value = params["idleTimeoutSeconds"] as? Int {
+            idleTimeoutSeconds = value
+        } else if let value = params["idleTimeoutSeconds"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() {
+            idleTimeoutSeconds = value.intValue
+        } else if let text = params["idleTimeoutSeconds"] as? String, let parsed = Int(text) {
+            idleTimeoutSeconds = parsed
+        } else {
+            idleTimeoutSeconds = 600
+        }
+    }
+}
+
+struct RemoteSearchClientSettingsSnapshot: Encodable, Sendable {
+    var policy: String
+    var url: String
+    var timeoutSeconds: Double
+    var tokenConfigured: Bool
+    var maskedToken: String?
+}
+
+struct RemoteSearchSettingsSnapshot: Encodable, Sendable {
+    var client: RemoteSearchClientSettingsSnapshot
+    var host: ServeLaunchAgentStatus
+}
+
+struct RemoteSearchTestResult: Encodable, Sendable {
+    var ok: Bool
+    var authVerified: Bool
+    var latencyMs: Int
+    var message: String
+    var health: RemoteSearchHealthz?
+}
+
+struct RemoteSearchTokenReply: Encodable, Sendable {
+    var token: String
+    var status: RemoteSearchSettingsSnapshot?
+}
+
+enum RemoteSearchSettingsBridge {
+    static func status() async -> SettingsReply {
+        do {
+            return .success(try await buildSnapshot())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func saveClient(_ request: RemoteSearchClientSaveRequest) async -> SettingsReply {
+        guard let policy = RemoteSearchPolicy(rawValue: request.policy) else {
+            return .failure(LocalizedBridgeError(message: "未知的远程检索策略", category: "invalidFormat"))
+        }
+        if policy == .remote || !request.url.isEmpty {
+            guard let components = URLComponents(string: request.url),
+                  let scheme = components.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = components.host,
+                  !host.isEmpty
+            else {
+                return .failure(LocalizedBridgeError(message: "请填写有效的远程检索地址（例如 http://10.1.1.5:7420）", category: "invalidFormat"))
+            }
+        }
+        guard request.timeoutSeconds.isFinite, request.timeoutSeconds >= 0.2, request.timeoutSeconds <= 60 else {
+            return .failure(LocalizedBridgeError(message: "超时时间需在 0.2 到 60 秒之间", category: "invalidFormat"))
+        }
+
+        do {
+            let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            try store.setRemoteSearchSettings(RemoteSearchStoredSettings(
+                url: request.url,
+                policy: policy,
+                timeoutSeconds: request.timeoutSeconds
+            ))
+            let credentials = QuilloreCredentials.production()
+            if request.clearToken {
+                try credentials.deletePassword(
+                    service: RemoteSearchConfiguration.credentialService,
+                    account: RemoteSearchConfiguration.credentialAccount
+                )
+            } else if let token = request.token {
+                try credentials.setPassword(
+                    service: RemoteSearchConfiguration.credentialService,
+                    account: RemoteSearchConfiguration.credentialAccount,
+                    value: token
+                )
+            }
+            return .success(try await buildSnapshot())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func testClient(_ request: RemoteSearchClientSaveRequest) async -> SettingsReply {
+        let credentials = QuilloreCredentials.production()
+        let resolvedURLString = !request.url.isEmpty
+            ? request.url
+            : ((try? QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory()).remoteSearchSettings()?.url) ?? "")
+        guard let components = URLComponents(string: resolvedURLString),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty,
+              let endpointURL = components.url
+        else {
+            return .failure(LocalizedBridgeError(message: "请先填写有效的远程主机地址", category: "invalidFormat"))
+        }
+
+        let storedToken = try? credentials.copyPassword(
+            service: RemoteSearchConfiguration.credentialService,
+            account: RemoteSearchConfiguration.credentialAccount
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = request.token ?? storedToken ?? ""
+        let timeout = max(0.2, min(60, request.timeoutSeconds))
+        let config = RemoteSearchConfiguration(
+            endpointURL: endpointURL,
+            token: token,
+            policy: .remote,
+            timeout: timeout
+        )
+        let client = RemoteSearchClient(configuration: config)
+        let started = Date()
+        do {
+            let health = try await client.healthz()
+            let latency = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            if token.isEmpty {
+                return .success(RemoteSearchTestResult(
+                    ok: false,
+                    authVerified: false,
+                    latencyMs: latency,
+                    message: "主机已连通（/healthz 正常），但尚未配置 Bearer Token。",
+                    health: health
+                ))
+            }
+            let rpcStart = Date()
+            let rpcHealth = try await pingRPC(config: config)
+            let rpcLatency = max(0, Int(Date().timeIntervalSince(rpcStart) * 1000))
+            return .success(RemoteSearchTestResult(
+                ok: true,
+                authVerified: true,
+                latencyMs: rpcLatency,
+                message: "连接正常，Bearer Token 鉴权通过。",
+                health: rpcHealth
+            ))
+        } catch let error as RemoteSearchError {
+            let latency = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            let message: String
+            switch error {
+            case .unauthorized:
+                message = "主机已连通，但 Bearer Token 鉴权失败（401）。"
+            case .timeout:
+                message = "连接远程主机超时（\(String(format: "%.1f", timeout))s）。"
+            case .unreachable(let detail):
+                message = "无法连接到远程主机：\(detail)"
+            default:
+                message = error.description
+            }
+            return .success(RemoteSearchTestResult(
+                ok: false,
+                authVerified: false,
+                latencyMs: latency,
+                message: message,
+                health: nil
+            ))
+        } catch {
+            let latency = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            return .success(RemoteSearchTestResult(
+                ok: false,
+                authVerified: false,
+                latencyMs: latency,
+                message: String(describing: error),
+                health: nil
+            ))
+        }
+    }
+
+    static func enableHost(_ request: RemoteSearchHostEnableRequest) async -> SettingsReply {
+        guard request.port >= 1 && request.port <= 65535 else {
+            return .failure(LocalizedBridgeError(message: "端口号必须在 1 到 65535 之间", category: "invalidFormat"))
+        }
+        guard request.idleTimeoutSeconds >= 10 && request.idleTimeoutSeconds <= 86400 else {
+            return .failure(LocalizedBridgeError(message: "闲置释放时间需在 10 到 86400 秒之间", category: "invalidFormat"))
+        }
+        guard let executablePath = resolveCLIExecutable() else {
+            return .failure(LocalizedBridgeError(message: "找不到内置 quillore 可执行文件", category: "notFound"))
+        }
+        do {
+            let config = ServeLaunchAgentConfig(
+                host: request.host,
+                port: UInt16(request.port),
+                idleTimeoutSeconds: request.idleTimeoutSeconds,
+                vaultPath: QuilloreVaultRoot.currentPath()
+            )
+            try ServeLaunchAgentManager.installAndStart(
+                executablePath: executablePath,
+                config: config,
+                credentials: QuilloreCredentials.production()
+            )
+            try? await Task.sleep(for: .milliseconds(350))
+            return .success(try await buildSnapshot())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func disableHost() async -> SettingsReply {
+        do {
+            try ServeLaunchAgentManager.stopAndUninstall()
+            return .success(try await buildSnapshot())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func rotateToken() async -> SettingsReply {
+        do {
+            let token = try ServeLaunchAgentManager.ensureBearerToken(
+                credentials: QuilloreCredentials.production(),
+                rotate: true
+            )
+            ServeLaunchAgentManager.restartIfLoaded()
+            try? await Task.sleep(for: .milliseconds(250))
+            return .success(RemoteSearchTokenReply(token: token, status: try await buildSnapshot()))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func copyToken() -> SettingsReply {
+        do {
+            let token = try ServeLaunchAgentManager.ensureBearerToken(
+                credentials: QuilloreCredentials.production(),
+                rotate: false
+            )
+            return .success(RemoteSearchTokenReply(token: token, status: nil))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func buildSnapshot() async throws -> RemoteSearchSettingsSnapshot {
+        let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+        let stored = try store.remoteSearchSettings()
+        let credentials = QuilloreCredentials.production()
+        let token = try? credentials.copyPassword(
+            service: RemoteSearchConfiguration.credentialService,
+            account: RemoteSearchConfiguration.credentialAccount
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let client = RemoteSearchClientSettingsSnapshot(
+            policy: stored?.policy.rawValue ?? RemoteSearchPolicy.off.rawValue,
+            url: stored?.url ?? "",
+            timeoutSeconds: stored?.timeoutSeconds ?? RemoteSearchConfiguration.defaultTimeout,
+            tokenConfigured: token?.isEmpty == false,
+            maskedToken: ServeLaunchAgentManager.maskToken(token)
+        )
+        let host = await ServeLaunchAgentManager.status(credentials: credentials)
+        return RemoteSearchSettingsSnapshot(client: client, host: host)
+    }
+
+    private static func resolveCLIExecutable() -> String? {
+        let installedAppCLI = "/Applications/Quillore.app/Contents/Helpers/quillore"
+        let bundlePath = Bundle.main.bundleURL.path
+        if (bundlePath.contains("/.derived-release/") || bundlePath.contains("/DerivedData/")),
+           FileManager.default.isExecutableFile(atPath: installedAppCLI) {
+            return installedAppCLI
+        }
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/quillore").path
+        if FileManager.default.isExecutableFile(atPath: bundled) {
+            return bundled
+        }
+        if FileManager.default.isExecutableFile(atPath: installedAppCLI) {
+            return installedAppCLI
+        }
+        let linked = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/quillore")
+            .resolvingSymlinksInPath()
+            .path
+        if FileManager.default.isExecutableFile(atPath: linked) {
+            return linked
+        }
+        return nil
+    }
+
+    private static func pingRPC(config: RemoteSearchConfiguration) async throws -> RemoteSearchHealthz {
+        let transport = URLSessionHTTPTransport(timeout: config.timeout, resourceTimeout: config.timeout)
+        let body = try JSONEncoder().encode(JSONRPCRequest<RemoteSearchParams>(
+            id: .string("settings-test"),
+            method: "health.ping",
+            params: nil
+        ))
+        let request = HTTPRequest(
+            method: "POST",
+            url: config.rpcURL,
+            headers: [
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": "Bearer \(config.token)",
+            ],
+            body: body
+        )
+        let response: HTTPResponse
+        do {
+            response = try await transport.send(request)
+        } catch let error as URLError {
+            if error.code == .timedOut { throw RemoteSearchError.timeout }
+            throw RemoteSearchError.unreachable(error.localizedDescription)
+        }
+        if response.statusCode == 401 || response.statusCode == 403 {
+            throw RemoteSearchError.unauthorized
+        }
+        guard response.statusCode == 200 else {
+            let text = String(decoding: response.body, as: UTF8.self)
+            throw RemoteSearchError.httpError(statusCode: response.statusCode, message: text)
+        }
+        let rpc = try JSONDecoder().decode(JSONRPCResponse<RemoteSearchHealthz>.self, from: response.body)
+        if let err = rpc.error {
+            throw RemoteSearchError.rpcError(code: err.code, message: err.message)
+        }
+        guard let result = rpc.result else {
+            throw RemoteSearchError.invalidResponse("missing health.ping result")
+        }
+        return result
+    }
+}

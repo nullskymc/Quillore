@@ -141,7 +141,10 @@ final class BackgroundSync {
             next = SyncStatusSnapshot(state: "idle", lastSyncedAt: at, message: notice, conflicts: counts.conflicts, pending: counts.pending)
         case .offline:
             next = SyncStatusSnapshot(state: "offline", lastSyncedAt: status.lastSyncedAt, message: "无法连接 Zotero", conflicts: counts.conflicts, pending: counts.pending)
-        case .failed(let message):
+        case .failed(let message, let didWrite):
+            if didWrite {
+                DarwinVaultChangeNotifier().vaultDidChange()
+            }
             next = SyncStatusSnapshot(state: "error", lastSyncedAt: status.lastSyncedAt, message: message, conflicts: counts.conflicts, pending: counts.pending)
         }
         publish(next)
@@ -200,7 +203,7 @@ private enum SyncLaunchGate {
     enum Outcome: Sendable {
         case synced(at: Double, notice: String?, didWrite: Bool)
         case offline
-        case failed(String)
+        case failed(String, didWrite: Bool = false)
 
     }
 
@@ -241,7 +244,7 @@ private enum SyncLaunchGate {
                 progress: progress
             )
             if !report.files.failed.isEmpty {
-                return .failed("有附件没有完成传输")
+                return .failed("有附件没有完成传输", didWrite: report.didWrite)
             }
             let notice = report.warnings.isEmpty ? nil : report.warnings.joined(separator: "\n")
             return .synced(at: Date().timeIntervalSince1970 * 1000, notice: notice, didWrite: report.didWrite)

@@ -44,7 +44,7 @@ public struct QuilloreUserConfigStore: Sendable {
         return standardized
     }
 
-    private func readObject() throws -> [String: Any] {
+    internal func readObject() throws -> [String: Any] {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: fileURL.path) else { return [:] }
         let data = try Data(contentsOf: fileURL)
@@ -62,7 +62,7 @@ public struct QuilloreUserConfigStore: Sendable {
     }
 
     /// Writes a temp file in the same directory, then renames it over `config.json`.
-    private func writeObject(_ object: [String: Any]) throws {
+    internal func writeObject(_ object: [String: Any]) throws {
         var data = try JSONSerialization.data(
             withJSONObject: object,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

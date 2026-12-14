@@ -80,12 +80,6 @@ private enum SearchCLI {
     }
 }
 
-private struct UnusedEmbedder: TextEmbedder {
-    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
-        throw EmbedderError.predictionFailed("no embedding model was loaded")
-    }
-}
-
 struct SearchCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "search",
@@ -129,38 +123,20 @@ struct SearchCommand: AsyncParsableCommand {
                 try? FileHandle.standardError.write(contentsOf: Data("searching \(mode.rawValue)\n".utf8))
             }
             let store = try LibraryCLI.open(vault)
-            let chunkCount = try store.database.read { database in
-                try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM chunks") ?? 0
+            let result = try await QuilloreSearchService.shared.search(
+                vaultRoot: store.vaultRoot,
+                query: query,
+                mode: mode,
+                top: top,
+                collection: col,
+                tag: tag,
+                year: year,
+                fallbackToLocalLexicalOnEmbedderError: false
+            )
+            if !silent, let warning = result.warning {
+                try? FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8))
             }
-            let response: SearchResponse
-            if mode == .lexical || chunkCount == 0 {
-                response = try QuilloreSearch.search(
-                    query: query,
-                    in: store,
-                    embedder: UnusedEmbedder(),
-                    mode: mode,
-                    top: top,
-                    collection: col,
-                    tag: tag,
-                    year: year
-                )
-            } else {
-                if !silent {
-                    try? FileHandle.standardError.write(contentsOf: Data("loading embedding model\n".utf8))
-                }
-                let embedder = try await CoreMLEmbedder.load()
-                defer { embedder.release() }
-                response = try QuilloreSearch.search(
-                    query: query,
-                    in: store,
-                    embedder: embedder,
-                    mode: mode,
-                    top: top,
-                    collection: col,
-                    tag: tag,
-                    year: year
-                )
-            }
+            let response = result.response
             if json {
                 let data = try StableJSON.data(from: response.jsonObject(), pretty: true)
                 try FileHandle.standardOutput.write(contentsOf: data)

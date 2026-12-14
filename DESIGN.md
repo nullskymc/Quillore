@@ -129,7 +129,7 @@ Three purposeful font stacks separate **chrome**, **scholarship**, and **identif
    * **`引用` (Cite & BibTeX)**: Styled `.code-card` displaying formatted BibTeX / cite key with one-click copy feedback.
 
 4. **Modal Workflows**
-   * **Settings (`.settings-window`, `680 × 480px`)**: macOS System Settings style split modal (`168px` sidebar nav + content pane) covering Vault path, Zotero sync, BlobStore (Google Drive / S3), ANE hybrid search index, and `quillore` CLI installation snippet.
+   * **Settings (`.settings-window`, `880 × 640px`)**: macOS System Settings style split modal (`216px` grouped sidebar nav + content pane) organized into 3 groups (`Preferences`: General; `Library & Sync`: Library, Zotero Sync, Attachments + Google Drive; `Search & Tools`: Semantic Search with Local Model / Remote Client / Host Service sub-tabs, CLI, About).
    * **Conflicts Panel**: Focused side-by-side resolution view for local vs. remote Zotero metadata/note conflicts.
 
 ---

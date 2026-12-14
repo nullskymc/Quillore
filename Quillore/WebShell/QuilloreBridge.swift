@@ -396,6 +396,23 @@ final class QuilloreBridge: NSObject {
             deliver(ModelDownloadCenter.shared.cancel(), id: id)
         case "model.uninstall":
             finish(id) { await ModelBridge.uninstall() }
+        case "remoteSearch.status":
+            finish(id) { await RemoteSearchSettingsBridge.status() }
+        case "remoteSearch.saveClient":
+            let request = RemoteSearchClientSaveRequest(params)
+            finish(id) { await RemoteSearchSettingsBridge.saveClient(request) }
+        case "remoteSearch.testClient":
+            let request = RemoteSearchClientSaveRequest(params)
+            finish(id) { await RemoteSearchSettingsBridge.testClient(request) }
+        case "remoteSearch.enableHost":
+            let request = RemoteSearchHostEnableRequest(params)
+            finish(id) { await RemoteSearchSettingsBridge.enableHost(request) }
+        case "remoteSearch.disableHost":
+            finish(id) { await RemoteSearchSettingsBridge.disableHost() }
+        case "remoteSearch.rotateToken":
+            finish(id) { await RemoteSearchSettingsBridge.rotateToken() }
+        case "remoteSearch.copyToken":
+            finish(id) { RemoteSearchSettingsBridge.copyToken() }
         case "annotations.list":
             let listKey = params["attachmentKey"] as? String ?? ""
             finish(id) { AnnotationBridge.list(attachmentKey: listKey) }

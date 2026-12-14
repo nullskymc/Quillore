@@ -117,6 +117,13 @@ export type BridgeMethod =
   | "model.install"
   | "model.cancel"
   | "model.uninstall"
+  | "remoteSearch.status"
+  | "remoteSearch.saveClient"
+  | "remoteSearch.testClient"
+  | "remoteSearch.enableHost"
+  | "remoteSearch.disableHost"
+  | "remoteSearch.rotateToken"
+  | "remoteSearch.copyToken"
   | "annotations.list"
   | "annotations.create"
   | "annotations.update"
@@ -348,6 +355,54 @@ export type ModelDownloadProgress = {
   phase: "downloading" | "verifying" | "extracting" | "done" | string
   bytesCompleted: number
   totalBytes: number
+}
+
+export type RemoteSearchHealthz = {
+  status: string
+  version: string
+  model_loaded: boolean
+  matrix_loaded: boolean
+  idle_seconds: number
+}
+
+export type RemoteSearchClientSettings = {
+  policy: "off" | "remote" | string
+  url: string
+  timeoutSeconds: number
+  tokenConfigured: boolean
+  maskedToken?: string | null
+}
+
+export type RemoteSearchHostStatus = {
+  installed: boolean
+  running: boolean
+  plistPath: string
+  executablePath?: string | null
+  host: string
+  port: number
+  idleTimeoutSeconds: number
+  vaultPath?: string | null
+  tokenConfigured: boolean
+  maskedToken?: string | null
+  health?: RemoteSearchHealthz | null
+}
+
+export type RemoteSearchSettingsSnapshot = {
+  client: RemoteSearchClientSettings
+  host: RemoteSearchHostStatus
+}
+
+export type RemoteSearchTestResult = {
+  ok: boolean
+  authVerified: boolean
+  latencyMs: number
+  message: string
+  health?: RemoteSearchHealthz | null
+}
+
+export type RemoteSearchTokenReply = {
+  token: string
+  status?: RemoteSearchSettingsSnapshot | null
 }
 
 export type OnboardingInspection = {

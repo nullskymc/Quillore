@@ -31,7 +31,8 @@ let package = Package(
                 "QuilloreCore",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
-            path: "Sources/QuilloreCLI"
+            path: "Sources/QuilloreCLI",
+            exclude: ["Info.plist"]
         ),
         .testTarget(
             name: "QuilloreCoreTests",

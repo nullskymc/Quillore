@@ -614,6 +614,146 @@ struct HybridSearchV2Tests {
         #expect(fourthHit.passages.count == 1)
     }
 
+    @Test func passageQualityDemotesBoilerplateAndLexicalFindsCiteKey() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let q = VectorMath.l2Normalize([1, 0, 0, 0])
+        let highVec = VectorMath.l2Normalize([0.92, 0.3919, 0, 0])
+        let bodyVec = VectorMath.l2Normalize([0.85, 0.5268, 0, 0])
+
+        try fixture.store.database.write { db in
+            try insertItem(
+                db,
+                key: "F64NM8TZ",
+                title: "Test-Time Adaptation for Tool Agents",
+                year: 2025,
+                cite: "Chen2025Test",
+                abstract: "Syntactic alignment and dynamics grounding."
+            )
+            try insertAttachment(db, key: "AF64", item: "F64NM8TZ")
+
+            // Slightly higher dense cosine boilerplate chunks (author emails, bibliography, numeric table, NUL garbage)
+            try insertChunk(
+                db,
+                id: "c-email",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 1,
+                index: 0,
+                text: "Author One1*, Author Two2† first@university.edu; second@lab.org South University1 ABSTRACT ...",
+                vector: highVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "c-spaced",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 21,
+                index: 0,
+                text: "w e r e n o t p r e v i o u s l y a c c e s s i b l e",
+                vector: highVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "c-bib",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 11,
+                index: 0,
+                text: "Ross Taylor, Ruan Silva, Rui Hou, Saghar Hosseini, Sahana Chennabasappa, Sanjay Singh, Sean Bell, Sergey Edunov. 2024. https://arxiv.org/abs/2401.00001",
+                vector: highVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "c-table",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 6,
+                index: 0,
+                text: "41.7 30.7 26.7 41.6 41.6 30.8 26.6 38.6 58.0 39.4 42.8 34.3 49.4 34.7 38.3",
+                vector: highVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "c-nul",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 12,
+                index: 0,
+                text: "\u{0000}2\u{0000}I\u{0000}I\u{0000}F\u{0000}H",
+                vector: highVec,
+                insertFTS: true
+            )
+            // Substantive body passages with slightly lower cosine (0.85 vs 0.92)
+            try insertChunk(
+                db,
+                id: "c-body-1",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 2,
+                index: 0,
+                text: "We propose test-time adaptation via syntactic alignment and dynamics grounding to improve agent tool use.",
+                vector: bodyVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "c-body-2",
+                item: "F64NM8TZ",
+                attachment: "AF64",
+                page: 4,
+                index: 1,
+                text: "Dynamics grounding proactively constructs a causal world model of tool execution transitions during deployment.",
+                vector: bodyVec,
+                insertFTS: true
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "F64NM8TZ",
+                title: "Test-Time Adaptation for Tool Agents",
+                abstract: "Syntactic alignment and dynamics grounding."
+            )
+        }
+
+        let semantic = try VaultSearch(store: fixture.store).search(
+            query: "test-time adaptation agent tool use",
+            embedder: MockEmbedder(vector: q),
+            mode: .semantic,
+            top: 5,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(semantic.results.count == 1)
+        let hit = semantic.results[0]
+        #expect(hit.passages.count == 3)
+        #expect(hit.passages[0].pageNum == 2 || hit.passages[0].pageNum == 4)
+        #expect(hit.passages[1].pageNum == 2 || hit.passages[1].pageNum == 4)
+        #expect(!hit.passages[0].text.contains("Ross Taylor"))
+        #expect(!hit.passages[0].text.contains("@university.edu"))
+        #expect(!hit.passages[0].text.contains("\u{0000}"))
+
+        // Lexical search by cite_key and zotero_key must hit F64NM8TZ!
+        for idQuery in ["Chen2025Test", "chen2025test", "F64NM8TZ", "Chen2025"] {
+            let lex = try VaultSearch(store: fixture.store).search(
+                query: idQuery,
+                embedder: FailingEmbedder(),
+                mode: .lexical,
+                top: 5,
+                collection: nil,
+                tag: nil,
+                year: nil
+            )
+            #expect(lex.results.map(\.itemKey) == ["F64NM8TZ"], "Failed cite/key lexical lookup for \(idQuery)")
+            #expect(lex.results[0].lexicalScore > 0)
+        }
+    }
+
     // MARK: - Test Helpers
 
     private struct VaultFixture {

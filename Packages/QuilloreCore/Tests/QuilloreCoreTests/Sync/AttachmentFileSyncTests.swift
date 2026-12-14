@@ -125,6 +125,62 @@ final class AttachmentFileSyncTests: XCTestCase {
         XCTAssertNotNil(present["last_accessed_at"] as Int64?)
     }
 
+    func testDiscoverFallsBackToAttachmentTitleWhenPaperPdfMissing() async throws {
+        let box = try BlobSyncFixture.make()
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(UUID().uuidString).pdf")
+        try BlobSyncFixture.writePDF(at: source, pages: ["QUILLORETOKEN title fallback"])
+        let digest = try ContentHash.sha256Hex(file: source)
+        let folder = BlobSyncFixture.folder(key: "ITEMKEY1")
+        let remoteKey = folder + "/2504.14280.pdf"
+        _ = try await box.blobStore.put(localURL: source, objectKey: remoteKey, contentType: "application/pdf", sha256: digest, onProgress: nil)
+        _ = try BlobSyncFixture.addItem(
+            box,
+            itemKey: "ITEMKEY1",
+            attachmentKey: "ATTKEY01",
+            localState: "missing",
+            sha256: digest,
+            linkMode: "imported_file",
+            writeFile: false
+        )
+        try box.store.database.write { db in
+            try db.execute(
+                sql: "UPDATE attachments SET title = ? WHERE zotero_key = ?",
+                arguments: ["2504.14280.pdf", "ATTKEY01"]
+            )
+        }
+
+        let first = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "on_demand",
+            maxCacheGB: 10,
+            dryRun: false,
+            zoteroAuth: nil,
+            transport: ExplodingTransport()
+        )
+        XCTAssertEqual(first.discovered, 1)
+        XCTAssertEqual(first.failed, [])
+
+        let row = try BlobSyncFixture.attachment(box, key: "ATTKEY01")
+        XCTAssertEqual(row["remote_backend"] as String?, "local")
+        XCTAssertEqual(row["remote_object_key"] as String?, remoteKey)
+        XCTAssertEqual(row["rel_path"] as String?, remoteKey)
+        XCTAssertEqual(row["filename"] as String?, "2504.14280.pdf")
+
+        let second = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "on_demand",
+            maxCacheGB: 10,
+            dryRun: false,
+            zoteroAuth: nil,
+            transport: ExplodingTransport()
+        )
+        XCTAssertEqual(second.moved, 0)
+        XCTAssertEqual(second.discovered, 0)
+        XCTAssertEqual(second.failed, [])
+    }
+
     func testChecksumFailureDoesNotLand() async throws {
         let box = try BlobSyncFixture.make()
         let source = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(UUID().uuidString).pdf")

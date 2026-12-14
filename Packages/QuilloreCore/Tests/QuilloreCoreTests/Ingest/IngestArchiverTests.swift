@@ -283,8 +283,11 @@ final class IngestArchiverTests: XCTestCase {
         XCTAssertEqual(childObject["contentType"] as? String, "application/pdf")
         XCTAssertEqual(childObject["title"] as? String, "Full Text PDF")
         XCTAssertEqual(childObject["url"] as? String, "https://example.test/push.pdf")
-        let extra = try XCTUnwrap(childObject["extra"] as? String)
-        XCTAssertTrue(extra.contains("quillore_sha256: \(result.pdf?.sha256 ?? "")"))
+        XCTAssertNil(childObject["extra"])
+        let storedSHA = try vault.store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT sha256 FROM attachments WHERE zotero_key = 'PDFKE2A2'")
+        }
+        XCTAssertEqual(storedSHA, result.pdf?.sha256)
         XCTAssertTrue(try outbox.pending().isEmpty)
         try vault.store.applyPushSuccess(report, now: Date())
         let versions = try vault.store.database.read { db -> (Int, String, Int, String) in

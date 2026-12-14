@@ -27,10 +27,16 @@ public struct YearRange: Equatable, Sendable {
     }
 }
 
-public struct SearchPassage: Equatable, Sendable {
+public struct SearchPassage: Codable, Equatable, Sendable {
     public var pageNum: Int?
     public var text: String
     public var score: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case pageNum = "page_num"
+        case text
+        case score
+    }
 
     public init(pageNum: Int?, text: String, score: Double) {
         self.pageNum = pageNum
@@ -78,7 +84,7 @@ public struct RRFConfig: Equatable, Sendable {
     }
 }
 
-public struct SearchHit: Equatable, Sendable {
+public struct SearchHit: Codable, Equatable, Sendable {
     public var itemKey: String
     public var citeKey: String?
     public var title: String
@@ -90,6 +96,20 @@ public struct SearchHit: Equatable, Sendable {
     public var pageNum: Int?
     public var text: String
     public var passages: [SearchPassage]
+
+    private enum CodingKeys: String, CodingKey {
+        case itemKey = "item_key"
+        case citeKey = "cite_key"
+        case title
+        case year
+        case score
+        case denseScore = "dense_score"
+        case lexicalScore = "lexical_score"
+        case folderPath = "folder_path"
+        case pageNum = "page_num"
+        case text
+        case passages
+    }
 
     public init(
         itemKey: String,
@@ -134,11 +154,18 @@ public struct SearchHit: Equatable, Sendable {
     }
 }
 
-public struct SearchResponse: Equatable, Sendable {
+public struct SearchResponse: Codable, Equatable, Sendable {
     public var query: String
     public var mode: String
     public var tookMs: Int
     public var results: [SearchHit]
+
+    private enum CodingKeys: String, CodingKey {
+        case query
+        case mode
+        case tookMs = "took_ms"
+        case results
+    }
 
     public init(query: String, mode: String, tookMs: Int, results: [SearchHit]) {
         self.query = query
@@ -198,6 +225,7 @@ public struct VaultSearch: Sendable {
             let filterKeys: Set<String>? = isFiltered ? allowedItemKeys : nil
 
             // 1. Dense leg (hybrid / semantic)
+            let passagePoolLimit = max(config.maxPassagesPerPaper * 4, 12)
             var densePaperRank: [String: Int] = [:]
             var bestDenseScore: [String: Float] = [:]
             var densePassagesByItem: [String: [DensePassageCandidate]] = [:]
@@ -223,12 +251,11 @@ public struct VaultSearch: Sendable {
                             dimension: queryVector.count
                         )
                     }
-                    let passagesCap = max(1, config.maxPassagesPerPaper)
                     let topDensePapers = try activeMatrix.topPapers(
                         query: queryVector,
                         allowedItemKeys: filterKeys,
                         paperLimit: config.denseCandidateLimit,
-                        maxPassagesPerPaper: passagesCap
+                        maxPassagesPerPaper: passagePoolLimit
                     )
                     var allPassages: [ScoredChunkID] = []
                     for paper in topDensePapers {
@@ -287,7 +314,7 @@ public struct VaultSearch: Sendable {
                     match: ftsMatch,
                     allowedItemKeys: filterKeys,
                     paperLimit: config.bodyCandidateLimit,
-                    maxPassagesPerPaper: max(1, config.maxPassagesPerPaper)
+                    maxPassagesPerPaper: passagePoolLimit
                 )
                 var bestBodyBM25: [String: Double] = [:]
                 var bodyRankOrder: [String] = []
@@ -299,7 +326,7 @@ public struct VaultSearch: Sendable {
                         bodyRankOrder.append(candidate.itemKey)
                     }
                     var existing = bodyPassagesByItem[candidate.itemKey] ?? []
-                    if existing.count < config.maxPassagesPerPaper,
+                    if existing.count < passagePoolLimit,
                        !existing.contains(where: { $0.chunkID == candidate.chunkID }) {
                         existing.append(BodyPassageCandidate(
                             chunkID: candidate.chunkID,
@@ -326,17 +353,42 @@ public struct VaultSearch: Sendable {
                 }
             }
 
-            // 3. Meta BM25 leg (hybrid / lexical)
+            // 3. Meta BM25 + identifier (cite_key / zotero_key / arxiv_id) leg (hybrid / lexical)
             var metaPaperRank: [String: Int] = [:]
-            if mode != .semantic, let ftsMatch {
-                let metaHits = try fetchMetaBM25Items(
-                    database,
-                    match: ftsMatch,
-                    allowedItemKeys: allowedItemKeys,
-                    limit: config.metaCandidateLimit
-                )
-                for (index, entry) in metaHits.enumerated() {
-                    metaPaperRank[entry.itemKey] = index + 1
+            if mode != .semantic {
+                var metaByItem: [String: (identifier: Double, bm25: Double)] = [:]
+                if let ftsMatch {
+                    let metaHits = try fetchMetaBM25Items(
+                        database,
+                        match: ftsMatch,
+                        allowedItemKeys: allowedItemKeys,
+                        limit: config.metaCandidateLimit
+                    )
+                    for entry in metaHits {
+                        metaByItem[entry.itemKey] = (0, entry.bm25)
+                    }
+                }
+                for item in items {
+                    let idScore = Self.identifierMatchScore(for: item, query: cleaned, keywords: fallbackKeywords)
+                    if idScore > 0 {
+                        let existingBM25 = metaByItem[item.key]?.bm25 ?? 0
+                        metaByItem[item.key] = (idScore, existingBM25)
+                    }
+                }
+                let combinedMeta = metaByItem.sorted { lhs, rhs in
+                    if lhs.value.identifier != rhs.value.identifier {
+                        return lhs.value.identifier > rhs.value.identifier
+                    }
+                    if lhs.value.bm25 != rhs.value.bm25 {
+                        return lhs.value.bm25 < rhs.value.bm25
+                    }
+                    return lhs.key < rhs.key
+                }
+                for (index, entry) in combinedMeta.prefix(max(config.metaCandidateLimit, items.count)).enumerated() {
+                    if index >= config.metaCandidateLimit && entry.value.identifier <= 0 {
+                        break
+                    }
+                    metaPaperRank[entry.key] = index + 1
                 }
             }
 
@@ -405,24 +457,25 @@ public struct VaultSearch: Sendable {
 
             let topPapers = Array(ranked.prefix(limit))
 
-            // 5. Lazy passage hydration ONLY for final top papers
-            var plannedPassagesByItem: [String: [(chunkID: String, score: Double)]] = [:]
+            // 5. Lazy passage hydration ONLY for final top papers, then quality-aware passage selection
+            var candidatePassagesByItem: [String: [(chunkID: String, score: Double)]] = [:]
             var chunkIDsToHydrate = Set<String>()
             var itemsNeedingFallbackChunk: [String] = []
 
             for paper in topPapers {
                 let key = paper.item.key
-                let planned = selectPassageIDs(
+                let candidates = selectPassageCandidates(
                     mode: mode,
                     dense: densePassagesByItem[key] ?? [],
                     body: bodyPassagesByItem[key] ?? [],
-                    config: config
+                    config: config,
+                    poolLimit: passagePoolLimit
                 )
-                if planned.isEmpty {
+                if candidates.isEmpty {
                     itemsNeedingFallbackChunk.append(key)
                 } else {
-                    plannedPassagesByItem[key] = planned
-                    for entry in planned {
+                    candidatePassagesByItem[key] = candidates
+                    for entry in candidates {
                         chunkIDsToHydrate.insert(entry.chunkID)
                     }
                 }
@@ -439,21 +492,33 @@ public struct VaultSearch: Sendable {
                 let key = paper.item.key
                 let folder = store.absolutePath(paper.item.folderRelative) ?? store.vaultRoot.storagePath
                 var passages: [SearchPassage] = []
-                if let planned = plannedPassagesByItem[key] {
-                    passages.reserveCapacity(planned.count)
-                    for entry in planned {
-                        if let hydrated = hydratedChunks[entry.chunkID] {
-                            passages.append(SearchPassage(
-                                pageNum: hydrated.pageNumber,
-                                text: hydrated.text,
-                                score: Self.round4(entry.score)
-                            ))
-                        }
+                let cap = max(0, config.maxPassagesPerPaper)
+                if let candidates = candidatePassagesByItem[key], cap > 0 {
+                    let reranked = candidates.compactMap { entry -> (chunk: HydratedChunk, baseScore: Double, effectiveScore: Double)? in
+                        guard let hydrated = hydratedChunks[entry.chunkID] else { return nil }
+                        let quality = Self.passageQualityMultiplier(text: hydrated.text, pageNumber: hydrated.pageNumber)
+                        return (hydrated, entry.score, entry.score * quality)
+                    }.sorted { lhs, rhs in
+                        let lEff = (lhs.effectiveScore * 1_000_000_000).rounded()
+                        let rEff = (rhs.effectiveScore * 1_000_000_000).rounded()
+                        if lEff != rEff { return lEff > rEff }
+                        let lBase = (lhs.baseScore * 1_000_000_000).rounded()
+                        let rBase = (rhs.baseScore * 1_000_000_000).rounded()
+                        if lBase != rBase { return lBase > rBase }
+                        return lhs.chunk.chunkID < rhs.chunk.chunkID
+                    }
+                    passages.reserveCapacity(min(cap, reranked.count))
+                    for item in reranked.prefix(cap) {
+                        passages.append(SearchPassage(
+                            pageNum: item.chunk.pageNumber,
+                            text: EmbeddingContract.stripControlCharacters(item.chunk.text),
+                            score: Self.round4(item.baseScore)
+                        ))
                     }
                 } else if let fallback = fallbackChunks[key] {
                     passages.append(SearchPassage(
                         pageNum: fallback.pageNumber,
-                        text: fallback.text,
+                        text: EmbeddingContract.stripControlCharacters(fallback.text),
                         score: Self.round4(paper.score)
                     ))
                 }
@@ -488,6 +553,7 @@ public struct VaultSearch: Sendable {
         var title: String
         var year: Int?
         var citeKey: String?
+        var arxivID: String
         var folderRelative: String
         var abstractText: String
     }
@@ -567,7 +633,7 @@ public struct VaultSearch: Sendable {
 
     private func fetchItems(_ database: Database, year: YearRange?) throws -> [ItemRow] {
         var sql = """
-        SELECT zotero_key, title, year, cite_key, folder_rel_path, IFNULL(abstract, '') AS abstract
+        SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, '') AS arxiv_id, folder_rel_path, IFNULL(abstract, '') AS abstract
         FROM items
         """
         var arguments = StatementArguments()
@@ -584,6 +650,7 @@ public struct VaultSearch: Sendable {
                 title: row["title"],
                 year: yearValue,
                 citeKey: cite,
+                arxivID: row["arxiv_id"],
                 folderRelative: row["folder_rel_path"],
                 abstractText: row["abstract"]
             )
@@ -805,19 +872,18 @@ public struct VaultSearch: Sendable {
                     text: row["text_content"]
                 )
             }
-            if keywords.isEmpty {
-                result[itemKey] = chunks[0]
-            } else {
-                let best = chunks.max { lhs, rhs in
-                    let lHits = Self.keywordHits(keywords, in: lhs.text)
-                    let rHits = Self.keywordHits(keywords, in: rhs.text)
-                    if lHits != rHits { return lHits < rHits }
-                    if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
-                    if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
-                    return lhs.chunkID > rhs.chunkID
-                }
-                result[itemKey] = best ?? chunks[0]
+            let best = chunks.max { lhs, rhs in
+                let lHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: lhs.text)
+                let rHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: rhs.text)
+                if lHits != rHits { return lHits < rHits }
+                let lQuality = Self.passageQualityMultiplier(text: lhs.text, pageNumber: lhs.pageNumber)
+                let rQuality = Self.passageQualityMultiplier(text: rhs.text, pageNumber: rhs.pageNumber)
+                if lQuality != rQuality { return lQuality < rQuality }
+                if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
+                if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
+                return lhs.chunkID > rhs.chunkID
             }
+            result[itemKey] = best ?? chunks[0]
         }
         return result
     }
@@ -842,21 +908,23 @@ public struct VaultSearch: Sendable {
 
     // MARK: - Passage Selection & Helpers
 
-    private func selectPassageIDs(
+    private func selectPassageCandidates(
         mode: SearchMode,
         dense: [DensePassageCandidate],
         body: [BodyPassageCandidate],
-        config: RRFConfig
+        config: RRFConfig,
+        poolLimit: Int
     ) -> [(chunkID: String, score: Double)] {
         let cap = max(0, config.maxPassagesPerPaper)
         guard cap > 0 else { return [] }
+        let limit = max(cap, poolLimit)
 
         switch mode {
         case .semantic:
-            return dense.prefix(cap).map { ($0.chunkID, Double($0.denseScore)) }
+            return dense.prefix(limit).map { ($0.chunkID, Double($0.denseScore)) }
 
         case .lexical:
-            return body.prefix(cap).map { ($0.chunkID, config.bodyBM25Weight / (config.k + Double($0.rank))) }
+            return body.prefix(limit).map { ($0.chunkID, config.bodyBM25Weight / (config.k + Double($0.rank))) }
 
         case .hybrid:
             var scoresByChunk: [String: (rrf: Double, dense: Double)] = [:]
@@ -883,8 +951,155 @@ public struct VaultSearch: Sendable {
                 }
                 return lhs.key < rhs.key
             }
-            return sorted.prefix(cap).map { ($0.key, $0.value.rrf) }
+            return sorted.prefix(limit).map { ($0.key, $0.value.rrf) }
         }
+    }
+
+    static func passageQualityMultiplier(text: String, pageNumber: Int) -> Double {
+        if EmbeddingContract.isGarbledControlText(text) || text.contains("\u{0000}") {
+            return 0.05
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0.1 }
+
+        if looksLikeSpacedArtifact(trimmed) {
+            return 0.25
+        }
+        if looksLikeBibliography(trimmed) {
+            return 0.25
+        }
+        if pageNumber == 1 && looksLikeAuthorHeader(trimmed) {
+            return 0.30
+        }
+        if looksLikeNumericTable(trimmed) {
+            return 0.35
+        }
+        if looksLikeAcknowledgment(trimmed) {
+            return 0.40
+        }
+        return 1.0
+    }
+
+    private static func looksLikeSpacedArtifact(_ text: String) -> Bool {
+        let tokens = text.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 10 else { return false }
+        let singleLetters = tokens.filter { token in
+            guard token.count == 1, let ch = token.first, ch.isLetter else { return false }
+            let lower = ch.lowercased()
+            return lower != "a" && lower != "i"
+        }.count
+        return singleLetters >= 6 && Double(singleLetters) / Double(tokens.count) >= 0.30
+    }
+
+    private static func looksLikeBibliography(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let hasURLCue = lower.contains("http://arxiv.org")
+            || lower.contains("https://arxiv.org")
+            || lower.contains("openreview.net/forum")
+            || lower.contains("doi.org/")
+            || lower.contains("arxiv:")
+        let hasBibCue = lower.contains("in proceedings of")
+            || lower.contains("ieee transactions")
+            || lower.contains("neural information processing systems")
+            || lower.contains("international conference on learning representations")
+            || lower.contains("international conference on machine learning")
+        if (hasURLCue || hasBibCue) && text.range(of: #"\b(?:19|20)\d{2}\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Long comma-separated author list (e.g., LLaMA/Gemini team citation blocks)
+        let commaParts = text.split(separator: ",")
+        if commaParts.count >= 6 {
+            let shortNamePairs = commaParts.filter { part in
+                let words = part.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+                return words.count >= 2 && words.count <= 4 && words.allSatisfy { $0.first?.isUppercase == true || $0.lowercased() == "and" || $0.lowercased() == "van" || $0.lowercased() == "de" }
+            }
+            if shortNamePairs.count >= 5 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func looksLikeAuthorHeader(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if text.contains("@") && (lower.contains(".edu") || lower.contains(".com") || lower.contains(".org") || lower.contains(".cn") || lower.contains(".ac.")) {
+            return true
+        }
+        if lower.contains("abstract") || lower.contains("1 introduction") || lower.contains("1. introduction") {
+            return false
+        }
+        let affiliationCue = lower.contains("university") || lower.contains("institute") || lower.contains("laboratory") || lower.contains("correspondence")
+        let markerCount = text.filter { $0 == "∗" || $0 == "†" || $0 == "‡" }.count
+        let sentenceEnds = text.filter { $0 == "." }.count
+        return affiliationCue && markerCount >= 1 && sentenceEnds <= 2
+    }
+
+    private static func looksLikeNumericTable(_ text: String) -> Bool {
+        let tokens = text.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 8 else { return false }
+        var numericLike = 0
+        var uniqueRealWords = Set<String>()
+        for token in tokens {
+            let clean = token.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}.,;:%±−-+×/•"))
+            if clean.isEmpty || clean.allSatisfy({ $0.isNumber || $0 == "." || $0 == "," || $0 == "-" || $0 == "−" || $0 == "×" || $0 == "%" }) {
+                numericLike += 1
+            } else if clean.count >= 4, clean.allSatisfy(\.isLetter) {
+                uniqueRealWords.insert(clean.lowercased())
+            }
+        }
+        return Double(numericLike) / Double(tokens.count) >= 0.50 && uniqueRealWords.count < 5
+    }
+
+    private static func looksLikeAcknowledgment(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let hasCue = lower.contains("acknowledgment")
+            || lower.contains("acknowledgement")
+            || lower.contains("thank the reviewers")
+            || lower.contains("thank the area chairs")
+            || lower.contains("supported by grant")
+            || lower.contains("funded by")
+            || lower.contains("program for ")
+            || lower.contains("natural science foundation")
+            || lower.contains("research fund")
+        return hasCue && text.count < 550
+    }
+
+    private static func identifierMatchScore(
+        for item: ItemRow,
+        query: String,
+        keywords: [String]
+    ) -> Double {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedQuery.isEmpty else { return 0 }
+        let normalizedArxivQuery = trimmedQuery.hasPrefix("arxiv:") ? String(trimmedQuery.dropFirst(6)) : trimmedQuery
+
+        let candidates = [
+            item.citeKey?.lowercased() ?? "",
+            item.key.lowercased(),
+            item.arxivID.lowercased(),
+        ].filter { !$0.isEmpty }
+
+        for value in candidates {
+            if value == trimmedQuery || (!normalizedArxivQuery.isEmpty && value == normalizedArxivQuery) {
+                return 3.0
+            }
+        }
+        for keyword in keywords {
+            let normKw = keyword.hasPrefix("arxiv:") ? String(keyword.dropFirst(6)) : keyword
+            for value in candidates {
+                if value == keyword || (!normKw.isEmpty && value == normKw) {
+                    return 2.0
+                }
+            }
+        }
+        if trimmedQuery.count >= 4 {
+            for value in candidates {
+                if value.hasPrefix(trimmedQuery) || value.contains(trimmedQuery) {
+                    return 1.0
+                }
+            }
+        }
+        return 0
     }
 
     private func metadataText(_ item: ItemRow) -> String {

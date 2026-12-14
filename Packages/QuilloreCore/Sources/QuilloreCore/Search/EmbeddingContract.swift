@@ -15,7 +15,7 @@ public enum EmbeddingContract {
     public static let queryPrefix = academicQueryPrefix
     public static let vectorDimension = 1024
     /// Identity recorded with each indexed attachment. Bump it when the embedding model or chunking changes.
-    public static let embedderID = "qwen3-embedding-0.6b-s128-int8-v2"
+    public static let embedderID = "qwen3-embedding-0.6b-s128-int8-v3"
 
     public static let modelFileName = "qwen3-embedding-0.6b-s128-int8.mlmodelc"
     public static let tokenizerFileName = "tokenizer.json"
@@ -110,8 +110,47 @@ public enum EmbeddingContract {
         (defaultModelURL, defaultTokenizerURL)
     }
 
-    /// Collapse whitespace the way the Python indexer sanitizes passage text.
+    /// Strips non-whitespace control characters (such as NUL bytes from broken PDF font CMaps)
+    /// and collapses whitespace the way the indexer sanitizes passage text.
     public static func sanitizePassage(_ text: String) -> String {
-        text.split { $0.isWhitespace }.joined(separator: " ")
+        stripControlCharacters(text).split { $0.isWhitespace }.joined(separator: " ")
+    }
+
+    /// Removes ASCII/Unicode control characters (keeping `\t`, `\n`, `\r`) and replacement chars (`U+FFFD`).
+    public static func stripControlCharacters(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: isControlNoiseScalar) else {
+            return text
+        }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars where !isControlNoiseScalar(scalar) {
+            out.append(scalar)
+        }
+        return String(out)
+    }
+
+    /// Returns `true` when a line is dominated by NUL/control/replacement bytes from broken PDF font mappings.
+    public static func isGarbledControlText(_ text: String) -> Bool {
+        var total = 0
+        var noise = 0
+        for scalar in text.unicodeScalars {
+            total += 1
+            if isControlNoiseScalar(scalar) {
+                noise += 1
+            }
+        }
+        guard total > 0, noise > 0 else { return false }
+        return noise >= 3 || Double(noise) / Double(total) > 0.15
+    }
+
+    private static func isControlNoiseScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v == 0xFFFD || v == 0x7F {
+            return true
+        }
+        if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+            return true
+        }
+        return false
     }
 }

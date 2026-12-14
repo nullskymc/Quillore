@@ -1,26 +1,82 @@
 import Foundation
 import GRDB
 
-/// Attaches `base` and `local` snapshots to M1 outbox rows so a 412 can be merged and retried.
+/// Sanitizes pending outbox payloads against Zotero schema rules and attaches `base` and `local`
+/// snapshots to M1 outbox rows so a 412 can be merged and retried.
 func enrichOutboxSnapshots(store: LibraryStore) throws {
     let outbox = try SyncOutbox(database: store.database)
+    var repairedItemKeys: [String] = []
     for row in try outbox.pending() {
         guard let payload = row.payloadJSON,
               let data = payload.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              object["bodyJSON"] == nil, object["base"] == nil, object["local"] == nil else {
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             continue
         }
-        guard let snapshots = try fieldSnapshots(store: store, row: row) else { continue }
-        let version = jsonVersion(object["version"])
-        let wrapped = OutboxMutationPayload(
-            version: version,
-            bodyJSON: payload,
-            base: snapshots.base,
-            local: snapshots.local
+        let isWrapped = object["bodyJSON"] != nil || object["base"] != nil || object["local"] != nil
+        if isWrapped {
+            if var wrapper = try? SyncJSON.decoder().decode(OutboxMutationPayload.self, from: data),
+               let bodyJSON = wrapper.bodyJSON,
+               let bodyObject = jsonObject(bodyJSON) {
+                let sanitized = ZoteroItemSchema.sanitizeOutboxObject(bodyObject, entityType: row.entityType)
+                let sanitizedText = try StableJSON.string(from: sanitized, pretty: false)
+                if sanitizedText != bodyJSON {
+                    wrapper.bodyJSON = sanitizedText
+                    let encoded = String(decoding: try SyncJSON.encoder().encode(wrapper), as: UTF8.self)
+                    try outbox.replacePayload(id: row.id, payloadJSON: encoded)
+                }
+            }
+        } else {
+            let sanitized = ZoteroItemSchema.sanitizeOutboxObject(object, entityType: row.entityType)
+            let sanitizedText = try StableJSON.string(from: sanitized, pretty: false)
+            if let snapshots = try fieldSnapshots(store: store, row: row) {
+                let version = jsonVersion(sanitized["version"])
+                let wrapped = OutboxMutationPayload(
+                    version: version,
+                    bodyJSON: sanitizedText,
+                    base: snapshots.base,
+                    local: snapshots.local
+                )
+                let encoded = String(decoding: try SyncJSON.encoder().encode(wrapped), as: UTF8.self)
+                try outbox.replacePayload(id: row.id, payloadJSON: encoded)
+            } else if sanitizedText != payload {
+                try outbox.replacePayload(id: row.id, payloadJSON: sanitizedText)
+            }
+        }
+        if row.entityType == OutboxEntityType.item.rawValue,
+           row.operation == OutboxOperation.upsert.rawValue,
+           try repairStoredItemJSONIfNeeded(store: store, itemKey: row.entityKey) {
+            repairedItemKeys.append(row.entityKey)
+        }
+    }
+    for key in Set(repairedItemKeys) {
+        try? store.writeMeta(itemKey: key)
+    }
+}
+
+private func repairStoredItemJSONIfNeeded(store: LibraryStore, itemKey: String) throws -> Bool {
+    try store.database.write { db in
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT item_type, raw_zotero_json, extra, venue FROM items WHERE zotero_key = ?",
+            arguments: [itemKey]
+        ) else {
+            return false
+        }
+        let itemType: String = row["item_type"]
+        let rawJSON: String = row["raw_zotero_json"]
+        guard let object = jsonObject(rawJSON) else { return false }
+        let sanitized = ZoteroItemSchema.sanitizeItemObject(object, itemType: itemType)
+        let sanitizedJSON = try StableJSON.string(from: sanitized, pretty: false)
+        guard sanitizedJSON != rawJSON else { return false }
+        let existingExtra: String? = row["extra"]
+        let extraText = (sanitized["extra"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExtra = (extraText?.isEmpty == false ? extraText : nil) ?? existingExtra
+        let resolvedVenue = ZoteroVenue.extract(from: sanitized) ?? (row["venue"] as String?)
+        try db.execute(
+            sql: "UPDATE items SET raw_zotero_json = ?, extra = ?, venue = ? WHERE zotero_key = ?",
+            arguments: [sanitizedJSON, resolvedExtra, resolvedVenue, itemKey]
         )
-        let encoded = String(decoding: try SyncJSON.encoder().encode(wrapped), as: UTF8.self)
-        try outbox.replacePayload(id: row.id, payloadJSON: encoded)
+        return true
     }
 }
 
