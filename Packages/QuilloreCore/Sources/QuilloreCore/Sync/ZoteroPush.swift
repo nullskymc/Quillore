@@ -1,6 +1,65 @@
 import Foundation
 import GRDB
 
+/// Clears legacy Zotero note outbox rows (notes now sync via BlobStore) and rebases clean
+/// HTTP 412 item/collection conflicts (where `scalarConflicts` and `tagConflicts` are empty)
+/// onto the latest remote/local version with a fresh write token so they push automatically.
+func reconcileOutboxBeforePush(store: LibraryStore) throws {
+    try store.database.write { db in
+        try db.execute(sql: "DELETE FROM sync_outbox WHERE entity_type = 'note'")
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT id, entity_type, entity_key, payload_json, last_error
+            FROM sync_outbox
+            WHERE last_error LIKE 'conflict:%' AND entity_type IN ('item', 'collection')
+            ORDER BY id
+            """
+        )
+        for row in rows {
+            let id: Int64 = row["id"]
+            let entityType: String = row["entity_type"]
+            let entityKey: String = row["entity_key"]
+            let payloadJSON: String? = row["payload_json"]
+            guard let lastError = row["last_error"] as String?, lastError.hasPrefix("conflict:") else { continue }
+            let jsonText = String(lastError.dropFirst("conflict:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard jsonText.hasPrefix("{"), let data = jsonText.data(using: .utf8),
+                  let conflict = try? SyncJSON.decoder().decode(ZoteroConflictPayload.self, from: data) else {
+                continue
+            }
+            guard conflict.statusCode == 412,
+                  conflict.scalarConflicts.isEmpty,
+                  conflict.tagConflicts.isEmpty,
+                  conflict.noteConflictFileName == nil,
+                  conflict.noteRemoteMarkdown == nil,
+                  !conflict.annotationNeedsConfirmation else {
+                continue
+            }
+            guard let remoteObject = jsonObject(conflict.remoteRawJSON),
+                  let remoteVersion = extractedVersion(from: remoteObject),
+                  remoteVersion > 0 else {
+                continue
+            }
+            let table = entityType == "collection" ? "collections" : "items"
+            let dbVersion = try Int.fetchOne(
+                db,
+                sql: "SELECT version FROM \(table) WHERE zotero_key = ?",
+                arguments: [entityKey]
+            ) ?? 0
+            let targetVersion = max(remoteVersion, dbVersion)
+            let updatedPayload = payloadWithUpdatedVersion(payloadJSON, version: targetVersion)
+            try db.execute(
+                sql: "UPDATE sync_outbox SET attempts = 0, last_error = NULL, write_token = ?, payload_json = ? WHERE id = ?",
+                arguments: [ZoteroWriteToken.generate(), updatedPayload, id]
+            )
+            try db.execute(
+                sql: "UPDATE \(table) SET sync_state = 'dirty' WHERE zotero_key = ? AND sync_state = 'conflict'",
+                arguments: [entityKey]
+            )
+        }
+    }
+}
+
 /// Sanitizes pending outbox payloads against Zotero schema rules and attaches `base` and `local`
 /// snapshots to M1 outbox rows so a 412 can be merged and retried.
 func enrichOutboxSnapshots(store: LibraryStore) throws {
@@ -12,21 +71,41 @@ func enrichOutboxSnapshots(store: LibraryStore) throws {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             continue
         }
+        let dbItemVersion: Int? = row.entityType == OutboxEntityType.item.rawValue
+            ? try store.database.read { db in
+                try Int.fetchOne(db, sql: "SELECT version FROM items WHERE zotero_key = ?", arguments: [row.entityKey])
+            }
+            : nil
         let isWrapped = object["bodyJSON"] != nil || object["base"] != nil || object["local"] != nil
         if isWrapped {
             if var wrapper = try? SyncJSON.decoder().decode(OutboxMutationPayload.self, from: data),
                let bodyJSON = wrapper.bodyJSON,
                let bodyObject = jsonObject(bodyJSON) {
-                let sanitized = ZoteroItemSchema.sanitizeOutboxObject(bodyObject, entityType: row.entityType)
+                var sanitized = ZoteroItemSchema.sanitizeOutboxObject(bodyObject, entityType: row.entityType)
+                var changed = false
+                if let dbItemVersion, dbItemVersion > wrapper.version {
+                    wrapper.version = dbItemVersion
+                    changed = true
+                }
+                if let dbItemVersion, dbItemVersion > jsonVersion(sanitized["version"]) {
+                    sanitized["version"] = dbItemVersion
+                    changed = true
+                }
                 let sanitizedText = try StableJSON.string(from: sanitized, pretty: false)
                 if sanitizedText != bodyJSON {
                     wrapper.bodyJSON = sanitizedText
+                    changed = true
+                }
+                if changed {
                     let encoded = String(decoding: try SyncJSON.encoder().encode(wrapper), as: UTF8.self)
                     try outbox.replacePayload(id: row.id, payloadJSON: encoded)
                 }
             }
         } else {
-            let sanitized = ZoteroItemSchema.sanitizeOutboxObject(object, entityType: row.entityType)
+            var sanitized = ZoteroItemSchema.sanitizeOutboxObject(object, entityType: row.entityType)
+            if let dbItemVersion, dbItemVersion > jsonVersion(sanitized["version"]) {
+                sanitized["version"] = dbItemVersion
+            }
             let sanitizedText = try StableJSON.string(from: sanitized, pretty: false)
             if let snapshots = try fieldSnapshots(store: store, row: row) {
                 let version = jsonVersion(sanitized["version"])
@@ -57,15 +136,19 @@ private func repairStoredItemJSONIfNeeded(store: LibraryStore, itemKey: String) 
     try store.database.write { db in
         guard let row = try Row.fetchOne(
             db,
-            sql: "SELECT item_type, raw_zotero_json, extra, venue FROM items WHERE zotero_key = ?",
+            sql: "SELECT item_type, raw_zotero_json, extra, venue, version FROM items WHERE zotero_key = ?",
             arguments: [itemKey]
         ) else {
             return false
         }
         let itemType: String = row["item_type"]
         let rawJSON: String = row["raw_zotero_json"]
+        let dbVersion: Int = row["version"]
         guard let object = jsonObject(rawJSON) else { return false }
-        let sanitized = ZoteroItemSchema.sanitizeItemObject(object, itemType: itemType)
+        var sanitized = ZoteroItemSchema.sanitizeItemObject(object, itemType: itemType)
+        if dbVersion > jsonVersion(sanitized["version"]) {
+            sanitized["version"] = dbVersion
+        }
         let sanitizedJSON = try StableJSON.string(from: sanitized, pretty: false)
         guard sanitizedJSON != rawJSON else { return false }
         let existingExtra: String? = row["extra"]
@@ -182,5 +265,29 @@ private func jsonObject(_ text: String?) -> [String: Any]? {
 private func jsonVersion(_ value: Any?) -> Int {
     if let int = value as? Int { return int }
     if let number = value as? NSNumber { return number.intValue }
+    if let text = value as? String { return Int(text) ?? 0 }
     return 0
+}
+
+private func extractedVersion(from object: [String: Any]) -> Int? {
+    let top = jsonVersion(object["version"])
+    if top > 0 { return top }
+    if let data = object["data"] as? [String: Any] {
+        let inner = jsonVersion(data["version"])
+        if inner > 0 { return inner }
+    }
+    return nil
+}
+
+private func payloadWithUpdatedVersion(_ payload: String?, version: Int) -> String? {
+    guard let payload, var object = jsonObject(payload) else { return payload }
+    object["version"] = version
+    if let body = object["bodyJSON"] as? String, var bodyObject = jsonObject(body),
+       let updatedBody = try? StableJSON.string(from: {
+           bodyObject["version"] = version
+           return bodyObject
+       }(), pretty: false) {
+        object["bodyJSON"] = updatedBody
+    }
+    return (try? StableJSON.string(from: object, pretty: false)) ?? payload
 }

@@ -32,6 +32,14 @@ final class QuilloreHostView: NSView {
     private let navigation: QuilloreNavigationGuard
     private let vaultCenter = VaultDidChangeCenter()
     private let dragStrip = TitlebarDragStrip()
+    private let vibrancyView: NSVisualEffectView = {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }()
+    private weak var observedWindow: NSWindow?
 
     override var isFlipped: Bool { true }
 
@@ -48,13 +56,18 @@ final class QuilloreHostView: NSView {
         self.pdfContainer = pdfContainer
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
 
-        webView.underPageBackgroundColor = Self.paper
+        vibrancyView.frame = bounds
+        vibrancyView.autoresizingMask = [.width, .height]
+        addSubview(vibrancyView)
+
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = .clear
         webView.frame = bounds
         webView.autoresizingMask = [.width, .height]
         addSubview(webView)
         addSubview(pdfContainer)
         wantsLayer = true
-        layer?.backgroundColor = Self.paper.cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
 
         dragStrip.frame = NSRect(x: 0, y: 0, width: bounds.width, height: TitlebarDragStrip.height)
         dragStrip.autoresizingMask = [.width, .maxYMargin]
@@ -72,6 +85,7 @@ final class QuilloreHostView: NSView {
         )
         navigation.onFinish = { [weak self] in
             guard let self else { return }
+            self.emitWindowState()
             if AppDelegate.shared?.pendingOpenSettings == true {
                 AppDelegate.shared?.pendingOpenSettings = false
                 self.openSettingsFromMenu()
@@ -95,6 +109,12 @@ final class QuilloreHostView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
+    @objc private nonisolated func handleWindowStateNotification() {
+        Task { @MainActor [weak self] in
+            self?.emitWindowState()
+        }
+    }
+
     @objc private nonisolated func openSettingsFromMenu() {
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -108,13 +128,33 @@ final class QuilloreHostView: NSView {
 
     override func layout() {
         super.layout()
+        vibrancyView.frame = bounds
         webView.frame = bounds
         dragStrip.frame = NSRect(x: 0, y: 0, width: bounds.width, height: TitlebarDragStrip.height)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willEnterFullScreenNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.willExitFullScreenNotification,
+            NSWindow.didExitFullScreenNotification,
+        ]
+        if let oldWindow = observedWindow {
+            for name in names {
+                center.removeObserver(self, name: name, object: oldWindow)
+            }
+            observedWindow = nil
+        }
+
         guard let window else { return }
+        observedWindow = window
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
@@ -122,10 +162,27 @@ final class QuilloreHostView: NSView {
         window.toolbar = nil
         window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
+
+        for name in names {
+            center.addObserver(self, selector: #selector(handleWindowStateNotification), name: name, object: window)
+        }
+        emitWindowState()
+
         Task { @MainActor [weak self] in
             guard let self, let window = self.window else { return }
             window.makeFirstResponder(self.webView)
         }
+    }
+
+    private func emitWindowState() {
+        guard let window else { return }
+        let focused = window.isKeyWindow || NSApp.isActive
+        let fullscreen = window.styleMask.contains(.fullScreen)
+        bridge.emit(name: "window.state", payload: [
+            "nativeVibrancy": true,
+            "focused": focused,
+            "fullscreen": fullscreen,
+        ])
     }
 
     private func loadInitialPage() {

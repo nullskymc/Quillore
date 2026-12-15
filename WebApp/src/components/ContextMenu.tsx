@@ -1,6 +1,7 @@
 import { computed, signal } from "@preact/signals"
 import type { JSX } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { bridgeAvailable, callBridge } from "../bridge"
 import "./menus-modals.css"
 
 export type ContextMenuItem =
@@ -47,12 +48,70 @@ function normalizeItems(items: ContextMenuItem[]): ContextMenuItem[] {
   return cleaned
 }
 
+type SerializedMenuItem =
+  | { type: "separator" }
+  | {
+      type: "item"
+      id?: string
+      label: string
+      shortcut?: string
+      danger?: boolean
+      disabled?: boolean
+      children?: SerializedMenuItem[]
+    }
+
+function serializeMenuItems(
+  items: ContextMenuItem[],
+  callbacks: Map<string, () => void>,
+  prefix = "m",
+): SerializedMenuItem[] {
+  return items.map((item, index): SerializedMenuItem => {
+    if (item.type === "separator") return { type: "separator" }
+    const id = `${prefix}-${index}`
+    const hasChildren = Boolean(item.children && item.children.length > 0)
+    const disabled = item.disabled === true || (!hasChildren && !item.onSelect)
+    if (!disabled && !hasChildren && item.onSelect) {
+      callbacks.set(id, item.onSelect)
+    }
+    return {
+      type: "item",
+      id: !hasChildren && item.onSelect ? id : undefined,
+      label: item.label,
+      shortcut: item.shortcut,
+      danger: item.danger,
+      disabled,
+      children: hasChildren ? serializeMenuItems(item.children!, callbacks, id) : undefined,
+    }
+  })
+}
+
 export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): void {
   event.preventDefault()
   event.stopPropagation()
   const normalized = normalizeItems(items)
   if (normalized.length === 0) {
     menuState.value = null
+    return
+  }
+  if (bridgeAvailable()) {
+    menuState.value = null
+    const callbacks = new Map<string, () => void>()
+    const serialized = serializeMenuItems(normalized, callbacks)
+    const x = event.clientX
+    const y = event.clientY
+    void callBridge("system.showContextMenu", { x, y, items: serialized }, 0)
+      .then((result) => {
+        const selectedId =
+          result && typeof result === "object"
+            ? (result as { selectedId?: unknown }).selectedId
+            : null
+        if (typeof selectedId === "string") {
+          callbacks.get(selectedId)?.()
+        }
+      })
+      .catch(() => {
+        menuState.value = { x, y, items: normalized }
+      })
     return
   }
   menuState.value = {

@@ -54,8 +54,29 @@ const tabs: { id: ReaderTab; labelKey: MessageKey }[] = [
 
 function Overview({ item }: { item: LibraryItem }) {
   const abstract = item.abstract.trim()
+  const pdf = primaryPdf(item)
   return (
     <>
+      <div className="overview-actions">
+        {pdf ? (
+          <button
+            type="button"
+            className="tool-btn overview-action-primary"
+            onClick={() => openChild(item.key, pdf.key, "attachment")}
+          >
+            <DocIcon size={13} />
+            {t("openPdfReading")}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={copied.value === "overview-cite" ? "tool-btn copied" : "tool-btn"}
+          onClick={() => void copyText("overview-cite", bibtex(item))}
+        >
+          {copied.value === "overview-cite" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+          {copied.value === "overview-cite" ? t("copiedBibtex") : t("copyBibtex")}
+        </button>
+      </div>
       <dl className="facts">
         <ItemMetadataFacts item={item} variant="overview" />
       </dl>
@@ -367,12 +388,28 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
   )
 }
 
+function transitionReaderTab(current: ReaderTab, next: ReaderTab): void {
+  if (current === next) return
+  const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown }
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  if (
+    typeof doc.startViewTransition === "function" &&
+    !reduced &&
+    current !== "read" &&
+    next !== "read"
+  ) {
+    doc.startViewTransition(() => setReaderTab(next))
+    return
+  }
+  setReaderTab(next)
+}
+
 export function Reader() {
   const item = selectedItem.value
   const tab = readerTab.value
   const focused = focusMode.value
   const child = focusedChildKey.value
-  const hasTabs = openTabs.value.length > 0
+  const hasTabs = openTabs.value.length > 1
   const draft = noteDraft.value
   const scrollRef = useRef<HTMLDivElement>(null)
   const anchor = useRef({ key: selectedItemKey.value, tab })
@@ -416,7 +453,7 @@ export function Reader() {
   return (
     <main className={hasTabs ? "pane reader has-doc-tabs" : "pane reader"} aria-label={t("readerAria")}>
       {hasTabs ? <DocumentTabStrip focused={focused} /> : null}
-      <header className="pane-bar reader-bar">
+      <header className={item ? "pane-bar reader-bar" : "pane-bar reader-bar reader-bar-empty"}>
         {focused && !hasTabs ? (
           <button type="button" className="icon-btn" title={t("showSidebarShortcut")} aria-label={t("showSidebar")} onClick={() => (focusMode.value = false)}>
             <SidebarIcon />
@@ -436,10 +473,7 @@ export function Reader() {
                 role="tab"
                 aria-selected={tab === entry.id}
                 className={tab === entry.id ? "segment active" : "segment"}
-                onClick={() => {
-                  if (entry.id === tab) return
-                  setReaderTab(entry.id)
-                }}
+                onClick={() => transitionReaderTab(tab, entry.id)}
               >
                 {t(entry.labelKey)}
               </button>
@@ -474,7 +508,7 @@ export function Reader() {
         {item && tab === "read" ? (
           <PdfView item={item} initialPage={readerPage.value} />
         ) : item ? (
-          <article className="paper" data-reader={item.key}>
+          <article className={tab === "overview" ? "paper" : "paper paper-compact"} data-reader={item.key}>
             <p className="kicker">
               <span className="kind">{kindLabel(item.kind)}</span>
               {item.venue ? <span>{item.venue}</span> : null}

@@ -71,6 +71,7 @@ public struct VaultSyncProgress: Sendable, Equatable {
 public struct VaultSyncReport: Codable, Equatable, Sendable {
     public var zotero: ZoteroSyncReport?
     public var files: AttachmentFileSyncReport
+    public var notes: NoteBlobSyncReport?
     public var index: IndexReport?
     public var conflicts: Int
     public var warnings: [String]
@@ -79,6 +80,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
     public init(
         zotero: ZoteroSyncReport?,
         files: AttachmentFileSyncReport,
+        notes: NoteBlobSyncReport? = nil,
         index: IndexReport?,
         conflicts: Int,
         warnings: [String],
@@ -86,6 +88,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
     ) {
         self.zotero = zotero
         self.files = files
+        self.notes = notes
         self.index = index
         self.conflicts = conflicts
         self.warnings = warnings
@@ -95,6 +98,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case zotero
         case files
+        case notes
         case index
         case conflicts
         case warnings
@@ -119,6 +123,11 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
         lines.append(
             "files uploaded=\(files.uploaded) downloaded=\(files.downloaded) moved=\(files.moved) evicted=\(files.evicted) discovered=\(files.discovered) failed=\(files.failed.count)"
         )
+        if let notes {
+            lines.append(
+                "notes uploaded=\(notes.uploaded) downloaded=\(notes.downloaded) moved=\(notes.moved) deleted=\(notes.deleted) merged=\(notes.merged) conflicts=\(notes.conflicts.count) failed=\(notes.failed.count)"
+            )
+        }
         if let index {
             lines.append(
                 "index indexed=\(index.indexedAttachments) skipped_unchanged=\(index.skippedUnchanged) skipped_missing=\(index.skippedMissing) chunks=\(index.chunksWritten) failed=\(index.failed.count)"
@@ -154,6 +163,7 @@ public enum VaultSync {
         var warnings: [String] = []
         var zotero: ZoteroSyncReport?
         var files = AttachmentFileSyncReport()
+        var notes: NoteBlobSyncReport?
         var index: IndexReport?
         var didWrite = false
         var resolvedBlob: (any BlobStore)?
@@ -193,6 +203,16 @@ public enum VaultSync {
                     clock: dependencies.clock
                 )
                 if !options.dryRun && fileMutated(files) {
+                    didWrite = true
+                }
+                let noteReport = try await NoteBlobSync.run(
+                    vaultRoot: vaultRoot,
+                    store: blob,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                notes = noteReport
+                if !options.dryRun && noteReport.didMutate {
                     didWrite = true
                 }
             } else {
@@ -262,11 +282,12 @@ public enum VaultSync {
             warnings.append("dry-run：已跳过索引")
         }
 
-        let conflicts = zotero?.conflicts.count ?? 0
+        let conflicts = (zotero?.conflicts.count ?? 0) + (notes?.conflicts.count ?? 0)
         progress?(VaultSyncProgress(phase: .done, completed: 1, total: 1, message: "done"))
         return VaultSyncReport(
             zotero: zotero,
             files: files,
+            notes: notes,
             index: index,
             conflicts: conflicts,
             warnings: warnings,

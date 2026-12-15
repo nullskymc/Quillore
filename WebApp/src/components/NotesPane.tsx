@@ -12,7 +12,7 @@ import {
   updateNoteDraft,
 } from "../edit-state"
 import { locale, t } from "../i18n"
-import { MarkdownView } from "../markdown/render"
+import { MarkdownView, splitFrontMatter } from "../markdown/render"
 import { focusedChildKey } from "../state"
 import type { LibraryItem, Note } from "../types"
 import { CheckIcon, NoteIcon, PenIcon, PlusIcon, TrashIcon } from "./Icons"
@@ -70,9 +70,23 @@ function MarkdownBody({ markdown }: { markdown: string }) {
   return <div ref={ref} />
 }
 
+function stripDuplicateHeading(markdown: string, title: string): string {
+  const normalizedTitle = title.replace(/\s+/g, " ").trim()
+  if (!normalizedTitle) return markdown
+  const front = splitFrontMatter(markdown)
+  const body = front ? front.body : markdown
+  const match = body.match(/^[ \t\r\n]*#[ \t]+([^\r\n]+)(?:\r?\n|$)/)
+  if (!match) return markdown
+  const headingText = match[1].replace(/[ \t]+#+[ \t]*$/, "").replace(/\s+/g, " ").trim()
+  if (headingText !== normalizedTitle) return markdown
+  const rest = body.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, "")
+  return front ? `${front.raw}${rest}` : rest
+}
+
 function NoteView({ itemKey, note, focused }: { itemKey: string; note: Note; focused: boolean }) {
   const saved = savedNoteKeys.value[note.key] === true
   const confirming = deletePromptKey.value === note.key
+  const displayMarkdown = stripDuplicateHeading(note.markdown, note.title)
   return (
     <section className={focused ? "note-block focused" : "note-block"} data-child={note.key}>
       <header className="note-block-head">
@@ -115,7 +129,7 @@ function NoteView({ itemKey, note, focused }: { itemKey: string; note: Note; foc
           )}
         </span>
       </header>
-      <MarkdownBody markdown={note.markdown} />
+      <MarkdownBody markdown={displayMarkdown} />
     </section>
   )
 }

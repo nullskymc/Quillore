@@ -185,6 +185,7 @@ public enum ZoteroSyncCommandSupport {
             if dryRun {
                 report.pushed = try outbox.pending().count
             } else {
+                try reconcileOutboxBeforePush(store: store)
                 try enrichOutboxSnapshots(store: store)
                 let pushed = try await engine.push(outbox: outbox)
                 try store.applyPushSuccess(pushed, now: clock.now())
@@ -204,11 +205,11 @@ public enum ZoteroSyncCommandSupport {
 func classify(_ result: ZoteroPullResult) -> ZoteroSyncReport.Pulled {
     var items = 0
     var attachments = 0
-    var notes = 0
+    let notes = 0
     for object in result.items {
         switch itemType(in: object.rawJSON) {
         case "attachment": attachments += 1
-        case "note": notes += 1
+        case "note": break
         case "annotation": break
         default: items += 1
         }

@@ -522,16 +522,16 @@ export function ItemList() {
                     {density === "compact" ? (
                       <>
                         <span className="row-compact-line">
+                          {openTab ? (
+                            <span
+                              className={openTab.pinned ? "row-tab-dot" : "row-tab-dot preview"}
+                              title={openTab.pinned ? t("openInTabTitle") : t("previewTabTitle")}
+                              aria-hidden="true"
+                            />
+                          ) : null}
                           <span className="row-title" title={item.title}>{item.title}</span>
                           <span className="row-compact-right">
-                            {openTab ? (
-                              <span
-                                className={openTab.pinned ? "row-tab-dot" : "row-tab-dot preview"}
-                                title={openTab.pinned ? t("openInTabTitle") : t("previewTabTitle")}
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                            <span className="row-compact-meta" title={byline}>{compactMeta}</span>
+                            <span className="row-compact-meta" title={byline}>{item.year > 0 ? String(item.year) : compactMeta}</span>
                             {hasExtraChildren ? (
                               <span
                                 role="button"

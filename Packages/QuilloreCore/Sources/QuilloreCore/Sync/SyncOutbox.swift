@@ -230,6 +230,21 @@ public final class SyncOutbox: Sendable {
         }
     }
 
+    /// Generates and persists a fresh write token before retrying a batch/item whose previous token was consumed.
+    public func rotateWriteToken(id: Int64) throws -> String {
+        let token = ZoteroWriteToken.generate()
+        try database.write { db in
+            try db.execute(
+                sql: "UPDATE sync_outbox SET write_token = ? WHERE id = ?",
+                arguments: [token, id]
+            )
+            if db.changesCount == 0 {
+                throw SyncOutboxError.notFound(id)
+            }
+        }
+        return token
+    }
+
     public func tableNames() throws -> [String] {
         try database.read { db in
             try String.fetchAll(

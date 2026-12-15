@@ -29,15 +29,7 @@ struct NoteEditingTests {
         #expect(file.contains("<!-- quillore-note: NOTENEW2 -->\nSecond kept\n\nQuilloreNoteToken"))
         #expect(!file.contains("SecondBodyStay"))
 
-        let edited = try box.outbox(key: "NOTENEW2")
-        #expect(edited.map(\.operation) == ["upsert"])
-        let payload = try #require(edited.first?.payload)
-        let object = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
-        #expect(object["itemType"] as? String == "note")
-        #expect(object["key"] as? String == "NOTENEW2")
-        #expect(object["parentItem"] as? String == "ITEM0001")
-        #expect(object["version"] as? Int == 9)
-        #expect((object["note"] as? String)?.contains("QuilloreNoteToken") == true)
+        #expect(try box.outbox(key: "NOTENEW2").isEmpty)
         #expect(try box.outbox(key: "NOTEOLD1").isEmpty)
 
         let hits = try box.match("QuilloreNoteToken")
@@ -57,9 +49,7 @@ struct NoteEditingTests {
         let createdKey = created.noteKey
         #expect(try box.notesFile().contains("<!-- quillore-note: \(createdKey) -->\nBrandNewChild"))
         #expect(try box.match("BrandNewChild") == ["ITEM0001"])
-        let createdOutbox = try box.outbox(key: createdKey)
-        #expect(createdOutbox.map(\.operation) == ["upsert"])
-        #expect(createdOutbox.first?.payload?.contains("\"version\":0") == true)
+        #expect(try box.outbox(key: createdKey).isEmpty)
 
         try box.store.deleteNote(noteKey: "NOTEOLD1")
         #expect(try box.noteRows()["NOTEOLD1"] == nil)
@@ -68,13 +58,7 @@ struct NoteEditingTests {
         #expect(!file.contains("NOTEOLD1"))
         #expect(!file.contains("KeepThisSentence"))
         #expect(file.contains("<!-- quillore-note: \(createdKey) -->"))
-        let deleted = try box.outbox(key: "NOTEOLD1")
-        #expect(deleted.map(\.operation) == ["delete"])
-        let deletePayload = try #require(deleted.first?.payload)
-        let deleteObject = try #require(JSONSerialization.jsonObject(with: Data(deletePayload.utf8)) as? [String: Any])
-        #expect(deleteObject["itemType"] as? String == "note")
-        #expect(deleteObject["key"] as? String == "NOTEOLD1")
-        #expect(deleteObject["version"] as? Int == 4)
+        #expect(try box.outbox(key: "NOTEOLD1").isEmpty)
         #expect(try box.match("KeepThisSentence").isEmpty)
         #expect(try box.match("BrandNewChild") == ["ITEM0001"])
 

@@ -359,7 +359,7 @@ struct LibraryM1Tests {
             return (state, rows)
         }
         #expect(noteState.0 == "dirty")
-        #expect(noteState.1 == 1)
+        #expect(noteState.1 == 0)
         let hits = try store.database.read { db in
             try String.fetchAll(db, sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH ?", arguments: ["ZephyrAppendToken"])
         }

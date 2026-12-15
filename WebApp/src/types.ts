@@ -79,6 +79,7 @@ export type BridgeMethod =
   | "sync.disconnectZotero"
   | "system.openExternal"
   | "system.revealInFinder"
+  | "system.showContextMenu"
   | "library.snapshot"
   | "search.query"
   | "settings.blobConfig"

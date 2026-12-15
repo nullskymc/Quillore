@@ -12,7 +12,7 @@ type MathToken = Tokens.Generic & { text: string; displayMode: boolean; block: b
 const BLOCK_DOLLAR = /^ {0,3}\$\$([\s\S]+?)\$\$[ \t]*(?:\r?\n|$)/
 const BLOCK_BRACKET = /^ {0,3}\\\[([\s\S]+?)\\\][ \t]*(?:\r?\n|$)/
 const INLINE_DOLLAR_DISPLAY = /^\$\$([\s\S]+?)\$\$(?!\$)/
-const INLINE_DOLLAR = /^\$((?:\\[\s\S]|[^$\n\\])+)\$/
+const INLINE_DOLLAR = /^\$((?:\\[\s\S]|[^$\n\\]|\n(?!\n))+)\$/
 const INLINE_BRACKET = /^\\\[([\s\S]+?)\\\]/
 const INLINE_PAREN = /^\\\(([\s\S]+?)\\\)/
 // Display environments written bare in notes, without surrounding dollars.

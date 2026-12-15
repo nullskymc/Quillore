@@ -1,5 +1,15 @@
 /* ---------- Settings Modal Layout & Primitives ---------- */
 
+@keyframes settings-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes settings-window-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 .settings-backdrop {
   position: fixed;
   inset: 0;
@@ -8,23 +18,32 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.30);
+  background: rgba(0, 0, 0, 0.36);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
+  animation: settings-backdrop-in var(--dur-basic, 160ms) ease both;
 }
 
 .settings-window {
-  width: min(920px, calc(100vw - 48px));
-  height: min(660px, calc(100vh - 48px));
+  width: min(900px, calc(100vw - 48px));
+  height: min(620px, calc(100vh - 56px));
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
   border-radius: 14px;
   overflow: hidden;
-  background: var(--window);
+  background: var(--reader);
   color: var(--text);
   box-shadow:
-    0 24px 72px rgba(0, 0, 0, 0.28),
+    0 24px 72px rgba(0, 0, 0, 0.34),
     0 0 0 0.5px var(--hairline-strong);
+  animation: settings-window-in var(--dur-moderate, 220ms) var(--ease-enter-snappy, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-backdrop,
+  .settings-window {
+    animation: none;
+  }
 }
 
 .settings-window:focus {
@@ -37,7 +56,7 @@
   min-width: 0;
   min-height: 0;
   padding: 16px 10px 12px;
-  background: var(--sidebar);
+  background: var(--window);
   border-right: 0.5px solid var(--hairline);
   display: flex;
   flex-direction: column;
@@ -144,7 +163,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--window) 60%, var(--list));
+  background: var(--reader);
 }
 
 .settings-head {

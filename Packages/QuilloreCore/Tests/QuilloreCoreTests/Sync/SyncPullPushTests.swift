@@ -20,7 +20,7 @@ final class SyncPullPushTests: XCTestCase {
         XCTAssertEqual(report.pulled.collections, 2)
         XCTAssertEqual(report.pulled.items, 1)
         XCTAssertEqual(report.pulled.attachments, 3)
-        XCTAssertEqual(report.pulled.notes, 2)
+        XCTAssertEqual(report.pulled.notes, 0)
         XCTAssertEqual(report.pulled.deleted, 0)
         XCTAssertEqual(report.libraryVersion, 10)
         XCTAssertTrue(report.conflicts.isEmpty)
@@ -77,13 +77,10 @@ final class SyncPullPushTests: XCTestCase {
         let noteCount = try store.database.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM notes WHERE parent_item_key = ?", arguments: [itemKey])
         }
-        XCTAssertEqual(noteCount, 2)
+        XCTAssertEqual(noteCount, 0)
         let notesURL = root.appendingPathComponent(folder).appendingPathComponent("notes.md")
         let notes = try String(contentsOf: notesURL, encoding: .utf8)
-        XCTAssertTrue(notes.contains("<!-- quillore-note: NTFIRST2 -->"))
-        XCTAssertTrue(notes.contains("First **note**"))
-        XCTAssertTrue(notes.contains("<!-- quillore-note: NTSECND3 -->"))
-        XCTAssertTrue(notes.contains("Second note"))
+        XCTAssertEqual(notes, "")
 
         XCTAssertTrue(try symlinkTargets(root).isEmpty)
         let mainURL = root.appendingPathComponent(mainPath)
@@ -214,26 +211,27 @@ final class SyncPullPushTests: XCTestCase {
         _ = try store.setNote(id: itemKey, markdown: "Local margin note")
         let transport = ScriptedHTTPTransport([
             .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "11"], text: #"{"successful":{"0":{"key":"FRESHC2A","version":4}},"unchanged":{},"failed":{}}"#),
-            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "12"], text: #"{"successful":{"0":{"key":"\#(itemKey)","version":6},"1":{"key":"NTFIRST2","version":7}},"unchanged":{},"failed":{}}"#),
+            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "12"], text: #"{"successful":{"0":{"key":"\#(itemKey)","version":6}},"unchanged":{},"failed":{}}"#),
         ])
         let report = try await sync(root: root, transport: transport, pull: false, pushBatchSize: 50)
-        XCTAssertEqual(report.pushed, 3)
+        XCTAssertEqual(report.pushed, 2)
         XCTAssertTrue(try outbox.pending().isEmpty)
         let tag = try store.database.read { db in
             try String.fetchOne(db, sql: "SELECT sync_state FROM items WHERE zotero_key = ?", arguments: [itemKey])
         }
         XCTAssertEqual(tag, "synced")
-        let noteVersion = try store.database.read { db in
-            try Int.fetchOne(db, sql: "SELECT version FROM notes WHERE zotero_key = ?", arguments: ["NTFIRST2"])
+        let noteState = try store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT sync_state FROM notes WHERE parent_item_key = ?", arguments: [itemKey])
         }
-        XCTAssertEqual(noteVersion, 7)
+        XCTAssertEqual(noteState, "dirty")
         let requests = transport.recorded()
         XCTAssertEqual(requests.map(\.method), ["POST", "POST"])
         XCTAssertTrue(requests[0].url.absoluteString.contains("/collections"))
         XCTAssertEqual(requests[0].header(ZoteroHTTP.writeTokenHeader), String(repeating: "a", count: 32))
         XCTAssertTrue(requests[1].url.absoluteString.contains("/items"))
+        XCTAssertNil(requests[1].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
         let itemBody = try JSONSerialization.jsonObject(with: requests[1].body ?? Data()) as? [[String: Any]]
-        XCTAssertEqual(itemBody?.count, 2)
+        XCTAssertEqual(itemBody?.count, 1)
         XCTAssertTrue(requests.contains { $0.header(ZoteroHTTP.apiKeyHeader) == "test-api-key" })
     }
 
@@ -355,12 +353,97 @@ final class SyncPullPushTests: XCTestCase {
         XCTAssertTrue(try outbox.pending().isEmpty)
         let requests = transport.recorded()
         XCTAssertEqual(requests.map(\.method), ["POST", "GET", "POST"])
-        XCTAssertEqual(requests[2].header(ZoteroHTTP.ifUnmodifiedSinceVersion), "8")
-        XCTAssertEqual(requests[2].header(ZoteroHTTP.writeTokenHeader), token)
+        XCTAssertNil(requests[2].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
+        let retryToken = try XCTUnwrap(requests[2].header(ZoteroHTTP.writeTokenHeader))
+        XCTAssertNotEqual(retryToken, token)
+        XCTAssertTrue(ZoteroWriteToken.isValid(retryToken))
         let retry = try JSONSerialization.jsonObject(with: requests[2].body ?? Data()) as? [[String: Any]]
         XCTAssertEqual(retry?.first?["title"] as? String, "New Tent")
         XCTAssertEqual(retry?.first?["date"] as? String, "2022")
         XCTAssertEqual(retry?.first?["version"] as? Int, 8)
+    }
+
+    func testReconcileDrainsNoteOutboxAndRebasesCleanItem412AndUpdatesRawVersion() async throws {
+        let root = try makeVault()
+        _ = try await sync(root: root, transport: ScriptedHTTPTransport(fullLibrarySteps(version: 10)), push: false)
+        let store = try LibraryStore(vaultRoot: root)
+        let outbox = try SyncOutbox(database: store.database)
+
+        // Legacy stuck note conflict + pending note
+        let legacyNote = try outbox.enqueue(
+            entityType: "note",
+            entityKey: "NOTEOLD1",
+            operation: "upsert",
+            payloadJSON: #"{"itemType":"note","key":"NOTEOLD1","version":0,"note":"<p>old</p>"}"#
+        )
+        try outbox.markConflict(id: legacyNote.id, detail: #"{"statusCode":412,"entityType":"note","entityKey":"NOTEOLD1","remoteRawJSON":"Item does not exist"}"#)
+
+        // Clean item 412 conflict (scalarConflicts=[] and tagConflicts=[])
+        _ = try store.organize(id: itemKey, addCollections: [], removeCollections: [], addTags: ["ai-read"], removeTags: [])
+        let pendingItem = try XCTUnwrap(try outbox.pending().first { $0.entityKey == itemKey })
+        let staleToken = pendingItem.writeToken
+        let conflictDetail = try String(
+            decoding: SyncJSON.encoder().encode(ZoteroConflictPayload(
+                statusCode: 412,
+                entityType: "item",
+                entityKey: itemKey,
+                remoteRawJSON: #"{"key":"\#(itemKey)","version":15,"data":{"key":"\#(itemKey)","version":15,"tags":[]}}"#,
+                scalarConflicts: []
+            )),
+            as: UTF8.self
+        )
+        try outbox.markConflict(id: pendingItem.id, detail: conflictDetail)
+        try store.database.write { db in
+            try db.execute(sql: "UPDATE items SET sync_state = 'conflict' WHERE zotero_key = ?", arguments: [itemKey])
+        }
+
+        // Real conflict with scalarConflicts non-empty must stay untouched
+        let realConflict = try outbox.enqueue(
+            entityType: "item",
+            entityKey: "REALCONF",
+            operation: "upsert",
+            payloadJSON: #"{"version":4,"bodyJSON":"{\"key\":\"REALCONF\",\"version\":4}"}"#
+        )
+        let realDetail = try String(
+            decoding: SyncJSON.encoder().encode(ZoteroConflictPayload(
+                statusCode: 412,
+                entityType: "item",
+                entityKey: "REALCONF",
+                remoteRawJSON: #"{"key":"REALCONF","version":9}"#,
+                scalarConflicts: [ScalarConflict(field: "title", base: "A", local: "B", remote: "C", kept: "B", recorded: "C")]
+            )),
+            as: UTF8.self
+        )
+        try outbox.markConflict(id: realConflict.id, detail: realDetail)
+
+        let transport = ScriptedHTTPTransport([
+            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "16"], text: #"{"successful":{"0":{"key":"\#(itemKey)","version":16}},"unchanged":{},"failed":{}}"#),
+        ])
+        let report = try await sync(root: root, transport: transport, pull: false)
+        XCTAssertEqual(report.pushed, 1)
+        XCTAssertTrue(report.conflicts.isEmpty)
+        XCTAssertTrue(try outbox.pending().isEmpty)
+        XCTAssertEqual(try outbox.conflicts().map(\.entityKey), ["REALCONF"])
+
+        let request = try XCTUnwrap(transport.recorded().first)
+        XCTAssertNil(request.header(ZoteroHTTP.ifUnmodifiedSinceVersion))
+        let sentToken = try XCTUnwrap(request.header(ZoteroHTTP.writeTokenHeader))
+        XCTAssertNotEqual(sentToken, staleToken)
+        let sentBody = try XCTUnwrap((try JSONSerialization.jsonObject(with: request.body ?? Data()) as? [[String: Any]])?.first)
+        XCTAssertEqual(sentBody["version"] as? Int, 15)
+
+        // Verify applyPushSuccess updated items.version AND raw_zotero_json["version"]
+        let rawAfter = try store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?", arguments: [itemKey]) ?? ""
+        }
+        let parsedAfter = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rawAfter.utf8)) as? [String: Any])
+        XCTAssertEqual(parsedAfter["version"] as? Int, 16)
+
+        // Subsequent organize must emit version 16 in outbox payload
+        _ = try store.organize(id: itemKey, addCollections: [], removeCollections: [], addTags: ["second-tag"], removeTags: [])
+        let nextOutbox = try XCTUnwrap(try outbox.pending().first { $0.entityKey == itemKey })
+        let nextObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((nextOutbox.payloadJSON ?? "").utf8)) as? [String: Any])
+        XCTAssertEqual(nextObj["version"] as? Int, 16)
     }
 
     func testRetryAfterDoesNotBlockTheCaller() async throws {

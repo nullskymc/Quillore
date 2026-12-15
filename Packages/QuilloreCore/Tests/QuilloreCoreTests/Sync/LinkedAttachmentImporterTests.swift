@@ -159,6 +159,30 @@ struct LinkedAttachmentImporterTests {
         #expect(LinkedAttachmentImporter.decodedName("plain.pdf") == "plain.pdf")
     }
 
+    @Test func linkedFilesBackedByBlobStoreAreNotMissing() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("quillore-linked-remote-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try EmptyLibrary.create(at: vault)
+        let library = try LibraryStore(vaultRoot: vault)
+        try library.database.write { db in
+            try db.execute(sql: """
+            INSERT INTO items (zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at)
+            VALUES ('PARENT04', 'journalArticle', 'Cloud Linked Paper', 'library/2025_A_Cloud [PARENT04]', '{}', 0, 0)
+            """)
+            try db.execute(sql: """
+            INSERT INTO attachments (zotero_key, parent_item_key, filename, rel_path, local_state, zotero_link_mode, linked_path, remote_backend, sync_state, updated_at)
+            VALUES ('LINKEDGD', 'PARENT04', 'cloud.pdf', 'library/2025_A_Cloud [PARENT04]/cloud.pdf', 'missing', 'linked_file', '/Volumes/app/.CloudStorage/Data/OneDrive-个人/论文/cloud.pdf', 'gdrive', 'synced', 0)
+            """)
+        }
+
+        let backlog = try LinkedAttachmentImporter.backlog(vaultRoot: vault)
+        #expect(backlog.missing == 0)
+        #expect(backlog.suggestedFolder == nil)
+    }
+
     private func zip(_ names: [String], in directory: URL, to archive: URL) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")

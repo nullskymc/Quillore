@@ -168,6 +168,9 @@ final class SyncGoogleDriveBlobStoreTests: XCTestCase {
         XCTAssertEqual(listed.count, 1)
         XCTAssertEqual(listed[0].objectKey, longKey)
         XCTAssertEqual(listed[0].providerId, "file-long")
+        let listQuery = try XCTUnwrap(transport.recorded().last?.url.query)
+        XCTAssertTrue(listQuery.contains("mimeType"))
+        XCTAssertFalse(listQuery.contains("appProperties%20has") || listQuery.contains("appProperties has"))
     }
 
     private func write(_ text: String) throws -> URL {

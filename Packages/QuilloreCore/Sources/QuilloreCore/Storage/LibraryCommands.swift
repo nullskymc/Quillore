@@ -402,39 +402,28 @@ extension LibraryStore {
             let title = NoteText.title(from: markdown)
             let now = Self.now()
             let noteKey: String
-            let version: Int
             if let primary = notes.first {
                 noteKey = primary.key
-                version = primary.version
                 try db.execute(
                     sql: """
                     UPDATE notes
-                    SET title = ?, markdown = ?, html_raw = ?
+                    SET title = ?, markdown = ?, html_raw = ?, sync_state = 'dirty', updated_at = ?
                     WHERE zotero_key = ?
                     """,
-                    arguments: [title, markdown, html, noteKey]
+                    arguments: [title, markdown, html, now, noteKey]
                 )
             } else {
                 noteKey = try Self.allocateKey(db)
-                version = 0
                 try db.execute(
                     sql: """
                     INSERT INTO notes (
                         zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
                         last_synced_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 0, 'synced', NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 0, 'dirty', NULL, ?)
                     """,
                     arguments: [noteKey, itemKey, title, markdown, html, now]
                 )
             }
-            let payload = try Self.notePayload(
-                key: noteKey,
-                parent: itemKey,
-                title: title,
-                html: html,
-                version: version
-            )
-            try Self.markDirty(db, entityType: "note", entityKey: noteKey, table: "notes", payload: payload, now: now)
             try Self.refreshSearchIndex(db, itemKey: itemKey)
             return itemKey
         }
@@ -455,23 +444,6 @@ extension LibraryStore {
         }
         let fileText = NoteText.notesFile(notes: notes.map { ($0.key, $0.markdown) })
         return NoteDocument(itemKey: itemKey, notes: records, fileText: fileText)
-    }
-
-    private static func notePayload(key: String, parent: String, title: String?, html: String, version: Int) throws -> String {
-        var object: [String: Any] = [
-            "collections": [String](),
-            "itemType": "note",
-            "key": key,
-            "note": html,
-            "parentItem": parent,
-            "relations": [String: String](),
-            "tags": [[String: Any]](),
-            "version": version,
-        ]
-        if let title {
-            object["title"] = title
-        }
-        return try StableJSON.string(from: object, pretty: false)
     }
 
     static func resolveItemKey(_ id: String, db: Database) throws -> String? {
@@ -691,13 +663,16 @@ extension LibraryStore {
     }
 
     private static func syncItemSnapshot(_ db: Database, itemKey: String) throws {
-        guard let raw = try String.fetchOne(
+        guard let row = try Row.fetchOne(
             db,
-            sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+            sql: "SELECT raw_zotero_json, version FROM items WHERE zotero_key = ?",
             arguments: [itemKey]
-        ), var object = try? StableJSON.object(from: raw) as? [String: Any] else {
+        ),
+        let raw = row["raw_zotero_json"] as String?,
+        var object = try? StableJSON.object(from: raw) as? [String: Any] else {
             return
         }
+        let version: Int = row["version"]
         let collectionKeys = try String.fetchAll(
             db,
             sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
@@ -708,6 +683,7 @@ extension LibraryStore {
             sql: "SELECT tag_name, tag_type FROM item_tags WHERE item_key = ? ORDER BY tag_name",
             arguments: [itemKey]
         )
+        object["version"] = version
         object["collections"] = collectionKeys
         object["tags"] = tagRows.map { row -> [String: Any] in
             let type: Int = row["tag_type"]

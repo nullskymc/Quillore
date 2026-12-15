@@ -194,6 +194,19 @@ window.quillore = {
       if (event === "annotations.changed") annotationsChangedImpl(payload)
       if (event === "pdf.shortcut") pdfShortcutImpl(payload)
       if (event === "pdf.error") pdfErrorImpl(payload)
+      if (event === "window.state" && payload && typeof payload === "object") {
+        const state = payload as { nativeVibrancy?: unknown; focused?: unknown; fullscreen?: unknown }
+        const root = document.documentElement
+        if (typeof state.nativeVibrancy === "boolean") {
+          root.dataset.nativeVibrancy = state.nativeVibrancy ? "true" : "false"
+        }
+        if (typeof state.focused === "boolean") {
+          root.dataset.windowFocused = state.focused ? "true" : "false"
+        }
+        if (typeof state.fullscreen === "boolean") {
+          root.dataset.fullscreen = state.fullscreen ? "true" : "false"
+        }
+      }
       return
     }
     if (event?.type === "vaultDidChange") vaultRevision.value += 1

@@ -241,6 +241,19 @@ public final class DatabaseStore: Sendable {
             created_at INTEGER NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS note_blob_sync (
+            item_key TEXT PRIMARY KEY REFERENCES items(zotero_key) ON DELETE CASCADE,
+            local_sha256 TEXT,
+            synced_sha256 TEXT,
+            synced_notes_json TEXT,
+            remote_backend TEXT,
+            remote_object_key TEXT,
+            remote_provider_id TEXT,
+            remote_etag TEXT,
+            updated_at INTEGER NOT NULL
+        )
+        """,
     ]
 }
 

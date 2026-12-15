@@ -85,6 +85,12 @@ final class QuilloreBridge: NSObject {
             deliver(SettingsBridge.openExternal(params["url"] as? String ?? ""), id: id)
         case "system.revealInFinder":
             deliver(FinderBridge.reveal(params["path"] as? String ?? ""), id: id)
+        case "system.showContextMenu":
+            let requestID = id
+            let x = (params["x"] as? NSNumber)?.doubleValue ?? 0
+            let y = (params["y"] as? NSNumber)?.doubleValue ?? 0
+            let rawItems = params["items"] as? [[String: Any]] ?? []
+            showNativeContextMenu(x: x, y: y, rawItems: rawItems, requestID: requestID)
         case "search.query":
             let request = SearchQueryRequest(params)
             finish(id) { await SearchBridge.query(request) }
@@ -507,6 +513,93 @@ final class QuilloreBridge: NSObject {
     private var vaultNotify: DispatchWorkItem?
 
     /// Pushes `{type:"vaultDidChange"}` after 300ms, collapsing bursts into one event.
+    private func showNativeContextMenu(x: Double, y: Double, rawItems: [[String: Any]], requestID: Any) {
+        guard let webView, let hostView = webView.superview else {
+            deliver(id: requestID, ok: false, result: nil, error: ["message": "WebView unavailable"])
+            return
+        }
+        let target = NativeContextMenuTarget()
+        let menu = Self.buildNativeMenu(from: rawItems, target: target)
+        let point = NSPoint(x: x, y: y)
+        // Pop up asynchronously on the next run-loop turn so the JS message handler returns cleanly.
+        DispatchQueue.main.async { [weak self, weak hostView] in
+            guard let self, let hostView else { return }
+            _ = menu.popUp(positioning: nil, at: point, in: hostView)
+            if let selected = target.selectedID {
+                self.deliver(id: requestID, ok: true, result: ["selectedId": selected], error: nil)
+            } else {
+                self.deliver(id: requestID, ok: true, result: ["selectedId": NSNull()], error: nil)
+            }
+        }
+    }
+
+    private static func buildNativeMenu(from rawItems: [[String: Any]], target: NativeContextMenuTarget) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for entry in rawItems {
+            let type = entry["type"] as? String ?? "item"
+            if type == "separator" {
+                menu.addItem(.separator())
+                continue
+            }
+            let label = entry["label"] as? String ?? ""
+            let disabled = (entry["disabled"] as? Bool) ?? false
+            let danger = (entry["danger"] as? Bool) ?? false
+            let shortcut = entry["shortcut"] as? String
+            let children = entry["children"] as? [[String: Any]]
+
+            let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+            item.isEnabled = !disabled
+            if let shortcut, !shortcut.isEmpty {
+                Self.applyShortcut(shortcut, to: item)
+            }
+            if danger && !disabled {
+                item.attributedTitle = NSAttributedString(
+                    string: label,
+                    attributes: [
+                        .font: NSFont.menuFont(ofSize: 0),
+                        .foregroundColor: NSColor.systemRed,
+                    ]
+                )
+            }
+            if let children, !children.isEmpty {
+                item.submenu = buildNativeMenu(from: children, target: target)
+            } else if let itemID = entry["id"] as? String, !disabled {
+                item.representedObject = itemID
+                item.target = target
+                item.action = #selector(NativeContextMenuTarget.handleMenuItem(_:))
+            }
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private static func applyShortcut(_ shortcut: String, to item: NSMenuItem) {
+        var modifiers: NSEvent.ModifierFlags = []
+        var remainder = shortcut
+        if remainder.contains("⌘") {
+            modifiers.insert(.command)
+            remainder = remainder.replacingOccurrences(of: "⌘", with: "")
+        }
+        if remainder.contains("⇧") {
+            modifiers.insert(.shift)
+            remainder = remainder.replacingOccurrences(of: "⇧", with: "")
+        }
+        if remainder.contains("⌥") {
+            modifiers.insert(.option)
+            remainder = remainder.replacingOccurrences(of: "⌥", with: "")
+        }
+        if remainder.contains("⌃") {
+            modifiers.insert(.control)
+            remainder = remainder.replacingOccurrences(of: "⌃", with: "")
+        }
+        let key = remainder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key.count == 1 {
+            item.keyEquivalent = key
+            item.keyEquivalentModifierMask = modifiers
+        }
+    }
+
     func notifyVaultDidChange() {
         vaultNotify?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1034,6 +1127,14 @@ enum QuilloreVaultRoot {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return QuilloreUserConfigStore.absolutePath(trimmed)
+    }
+}
+
+private final class NativeContextMenuTarget: NSObject {
+    var selectedID: String?
+
+    @objc func handleMenuItem(_ sender: NSMenuItem) {
+        selectedID = sender.representedObject as? String
     }
 }
 

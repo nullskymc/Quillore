@@ -191,6 +191,44 @@ final class SyncZoteroEngineTests: XCTestCase {
         XCTAssertTrue(delete.url.absoluteString.contains("/items/DEL12345"))
     }
 
+    func testPostDoesNotSendIfUnmodifiedSinceVersionAndRotatesTokenOnPartialFailure() async throws {
+        let outbox = try SyncOutbox(databaseURL: try databaseURL())
+        let token0 = String(repeating: "a", count: 32)
+        let body0 = #"{"key":"AAAA1111","version":5,"title":"First"}"#
+        let body1 = #"{"key":"BBBB2222","version":6,"title":"Second"}"#
+        _ = try outbox.enqueue(
+            entityType: "item",
+            entityKey: "AAAA1111",
+            operation: "upsert",
+            payloadJSON: try payloadJSON(version: 5, body: body0, base: syncSnapshot(), local: syncSnapshot()),
+            writeToken: token0
+        )
+        _ = try outbox.enqueue(
+            entityType: "item",
+            entityKey: "BBBB2222",
+            operation: "upsert",
+            payloadJSON: try payloadJSON(version: 6, body: body1, base: syncSnapshot(), local: syncSnapshot()),
+            writeToken: String(repeating: "b", count: 32)
+        )
+        let transport = ScriptedHTTPTransport([
+            .init(status: 200, text: #"{"successful":{"1":{"key":"BBBB2222","version":7}},"unchanged":{},"failed":{"0":{"code":412,"message":"Precondition Failed"}}}"#),
+            .init(status: 200, text: #"{"key":"AAAA1111","version":8,"data":{"key":"AAAA1111","version":8,"title":"First"}}"#),
+            .init(status: 200, text: #"{"successful":{"0":{"key":"AAAA1111","version":9}},"unchanged":{},"failed":{}}"#),
+        ])
+        let report = try await makeEngine(transport: transport, pushBatchSize: 50).push(outbox: outbox)
+        XCTAssertEqual(report.sent.count, 2)
+        XCTAssertTrue(report.conflicts.isEmpty)
+        XCTAssertTrue(try outbox.pending().isEmpty)
+        let requests = transport.recorded()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertNil(requests[0].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
+        XCTAssertEqual(requests[0].header(ZoteroHTTP.writeTokenHeader), token0)
+        XCTAssertNil(requests[2].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
+        let retryToken = try XCTUnwrap(requests[2].header(ZoteroHTTP.writeTokenHeader))
+        XCTAssertNotEqual(retryToken, token0)
+        XCTAssertTrue(ZoteroWriteToken.isValid(retryToken))
+    }
+
     func testRelayImportedFilePutsContentHashWithoutCreatingTheVault() async throws {
         let transport = ScriptedHTTPTransport([.init(status: 200, text: "pdf-bytes")])
         let root = try SyncTestDirectory.make()

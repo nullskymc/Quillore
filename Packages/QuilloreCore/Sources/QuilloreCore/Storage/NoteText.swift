@@ -41,6 +41,52 @@ enum NoteText {
         return blocks.joined(separator: "\n\n") + "\n"
     }
 
+    /// Parses a `notes.md` file produced by `notesFile(notes:)` back into `(key, markdown)` blocks.
+    /// Round-trips losslessly for non-empty keys and arbitrary Markdown bodies.
+    static func parseNotesFile(_ text: String) -> [(key: String, markdown: String)] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var markers: [(lineIndex: Int, key: String)] = []
+        for (index, line) in lines.enumerated() {
+            if let key = markerKey(in: line) {
+                markers.append((index, key))
+            }
+        }
+        if markers.isEmpty {
+            guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return []
+            }
+            let body = normalized.hasSuffix("\n") ? String(normalized.dropLast()) : normalized
+            return [("", body)]
+        }
+        var result: [(key: String, markdown: String)] = []
+        result.reserveCapacity(markers.count)
+        for (idx, marker) in markers.enumerated() {
+            let startLine = marker.lineIndex + 1
+            let endLine = (idx + 1 < markers.count) ? markers[idx + 1].lineIndex : lines.count
+            var bodyLines = startLine <= endLine ? Array(lines[startLine..<endLine]) : []
+            if bodyLines.last == "" {
+                bodyLines.removeLast()
+            }
+            result.append((marker.key, bodyLines.joined(separator: "\n")))
+        }
+        return result
+    }
+
+    private static let markerRegex = try? NSRegularExpression(
+        pattern: #"^\s*<!--\s*quillore-note:\s*([A-Za-z0-9]+)\s*-->\s*$"#
+    )
+
+    private static func markerKey(in line: String) -> String? {
+        guard let regex = markerRegex else { return nil }
+        let range = NSRange(line.startIndex..., in: line)
+        guard let match = regex.firstMatch(in: line, options: [], range: range),
+              let keyRange = Range(match.range(at: 1), in: line) else {
+            return nil
+        }
+        return String(line[keyRange])
+    }
+
     private static func preprocess(_ html: String) -> String {
         var text = replaceAnchors(html)
         // Zotero wraps list text on its own line. Keep the marker and the text together.

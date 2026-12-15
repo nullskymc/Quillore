@@ -1,4 +1,5 @@
 PACKAGE_PATH := Packages/QuilloreCore
+SIGN_IDENTITY ?= -
 
 .PHONY: test build-cli install-cli
 
@@ -11,4 +12,4 @@ build-cli:
 install-cli: build-cli
 	mkdir -p $(HOME)/.local/bin
 	cp "$$(swift build -c release --package-path $(PACKAGE_PATH) --product quillore --show-bin-path)/quillore" $(HOME)/.local/bin/quillore
-	codesign --force --sign - -i com.nullskymc.quillore.cli $(HOME)/.local/bin/quillore
+	codesign --force --sign "$(SIGN_IDENTITY)" -i com.nullskymc.quillore.cli $(HOME)/.local/bin/quillore

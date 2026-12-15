@@ -168,23 +168,21 @@ extension LibraryStore {
             let now = Int64(Date().timeIntervalSince1970)
             let requested = noteKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let key: String
-            let version: Int
             if requested.isEmpty {
                 key = try allocateEditingKey(db)
-                version = 0
                 try db.execute(
                     sql: """
                     INSERT INTO notes (
                         zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
                         last_synced_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 0, 'synced', NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 0, 'dirty', NULL, ?)
                     """,
                     arguments: [key, parent, title, markdown, html, now]
                 )
             } else {
                 guard let row = try Row.fetchOne(
                     db,
-                    sql: "SELECT parent_item_key, version FROM notes WHERE zotero_key = ?",
+                    sql: "SELECT parent_item_key FROM notes WHERE zotero_key = ?",
                     arguments: [requested]
                 ) else {
                     throw LibraryError.invalidArgument("找不到这条笔记")
@@ -194,18 +192,15 @@ extension LibraryStore {
                     throw LibraryError.invalidArgument("这条笔记不属于该文献")
                 }
                 key = requested
-                version = row["version"]
                 try db.execute(
                     sql: """
                     UPDATE notes
-                    SET title = ?, markdown = ?, html_raw = ?
+                    SET title = ?, markdown = ?, html_raw = ?, sync_state = 'dirty', updated_at = ?
                     WHERE zotero_key = ?
                     """,
-                    arguments: [title, markdown, html, key]
+                    arguments: [title, markdown, html, now, key]
                 )
             }
-            let payload = try editingNotePayload(key: key, parent: parent, title: title, html: html, version: version)
-            try Self.markDirty(db, entityType: "note", entityKey: key, table: "notes", payload: payload, now: now)
             try Self.refreshSearchIndex(db, itemKey: parent)
             let updated = try Int64.fetchOne(
                 db,
@@ -219,8 +214,7 @@ extension LibraryStore {
     }
 
     /// Deletes one child note and rewrites `notes.md`.
-    /// A note that has been synced (`version > 0`) gets one outbox `delete` carrying that version.
-    /// A note that has never been synced drops its pending upsert and does not enqueue a remote delete.
+    /// Note persistence is handled by BlobStore (`notes.md`), so any legacy Zotero outbox rows are removed.
     public func deleteNote(noteKey: String) throws {
         let trimmed = noteKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -229,58 +223,22 @@ extension LibraryStore {
         let parent = try database.write { db -> String in
             guard let row = try Row.fetchOne(
                 db,
-                sql: "SELECT parent_item_key, version FROM notes WHERE zotero_key = ?",
+                sql: "SELECT parent_item_key FROM notes WHERE zotero_key = ?",
                 arguments: [trimmed]
             ) else {
                 throw LibraryError.invalidArgument("找不到这条笔记")
             }
             let parent: String = row["parent_item_key"]
-            let version: Int = row["version"]
             try db.execute(sql: "DELETE FROM notes WHERE zotero_key = ?", arguments: [trimmed])
             try db.execute(
                 sql: "DELETE FROM sync_outbox WHERE entity_type = 'note' AND entity_key = ?",
                 arguments: [trimmed]
             )
-            if version > 0 {
-                let payload = try StableJSON.string(
-                    from: [
-                        "itemType": "note",
-                        "key": trimmed,
-                        "version": version,
-                    ],
-                    pretty: false
-                )
-                try db.execute(
-                    sql: """
-                    INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
-                    VALUES ('note', ?, 'delete', ?, ?, ?)
-                    """,
-                    arguments: [trimmed, WriteToken.make(), payload, Int64(Date().timeIntervalSince1970)]
-                )
-            }
             try Self.refreshSearchIndex(db, itemKey: parent)
             return parent
         }
         try writeNotesFile(itemKey: parent)
     }
-}
-
-/// Same Zotero note object `LibraryStore.setNote` stores in the outbox.
-private func editingNotePayload(key: String, parent: String, title: String?, html: String, version: Int) throws -> String {
-    var object: [String: Any] = [
-        "collections": [String](),
-        "itemType": "note",
-        "key": key,
-        "note": html,
-        "parentItem": parent,
-        "relations": [String: String](),
-        "tags": [[String: Any]](),
-        "version": version,
-    ]
-    if let title {
-        object["title"] = title
-    }
-    return try StableJSON.string(from: object, pretty: false)
 }
 
 private func editingISODate(_ unix: Int64) -> String {

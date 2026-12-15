@@ -68,13 +68,6 @@ extension LibraryStore {
             }
             for object in objects {
                 guard let data = object.data, !deletedItems.contains(data.key) else { continue }
-                if data.itemType == "note" {
-                    if deletedItems.contains(data.parentKey ?? "") { continue }
-                    try upsertNote(data, now: now, timestamp: timestamp, db: db, outcome: &outcome)
-                }
-            }
-            for object in objects {
-                guard let data = object.data, !deletedItems.contains(data.key) else { continue }
                 if data.itemType == "annotation" {
                     try upsertAnnotation(data, timestamp: timestamp, db: db, outcome: &outcome)
                 }
@@ -132,10 +125,24 @@ extension LibraryStore {
                     arguments: [sent.version, timestamp, sent.entityKey]
                 )
                 if table == "items" {
-                    try db.execute(
-                        sql: "UPDATE items SET last_synced_json = raw_zotero_json WHERE zotero_key = ?",
+                    let rawJSON = try String.fetchOne(
+                        db,
+                        sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
                         arguments: [sent.entityKey]
-                    )
+                    ) ?? "{}"
+                    if var object = jsonObject(rawJSON) {
+                        object["version"] = sent.version
+                        let updatedJSON = canonical(object)
+                        try db.execute(
+                            sql: "UPDATE items SET raw_zotero_json = ?, last_synced_json = ? WHERE zotero_key = ?",
+                            arguments: [updatedJSON, updatedJSON, sent.entityKey]
+                        )
+                    } else {
+                        try db.execute(
+                            sql: "UPDATE items SET last_synced_json = raw_zotero_json WHERE zotero_key = ?",
+                            arguments: [sent.entityKey]
+                        )
+                    }
                 } else if table == "notes" {
                     let html = try String.fetchOne(db, sql: "SELECT html_raw FROM notes WHERE zotero_key = ?", arguments: [sent.entityKey]) ?? ""
                     let payload = try StableJSON.string(from: ["note": html, "version": sent.version], pretty: false)
@@ -865,88 +872,6 @@ private func attachmentPlacements(
     return result
 }
 
-private func upsertNote(
-    _ data: RemoteData,
-    now: Date,
-    timestamp: Int64,
-    db: Database,
-    outcome: inout PullApplyOutcome
-) throws {
-    guard let parent = data.parentKey else { return }
-    let parentExists = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items WHERE zotero_key = ?", arguments: [parent]) ?? 0
-    guard parentExists > 0 else { return }
-    let html = ZoteroRemote.string(data.fields["note"]) ?? ""
-    let markdown = NoteText.markdown(from: html)
-    let title = ZoteroRemote.string(data.fields["title"]) ?? NoteText.title(from: markdown)
-    let remoteModified = ZoteroRemote.modified(data.fields, fallback: now)
-    if let row = try Row.fetchOne(
-        db,
-        sql: "SELECT markdown, sync_state, last_synced_json, updated_at FROM notes WHERE zotero_key = ?",
-        arguments: [data.key]
-    ) {
-        let state: String = row["sync_state"]
-        if state == "dirty" || state == "conflict" {
-            let updated: Int64 = row["updated_at"]
-            let localMarkdown: String = row["markdown"]
-            let baseHTML = jsonObject(row["last_synced_json"] ?? "").flatMap { object in
-                ZoteroRemote.string(dataDictionary(object)["note"])
-            }
-            let baseMarkdown = NoteText.markdown(from: baseHTML ?? "")
-            switch ThreeWayMerge.mergeNotes(base: baseMarkdown, local: localMarkdown, remote: markdown, now: remoteModified) {
-            case .resolved(let text):
-                let resolvedHTML = text == markdown ? html : NoteText.html(from: text)
-                let resolvedTitle = NoteText.title(from: text) ?? title
-                try db.execute(
-                    sql: """
-                    UPDATE notes SET title = ?, markdown = ?, html_raw = ?, version = ?, sync_state = 'synced',
-                        last_synced_json = ?, updated_at = ?
-                    WHERE zotero_key = ?
-                    """,
-                    arguments: [resolvedTitle, text, resolvedHTML, data.version, data.raw, timestamp, data.key]
-                )
-                try db.execute(sql: "DELETE FROM sync_outbox WHERE entity_type = 'note' AND entity_key = ?", arguments: [data.key])
-            case .conflict(let conflict):
-                try db.execute(
-                    sql: "UPDATE notes SET version = ?, sync_state = 'conflict', updated_at = ? WHERE zotero_key = ?",
-                    arguments: [data.version, timestamp, data.key]
-                )
-                outcome.noteConflicts.append(VaultNoteConflictFile(
-                    itemKey: parent,
-                    fileName: conflict.conflictFileName,
-                    body: conflict.conflictFileBody
-                ))
-                outcome.conflicts.append(ZoteroSyncConflictRecord(
-                    entityType: "note",
-                    entityKey: data.key,
-                    field: "notes",
-                    message: "kept local notes.md; wrote \(conflict.conflictFileName)"
-                ))
-                try markOutboxConflict(db, entityType: "note", entityKey: data.key, message: conflict.conflictFileName)
-            }
-        } else {
-            try db.execute(
-                sql: """
-                UPDATE notes SET title = ?, markdown = ?, html_raw = ?, version = ?, sync_state = 'synced',
-                    last_synced_json = ?, updated_at = ?
-                WHERE zotero_key = ?
-                """,
-                arguments: [title, markdown, html, data.version, data.raw, timestamp, data.key]
-            )
-        }
-    } else {
-        try db.execute(
-            sql: """
-            INSERT INTO notes (
-                zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state, last_synced_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'synced', ?, ?)
-            """,
-            arguments: [data.key, parent, title, markdown, html, data.version, data.raw, timestamp]
-        )
-    }
-    outcome.notes += 1
-    outcome.affectedItemKeys.insert(parent)
-}
-
 private func upsertAnnotation(_ data: RemoteData, timestamp: Int64, db: Database, outcome: inout PullApplyOutcome) throws {
     guard let attachmentKey = data.parentKey else { return }
     guard let parentItem = try String.fetchOne(
@@ -1008,10 +933,6 @@ private func deleteRemoteItem(_ key: String, now: Date, db: Database, outcome: i
         try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM sync_outbox WHERE entity_key = ?", arguments: [key])
-        return
-    }
-    if let row = try Row.fetchOne(db, sql: "SELECT parent_item_key, sync_state FROM notes WHERE zotero_key = ?", arguments: [key]) {
-        try deleteChild(row: row, table: "notes", key: key, entityType: "note", db: db, outcome: &outcome)
         return
     }
     if let row = try Row.fetchOne(db, sql: "SELECT parent_item_key, sync_state FROM attachments WHERE zotero_key = ?", arguments: [key]) {

@@ -112,7 +112,7 @@ public enum LinkedAttachmentImporter {
             ORDER BY zotero_key
             """).compactMap { row in
                 let mode: String = row["zotero_link_mode"]
-                if mode != "linked_file", (row["remote_backend"] as String?) != nil { return nil }
+                if let backend = row["remote_backend"] as String?, !backend.isEmpty { return nil }
                 return Row(
                     key: row["zotero_key"],
                     filename: row["filename"],

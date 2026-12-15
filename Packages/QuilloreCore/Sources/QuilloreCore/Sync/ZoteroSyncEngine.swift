@@ -445,13 +445,10 @@ public struct ZoteroSyncEngine: Sendable {
         }
         guard !included.isEmpty else { return report }
         let body = try JSONSerialization.data(withJSONObject: bodies)
-        var headers = [
+        let headers = [
             ZoteroHTTP.writeTokenHeader: included[0].writeToken,
             "Content-Type": "application/json",
         ]
-        if let version = versions.first, version > 0, versions.allSatisfy({ $0 == version }) {
-            headers[ZoteroHTTP.ifUnmodifiedSinceVersion] = String(version)
-        }
         let response = try await client.send(HTTPRequest(
             method: "POST",
             url: try makeURL(path: "/users/\(credentials.userID)/\(endpoint)", query: []),
@@ -462,8 +459,10 @@ public struct ZoteroSyncEngine: Sendable {
             report.remoteLibraryVersion = libraryVersion
         }
         if response.statusCode == 412 {
-            for row in included {
-                absorb(try await recover(row: row, statusCode: 412, credentials: credentials, client: client, outbox: outbox), into: &report)
+            let rotatedToken = (try? outbox.rotateWriteToken(id: included[0].id)) ?? included[0].writeToken
+            for (offset, row) in included.enumerated() {
+                let effectiveRow = offset == 0 ? withWriteToken(row, token: rotatedToken) : row
+                absorb(try await recover(row: effectiveRow, statusCode: 412, credentials: credentials, client: client, outbox: outbox), into: &report)
             }
             return report
         }
@@ -491,8 +490,15 @@ public struct ZoteroSyncEngine: Sendable {
                 try outbox.markSent(id: row.id)
                 report.sent.append(.init(outboxID: row.id, entityType: row.entityType, entityKey: row.entityKey, version: mutation(for: row)?.version ?? 0))
             } else if let failure = parsed.failed[offset] {
+                let effectiveRow: OutboxEntry
+                if offset == 0 {
+                    let rotatedToken = (try? outbox.rotateWriteToken(id: row.id)) ?? row.writeToken
+                    effectiveRow = withWriteToken(row, token: rotatedToken)
+                } else {
+                    effectiveRow = row
+                }
                 if failure.code == 412 {
-                    absorb(try await recover(row: row, statusCode: 412, credentials: credentials, client: client, outbox: outbox), into: &report)
+                    absorb(try await recover(row: effectiveRow, statusCode: 412, credentials: credentials, client: client, outbox: outbox), into: &report)
                 } else {
                     try outbox.recordFailure(id: row.id, message: failure.message)
                     report.failures.append(.init(outboxID: row.id, entityKey: row.entityKey, statusCode: failure.code, message: failure.message))
@@ -768,13 +774,11 @@ public struct ZoteroSyncEngine: Sendable {
         outbox: SyncOutbox
     ) async throws -> ZoteroPushReport {
         let body = try JSONSerialization.data(withJSONObject: [object])
-        var headers = [
-            ZoteroHTTP.writeTokenHeader: row.writeToken,
+        let retryToken = (try? outbox.rotateWriteToken(id: row.id)) ?? ZoteroWriteToken.generate()
+        let headers = [
+            ZoteroHTTP.writeTokenHeader: retryToken,
             "Content-Type": "application/json",
         ]
-        if version > 0 {
-            headers[ZoteroHTTP.ifUnmodifiedSinceVersion] = String(version)
-        }
         let response = try await client.send(HTTPRequest(
             method: "POST",
             url: try makeURL(path: "/users/\(credentials.userID)/\(endpoint)", query: []),
@@ -790,6 +794,9 @@ public struct ZoteroSyncEngine: Sendable {
                 let message = truncateDetail(response.body)
                 try outbox.recordFailure(id: row.id, message: message)
                 return ZoteroPushReport(failures: [.init(outboxID: row.id, entityKey: row.entityKey, statusCode: response.statusCode, message: message)])
+            }
+            if parsed?.failed[0]?.code == 412 {
+                return ZoteroPushReport(conflicts: [.init(outboxID: row.id, entityKey: row.entityKey, detail: "conflict:retry")])
             }
             if key != nil || unchanged || response.body.isEmpty || parsed?.successful[0] != nil {
                 try outbox.markSent(id: row.id)
@@ -929,6 +936,20 @@ public struct ZoteroSyncEngine: Sendable {
             index = end
         }
         return result
+    }
+
+    private func withWriteToken(_ row: OutboxEntry, token: String) -> OutboxEntry {
+        OutboxEntry(
+            id: row.id,
+            entityType: row.entityType,
+            entityKey: row.entityKey,
+            operation: row.operation,
+            writeToken: token,
+            payloadJSON: row.payloadJSON,
+            attempts: row.attempts,
+            lastError: row.lastError,
+            createdAt: row.createdAt
+        )
     }
 
     private func jsonInt(_ value: Any?) -> Int? {

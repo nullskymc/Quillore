@@ -294,10 +294,14 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     }
 
     public func list(prefix: String) async throws -> [BlobDescriptor] {
-        let query = "trashed = false and (appProperties has { key='\(Self.objectKeyProperty)' } or appProperties has { key='\(Self.objectKeyHashProperty)' })"
+        let query = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
         let files = try await listFiles(query: query)
         var descriptors: [BlobDescriptor] = []
         for file in files {
+            guard file.appProperties?[Self.objectKeyProperty] != nil
+                || file.appProperties?[Self.objectKeyHashProperty] != nil else {
+                continue
+            }
             let key = file.appProperties?[Self.objectKeyProperty] ?? file.description
             guard let key, key.hasPrefix(prefix) else { continue }
             descriptors.append(try descriptor(objectKey: key, file: file))
