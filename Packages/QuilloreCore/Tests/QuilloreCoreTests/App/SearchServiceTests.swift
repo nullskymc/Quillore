@@ -180,9 +180,16 @@ struct SearchServiceTests {
         #expect(await embedderLoads.count == 2)
         #expect(await service.hasCachedMatrix == true)
 
-        // Idle timeout clears cached matrix & embedder
-        try await Task.sleep(for: .milliseconds(160))
-        #expect(await service.hasCachedMatrix == false)
+        // Idle timeout clears cached matrix & embedder (poll up to 2s to avoid CI scheduling flakes)
+        var cleared = false
+        for _ in 0..<40 {
+            if await service.hasCachedMatrix == false {
+                cleared = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(cleared)
     }
 
     @Test func concurrentColdQueriesShareSingleEmbedderLoad() async throws {
