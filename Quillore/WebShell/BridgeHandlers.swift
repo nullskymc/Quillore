@@ -55,37 +55,6 @@ enum SearchBridge {
     }
 }
 
-enum SyncConflictBridge {
-    static func list() -> SettingsReply {
-        guard let root = vault() else { return .failure(SyncConflictError.vaultMissing) }
-        do {
-            return .success(try SyncConflicts.list(vaultRoot: root))
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    static func resolve(id: Int64, choice: String) async -> SettingsReply {
-        guard let parsed = SyncConflictChoice(rawValue: choice) else {
-            return .failure(LocalizedBridgeError(message: "未知的冲突处理方式", category: "invalidFormat"))
-        }
-        guard let root = vault() else { return .failure(SyncConflictError.vaultMissing) }
-        do {
-            let list = try SyncConflicts.resolve(vaultRoot: root, id: id, choice: parsed)
-            DarwinVaultChangeNotifier().vaultDidChange()
-            await BackgroundSync.shared.refreshCounts()
-            return .success(list)
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    private static func vault() -> URL? {
-        guard let path = QuilloreVaultRoot.currentPath() else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
-    }
-}
-
 struct BlobDirectoryChoice: Encodable {
     var cancelled: Bool
     var path: String?

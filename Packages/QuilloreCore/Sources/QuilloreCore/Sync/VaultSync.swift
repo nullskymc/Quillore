@@ -15,7 +15,6 @@ public struct VaultSyncOptions: Sendable, Equatable {
 }
 
 public struct VaultSyncDependencies: Sendable {
-    public var zoteroAuth: any ZoteroAuthProvider
     public var transport: any HTTPTransport
     public var keychain: any KeychainStore
     public var sleeper: any RetrySleeper
@@ -26,7 +25,6 @@ public struct VaultSyncDependencies: Sendable {
     public var materializer: AttachmentMaterializer?
 
     public init(
-        zoteroAuth: any ZoteroAuthProvider,
         transport: any HTTPTransport,
         keychain: any KeychainStore,
         sleeper: any RetrySleeper = ImmediateRetrySleeper(),
@@ -35,7 +33,6 @@ public struct VaultSyncDependencies: Sendable {
         embedderFactory: (@Sendable () async throws -> any TextEmbedder)? = nil,
         materializer: AttachmentMaterializer? = nil
     ) {
-        self.zoteroAuth = zoteroAuth
         self.transport = transport
         self.keychain = keychain
         self.sleeper = sleeper
@@ -69,7 +66,7 @@ public struct VaultSyncProgress: Sendable, Equatable {
 }
 
 public struct VaultSyncReport: Codable, Equatable, Sendable {
-    public var zotero: ZoteroSyncReport?
+    public var metadata: BlobMetadataSyncReport?
     public var files: AttachmentFileSyncReport
     public var notes: NoteBlobSyncReport?
     public var index: IndexReport?
@@ -78,7 +75,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
     public var didWrite: Bool
 
     public init(
-        zotero: ZoteroSyncReport?,
+        metadata: BlobMetadataSyncReport?,
         files: AttachmentFileSyncReport,
         notes: NoteBlobSyncReport? = nil,
         index: IndexReport?,
@@ -86,7 +83,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
         warnings: [String],
         didWrite: Bool
     ) {
-        self.zotero = zotero
+        self.metadata = metadata
         self.files = files
         self.notes = notes
         self.index = index
@@ -96,7 +93,7 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case zotero
+        case metadata
         case files
         case notes
         case index
@@ -115,10 +112,10 @@ public struct VaultSyncReport: Codable, Equatable, Sendable {
 
     public func textSummary() -> String {
         var lines: [String] = []
-        if let zotero {
-            lines.append(zotero.textSummary())
+        if let metadata {
+            lines.append(metadata.textSummary())
         } else {
-            lines.append("zotero skipped")
+            lines.append("metadata skipped")
         }
         lines.append(
             "files uploaded=\(files.uploaded) downloaded=\(files.downloaded) moved=\(files.moved) evicted=\(files.evicted) discovered=\(files.discovered) failed=\(files.failed.count)"
@@ -158,48 +155,43 @@ public enum VaultSync {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
         if options.metaOnly && options.filesOnly {
-            throw ZoteroSyncUsageError(message: "Pass only one of --meta-only and --files")
+            throw SyncUsageError(message: "Pass only one of --meta-only and --files")
         }
+
         var warnings: [String] = []
-        var zotero: ZoteroSyncReport?
+        var metadata: BlobMetadataSyncReport?
         var files = AttachmentFileSyncReport()
         var notes: NoteBlobSyncReport?
         var index: IndexReport?
         var didWrite = false
-        var resolvedBlob: (any BlobStore)?
 
-        if !options.filesOnly {
-            progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
-            zotero = try await ZoteroSyncCommandSupport.run(
-                vaultRoot: vaultRoot,
-                pull: true,
-                push: false,
-                dryRun: options.dryRun,
-                auth: dependencies.zoteroAuth,
-                transport: dependencies.transport,
-                sleeper: dependencies.sleeper,
-                clock: dependencies.clock
-            )
-            progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 1, total: 1, message: "pull"))
-            if !options.dryRun, let zotero, pulledSomething(zotero) {
-                didWrite = true
+        let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
+        let resolvedBlob = try await resolveBlob(vaultRoot: vaultRoot, config: config, dependencies: dependencies)
+
+        if let blob = resolvedBlob {
+            if !options.filesOnly {
+                progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
+                let pulled = try await BlobMetadataSync.pull(
+                    vaultRoot: vaultRoot,
+                    store: blob,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                metadata = pulled
+                progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 1, total: 1, message: "pull"))
+                if !options.dryRun && pulled.didMutate {
+                    didWrite = true
+                }
             }
-        }
 
-        if !options.metaOnly {
-            progress?(VaultSyncProgress(phase: .transferringFiles, completed: 0, total: 1, message: "files"))
-            let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
-            let blob = try await resolveBlob(vaultRoot: vaultRoot, config: config, dependencies: dependencies)
-            resolvedBlob = blob
-            if let blob {
+            if !options.metaOnly {
+                progress?(VaultSyncProgress(phase: .transferringFiles, completed: 0, total: 1, message: "files"))
                 files = try await AttachmentFileSync.run(
                     vaultRoot: vaultRoot,
                     store: blob,
                     cachePolicy: config.cachePolicy,
                     maxCacheGB: config.maxCacheGB,
                     dryRun: options.dryRun,
-                    zoteroAuth: dependencies.zoteroAuth,
-                    transport: dependencies.transport,
                     clock: dependencies.clock
                 )
                 if !options.dryRun && fileMutated(files) {
@@ -215,38 +207,36 @@ public enum VaultSync {
                 if !options.dryRun && noteReport.didMutate {
                     didWrite = true
                 }
-            } else {
-                warnings.append("未配置 BlobStore，已跳过文件同步")
+                progress?(VaultSyncProgress(phase: .transferringFiles, completed: 1, total: 1, message: "files"))
             }
-            progress?(VaultSyncProgress(phase: .transferringFiles, completed: 1, total: 1, message: "files"))
-        }
 
-        if !options.filesOnly {
-            progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 0, total: 1, message: "push"))
-            let pushed = try await ZoteroSyncCommandSupport.run(
-                vaultRoot: vaultRoot,
-                pull: false,
-                push: true,
-                dryRun: options.dryRun,
-                auth: dependencies.zoteroAuth,
-                transport: dependencies.transport,
-                sleeper: dependencies.sleeper,
-                clock: dependencies.clock
-            )
-            if var existing = zotero {
-                existing.pushed = pushed.pushed
-                existing.conflicts.append(contentsOf: pushed.conflicts)
-                if pushed.libraryVersion > existing.libraryVersion {
-                    existing.libraryVersion = pushed.libraryVersion
+            if !options.filesOnly {
+                progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 0, total: 1, message: "push"))
+                let pushed = try await BlobMetadataSync.push(
+                    vaultRoot: vaultRoot,
+                    store: blob,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                if var existing = metadata {
+                    existing.pushed = pushed.pushed
+                    existing.snapshotUploaded = pushed.snapshotUploaded
+                    existing.opsBatchesCompacted = pushed.opsBatchesCompacted
+                    existing.localSeq = pushed.localSeq
+                    if existing.deviceID.isEmpty {
+                        existing.deviceID = pushed.deviceID
+                    }
+                    metadata = existing
+                } else {
+                    metadata = pushed
                 }
-                zotero = existing
-            } else {
-                zotero = pushed
+                progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 1, total: 1, message: "push"))
+                if !options.dryRun && (pushed.pushed > 0 || pushed.snapshotUploaded) {
+                    didWrite = true
+                }
             }
-            progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 1, total: 1, message: "push"))
-            if !options.dryRun, pushed.pushed > 0 {
-                didWrite = true
-            }
+        } else {
+            warnings.append("未配置云存储（Google Drive / S3 / Local），已跳过云端同步")
         }
 
         let shouldIndex = options.reindex || (!options.filesOnly && !options.metaOnly) || (options.filesOnly && options.reindex)
@@ -266,7 +256,7 @@ public enum VaultSync {
                     localAttachmentKeys: indexAll ? nil : changed,
                     embedder: embedder,
                     blobStore: resolvedBlob,
-                    remoteSkipReason: resolvedBlob == nil ? "未配置 BlobStore" : nil,
+                    remoteSkipReason: resolvedBlob == nil ? "未配置云存储" : nil,
                     materializer: dependencies.materializer,
                     notifier: nil
                 )
@@ -282,10 +272,10 @@ public enum VaultSync {
             warnings.append("dry-run：已跳过索引")
         }
 
-        let conflicts = (zotero?.conflicts.count ?? 0) + (notes?.conflicts.count ?? 0)
+        let conflicts = notes?.conflicts.count ?? 0
         progress?(VaultSyncProgress(phase: .done, completed: 1, total: 1, message: "done"))
         return VaultSyncReport(
-            zotero: zotero,
+            metadata: metadata,
             files: files,
             notes: notes,
             index: index,
@@ -309,10 +299,6 @@ public enum VaultSync {
             transport: dependencies.transport,
             keychain: dependencies.keychain
         )
-    }
-
-    private static func pulledSomething(_ report: ZoteroSyncReport) -> Bool {
-        report.pulled.collections + report.pulled.items + report.pulled.attachments + report.pulled.notes + report.pulled.deleted > 0
     }
 
     private static func fileMutated(_ report: AttachmentFileSyncReport) -> Bool {

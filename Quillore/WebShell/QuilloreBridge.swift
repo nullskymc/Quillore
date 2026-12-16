@@ -18,6 +18,7 @@ final class QuilloreBridge: NSObject {
 
     weak var webView: WKWebView?
     weak var pdfContainer: NativePDFContainerView?
+    var onSetWindowTitle: (@MainActor (String) -> Void)?
 
     func receive(_ message: WKScriptMessage) {
         guard message.name == Self.handlerName else { return }
@@ -73,14 +74,6 @@ final class QuilloreBridge: NSObject {
                     self.notifyVaultDidChange()
                 }
             }
-        case "sync.configureZotero":
-            let apiKey = params["apiKey"] as? String ?? ""
-            finish(id) { await SettingsBridge.configureZotero(apiKey: apiKey) }
-        case "sync.zoteroStatus":
-            let verify = Self.boolParam(params["verify"])
-            finish(id) { await SettingsBridge.zoteroStatus(verify: verify) }
-        case "sync.disconnectZotero":
-            finish(id) { SettingsBridge.disconnectZotero() }
         case "system.openExternal":
             deliver(SettingsBridge.openExternal(params["url"] as? String ?? ""), id: id)
         case "system.revealInFinder":
@@ -91,6 +84,28 @@ final class QuilloreBridge: NSObject {
             let y = (params["y"] as? NSNumber)?.doubleValue ?? 0
             let rawItems = params["items"] as? [[String: Any]] ?? []
             showNativeContextMenu(x: x, y: y, rawItems: rawItems, requestID: requestID)
+        case "window.openReader":
+            let itemKey = (params["itemKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !itemKey.isEmpty else {
+                deliver(id: id, ok: false, result: nil, error: ["message": "请指定文献", "category": "invalidFormat"])
+                return
+            }
+            let request = ReaderWindowRequest(
+                itemKey: itemKey,
+                tab: params["tab"] as? String,
+                page: Self.intParam(params["page"]),
+                noteKey: params["noteKey"] as? String,
+                annotationKey: params["annotationKey"] as? String
+            )
+            AppDelegate.shared?.openReaderWindow(request)
+            deliver(id: id, ok: true, result: ["opened": true], error: nil)
+        case "window.setTitle":
+            let title = params["title"] as? String ?? ""
+            onSetWindowTitle?(title)
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "window.close":
+            webView?.window?.performClose(nil)
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
         case "search.query":
             let request = SearchQueryRequest(params)
             finish(id) { await SearchBridge.query(request) }
@@ -125,12 +140,6 @@ final class QuilloreBridge: NSObject {
             finish(id) { await BackgroundSync.shared.statusReply() }
         case "sync.runNow":
             finish(id) { await BackgroundSync.shared.runNow() }
-        case "sync.conflicts":
-            finish(id) { SyncConflictBridge.list() }
-        case "sync.resolveConflict":
-            let conflictID = Self.int64Param(params["id"]) ?? -1
-            let choice = params["choice"] as? String ?? ""
-            finish(id) { await SyncConflictBridge.resolve(id: conflictID, choice: choice) }
         case "library.snapshot":
             let requestID = id
             Task { @MainActor in
@@ -385,6 +394,29 @@ final class QuilloreBridge: NSObject {
                 await self.pdfContainer?.focusAnnotation(key: key)
                 self.deliver(id: focusID, ok: true, result: ["ok": true], error: nil)
             }
+        case "pdf.find":
+            let query = params["query"] as? String ?? ""
+            let preferredPage = Self.intParam(params["preferredPage"])
+            if let pdfContainer {
+                deliver(pdfContainer.find(query: query, preferredPage: preferredPage), id: id)
+            } else {
+                deliver(id: id, ok: true, result: ["query": query, "total": 0, "current": 0, "page": NSNull()], error: nil)
+            }
+        case "pdf.findNext":
+            if let pdfContainer {
+                deliver(pdfContainer.findStep(delta: 1), id: id)
+            } else {
+                deliver(id: id, ok: true, result: ["query": "", "total": 0, "current": 0, "page": NSNull()], error: nil)
+            }
+        case "pdf.findPrevious":
+            if let pdfContainer {
+                deliver(pdfContainer.findStep(delta: -1), id: id)
+            } else {
+                deliver(id: id, ok: true, result: ["query": "", "total": 0, "current": 0, "page": NSNull()], error: nil)
+            }
+        case "pdf.clearFind":
+            pdfContainer?.clearFind()
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
         case "cli.status":
             finish(id) { CLIBridge.status() }
         case "cli.install":
@@ -448,29 +480,6 @@ final class QuilloreBridge: NSObject {
             }
         case "onboarding.inspect":
             finish(id) { OnboardingBridge.inspect() }
-        case "onboarding.linkedBacklog":
-            finish(id) { OnboardingBridge.linkedBacklog() }
-        case "onboarding.importLinked":
-            let linkedID = id
-            let pick = Self.boolParam(params["pick"])
-            let start = params["start"] as? String
-            let relay = OnboardingProgressRelay()
-            relay.bridge = self
-            Task { @MainActor in
-                var folder: String?
-                if pick {
-                    guard let chosen = self.pickDirectory(message: "选择放着 PDF 或 zotero 目录的文件夹", startingAt: start) else {
-                        self.deliver(id: linkedID, ok: true, result: ["cancelled": true], error: nil)
-                        return
-                    }
-                    folder = chosen
-                }
-                let box = await Task.detached {
-                    OnboardingBridge.importLinked(folder: folder) { relay.send(phase: "linking", completed: $0, total: $1) }
-                }.value
-                self.deliver(box, id: linkedID)
-                if box.ok { self.notifyVaultDidChange() }
-            }
         case "onboarding.chooseLocation":
             let locationID = id
             let start = params["path"] as? String
@@ -913,7 +922,7 @@ struct SettingsReply: Sendable {
 
     static func success(_ value: some Encodable) -> SettingsReply {
         guard let json = try? QuilloreJSON.encode(value) else {
-            return failure(ZoteroCredentialError.unexpected("操作失败"))
+            return failure(LocalizedBridgeError(message: "操作失败", category: "unexpected"))
         }
         return SettingsReply(ok: true, json: json)
     }
@@ -924,9 +933,6 @@ struct SettingsReply: Sendable {
         if error is CancellationError {
             message = "已取消 Google Drive 登录"
             category = "cancelled"
-        } else if let error = error as? ZoteroCredentialError {
-            message = error.message
-            category = error.category
         } else if let error = error as? QuilloreUserConfigError {
             message = error.description
             category = "unexpected"
@@ -940,9 +946,6 @@ struct SettingsReply: Sendable {
             message = error.message
             category = googleCategory(error)
         } else if let error = error as? AppSearchError {
-            message = error.description
-            category = error.category
-        } else if let error = error as? SyncConflictError {
             message = error.description
             category = error.category
         } else if let error = error as? LocalizedBridgeError {
@@ -974,11 +977,8 @@ struct SettingsReply: Sendable {
                 message = "无法识别附件存储"
                 category = "unexpected"
             }
-        } else if error is ZoteroAuthError {
-            message = "尚未配置 Zotero，无法下载附件"
-            category = "invalidKey"
         } else if error is URLError {
-            message = "无法下载附件"
+            message = "无法连接网络"
             category = "network"
         } else {
             message = "操作失败"
@@ -1042,8 +1042,7 @@ private enum SettingsBridge {
             let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
             let snapshot = SettingsSnapshot(
                 appVersion: QuilloreVersion.current,
-                vault: VaultInspector.inspect(try store.vaultRoot()),
-                zotero: try ZoteroCredentialCenter.production().status()
+                vault: VaultInspector.inspect(try store.vaultRoot())
             )
             return .success(snapshot)
         } catch {
@@ -1062,50 +1061,12 @@ private enum SettingsBridge {
         }
     }
 
-    static func configureZotero(apiKey: String) async -> SettingsReply {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return .failure(ZoteroCredentialError.invalidFormat)
-        }
-        do {
-            let account = try await ZoteroCredentialCenter.production().verifyAndSave(apiKey: trimmed)
-            return .success(account)
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    static func zoteroStatus(verify: Bool) async -> SettingsReply {
-        do {
-            let center = ZoteroCredentialCenter.production()
-            let account: ZoteroAccountSnapshot
-            if verify {
-                account = try await center.verifyStored()
-            } else {
-                account = try center.status()
-            }
-            return .success(account)
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    static func disconnectZotero() -> SettingsReply {
-        do {
-            let center = ZoteroCredentialCenter.production()
-            try center.disconnect()
-            return .success(ZoteroAccountSnapshot.disconnected)
-        } catch {
-            return .failure(error)
-        }
-    }
-
     static func openExternal(_ urlString: String) -> SettingsReply {
         guard let url = ExternalURLPolicy.allowedURL(urlString) else {
-            return .failure(ZoteroCredentialError.unexpected("只能打开受信任的 https 链接"))
+            return .failure(LocalizedBridgeError(message: "只能打开受信任的 https 链接", category: "invalidFormat"))
         }
         guard NSWorkspace.shared.open(url) else {
-            return .failure(ZoteroCredentialError.unexpected("无法打开链接"))
+            return .failure(LocalizedBridgeError(message: "无法打开链接", category: "unexpected"))
         }
         return .success(OpenedExternalURL(opened: true))
     }

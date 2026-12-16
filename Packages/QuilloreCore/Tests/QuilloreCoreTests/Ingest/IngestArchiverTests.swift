@@ -235,7 +235,7 @@ final class IngestArchiverTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 
-    func testOutboxPushSendsParentThenAttachmentAndClearsQueue() async throws {
+    func testOutboxPushEnqueuesParentThenAttachmentAndSyncsViaBlobStore() async throws {
         let vault = try makeVault()
         let source = try writePDF(named: "push.pdf", pages: ["push pdf body"])
         let archiver = IngestArchiver(vaultRoot: vault.root, keys: ScriptedKeys(["PDFKE2A2"]))
@@ -250,54 +250,25 @@ final class IngestArchiverTests: XCTestCase {
         let pending = try outbox.pending()
         XCTAssertEqual(pending.map(\.entityType), ["item", "attachment"])
         XCTAssertEqual(pending.map(\.entityKey), ["ABCD2345", "PDFKE2A2"])
-        let transport = ScriptedHTTPTransport([
-            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "11"], text: #"{"successful":{"0":{"key":"ABCD2345","version":3}},"unchanged":{},"failed":{}}"#),
-            .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: "12"], text: #"{"successful":{"0":{"key":"PDFKE2A2","version":4}},"unchanged":{},"failed":{}}"#),
-        ])
-        let engine = ZoteroSyncEngine(
-            auth: InMemoryPersonalKeyAuthProvider(userID: "42", apiKey: "test-api-key"),
-            transport: transport,
-            baseURL: URL(string: "https://zotero.test")!
-        )
-        let report = try await engine.push(outbox: outbox)
-        XCTAssertEqual(report.sent.map(\.entityKey), ["ABCD2345", "PDFKE2A2"])
-        XCTAssertEqual(report.failures, [])
-        let requests = transport.recorded()
-        XCTAssertEqual(requests.count, 2)
-        XCTAssertNil(requests[0].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
-        XCTAssertNil(requests[1].header(ZoteroHTTP.ifUnmodifiedSinceVersion))
-        let parent = try jsonArray(requests[0].body)
-        let child = try jsonArray(requests[1].body)
-        XCTAssertEqual(parent.count, 1)
-        XCTAssertEqual(child.count, 1)
-        let parentObject = try XCTUnwrap(parent[0] as? [String: Any])
-        let childObject = try XCTUnwrap(child[0] as? [String: Any])
-        XCTAssertEqual(parentObject["itemType"] as? String, "journalArticle")
-        XCTAssertEqual(parentObject["key"] as? String, "ABCD2345")
-        XCTAssertEqual(jsonInt(parentObject["version"]), 0)
-        XCTAssertNil(parentObject["parentItem"])
-        XCTAssertEqual(childObject["itemType"] as? String, "attachment")
-        XCTAssertEqual(childObject["parentItem"] as? String, "ABCD2345")
-        XCTAssertEqual(childObject["linkMode"] as? String, "imported_file")
-        XCTAssertEqual(childObject["filename"] as? String, "paper.pdf")
-        XCTAssertEqual(childObject["contentType"] as? String, "application/pdf")
-        XCTAssertEqual(childObject["title"] as? String, "Full Text PDF")
-        XCTAssertEqual(childObject["url"] as? String, "https://example.test/push.pdf")
-        XCTAssertNil(childObject["extra"])
+        let blobDir = FileManager.default.temporaryDirectory.appendingPathComponent("quillore-ingest-blob-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: blobDir) }
+        let blob = try LocalBlobStore(directory: blobDir)
+        let report = try await BlobMetadataSync.sync(vaultRoot: vault.root, store: blob)
+        XCTAssertEqual(report.pushed, 2)
         let storedSHA = try vault.store.database.read { db in
             try String.fetchOne(db, sql: "SELECT sha256 FROM attachments WHERE zotero_key = 'PDFKE2A2'")
         }
         XCTAssertEqual(storedSHA, result.pdf?.sha256)
         XCTAssertTrue(try outbox.pending().isEmpty)
-        try vault.store.applyPushSuccess(report, now: Date())
         let versions = try vault.store.database.read { db -> (Int, String, Int, String) in
             let item = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT version, sync_state FROM items WHERE zotero_key = 'ABCD2345'"))
             let attachment = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT version, sync_state FROM attachments WHERE zotero_key = 'PDFKE2A2'"))
             return (item["version"], item["sync_state"], attachment["version"], attachment["sync_state"])
         }
-        XCTAssertEqual(versions.0, 3)
+        XCTAssertEqual(versions.0, 1)
         XCTAssertEqual(versions.1, "synced")
-        XCTAssertEqual(versions.2, 4)
+        XCTAssertEqual(versions.2, 1)
         XCTAssertEqual(versions.3, "synced")
     }
 

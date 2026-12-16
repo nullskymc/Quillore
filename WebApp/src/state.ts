@@ -1,10 +1,9 @@
 import { batch, computed, effect, signal } from "@preact/signals"
-import { bridgeAvailable, setSyncStatusListener, vaultRevision } from "./bridge"
+import { bridgeAvailable, callBridge, setSyncStatusListener, vaultRevision } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, itemsFor, sortLibraryItems, toggleIncludeSubcollections } from "./library"
-import { t } from "./i18n"
 import type { ListDensity, SortBy, SortDir } from "./library"
 import { itemsSignal, libraryPhase } from "./library-data"
-import type { LibraryItem, SearchHit, SearchMode, SyncStatus } from "./types"
+import type { DeepLinkPayload, LibraryItem, SearchHit, SearchMode, SyncStatus } from "./types"
 
 export { includeSubcollections, toggleIncludeSubcollections }
 export type { ListDensity, SortBy, SortDir }
@@ -110,15 +109,20 @@ export const selectedItemKey = signal<string | null>(null)
 export const query = signal("")
 export const searchMode = signal<SearchMode>("hybrid")
 export const searchHits = signal<SearchHit[] | null>(null)
+export const searchLoading = signal(false)
+export const searchError = signal<string | null>(null)
 export const searchWarning = signal<string | null>(null)
 export const readerPage = signal<number | null>(null)
-export const conflictsOpen = signal(false)
+export const pendingAnnotationKey = signal<string | null>(null)
+export const pendingPdfFindQuery = signal<string | null>(null)
+export const commandPaletteOpen = signal(false)
+export const standaloneMode = signal(false)
 
 const demoSync: SyncStatus = {
   state: "idle",
   lastSyncedAt: Date.now() - 2 * 60 * 1000,
-  conflicts: 1,
-  pending: 2,
+  conflicts: 0,
+  pending: 0,
 }
 
 export const syncStatus = signal<SyncStatus>(
@@ -147,7 +151,6 @@ function parseSyncStatus(payload: unknown): SyncStatus | null {
 export const readerTab = signal<ReaderTab>("overview")
 export const focusMode = signal(false)
 export const settingsOpen = signal(false)
-export const zoteroAccountName = signal<string | null>(null)
 
 export function openSettings(): void {
   settingsOpen.value = true
@@ -155,15 +158,6 @@ export function openSettings(): void {
 
 export function closeSettings(): void {
   settingsOpen.value = false
-}
-
-export function noteZoteroStatus(status: { connected?: boolean; username?: string | null; userID?: string | null }): void {
-  if (!status.connected) {
-    zoteroAccountName.value = null
-    return
-  }
-  const name = status.username?.trim() || status.userID?.trim() || ""
-  zoteroAccountName.value = name || t("connected")
 }
 
 export const visibleItems = computed((): LibraryItem[] => {
@@ -473,13 +467,123 @@ export function openItemPdf(key: string): void {
   openItemTab(key, { pinned: true, view })
 }
 
-export function openSearchHit(hit: SearchHit): void {
+export function openSearchHit(hit: SearchHit, highlightQuery?: string): void {
+  const trimmed = (highlightQuery ?? query.value).trim()
+  pendingPdfFindQuery.value = trimmed.length >= 2 ? trimmed : null
   openItemTab(hit.itemKey, {
     pinned: true,
     view: "read",
     childKey: hit.attachmentKey || null,
     page: hit.page,
   })
+}
+
+export function openItemInNewWindow(
+  itemKey: string,
+  options?: {
+    tab?: ReaderTab
+    page?: number | null
+    noteKey?: string | null
+    annotationKey?: string | null
+  },
+): void {
+  const params: Record<string, unknown> = { itemKey }
+  if (options?.tab) params.tab = options.tab
+  if (options?.page && options.page >= 1) params.page = options.page
+  if (options?.noteKey) params.noteKey = options.noteKey
+  if (options?.annotationKey) params.annotationKey = options.annotationKey
+  if (bridgeAvailable()) {
+    void callBridge("window.openReader", params).catch(() => {})
+    return
+  }
+  const search = new URLSearchParams({ standalone: "1", item: itemKey })
+  if (options?.tab) search.set("tab", options.tab)
+  if (options?.page && options.page >= 1) search.set("page", String(options.page))
+  if (options?.noteKey) search.set("note", options.noteKey)
+  if (options?.annotationKey) search.set("annotation", options.annotationKey)
+  window.open(`${window.location.pathname}?${search.toString()}`, "_blank", "noopener,noreferrer")
+}
+
+let queuedDeepLink: DeepLinkPayload | null = null
+
+export function parseDeepLinkPayload(raw: unknown): DeepLinkPayload | null {
+  if (!raw || typeof raw !== "object") return null
+  const row = raw as Record<string, unknown>
+  if (row.action === "open" && typeof row.itemKey === "string" && row.itemKey.trim()) {
+    const tab = row.tab
+    const validTab = tab === "read" || tab === "overview" || tab === "notes" || tab === "cite" ? tab : undefined
+    const page = typeof row.page === "number" && Number.isFinite(row.page) && row.page >= 1 ? Math.trunc(row.page) : undefined
+    return {
+      action: "open",
+      itemKey: row.itemKey.trim(),
+      page,
+      tab: validTab,
+      noteKey: typeof row.noteKey === "string" && row.noteKey.trim() ? row.noteKey.trim() : undefined,
+      annotationKey: typeof row.annotationKey === "string" && row.annotationKey.trim() ? row.annotationKey.trim() : undefined,
+      newWindow: row.newWindow === true,
+    }
+  }
+  if (row.action === "search" && typeof row.query === "string" && row.query.trim()) {
+    const mode = row.mode
+    const validMode = mode === "hybrid" || mode === "semantic" || mode === "lexical" ? mode : undefined
+    return {
+      action: "search",
+      query: row.query.trim(),
+      mode: validMode,
+      collection: typeof row.collection === "string" && row.collection.trim() ? row.collection.trim() : undefined,
+      tag: typeof row.tag === "string" && row.tag.trim() ? row.tag.trim() : undefined,
+    }
+  }
+  return null
+}
+
+export function applyDeepLink(payload: DeepLinkPayload): void {
+  if (libraryPhase.value === "loading") {
+    queuedDeepLink = payload
+    return
+  }
+  queuedDeepLink = null
+  if (payload.action === "search") {
+    batch(() => {
+      commandPaletteOpen.value = false
+      focusMode.value = false
+      if (payload.collection) selectedCollectionKey.value = payload.collection
+      if (payload.tag) selectedTags.value = [payload.tag]
+      if (payload.mode) searchMode.value = payload.mode
+      searchHits.value = null
+      query.value = payload.query
+    })
+    return
+  }
+  const item = findItem(payload.itemKey)
+  if (!item) return
+  let view: ReaderTab
+  if (payload.tab) {
+    view = payload.tab
+  } else if (payload.noteKey) {
+    view = "notes"
+  } else if (payload.page || payload.annotationKey || itemHasPdf(item.key)) {
+    view = "read"
+  } else {
+    view = "overview"
+  }
+  batch(() => {
+    commandPaletteOpen.value = false
+    if (payload.annotationKey) pendingAnnotationKey.value = payload.annotationKey
+    openItemTab(item.key, {
+      pinned: true,
+      view,
+      childKey: payload.noteKey ?? null,
+      page: payload.page ?? null,
+    })
+  })
+}
+
+export function flushPendingDeepLink(): void {
+  if (!queuedDeepLink || libraryPhase.value === "loading") return
+  const next = queuedDeepLink
+  queuedDeepLink = null
+  applyDeepLink(next)
 }
 
 export function openChild(itemKey: string, childKey: string, kind: "attachment" | "note"): void {

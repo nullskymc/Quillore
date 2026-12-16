@@ -58,7 +58,7 @@ public struct AttachmentFileSyncReport: Codable, Equatable, Sendable {
     }
 }
 
-/// Uploads, renames, discovers, relays, downloads, and evicts attachment files for one vault.
+/// Uploads, renames, discovers, downloads, and evicts attachment files for one vault.
 public enum AttachmentFileSync {
     public static func run(
         vaultRoot: URL,
@@ -66,10 +66,7 @@ public enum AttachmentFileSync {
         cachePolicy: String,
         maxCacheGB: Double,
         dryRun: Bool,
-        zoteroAuth: (any ZoteroAuthProvider)?,
-        transport: any HTTPTransport,
-        clock: any SyncClock = SystemSyncClock(),
-        baseURL: URL = URL(string: "https://api.zotero.org")!
+        clock: any SyncClock = SystemSyncClock()
     ) async throws -> AttachmentFileSyncReport {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
@@ -108,28 +105,6 @@ public enum AttachmentFileSync {
                 }
             } catch {
                 report.failed.append(failure(row.key, "discover", error))
-            }
-        }
-
-        for row in try AttachmentCatalog.fetch(library) {
-            do {
-                if try await relayIfNeeded(
-                    row,
-                    vaultRoot: vaultRoot,
-                    library: library,
-                    blobStore: blobStore,
-                    dryRun: dryRun,
-                    zoteroAuth: zoteroAuth,
-                    transport: transport,
-                    baseURL: baseURL,
-                    now: now,
-                    report: &report,
-                    changed: &changed
-                ) {
-                    mutated = true
-                }
-            } catch {
-                report.failed.append(failure(row.key, "transit", error))
             }
         }
 
@@ -332,63 +307,6 @@ public enum AttachmentFileSync {
         return true
     }
 
-    private static func relayIfNeeded(
-        _ row: AttachmentRecord,
-        vaultRoot: URL,
-        library: LibraryStore,
-        blobStore: any BlobStore,
-        dryRun: Bool,
-        zoteroAuth: (any ZoteroAuthProvider)?,
-        transport: any HTTPTransport,
-        baseURL: URL,
-        now: Int64,
-        report: inout AttachmentFileSyncReport,
-        changed: inout Set<String>
-    ) async throws -> Bool {
-        guard row.localState == "missing" else { return false }
-        guard AttachmentCatalog.blank(row.remoteBackend) && AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
-        guard row.linkMode == "imported_file" || row.linkMode == "imported_url" else { return false }
-        guard let zoteroAuth else {
-            throw AttachmentSyncError.zoteroUnavailable
-        }
-        if dryRun {
-            report.downloaded += 1
-            report.uploaded += 1
-            return false
-        }
-        let data = try await ZoteroAttachmentFile.download(
-            itemKey: row.key,
-            auth: zoteroAuth,
-            transport: transport,
-            baseURL: baseURL,
-            expectedMD5: md5Token(row.remoteEtag)
-        )
-        let digest = ContentHash.sha256Hex(data: data)
-        let file = try VaultLayout(root: vaultRoot).url(relativePath: row.relPath)
-        try AttachmentBytes.writeAtomically(data, to: file, expectedSHA256: row.sha256)
-        let size = try AttachmentBytes.fileSize(file)
-        try AttachmentCatalog.markPresent(library, key: row.key, sha256: digest, size: size, now: now)
-        let descriptor = try await blobStore.put(
-            localURL: file,
-            objectKey: row.relPath,
-            contentType: row.contentType.isEmpty ? "application/pdf" : row.contentType,
-            sha256: digest,
-            onProgress: nil
-        )
-        try AttachmentCatalog.markUploaded(
-            library,
-            key: row.key,
-            descriptor: descriptor,
-            backend: blobStore.backendKind,
-            sha256: digest,
-            now: now
-        )
-        report.downloaded += 1
-        report.uploaded += 1
-        changed.insert(row.key)
-        return true
-    }
-
     private static func downloadIfNeeded(
         _ row: AttachmentRecord,
         vaultRoot: URL,
@@ -542,13 +460,10 @@ public enum AttachmentFileSync {
 }
 
 enum AttachmentSyncError: Error, Equatable, Sendable, CustomStringConvertible {
-    case zoteroUnavailable
     case checksumMismatch(String)
 
     var description: String {
         switch self {
-        case .zoteroUnavailable:
-            return "Zotero credentials are not available"
         case .checksumMismatch(let key):
             return "Checksum mismatch for \(key)"
         }
@@ -624,6 +539,7 @@ enum AttachmentCatalog {
                     remote_etag = ?,
                     sha256 = ?,
                     size_bytes = ?,
+                    sync_state = 'dirty',
                     updated_at = ?
                 WHERE zotero_key = ?
                 """,
@@ -649,6 +565,7 @@ enum AttachmentCatalog {
                     remote_object_key = ?,
                     remote_provider_id = COALESCE(?, remote_provider_id),
                     remote_etag = COALESCE(?, remote_etag),
+                    sync_state = 'dirty',
                     updated_at = ?
                 WHERE zotero_key = ?
                 """,
@@ -894,65 +811,5 @@ enum AttachmentBytes {
         } else {
             try FileManager.default.moveItem(at: partial, to: destination)
         }
-    }
-}
-
-enum ZoteroAttachmentFile {
-    static func download(
-        itemKey: String,
-        auth: any ZoteroAuthProvider,
-        transport: any HTTPTransport,
-        baseURL: URL,
-        expectedMD5: String?
-    ) async throws -> Data {
-        let credentials = try await auth.credentials()
-        var url = try endpoint(baseURL: baseURL, userID: credentials.userID, itemKey: itemKey)
-        var headers = [
-            ZoteroHTTP.apiVersionHeader: ZoteroHTTP.apiVersion,
-            ZoteroHTTP.apiKeyHeader: credentials.apiKey,
-        ]
-        var redirects = 0
-        while true {
-            let response = try await transport.send(HTTPRequest(method: "GET", url: url, headers: headers))
-            if [301, 302, 303, 307, 308].contains(response.statusCode) {
-                redirects += 1
-                guard redirects <= 5, let location = response.header("Location"), !location.isEmpty else {
-                    throw ZoteroSyncError.unexpectedStatus(response.statusCode, "redirect")
-                }
-                guard let next = URL(string: location, relativeTo: url)?.absoluteURL else {
-                    throw ZoteroSyncError.unexpectedStatus(response.statusCode, "redirect")
-                }
-                url = next
-                headers = [:]
-                continue
-            }
-            if response.statusCode == 404 {
-                throw BlobStoreError.objectNotFound(objectKey: itemKey)
-            }
-            guard response.statusCode == 200 else {
-                throw ZoteroSyncError.unexpectedStatus(response.statusCode, truncateDetail(response.body))
-            }
-            if let expectedMD5 {
-                let actual = Insecure.MD5.hash(data: response.body).map { String(format: "%02x", $0) }.joined()
-                guard actual == expectedMD5 else {
-                    throw BlobStoreError.checksumMismatch(objectKey: itemKey, expected: expectedMD5, actual: actual)
-                }
-            }
-            return response.body
-        }
-    }
-
-    private static func endpoint(baseURL: URL, userID: String, itemKey: String) throws -> URL {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw ZoteroSyncError.unexpectedStatus(0, "bad base url")
-        }
-        let prefix = components.path == "/" ? "" : components.path
-        let user = userID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userID
-        let key = itemKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemKey
-        components.path = prefix + "/users/\(user)/items/\(key)/file"
-        guard let url = components.url else {
-            throw ZoteroSyncError.unexpectedStatus(0, "bad file url")
-        }
-        return url
     }
 }

@@ -26,7 +26,7 @@ final class VaultSyncTests: XCTestCase {
 
         let files = try await runPipeline(options: VaultSyncOptions(filesOnly: true), transport: ExplodingTransport())
         XCTAssertEqual(phaseOrder(files.phases), [.transferringFiles, .done])
-        XCTAssertNil(files.report.zotero)
+        XCTAssertNil(files.report.metadata)
         XCTAssertEqual(files.report.files.uploaded, 1)
         XCTAssertNil(files.report.index)
 
@@ -138,7 +138,6 @@ final class VaultSyncTests: XCTestCase {
         factory: @escaping @Sendable () async throws -> any TextEmbedder
     ) -> VaultSyncDependencies {
         VaultSyncDependencies(
-            zoteroAuth: InMemoryPersonalKeyAuthProvider(userID: "7", apiKey: "test-key"),
             transport: transport,
             keychain: InMemoryKeychain(),
             blobStore: box.blobStore,

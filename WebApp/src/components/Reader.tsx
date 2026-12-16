@@ -1,5 +1,6 @@
 import { signal } from "@preact/signals"
 import { useEffect, useRef } from "preact/hooks"
+import { bridgeAvailable, callBridge } from "../bridge"
 import { approveNoteLeave, attachPdfToItem, deleteAttachment, discardNoteDraft, noteDraft, noteDraftDirty, openEditItemModal, revealAttachment } from "../edit-state"
 import { t, type MessageKey } from "../i18n"
 import { attachmentKind, attachmentKindLabel, authorFull, availability, bibtex, findItem, formatBytes, kindLabel, primaryPdf } from "../library"
@@ -13,6 +14,7 @@ import {
   focusMode,
   focusedChildKey,
   openChild,
+  openItemInNewWindow,
   openTabs,
   pinTab,
   readerPage,
@@ -338,9 +340,21 @@ function DocumentTabStrip({ focused }: { focused: boolean }) {
                           label: t("pinTab"),
                           onSelect: () => pinTab(tab.id),
                         },
-                        { type: "separator" as const },
                       ]
                     : []),
+                  {
+                    type: "item",
+                    label: t("moveToNewWindow"),
+                    onSelect: () => {
+                      openItemInNewWindow(tab.itemKey, {
+                        tab: tab.view,
+                        page: tab.page,
+                        noteKey: tab.view === "notes" ? tab.childKey : null,
+                      })
+                      closeTab(tab.id)
+                    },
+                  },
+                  { type: "separator" },
                   {
                     type: "item",
                     label: t("closeTab"),
@@ -404,15 +418,24 @@ function transitionReaderTab(current: ReaderTab, next: ReaderTab): void {
   setReaderTab(next)
 }
 
-export function Reader() {
+export function Reader({ standalone = false }: { standalone?: boolean } = {}) {
   const item = selectedItem.value
   const tab = readerTab.value
   const focused = focusMode.value
   const child = focusedChildKey.value
-  const hasTabs = openTabs.value.length > 1
+  const hasTabs = !standalone && openTabs.value.length > 1
   const draft = noteDraft.value
   const scrollRef = useRef<HTMLDivElement>(null)
   const anchor = useRef({ key: selectedItemKey.value, tab })
+
+  useEffect(() => {
+    if (!standalone) return
+    const nextTitle = item?.title?.trim() || "Quillore"
+    document.title = nextTitle
+    if (bridgeAvailable()) {
+      void callBridge("window.setTitle", { title: nextTitle }).catch(() => {})
+    }
+  }, [standalone, item?.title])
 
   useEffect(() => {
     if (draft) pinTab(draft.itemKey)
@@ -451,15 +474,15 @@ export function Reader() {
   }, [item?.key, tab, child])
 
   return (
-    <main className={hasTabs ? "pane reader has-doc-tabs" : "pane reader"} aria-label={t("readerAria")}>
+    <main className={[hasTabs ? "pane reader has-doc-tabs" : "pane reader", standalone ? "reader-standalone" : ""].filter(Boolean).join(" ")} aria-label={t("readerAria")}>
       {hasTabs ? <DocumentTabStrip focused={focused} /> : null}
       <header className={item ? "pane-bar reader-bar" : "pane-bar reader-bar reader-bar-empty"}>
-        {focused && !hasTabs ? (
+        {!standalone && focused && !hasTabs ? (
           <button type="button" className="icon-btn" title={t("showSidebarShortcut")} aria-label={t("showSidebar")} onClick={() => (focusMode.value = false)}>
             <SidebarIcon />
           </button>
         ) : null}
-        {focused && !hasTabs && item ? (
+        {(standalone || (focused && !hasTabs)) && item ? (
           <span className="reader-focus-title" title={item.title}>
             {item.title}
           </span>
@@ -483,6 +506,17 @@ export function Reader() {
         <span className="bar-spacer" />
         {item ? (
           <>
+            {!standalone ? (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => openItemInNewWindow(item.key, { tab, page: readerPage.value })}
+                title={t("openInNewWindowShortcut")}
+                aria-label={t("openInNewWindow")}
+              >
+                <ExternalIcon size={14} />
+              </button>
+            ) : null}
             <button
               type="button"
               className="icon-btn"

@@ -99,7 +99,6 @@ public enum VaultDoctor {
             checks.append(VaultDoctorCheck(name: "sync.outbox", status: .warn, message: "数据库不可用"))
         }
         checks.append(model(modelDirectory))
-        checks.append(zoteroCredential(keychain))
         checks.append(driveCredential(keychain))
         let config = configChecks(vaultRoot: vaultRoot, keychain: keychain)
         checks.append(contentsOf: config)
@@ -412,33 +411,19 @@ public enum VaultDoctor {
                     db,
                     sql: "SELECT COUNT(*) FROM sync_outbox WHERE last_error IS NOT NULL AND last_error != ''"
                 ) ?? 0
-                let version = try String.fetchOne(
+                let seq = try String.fetchOne(
                     db,
-                    sql: "SELECT value FROM sync_state WHERE key = 'zotero_library_version'"
+                    sql: "SELECT value FROM sync_state WHERE key = 'blob_sync_local_seq'"
                 ) ?? "0"
-                return (pending, conflicts, errors, version)
+                return (pending, conflicts, errors, seq)
             }
-            let message = "outbox 待推送 \(counts.0)，conflict \(counts.1)，last_error \(counts.2)，library version \(counts.3)"
+            let message = "outbox 待推送 \(counts.0)，conflict \(counts.1)，last_error \(counts.2)，local seq \(counts.3)"
             if counts.1 > 0 || counts.2 > 0 {
                 return VaultDoctorCheck(name: "sync.outbox", status: .warn, message: message)
             }
             return VaultDoctorCheck(name: "sync.outbox", status: .ok, message: message)
         } catch {
             return VaultDoctorCheck(name: "sync.outbox", status: .warn, message: "无法读取同步状态")
-        }
-    }
-
-    private static func zoteroCredential(_ keychain: any KeychainStore) -> VaultDoctorCheck {
-        do {
-            let service = KeychainPersonalKeyAuthProvider.keychainService
-            let user = try keychain.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.userIDAccount) ?? ""
-            let key = try keychain.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.apiKeyAccount) ?? ""
-            if !user.isEmpty && !key.isEmpty {
-                return VaultDoctorCheck(name: "credentials.zotero", status: .ok, message: "Zotero 已配置")
-            }
-            return VaultDoctorCheck(name: "credentials.zotero", status: .warn, message: "Zotero 未配置")
-        } catch {
-            return VaultDoctorCheck(name: "credentials.zotero", status: .warn, message: "Zotero 未配置")
         }
     }
 

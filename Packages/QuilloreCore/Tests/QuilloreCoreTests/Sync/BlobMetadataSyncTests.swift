@@ -1,0 +1,216 @@
+import Foundation
+import GRDB
+import Testing
+@testable import QuilloreCore
+
+@Suite("BlobMetadataSync")
+struct BlobMetadataSyncTests {
+    private func makeVault(_ name: String) throws -> (root: URL, store: LibraryStore) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-meta-sync-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try EmptyLibrary.create(at: dir)
+        let store = try LibraryStore(vaultRoot: dir)
+        return (dir, store)
+    }
+
+    private func makeBlobStore() throws -> (dir: URL, store: LocalBlobStore) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-meta-blob-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (dir, try LocalBlobStore(directory: dir))
+    }
+
+    private final class StepClock: SyncClock, @unchecked Sendable {
+        private var current: Date
+        init(start: TimeInterval = 1_765_850_000) {
+            self.current = Date(timeIntervalSince1970: start)
+        }
+        func advance(_ seconds: TimeInterval) {
+            current = current.addingTimeInterval(seconds)
+        }
+        func now() -> Date { current }
+    }
+
+    @Test("HLC ticks monotonically and advances on remote observation")
+    func hlcOrdering() {
+        let t0 = Date(timeIntervalSince1970: 1_765_850_000)
+        let a1 = HybridLogicalClock.tick(last: nil, now: t0, deviceID: "devA")
+        let a2 = HybridLogicalClock.tick(last: a1, now: t0, deviceID: "devA")
+        #expect(a1 < a2)
+
+        let future = Date(timeIntervalSince1970: 1_765_850_100)
+        let b1 = HybridLogicalClock.tick(last: nil, now: future, deviceID: "devB")
+        let a3 = HybridLogicalClock.observe(last: a2, remote: b1, now: t0, deviceID: "devA")
+        #expect(b1 < a3)
+    }
+
+    @Test("Bootstrap snapshot on Device A syncs full metadata, collections, attachments, and annotations to cold Device B")
+    func bootstrapAndColdPull() async throws {
+        let (dirA, storeA) = try makeVault("A")
+        let (dirB, storeB) = try makeVault("B")
+        let (blobDir, blob) = try makeBlobStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        let clock = StepClock()
+        let rootCol = try storeA.createCollection(name: "Vision", parentKey: nil)
+        let childCol = try storeA.createCollection(name: "TTA", parentKey: rootCol.key)
+        let itemKey = try storeA.createItem(CreateItemInput(
+            itemType: "conferencePaper",
+            title: "Tent: Fully Test-Time Adaptation",
+            authors: ["Dequan Wang", "Evan Shelhamer"],
+            year: 2021,
+            venue: "ICLR",
+            doi: "10.48550/arXiv.2006.10726",
+            arxivID: "2006.10726",
+            abstract: "Test-time entropy minimization.",
+            collectionKeys: [childCol.key],
+            tags: ["tta", "vision"]
+        ))
+
+        // Add a local PDF attachment and an annotation
+        let pdfFile = dirA.appendingPathComponent("sample.pdf")
+        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: pdfFile)
+        let attachmentKey = try storeA.attachLocalPDF(itemKey: itemKey, sourceURL: pdfFile)
+        let annStoreA = AnnotationStore(library: storeA)
+        let ann = try annStoreA.create(
+            attachmentKey: attachmentKey,
+            type: "highlight",
+            color: "#ffd400",
+            pageIndex: 0,
+            rects: [[10, 20, 100, 35]],
+            text: "entropy minimization",
+            comment: "Key insight",
+            pageLabel: "1"
+        )
+
+        // Device A pushes initial snapshot
+        let reportA = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        #expect(reportA.snapshotUploaded)
+        #expect(reportA.pushed >= 5)
+
+        // Device B cold-starts and pulls
+        clock.advance(5)
+        let reportB = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(reportB.snapshotDownloaded)
+        #expect(reportB.pulled.collections == 2)
+        #expect(reportB.pulled.items == 1)
+        #expect(reportB.pulled.attachments == 1)
+        #expect(reportB.pulled.annotations == 1)
+
+        // Verify Device B state
+        let detailB = try storeB.show(id: itemKey)
+        #expect(detailB.title == "Tent: Fully Test-Time Adaptation")
+        #expect(detailB.tags == ["tta", "vision"])
+        #expect(detailB.collections.contains("Vision/TTA"))
+        #expect(detailB.attachments.count == 1)
+        #expect(detailB.attachments[0].localState == "missing")
+
+        let annsB = try AnnotationStore(library: storeB).list(attachmentKey: attachmentKey)
+        #expect(annsB.count == 1)
+        #expect(annsB[0].key == ann.key)
+        #expect(annsB[0].comment == "Key insight")
+        #expect(annsB[0].text == "entropy minimization")
+    }
+
+    @Test("Incremental ops, updates, and tombstones propagate without resurrection")
+    func incrementalAndDeletes() async throws {
+        let (dirA, storeA) = try makeVault("A")
+        let (dirB, storeB) = try makeVault("B")
+        let (blobDir, blob) = try makeBlobStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        let clock = StepClock()
+        let itemKey = try storeA.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Original Title",
+            authors: ["Alice Smith"],
+            year: 2025,
+            tags: ["draft"]
+        ))
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        clock.advance(10)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+
+        // Device B updates title and tags
+        clock.advance(10)
+        try storeB.updateItem(key: itemKey, patch: UpdateItemInput(title: "Revised Title"))
+        _ = try storeB.organize(id: itemKey, addCollections: [], removeCollections: [], addTags: ["final"], removeTags: ["draft"])
+        let pushB = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(pushB.pushed == 1)
+        #expect(pushB.localSeq == 1)
+
+        // Device A pulls the op batch
+        clock.advance(10)
+        let pullA = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        #expect(pullA.opsBatchesDownloaded == 1)
+        let detailA = try storeA.show(id: itemKey)
+        #expect(detailA.title == "Revised Title")
+        #expect(detailA.tags == ["final"])
+
+        // Device A deletes the item -> propagates to Device B and stays deleted
+        clock.advance(10)
+        try storeA.deleteItem(key: itemKey)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+
+        clock.advance(10)
+        let pullB = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(pullB.pulled.deleted == 1)
+        #expect(throws: LibraryError.self) {
+            _ = try storeB.show(id: itemKey)
+        }
+
+        // Another round-trip sync does not resurrect the deleted item
+        clock.advance(10)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(throws: LibraryError.self) {
+            _ = try storeA.show(id: itemKey)
+        }
+    }
+
+    @Test("Compaction folds ops into snapshot and prunes old op batches")
+    func compactionAndColdDeviceC() async throws {
+        let (dirA, storeA) = try makeVault("A")
+        let (dirC, storeC) = try makeVault("C")
+        let (blobDir, blob) = try makeBlobStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirC)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        let clock = StepClock()
+        let k1 = try storeA.createItem(CreateItemInput(itemType: "preprint", title: "Paper 1", authors: ["Author A"], year: 2024))
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, compactionThreshold: 3, clock: clock)
+
+        // Push 3 incremental batches -> triggers compaction on batch 3
+        for idx in 2...4 {
+            clock.advance(5)
+            _ = try storeA.createItem(CreateItemInput(itemType: "preprint", title: "Paper \(idx)", authors: ["Author \(idx)"], year: 2024))
+            let rep = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, compactionThreshold: 3, clock: clock)
+            if idx == 4 {
+                #expect(rep.snapshotUploaded)
+                #expect(rep.opsBatchesCompacted == 3)
+            }
+        }
+
+        let remainingOps = try await blob.list(prefix: BlobMetadataSync.opsPrefix)
+        #expect(remainingOps.isEmpty)
+
+        // Brand-new Device C cold-starts and gets all 4 items from the compacted snapshot alone
+        clock.advance(5)
+        let repC = try await BlobMetadataSync.sync(vaultRoot: dirC, store: blob, clock: clock)
+        #expect(repC.snapshotDownloaded)
+        #expect(repC.opsBatchesDownloaded == 0)
+        #expect(repC.pulled.items == 4)
+        #expect(try storeC.show(id: k1).title == "Paper 1")
+    }
+}

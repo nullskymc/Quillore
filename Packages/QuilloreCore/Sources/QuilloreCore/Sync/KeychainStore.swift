@@ -2,41 +2,11 @@ import Foundation
 import LocalAuthentication
 import Security
 
-public struct ZoteroCredentials: Sendable, Equatable {
-    public let userID: String
-    public let apiKey: String
-
-    public init(userID: String, apiKey: String) {
-        self.userID = userID
-        self.apiKey = apiKey
-    }
-}
-
-public protocol ZoteroAuthProvider: Sendable {
-    func credentials() async throws -> ZoteroCredentials
-}
-
-/// Personal API key stored in the Keychain. A future OAuth 1.0a login conforms to
-/// `ZoteroAuthProvider` the same way and writes the exchanged key into these accounts.
-/// This module does not implement the OAuth handshake.
-public protocol PersonalKeyAuthProvider: ZoteroAuthProvider {
-    static var keychainService: String { get }
-}
-
-extension PersonalKeyAuthProvider {
-    public static var keychainService: String { "com.nullskymc.quillore.zotero" }
-}
-
-public enum ZoteroAuthError: Error, Equatable, Sendable, CustomStringConvertible {
-    case missingKeychainItem(service: String, account: String)
+public enum KeychainError: Error, Equatable, Sendable, CustomStringConvertible {
     case keychainStatus(Int)
 
     public var description: String {
         switch self {
-        case .missingKeychainItem(let service, let account):
-            return "Missing Keychain item \(service) / \(account)"
-        case .keychainStatus(let status) where status == Int(errSecAuthFailed):
-            return "Keychain item belongs to another build of Quillore; sign in again from this program"
         case .keychainStatus(let status):
             return "Keychain status \(status)"
         }
@@ -49,72 +19,6 @@ public protocol KeychainStore: Sendable {
     func setPassword(service: String, account: String, value: String) throws
     /// Removes one generic password. Missing items are not an error.
     func deletePassword(service: String, account: String) throws
-}
-
-/// Headers and user id shared by a Personal API Key and a future OAuth 1.0a provider.
-public struct ZoteroAuthorization: Sendable, Equatable {
-    public var userID: String
-    public var headers: [String: String]
-
-    public init(userID: String, headers: [String: String]) {
-        self.userID = userID
-        self.headers = headers
-    }
-}
-
-extension ZoteroAuthProvider {
-    /// `Zotero-API-Version` and `Zotero-API-Key` for one user. The sync engine keeps
-    /// building those headers itself; this is the extension point for other clients.
-    public func authorization() async throws -> ZoteroAuthorization {
-        let credentials = try await credentials()
-        return ZoteroAuthorization(
-            userID: credentials.userID,
-            headers: [
-                ZoteroHTTP.apiVersionHeader: ZoteroHTTP.apiVersion,
-                ZoteroHTTP.apiKeyHeader: credentials.apiKey,
-            ]
-        )
-    }
-}
-
-public struct KeychainPersonalKeyAuthProvider: PersonalKeyAuthProvider {
-    public static let userIDAccount = "userID"
-    public static let apiKeyAccount = "Zotero-API-Key"
-    /// Zotero username for display. The API key stays in `apiKeyAccount` only.
-    public static let usernameAccount = "username"
-    private let keychain: any KeychainStore
-
-    public init(keychain: any KeychainStore) {
-        self.keychain = keychain
-    }
-
-    /// Reads `~/.config/quillore/credentials.json`, importing a legacy keychain item once.
-    public static func production() -> KeychainPersonalKeyAuthProvider {
-        KeychainPersonalKeyAuthProvider(keychain: QuilloreCredentials.production())
-    }
-
-    public func credentials() async throws -> ZoteroCredentials {
-        let service = Self.keychainService
-        guard let userID = try keychain.copyPassword(service: service, account: Self.userIDAccount), !userID.isEmpty else {
-            throw ZoteroAuthError.missingKeychainItem(service: service, account: Self.userIDAccount)
-        }
-        guard let apiKey = try keychain.copyPassword(service: service, account: Self.apiKeyAccount), !apiKey.isEmpty else {
-            throw ZoteroAuthError.missingKeychainItem(service: service, account: Self.apiKeyAccount)
-        }
-        return ZoteroCredentials(userID: userID, apiKey: apiKey)
-    }
-}
-
-public struct InMemoryPersonalKeyAuthProvider: PersonalKeyAuthProvider {
-    private let stored: ZoteroCredentials
-
-    public init(userID: String, apiKey: String) {
-        stored = ZoteroCredentials(userID: userID, apiKey: apiKey)
-    }
-
-    public func credentials() async throws -> ZoteroCredentials {
-        stored
-    }
 }
 
 public final class InMemoryKeychain: KeychainStore, @unchecked Sendable {
@@ -193,7 +97,7 @@ public struct SecurityKeychain: KeychainStore {
             return nil
         }
         guard status == errSecSuccess else {
-            throw ZoteroAuthError.keychainStatus(Int(status))
+            throw KeychainError.keychainStatus(Int(status))
         }
         guard let data = item as? Data else {
             return nil
@@ -213,7 +117,7 @@ public struct SecurityKeychain: KeychainStore {
             return
         }
         guard updateStatus == errSecItemNotFound else {
-            throw ZoteroAuthError.keychainStatus(Int(updateStatus))
+            throw KeychainError.keychainStatus(Int(updateStatus))
         }
         var add = query
         add[kSecValueData as String] = data
@@ -222,12 +126,12 @@ public struct SecurityKeychain: KeychainStore {
         if addStatus == errSecDuplicateItem {
             let retry = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
             guard retry == errSecSuccess else {
-                throw ZoteroAuthError.keychainStatus(Int(retry))
+                throw KeychainError.keychainStatus(Int(retry))
             }
             return
         }
         guard addStatus == errSecSuccess else {
-            throw ZoteroAuthError.keychainStatus(Int(addStatus))
+            throw KeychainError.keychainStatus(Int(addStatus))
         }
     }
 
@@ -236,10 +140,9 @@ public struct SecurityKeychain: KeychainStore {
         if status == errSecSuccess || status == errSecItemNotFound {
             return
         }
-        throw ZoteroAuthError.keychainStatus(Int(status))
+        throw KeychainError.keychainStatus(Int(status))
     }
 
-    /// Same item class the reader queries, without a UI prompt.
     private static func lookup(service: String, account: String) -> [String: Any] {
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -272,5 +175,52 @@ public enum ZoteroWriteToken {
         token.count == hexLength && token.unicodeScalars.allSatisfy { scalar in
             (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f") || (scalar >= "A" && scalar <= "F")
         }
+    }
+}
+
+public struct SyncUsageError: Error, Equatable, Sendable, CustomStringConvertible {
+    public var message: String
+
+    public init(message: String) {
+        self.message = message
+    }
+
+    public var description: String { message }
+}
+
+public enum SyncExitCode {
+    public static func code(for error: Error) -> Int32 {
+        switch error {
+        case is SyncUsageError:
+            return 2
+        case LibraryError.vaultUnspecified, LibraryError.invalidArgument, LibraryError.ambiguousCollection:
+            return 2
+        case LibraryError.vaultNotFound, LibraryError.databaseNotFound, LibraryError.itemNotFound, LibraryError.collectionNotFound:
+            return 4
+        case SyncCommandError.pathDoesNotExist:
+            return 4
+        case BlobStoreFactoryError.googleDriveNotSignedIn:
+            return 3
+        case is BlobStoreFactoryError:
+            return 2
+        case BlobStoreError.unauthorized:
+            return 3
+        case BlobStoreError.unexpectedStatus(_, let status, _):
+            if status == 401 || status == 403 { return 3 }
+            if [408, 429, 500, 502, 503, 504].contains(status) { return 5 }
+            return 1
+        case is URLError:
+            return 5
+        default:
+            return 1
+        }
+    }
+}
+
+public enum QuilloreJSON {
+    public static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(value)
     }
 }

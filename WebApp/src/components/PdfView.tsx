@@ -20,11 +20,11 @@ import {
 import { editModalOpen } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
-import { conflictsOpen, focusMode, focusedChildKey, settingsOpen } from "../state"
+import { commandPaletteOpen, focusMode, focusedChildKey, pendingAnnotationKey, pendingPdfFindQuery, settingsOpen } from "../state"
 import { persistedBoolSignal } from "../storage"
-import type { Attachment, LibraryItem, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import type { Attachment, LibraryItem, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { AnnotationSidebar, AnnotationTools, DownloadPanel, rightInspectorTab } from "./Annotations"
-import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, FitPageIcon, FitWidthIcon, MinusIcon, OutlineIcon, PlusIcon } from "./Icons"
+import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FitPageIcon, FitWidthIcon, MinusIcon, OutlineIcon, PlusIcon, SearchIcon } from "./Icons"
 import "./reader-inspector.css"
 
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
@@ -251,9 +251,13 @@ export function PdfView({
   const [notice, setNotice] = useState("")
   const [progress, setProgress] = useState({ completed: 0, total: 0 })
   const [reloadToken, setReloadToken] = useState(0)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findText, setFindText] = useState("")
+  const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
+  const findInputRef = useRef<HTMLInputElement>(null)
   const demo = downloadDemo()
   const revision = vaultRevision.value
-  const modalOpen = settingsOpen.value || conflictsOpen.value || editModalOpen.value
+  const modalOpen = settingsOpen.value || editModalOpen.value || commandPaletteOpen.value
   const sidebarOpen = annotationSidebarOpen.value
   const inspectorTab = rightInspectorTab.value
   const outlineOpen = outlineSidebarOpen.value
@@ -424,6 +428,104 @@ export function PdfView({
   }, [initialPage, attachment?.key, phase, nativeAvailable])
 
   useEffect(() => {
+    const annKey = pendingAnnotationKey.value
+    if (!nativeAvailable || phase !== "ready" || !annKey) return
+    pendingAnnotationKey.value = null
+    void callBridge("pdf.focusAnnotation", { key: annKey }).catch(() => undefined)
+  }, [pendingAnnotationKey.value, attachment?.key, phase, nativeAvailable])
+
+  useEffect(() => {
+    const findQ = pendingPdfFindQuery.value
+    if (!nativeAvailable || phase !== "ready" || !findQ) return
+    pendingPdfFindQuery.value = null
+    const phrase = findQ.trim().split(/\s+/).find((token) => token.length >= 2 || /[^\x00-\x7f]/.test(token)) || findQ.trim()
+    if (!phrase) return
+    void callBridge("pdf.find", { query: phrase, preferredPage: initialPage ?? undefined })
+      .then((res) => {
+        if (res && typeof res === "object") {
+          const r = res as Partial<PdfFindResult>
+          setFindResult({
+            query: typeof r.query === "string" ? r.query : phrase,
+            total: typeof r.total === "number" ? r.total : 0,
+            current: typeof r.current === "number" ? r.current : 0,
+            page: typeof r.page === "number" ? r.page : null,
+          })
+        }
+      })
+      .catch(() => undefined)
+  }, [pendingPdfFindQuery.value, attachment?.key, phase, nativeAvailable])
+
+  useEffect(() => {
+    const onOpenFind = () => {
+      setFindOpen(true)
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus()
+        findInputRef.current?.select()
+      })
+    }
+    window.addEventListener("quillore:pdf-find", onOpenFind)
+    return () => window.removeEventListener("quillore:pdf-find", onOpenFind)
+  }, [])
+
+  useEffect(() => {
+    setFindOpen(false)
+    setFindText("")
+    setFindResult({ query: "", total: 0, current: 0, page: null })
+  }, [attachment?.key])
+
+  useEffect(() => {
+    if (!nativeAvailable || phase !== "ready" || !findOpen) return
+    const q = findText.trim()
+    if (!q) {
+      setFindResult({ query: "", total: 0, current: 0, page: null })
+      void callBridge("pdf.clearFind").catch(() => undefined)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      void callBridge("pdf.find", { query: q })
+        .then((res) => {
+          if (res && typeof res === "object") {
+            const r = res as Partial<PdfFindResult>
+            setFindResult({
+              query: typeof r.query === "string" ? r.query : q,
+              total: typeof r.total === "number" ? r.total : 0,
+              current: typeof r.current === "number" ? r.current : 0,
+              page: typeof r.page === "number" ? r.page : null,
+            })
+          }
+        })
+        .catch(() => undefined)
+    }, 140)
+    return () => window.clearTimeout(timer)
+  }, [findText, findOpen, phase, nativeAvailable])
+
+  function stepFind(direction: "next" | "prev") {
+    if (!nativeAvailable || !findText.trim()) return
+    void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
+      .then((res) => {
+        if (res && typeof res === "object") {
+          const r = res as Partial<PdfFindResult>
+          setFindResult({
+            query: typeof r.query === "string" ? r.query : findText.trim(),
+            total: typeof r.total === "number" ? r.total : 0,
+            current: typeof r.current === "number" ? r.current : 0,
+            page: typeof r.page === "number" ? r.page : null,
+          })
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  function closeFind() {
+    setFindOpen(false)
+    setFindText("")
+    setFindResult({ query: "", total: 0, current: 0, page: null })
+    if (nativeAvailable) {
+      void callBridge("pdf.clearFind").catch(() => undefined)
+    }
+  }
+
+  useEffect(() => {
     if (!nativeAvailable || phase !== "ready") return
     void callBridge("pdf.setHighlightStyle", { enabled: selecting, color }).catch(() => undefined)
   }, [selecting, color, phase, nativeAvailable])
@@ -462,7 +564,7 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, modalOpen, sidebarOpen, outlineOpen, focused, attachment?.key, nativeAvailable])
+  }, [phase, modalOpen, sidebarOpen, outlineOpen, findOpen, focused, attachment?.key, nativeAvailable])
 
   function goToPage(target: number) {
     if (!nativeAvailable || pageCount === 0) return
@@ -634,8 +736,88 @@ export function PdfView({
         </div>
         {notice ? <span className="pdf-tool-notice">{notice}</span> : null}
         <span className="pdf-tools-spacer" />
+        <button
+          type="button"
+          className={findOpen ? "icon-btn active" : "icon-btn"}
+          aria-pressed={findOpen}
+          aria-label={t("findInPdf")}
+          title={t("findInPdf")}
+          disabled={phase !== "ready"}
+          onClick={() => {
+            if (findOpen) {
+              closeFind()
+            } else {
+              setFindOpen(true)
+              requestAnimationFrame(() => {
+                findInputRef.current?.focus()
+                findInputRef.current?.select()
+              })
+            }
+          }}
+        >
+          <SearchIcon size={14} />
+        </button>
         <AnnotationTools />
       </div>
+      {findOpen ? (
+        <div className="pdf-find-bar" role="search">
+          <SearchIcon size={13} />
+          <input
+            ref={findInputRef}
+            type="text"
+            className="pdf-find-input"
+            placeholder={t("findPlaceholder")}
+            value={findText}
+            spellcheck={false}
+            onInput={(event) => setFindText((event.currentTarget as HTMLInputElement).value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault()
+                closeFind()
+              } else if (event.key === "Enter") {
+                event.preventDefault()
+                stepFind(event.shiftKey ? "prev" : "next")
+              }
+            }}
+          />
+          <span className="pdf-find-count">
+            {findText.trim()
+              ? findResult.total > 0
+                ? `${findResult.current} / ${findResult.total}`
+                : t("findNoMatches")
+              : ""}
+          </span>
+          <button
+            type="button"
+            className="pdf-tool-btn"
+            aria-label={t("findPrev")}
+            title={t("findPrev")}
+            disabled={findResult.total === 0}
+            onClick={() => stepFind("prev")}
+          >
+            <ChevronLeftIcon size={13} />
+          </button>
+          <button
+            type="button"
+            className="pdf-tool-btn"
+            aria-label={t("findNext")}
+            title={t("findNext")}
+            disabled={findResult.total === 0}
+            onClick={() => stepFind("next")}
+          >
+            <ChevronRightIcon size={13} />
+          </button>
+          <button
+            type="button"
+            className="pdf-tool-btn"
+            aria-label={t("findClose")}
+            title={t("findClose")}
+            onClick={closeFind}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      ) : null}
       <div className="pdf-body">
         {phase === "ready" && outlineOpen ? (
           <OutlineSidebar

@@ -39,7 +39,7 @@ struct EmptyLibraryTests {
         let marker = root.appendingPathComponent("keep.txt")
         try Data("keep".utf8).write(to: marker)
 
-        #expect(throws: ZoteroMigrationError.vaultNotEmpty(root.standardizedFileURL.path)) {
+        #expect(throws: EmptyLibraryError.vaultNotEmpty(root.standardizedFileURL.path)) {
             try EmptyLibrary.create(at: root)
         }
         #expect(try Data(contentsOf: marker) == Data("keep".utf8))

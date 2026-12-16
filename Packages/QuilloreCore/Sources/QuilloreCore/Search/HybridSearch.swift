@@ -138,8 +138,14 @@ public struct SearchHit: Codable, Equatable, Sendable {
     }
 
     public func jsonObject() -> [String: Any] {
-        [
+        let deepLink = QuilloreDeepLink.open(
+            itemKey: itemKey,
+            page: pageNum,
+            tab: pageNum != nil ? .read : nil
+        ).urlString
+        return [
             "cite_key": StableJSON.value(citeKey),
+            "deep_link": deepLink,
             "dense_score": denseScore,
             "folder_path": folderPath,
             "item_key": itemKey,

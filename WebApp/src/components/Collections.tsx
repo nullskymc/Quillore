@@ -10,18 +10,15 @@ import { childCollections, collectionCount, includeSubcollections, tagHue, tagsI
 import { itemsSignal, libraryPhase, vaultName } from "../library-data"
 import {
   clearTagFilters,
-  conflictsOpen,
   focusMode,
-  noteZoteroStatus,
   openSettings,
   selectCollection,
   selectedCollectionKey,
   selectedTags,
   syncStatus,
   toggleTagFilter,
-  zoteroAccountName,
 } from "../state"
-import type { Collection, SyncStatus, ZoteroAccountStatus } from "../types"
+import type { Collection, SyncStatus } from "../types"
 import { openContextMenu } from "./ContextMenu"
 import { BooksIcon, ChevronIcon, ClockIcon, CloseIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SubcollectionsIcon, SyncIcon, TrayIcon } from "./Icons"
 
@@ -48,37 +45,30 @@ function syncedLabel(at: number | null | undefined): string {
 function SyncStatusBlock({
   phase,
   count,
-  account,
   version,
 }: {
   phase: string
   count: number
-  account: string | null
   version: string | null
 }) {
   const status = syncStatus.value
-  const conflicted = status.conflicts > 0 && status.state !== "syncing"
   const dot =
     status.state === "syncing"
       ? "sync-dot syncing"
-      : conflicted
-        ? "sync-dot conflict"
-        : status.state === "error"
-          ? "sync-dot bad"
-          : status.state === "idle"
-            ? "sync-dot live"
-            : "sync-dot"
+      : status.state === "error"
+        ? "sync-dot bad"
+        : status.state === "idle"
+          ? "sync-dot live"
+          : "sync-dot"
   const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
   const librarySub =
     phase === "ready"
       ? formatItemCount(count)
       : phase === "loading"
         ? t("libraryDefaultName")
-        : account
-          ? t("zoteroConnectedAccount", account)
-          : version
-            ? `Quillore ${version}`
-            : t("libraryNotConnected")
+        : version
+          ? `Quillore ${version}`
+          : t("libraryNotConnected")
   const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
   const when =
     status.state === "syncing"
@@ -87,20 +77,16 @@ function SyncStatusBlock({
         ? t("offline")
         : status.state === "error"
           ? status.message || t("syncFailed")
-          : syncedLabel(status.lastSyncedAt)
+          : status.state === "unconfigured"
+            ? t("vaultLocalOnlySummary")
+            : syncedLabel(status.lastSyncedAt)
   return (
     <>
       <span className={dot} aria-hidden="true" />
       <span className="sync-copy">
         <span className="sync-title">{title}</span>
         <span className="sync-sub">{librarySub}</span>
-        {conflicted ? (
-          <button type="button" className="sync-link" onClick={() => (conflictsOpen.value = true)}>
-            {t("conflictCount", status.conflicts)}
-          </button>
-        ) : (
-          <span className="sync-sub">{pending ? `${when} · ${pending}` : when}</span>
-        )}
+        <span className="sync-sub">{pending ? `${when} · ${pending}` : when}</span>
       </span>
       <button
         type="button"
@@ -331,20 +317,12 @@ export function Collections() {
   void selectedCollectionKey.value
   const recursive = includeSubcollections.value
   const version = shellVersion.value
-  const account = zoteroAccountName.value
   const phase = libraryPhase.value
   const count = itemsSignal.value.length
 
   useEffect(() => {
     if (!bridgeAvailable()) return
     let cancelled = false
-    void callBridge("sync.zoteroStatus")
-      .then((result) => {
-        if (!cancelled) noteZoteroStatus(result as ZoteroAccountStatus)
-      })
-      .catch(() => {
-        if (!cancelled) noteZoteroStatus({ connected: false })
-      })
     void callBridge("sync.status")
       .then((result) => {
         if (cancelled || !result || typeof result !== "object") return
@@ -406,7 +384,7 @@ export function Collections() {
       </div>
       <SidebarTagPanel />
       <footer className="sidebar-foot">
-        <SyncStatusBlock phase={phase} count={count} account={account} version={version} />
+        <SyncStatusBlock phase={phase} count={count} version={version} />
         <button type="button" className="icon-btn settings-launch" title={t("settingsTitleShortcut")} aria-label={t("settings")} onClick={() => openSettings()}>
           <GearIcon size={15} />
         </button>

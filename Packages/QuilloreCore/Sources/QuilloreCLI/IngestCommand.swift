@@ -86,10 +86,10 @@ struct IngestCommand: AsyncParsableCommand {
 
         var sync: [String: Any]?
         if !noSync {
-            if await zoteroConfigured() {
+            if blobSyncConfigured(vaultRoot: store.vaultRoot) {
                 do {
                     let report = try await runSync(vaultRoot: store.vaultRoot)
-                    sync = syncObject(ran: true, pushed: report.zotero?.pushed, message: nil, warnings: report.warnings)
+                    sync = syncObject(ran: true, pushed: report.metadata?.pushed, message: nil, warnings: report.warnings)
                     warnings.append(contentsOf: report.warnings)
                 } catch {
                     let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
@@ -103,7 +103,7 @@ struct IngestCommand: AsyncParsableCommand {
                 sync = syncObject(
                     ran: false,
                     pushed: nil,
-                    message: "已入 outbox，配置 Zotero 后运行 quillore sync",
+                    message: "已入 outbox，配置云存储后运行 quillore sync",
                     warnings: []
                 )
             }
@@ -158,18 +158,17 @@ struct IngestCommand: AsyncParsableCommand {
         }
     }
 
-    private func zoteroConfigured() async -> Bool {
-        do {
-            _ = try await KeychainPersonalKeyAuthProvider.production().credentials()
-            return true
-        } catch {
+    private func blobSyncConfigured(vaultRoot: URL) -> Bool {
+        guard let config = try? VaultBlobConfig.load(vaultRoot: vaultRoot),
+              let backend = config.activeBlobBackend,
+              !backend.isEmpty else {
             return false
         }
+        return true
     }
 
     private func runSync(vaultRoot: URL) async throws -> VaultSyncReport {
         let dependencies = VaultSyncDependencies(
-            zoteroAuth: KeychainPersonalKeyAuthProvider.production(),
             transport: URLSessionHTTPTransport(),
             keychain: QuilloreCredentials.production(),
             embedderFactory: { try await CoreMLEmbedder.load() }
@@ -283,7 +282,7 @@ struct IngestCommand: AsyncParsableCommand {
         case is IngestError:
             return 5
         default:
-            return ZoteroSyncExit.code(for: error)
+            return SyncExitCode.code(for: error)
         }
     }
 }

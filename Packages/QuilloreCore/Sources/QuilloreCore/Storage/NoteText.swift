@@ -162,3 +162,86 @@ enum NoteText {
         return result
     }
 }
+
+public enum NoteMarkup {
+    public static func markdownToHTML(_ markdown: String) -> String {
+        var html: [String] = []
+        var inCode = false
+        for line in markdown.components(separatedBy: "\n") {
+            if line.hasPrefix("```") {
+                inCode.toggle()
+                html.append(inCode ? "<pre><code>" : "</code></pre>")
+                continue
+            }
+            if inCode {
+                html.append(escape(line))
+                continue
+            }
+            if line.hasPrefix("### ") {
+                html.append("<h3>\(escape(String(line.dropFirst(4))))</h3>")
+            } else if line.hasPrefix("## ") {
+                html.append("<h2>\(escape(String(line.dropFirst(3))))</h2>")
+            } else if line.hasPrefix("# ") {
+                html.append("<h1>\(escape(String(line.dropFirst(2))))</h1>")
+            } else if line.hasPrefix("- ") {
+                html.append("<ul><li>\(inline(String(line.dropFirst(2))))</li></ul>")
+            } else if line.isEmpty {
+                continue
+            } else {
+                html.append("<p>\(inline(line))</p>")
+            }
+        }
+        return html.joined()
+    }
+
+    public static func htmlToMarkdown(_ html: String) -> String {
+        var text = html
+        let replacements = [
+            ("(?i)<br\\s*/?>", "\n"),
+            ("(?i)</p>", "\n\n"),
+            ("(?i)<p[^>]*>", ""),
+            ("(?i)<h1[^>]*>", "# "),
+            ("(?i)</h1>", "\n\n"),
+            ("(?i)<h2[^>]*>", "## "),
+            ("(?i)</h2>", "\n\n"),
+            ("(?i)<h3[^>]*>", "### "),
+            ("(?i)</h3>", "\n\n"),
+            ("(?i)<li[^>]*>", "- "),
+            ("(?i)</li>", "\n"),
+            ("(?i)</ul>", "\n"),
+            ("(?i)</ol>", "\n"),
+            ("(?i)<code[^>]*>", "`"),
+            ("(?i)</code>", "`"),
+            ("(?i)</pre>", "\n"),
+        ]
+        for (pattern, template) in replacements {
+            text = text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+        }
+        text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        text = decode(text)
+        while text.contains("\n\n\n") {
+            text = text.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func inline(_ text: String) -> String {
+        escape(text)
+    }
+
+    private static func escape(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func decode(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+}

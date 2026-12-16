@@ -49,9 +49,7 @@ struct IndexCommand: AsyncParsableCommand {
         let materializer = remote.blob.map { blob in
             AttachmentMaterializer(
                 vaultRoot: store.vaultRoot,
-                store: blob,
-                zoteroAuth: nil,
-                transport: URLSessionHTTPTransport()
+                store: blob
             )
         }
         let report = try await LibraryIndex(store: store).run(

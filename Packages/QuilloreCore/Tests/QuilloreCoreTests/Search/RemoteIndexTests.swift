@@ -285,9 +285,7 @@ final class RemoteIndexTests: XCTestCase {
         try insertBareItem(fixture, item: "PEEK", attachment: "PEEKATT", folder: "library/PEEK", sha256: "peek", localState: "missing")
         let materializer = AttachmentMaterializer(
             vaultRoot: fixture.root,
-            store: MemoryBlobStore(),
-            zoteroAuth: nil,
-            transport: RefusingTransport()
+            store: MemoryBlobStore()
         )
         let found = await materializer.localFileIfPresentOrInflight(attachmentKey: "PEEKATT")
         XCTAssertEqual(found?.storagePath, file.storagePath)

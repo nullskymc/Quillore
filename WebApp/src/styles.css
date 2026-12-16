@@ -1484,3 +1484,333 @@ button.disclosure:hover { color: var(--text); }
   background: var(--hover);
   color: var(--text);
 }
+
+
+/* ==========================================================================
+   Standalone Detached Reader Window
+   ========================================================================== */
+
+.app.standalone {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app.standalone .reader-bar {
+  padding-left: 84px;
+}
+
+html[data-fullscreen="true"] .app.standalone .reader-bar {
+  padding-left: 16px;
+}
+
+.app.standalone .reader-focus-title {
+  max-width: min(44vw, 380px);
+}
+
+/* ==========================================================================
+   Search Loading & Error States
+   ========================================================================== */
+
+.search-note.search-loading {
+  color: var(--text-3);
+}
+
+.search-note.search-error {
+  color: var(--warn);
+}
+
+/* ==========================================================================
+   Native-Feel PDF In-Page Find Bar (⌘F)
+   ========================================================================== */
+
+.pdf-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--reader);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.pdf-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.pdf-find-input::placeholder {
+  color: var(--text-3);
+}
+
+.pdf-find-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Spotlight-Style Global Command Palette (⌘K)
+   ========================================================================== */
+
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: min(14vh, 112px);
+  background: rgba(0, 0, 0, 0.16);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: paletteFadeIn 130ms var(--ease-enter-snappy, ease-out) both;
+}
+
+@media (prefers-color-scheme: dark) {
+  .palette-backdrop {
+    background: rgba(0, 0, 0, 0.44);
+  }
+}
+
+@keyframes paletteFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.palette-sheet {
+  width: min(640px, calc(100vw - 40px));
+  max-height: min(540px, calc(100vh - 160px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--raised) 96%, transparent);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22), 0 4px 16px rgba(0, 0, 0, 0.10);
+  animation: palettePopIn 160ms var(--ease-enter-snappy, ease-out) both;
+}
+
+@media (prefers-color-scheme: dark) {
+  .palette-sheet {
+    background: color-mix(in srgb, var(--raised) 95%, transparent);
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  }
+}
+
+@keyframes palettePopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-3);
+}
+
+.palette-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.palette-input::placeholder {
+  color: var(--text-3);
+}
+
+.palette-modes {
+  flex-shrink: 0;
+}
+
+.palette-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.palette-section {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
+.palette-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms ease;
+}
+
+.palette-row.active {
+  background: var(--selected-row);
+}
+
+.palette-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--text-3);
+}
+
+.palette-row.active .palette-row-icon {
+  color: var(--accent);
+}
+
+.palette-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palette-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.palette-row-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-row-meta {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-row-snippet {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.palette-kbd {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-3);
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline);
+  background: var(--well);
+}
+
+.palette-newwin-btn {
+  flex-shrink: 0;
+  align-self: center;
+  width: 24px;
+  height: 24px;
+  opacity: 0;
+  transition: opacity 90ms ease;
+}
+
+.palette-row.active .palette-newwin-btn,
+.palette-row:hover .palette-newwin-btn {
+  opacity: 0.85;
+}
+
+.palette-newwin-btn:hover {
+  opacity: 1 !important;
+}
+
+.palette-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.palette-empty.palette-error {
+  color: var(--warn);
+}
+
+.palette-footer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--hairline);
+  background: var(--well);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.palette-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.palette-hint kbd {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--raised);
+  color: var(--text-2);
+}
+
+.palette-status {
+  margin-left: auto;
+  color: var(--text-3);
+}

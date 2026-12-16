@@ -5,8 +5,8 @@ import QuilloreCore
 struct SyncCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "sync",
-        abstract: "Pull Zotero metadata, transfer attachment files, and index changed PDFs.",
-        subcommands: [SyncPipelineCommand.self, SyncZoteroCommand.self, SyncLocalCommand.self],
+        abstract: "Sync metadata, attachments, notes, and search index with your configured cloud storage.",
+        subcommands: [SyncPipelineCommand.self, SyncLocalCommand.self],
         defaultSubcommand: SyncPipelineCommand.self
     )
 }
@@ -14,13 +14,13 @@ struct SyncCommand: AsyncParsableCommand {
 struct SyncPipelineCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
-        abstract: "Run pull, file transfer, push, and incremental indexing. This is the default."
+        abstract: "Run metadata pull, file & note transfer, metadata push, and incremental indexing. This is the default."
     )
 
-    @Flag(name: .customLong("meta-only"), help: "Sync Zotero metadata and skip attachment files.")
+    @Flag(name: .customLong("meta-only"), help: "Sync metadata only and skip attachment files and notes.")
     var metaOnly: Bool = false
 
-    @Flag(name: .long, help: "Transfer attachment files and skip Zotero.")
+    @Flag(name: .long, help: "Transfer attachment files and notes, skipping metadata.")
     var files: Bool = false
 
     @Flag(name: .long, help: "Index every local PDF, still skipping unchanged hashes.")
@@ -40,7 +40,6 @@ struct SyncPipelineCommand: AsyncParsableCommand {
                 try await CoreMLEmbedder.load()
             }
             let dependencies = VaultSyncDependencies(
-                zoteroAuth: KeychainPersonalKeyAuthProvider.production(),
                 transport: URLSessionHTTPTransport(),
                 keychain: QuilloreCredentials.production(),
                 embedderFactory: factory
@@ -81,57 +80,10 @@ struct SyncPipelineCommand: AsyncParsableCommand {
     }
 }
 
-struct SyncZoteroCommand: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
-        commandName: "zotero",
-        abstract: "Pull Zotero metadata into the vault and push the local outbox."
-    )
-
-    @OptionGroup var library: LibraryGlobalOptions
-
-    @Flag(name: .long, help: "Download remote changes and skip the outbox.")
-    var pullOnly: Bool = false
-
-    @Flag(name: .long, help: "Upload the outbox and skip the download.")
-    var pushOnly: Bool = false
-
-    @Flag(name: .long, help: "Print the plan. Do not write the library or send write requests.")
-    var dryRun: Bool = false
-
-    func run() async throws {
-        if pullOnly && pushOnly {
-            throw fail(ZoteroSyncUsageError(message: "Pass only one of --pull-only and --push-only"), json: library.json)
-        }
-        do {
-            let store = try LibraryCLI.open(library.vault)
-            let report = try await ZoteroSyncCommandSupport.run(
-                vaultRoot: store.vaultRoot,
-                pull: !pushOnly,
-                push: !pullOnly,
-                dryRun: dryRun,
-                auth: KeychainPersonalKeyAuthProvider.production(),
-                transport: URLSessionHTTPTransport()
-            )
-            if !dryRun && (report.pushed > 0 || report.pulled.collections + report.pulled.items + report.pulled.attachments + report.pulled.notes + report.pulled.deleted > 0) {
-                VaultChangeNotifier.shared.vaultDidChange()
-            }
-            if library.json {
-                try FileHandle.standardOutput.write(contentsOf: report.jsonData())
-            } else if !library.quiet {
-                print(report.textSummary())
-            }
-        } catch let code as ExitCode {
-            throw code
-        } catch {
-            throw fail(error, json: library.json)
-        }
-    }
-}
-
 struct SyncLocalCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "local",
-        abstract: "Inspect an existing local blob directory. Does not contact Zotero."
+        abstract: "Inspect an existing local blob directory."
     )
 
     @Argument(help: "Existing directory used as the local blob store.")
@@ -146,7 +98,7 @@ struct SyncLocalCommand: ParsableCommand {
 }
 
 private func fail(_ error: Error, json: Bool) -> ExitCode {
-    let code = ZoteroSyncExit.code(for: error)
+    let code = SyncExitCode.code(for: error)
     let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
     if json {
         let object: [String: Any] = ["error": ["code": Int(code), "message": message]]

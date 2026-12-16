@@ -147,12 +147,10 @@ public enum VaultInspector {
 public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public var appVersion: String
     public var vault: VaultSnapshot
-    public var zotero: ZoteroAccountSnapshot
 
-    public init(appVersion: String, vault: VaultSnapshot, zotero: ZoteroAccountSnapshot) {
+    public init(appVersion: String, vault: VaultSnapshot) {
         self.appVersion = appVersion
         self.vault = vault
-        self.zotero = zotero
     }
 }
 
@@ -209,10 +207,9 @@ extension VaultChoiceResult: Encodable {
 
 public enum ExternalURLPolicy {
     public static let allowedHosts: Set<String> = [
-        "www.zotero.org",
-        "zotero.org",
         "arxiv.org",
         "doi.org",
+        "drive.google.com",
     ]
 
     /// `https` only, exact host match, no userinfo.

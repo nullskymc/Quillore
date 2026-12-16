@@ -184,8 +184,6 @@ final class VaultDoctorTests: XCTestCase {
         var config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", maxCacheGB: 10, localBlobPath: box.blobs.path)
         try config.save(vaultRoot: box.root)
         let keychain = InMemoryKeychain()
-        try keychain.setPassword(service: KeychainPersonalKeyAuthProvider.keychainService, account: KeychainPersonalKeyAuthProvider.userIDAccount, value: "99")
-        try keychain.setPassword(service: KeychainPersonalKeyAuthProvider.keychainService, account: KeychainPersonalKeyAuthProvider.apiKeyAccount, value: "SECRETKEY")
         try keychain.setPassword(service: GoogleDriveBlobStore.keychainService, account: GoogleDriveKeychainAccount.refreshToken, value: "REFRESHSECRET")
         let model = FileManager.default.temporaryDirectory.appendingPathComponent("quillore-model-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: model.appendingPathComponent("qwen3-embedding-0.6b-s128-int8.mlmodelc", isDirectory: true), withIntermediateDirectories: true)

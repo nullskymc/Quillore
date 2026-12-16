@@ -1,17 +1,17 @@
 ---
 name: quillore
-description: Search, read, annotate, organize, ingest, edit, sync, and export BibTeX from the user's local academic paper library via the native quillore CLI (ANE hybrid search and Zotero sync).
+description: Search, read, annotate, organize, ingest, edit, sync, and export BibTeX from the user's local academic paper library via the native quillore CLI (ANE hybrid search and cloud storage sync).
 ---
 
 # Quillore Academic Library Skill
 
-Use the `quillore` CLI for all local library operations. Never edit `.quillore/library.sqlite` or vault files directly — every write command updates SQLite, vault projections, and the Zotero sync outbox atomically.
+Use the `quillore` CLI for all local library operations. Never edit `.quillore/library.sqlite` or vault files directly — every write command updates SQLite, vault projections, and the cloud sync outbox atomically.
 
 ## Conventions
 
 - **Subcommand flags**: `--json`, `--vault <path>`, and `--quiet` go **after** the subcommand (e.g. `quillore list --tree --json`, NOT `quillore --json list`). Always pass `--json` when parsing output; `--json` emits structured JSON on stdout (including `{"error":{"code":...,"message":...}}` on errors) and suppresses stderr progress noise.
 - **Vault auto-resolution**: Defaults to `vaultRoot` in `~/.config/quillore/config.json`; pass `--vault <path>` only when targeting another vault.
-- **Item `<id>`**: Accepts a Zotero key (`RQ9PIQ55`), citation key (`vaswani2017attention`), or arXiv ID (`1706.03762`). Citation keys are case-sensitive (`Long2017Conditional`, not `long2017conditional`) — copy the exact `cite_key` from `search`/`show --json` output; a wrong-case key fails with `Item not found` (exit 4).
+- **Item `<id>`**: Accepts an item key (`RQ9PIQ55`), citation key (`vaswani2017attention`), or arXiv ID (`1706.03762`). Citation keys are case-sensitive (`Long2017Conditional`, not `long2017conditional`) — copy the exact `cite_key` from `search`/`show --json` output; a wrong-case key fails with `Item not found` (exit 4).
 - **Collection `<col>`**: Accepts a collection key, unique name, or slash-separated path (`"Domain Adaptation/03 Pseudo Labeling"`). Collections must exist before filing into them — check `quillore list --tree --json` or create one first with `quillore collection create`.
 
 ## Core Workflow
@@ -21,9 +21,21 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
    quillore search "<query>" --top 8 --json
    ```
    Optional filters: `--col "<col>"`, `--tag "<tag>"`, `--year 2023-2026`, `--mode hybrid|semantic|lexical`.
-   Each JSON hit includes `item_key`, `cite_key`, `title`, `year`, `score`, `dense_score`, `lexical_score`, `folder_path`, `page_num`, `text`, and `passages` (up to 3 ranked evidence passages with `page_num`, `score`, `text`, covering all pages including tables and appendices).
+   Each JSON hit includes `item_key`, `cite_key`, `title`, `year`, `score`, `dense_score`, `lexical_score`, `folder_path`, `page_num`, `text`, `deep_link`, and `passages` (up to 3 ranked evidence passages with `page_num`, `score`, `text`, covering all pages including tables and appendices).
 
-2. **Browse collections & metadata**:
+2. **Deep Links & Opening in Quillore.app**:
+   - `search --json`, `show --json`, and `read --json` all emit a `deep_link` field (`quillore://open?item=<KEY>&page=<N>&tab=read`).
+   - In literature reviews, Q&A answers, and reading summaries, include clickable markdown deep links such as `[Paper Title (p.12)](quillore://open?item=KEY&page=12)` so the user can jump straight to the exact page or note in Quillore.app.
+   - To proactively open a paper or specific page in Quillore.app (or generate a link without launching via `--url` / `--json`):
+     ```bash
+     quillore open <id> --page 12                  # jump to page 12 in main window
+     quillore open <id> --page 12 --new-window     # open in an independent side-by-side reader window
+     quillore open <id> --tab notes --note <KEY>   # jump to a specific note
+     quillore open <id> --annotation <ANN_KEY>     # jump to a specific PDF highlight
+     quillore open <id> --page 5 --url             # print quillore:// URL without launching
+     ```
+
+3. **Browse collections & metadata**:
    ```bash
    quillore list --tree --json
    quillore list --col "<col>" --json        # also: --unfiled, --tag "<tag>", --recent 10
@@ -91,13 +103,12 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
 7. **Sync, index, and diagnostics**:
    ```bash
    quillore sync --dry-run --json             # preview sync plan safely
-   quillore sync --json                       # full pull + files + push + index (or --meta-only / --files / --reindex)
-   quillore sync zotero --pull-only --json    # or --push-only
+   quillore sync --json                       # full cloud pull + files + notes + push + index (or --meta-only / --files / --reindex)
    quillore doctor --json                     # library health check (add --fix to repair collection symlinks)
    quillore init <emptyDir> --json            # initialize a new empty vault
    quillore index --json                      # incrementally index PDFs (full-page Chunker v2 + fts_chunks; add --rebuild to re-index all)
    quillore model status --json               # ANE embedding model status
-   quillore auth zotero status --json         # Zotero credential status
+   quillore auth gdrive status --json         # Google Drive credential status
    ```
 
 ## Bulk close-reading orchestration (library-wide card jobs)

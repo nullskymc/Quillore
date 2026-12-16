@@ -272,6 +272,7 @@ public struct ItemDetail: Sendable, Equatable {
             "conference_name": StableJSON.value(conferenceName),
             "creators": creators.map { $0.jsonObject() },
             "date": StableJSON.value(date),
+            "deep_link": QuilloreDeepLink.open(itemKey: itemKey).urlString,
             "doi": StableJSON.value(doi),
             "folder_path": folderPath,
             "issue": StableJSON.value(issue),

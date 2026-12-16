@@ -129,81 +129,6 @@ struct AnnotationStoreTests {
         #expect(note.rects == [[0, 770, 22, 792]])
     }
 
-    @Test func pushBodyStringifiesPositionAndUsesTheAttachmentKey() async throws {
-        let harness = try Harness()
-        defer { harness.cleanup() }
-        let created = try harness.store.create(
-            attachmentKey: attachmentKey,
-            type: "highlight",
-            color: "#ffd400",
-            pageIndex: 1,
-            rects: [[72.1, 412.5, 298.4, 424]],
-            text: "quoted",
-            comment: "remember",
-            pageLabel: "2",
-            textOffset: 12,
-            pageHeight: 792
-        )
-        let transport = ScriptedHTTPTransport([
-            .init(
-                status: 200,
-                headers: [ZoteroHTTP.lastModifiedVersion: "11"],
-                text: #"{"successful":{"0":{"key":"\#(created.key)","version":4}},"unchanged":{},"failed":{}}"#
-            ),
-        ])
-        let engine = ZoteroSyncEngine(
-            auth: InMemoryPersonalKeyAuthProvider(userID: "42", apiKey: "test-api-key"),
-            transport: transport,
-            baseURL: URL(string: "https://zotero.test")!
-        )
-        let outbox = try SyncOutbox(database: harness.library.database)
-        let report = try await engine.push(outbox: outbox)
-        #expect(report.failures.isEmpty)
-        #expect(report.sent.count == 1)
-        let request = try #require(transport.recorded().first)
-        #expect(request.method == "POST")
-        #expect(request.url.path == "/users/42/items")
-        let body = try #require(jsonValue(request.body) as? [[String: Any]])
-        let item = try #require(body.first)
-        #expect(item["itemType"] as? String == "annotation")
-        #expect(item["parentItem"] as? String == attachmentKey)
-        let position = try #require(item["annotationPosition"] as? String)
-        let decoded = AnnotationGeometry.parsePosition(position)
-        #expect(decoded.pageIndex == 1)
-        #expect(decoded.rects == [[72.1, 412.5, 298.4, 424]])
-        #expect(try outbox.pending().isEmpty)
-    }
-
-    @Test func pulledHighlightRectsRoundTripThroughList() async throws {
-        let harness = try Harness()
-        defer { harness.cleanup() }
-        let position = #"{"pageIndex":1,"rects":[[72.1,412.5,298.4,424]]}"#
-        let item = annotationItem(position: position)
-        let page = String(decoding: try JSONSerialization.data(withJSONObject: [item]), as: UTF8.self)
-        let transport = ScriptedHTTPTransport([
-            step(version: 11, text: #"{"HLIGHT82":2}"#),
-            step(version: 11, text: "[]"),
-            step(version: 11, text: page),
-            step(version: 11, text: #"{"collections":[],"items":[],"tags":[]}"#),
-        ])
-        let engine = ZoteroSyncEngine(
-            auth: InMemoryPersonalKeyAuthProvider(userID: "42", apiKey: "test-api-key"),
-            transport: transport,
-            baseURL: URL(string: "https://zotero.test")!
-        )
-        let pulled = try await engine.pull(since: 0)
-        _ = try harness.library.applyZoteroPull(pulled, now: Date(timeIntervalSince1970: 1_700_000_000))
-        let listed = try harness.store.list(attachmentKey: attachmentKey)
-        let highlight = try #require(listed.first { $0.key == "HLIGHT82" })
-        #expect(highlight.type == "highlight")
-        #expect(highlight.pageIndex == 1)
-        #expect(highlight.text == "quoted")
-        #expect(highlight.comment == "remember")
-        #expect(highlight.color == "#ffd400")
-        #expect(highlight.rects.count == 1)
-        #expect(highlight.rects[0] == [72.1, 412.5, 298.4, 424])
-    }
-
     @Test func projectionWritesAnnotationsJSON() throws {
         let harness = try Harness()
         defer { harness.cleanup() }
@@ -326,10 +251,6 @@ struct AnnotationStoreTests {
                 "annotationPosition": position,
             ] as [String: Any],
         ]
-    }
-
-    private func step(version: Int, text: String) -> ScriptedHTTPTransport.Step {
-        .init(status: 200, headers: [ZoteroHTTP.lastModifiedVersion: String(version)], text: text)
     }
 }
 

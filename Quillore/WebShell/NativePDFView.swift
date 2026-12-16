@@ -53,6 +53,13 @@ private struct PDFOutlineReplyDTO: Encodable, Sendable {
     var items: [PDFOutlineNodeDTO]
 }
 
+private struct PDFFindResultDTO: Encodable, Sendable {
+    var query: String
+    var total: Int
+    var current: Int
+    var page: Int?
+}
+
 struct PDFSelectionDraft: Sendable {
     var pageIndex: Int
     var rects: [[Double]]
@@ -164,16 +171,8 @@ private enum PDFDocumentLoader {
             backendConfigured: PDFAttachmentAvailability.backendConfigured(config),
             remoteBackend: facts.remoteBackend,
             linkMode: facts.linkMode,
-            zoteroConfigured: zoteroConfigured()
+            zoteroConfigured: false
         )
-    }
-
-    private static func zoteroConfigured() -> Bool {
-        let store = QuilloreCredentials.production()
-        let service = KeychainPersonalKeyAuthProvider.keychainService
-        let user = (try? store.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.userIDAccount)) ?? ""
-        let key = (try? store.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.apiKeyAccount)) ?? ""
-        return !user.isEmpty && !key.isEmpty
     }
 }
 
@@ -241,7 +240,7 @@ private final class QuillorePDFView: PDFView {
 
         if modifiers == .command {
             switch chars {
-            case "k", "\\", "1", "2", "3", "4", "w", "n":
+            case "f", "k", "\\", "1", "2", "3", "4", "w", "n":
                 interactionDelegate?.pdfViewDidTriggerShortcut(chars)
                 return true
             case "=", "+":
@@ -452,6 +451,9 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     private var openGeneration = 0
     private var currentAttachmentKey: String?
     private var currentDocument: PDFDocument?
+    private var findMatches: [PDFSelection] = []
+    private var findIndex: Int = -1
+    private var findQuery: String = ""
     private var annotationsByKey: [String: StoredAnnotation] = [:]
     private var pdfAnnotationsByKey: [String: [PDFAnnotation]] = [:]
     private var keyByPDFAnnotation: [ObjectIdentifier: String] = [:]
@@ -735,6 +737,67 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
                 children: convertOutlineEntries(entry.children)
             )
         }
+    }
+
+    func clearFind() {
+        findMatches = []
+        findIndex = -1
+        findQuery = ""
+        pdfView.highlightedSelections = nil
+    }
+
+    func find(query: String, preferredPage: Int? = nil) -> SettingsReply {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let document = pdfView.document ?? currentDocument else {
+            clearFind()
+            return .success(PDFFindResultDTO(query: trimmed, total: 0, current: 0, page: nil))
+        }
+        let matches = document.findString(trimmed, withOptions: [.caseInsensitive, .diacriticInsensitive])
+        findQuery = trimmed
+        findMatches = matches
+        if matches.isEmpty {
+            findIndex = -1
+            pdfView.highlightedSelections = nil
+            return .success(PDFFindResultDTO(query: trimmed, total: 0, current: 0, page: nil))
+        }
+        for selection in matches {
+            selection.color = NSColor.systemYellow.withAlphaComponent(0.45)
+        }
+        pdfView.highlightedSelections = matches
+        let targetPageIndex = (preferredPage ?? currentPageNumber()) - 1
+        if let preferredIndex = matches.firstIndex(where: { sel in
+            guard let page = sel.pages.first else { return false }
+            return document.index(for: page) >= targetPageIndex
+        }) {
+            findIndex = preferredIndex
+        } else {
+            findIndex = 0
+        }
+        return focusFindMatch(at: findIndex, in: document)
+    }
+
+    func findStep(delta: Int) -> SettingsReply {
+        guard let document = pdfView.document ?? currentDocument, !findMatches.isEmpty else {
+            return .success(PDFFindResultDTO(query: findQuery, total: 0, current: 0, page: nil))
+        }
+        let count = findMatches.count
+        let nextIndex = findIndex < 0 ? 0 : ((findIndex + delta) % count + count) % count
+        findIndex = nextIndex
+        return focusFindMatch(at: nextIndex, in: document)
+    }
+
+    private func focusFindMatch(at index: Int, in document: PDFDocument) -> SettingsReply {
+        let selection = findMatches[index]
+        pdfView.setCurrentSelection(selection, animate: true)
+        pdfView.go(to: selection)
+        let pageNum: Int?
+        if let page = selection.pages.first {
+            pageNum = document.index(for: page) + 1
+        } else {
+            pageNum = nil
+        }
+        emitState()
+        return .success(PDFFindResultDTO(query: findQuery, total: findMatches.count, current: index + 1, page: pageNum))
     }
 
     func setHighlightStyle(enabled: Bool, color: String) {
@@ -1119,6 +1182,7 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     }
 
     private func clearDocument() {
+        clearFind()
         pendingNavigation = nil
         zoomMode = .fitWidth
         lastLayoutBounds = .zero

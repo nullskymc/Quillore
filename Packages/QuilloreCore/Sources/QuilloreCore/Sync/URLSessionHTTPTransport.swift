@@ -47,9 +47,8 @@ public struct URLSessionHTTPTransport: HTTPTransport {
 }
 
 /// Follows redirects, but strips credentials when the redirect leaves the original host.
-/// Zotero file downloads redirect to S3, so refusing cross-host redirects would break them.
 private final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let credentialHeaders = [ZoteroHTTP.apiKeyHeader, "Authorization"]
+    static let credentialHeaders = ["Authorization"]
 
     func urlSession(
         _ session: URLSession,

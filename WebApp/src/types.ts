@@ -74,12 +74,12 @@ export type BridgeMethod =
   | "settings.getLanguage"
   | "settings.setLanguage"
   | "settings.chooseVault"
-  | "sync.configureZotero"
-  | "sync.zoteroStatus"
-  | "sync.disconnectZotero"
   | "system.openExternal"
   | "system.revealInFinder"
   | "system.showContextMenu"
+  | "window.openReader"
+  | "window.setTitle"
+  | "window.close"
   | "library.snapshot"
   | "search.query"
   | "settings.blobConfig"
@@ -93,8 +93,6 @@ export type BridgeMethod =
   | "sync.googleDriveLogout"
   | "sync.status"
   | "sync.runNow"
-  | "sync.conflicts"
-  | "sync.resolveConflict"
   | "items.organize"
   | "items.create"
   | "items.update"
@@ -133,8 +131,6 @@ export type BridgeMethod =
   | "onboarding.chooseLocation"
   | "onboarding.createEmpty"
   | "onboarding.openExisting"
-  | "onboarding.linkedBacklog"
-  | "onboarding.importLinked"
   | "pdf.open"
   | "pdf.layout"
   | "pdf.close"
@@ -144,6 +140,10 @@ export type BridgeMethod =
   | "pdf.setHighlightStyle"
   | "pdf.syncAnnotations"
   | "pdf.focusAnnotation"
+  | "pdf.find"
+  | "pdf.findNext"
+  | "pdf.findPrevious"
+  | "pdf.clearFind"
 
 export type PdfZoomMode = "fit-width" | "fit-page" | "manual"
 
@@ -226,7 +226,6 @@ export type VaultStatus = {
 export type SettingsSnapshot = {
   appVersion: string
   vault: VaultStatus
-  zotero: ZoteroAccountStatus
 }
 
 export type VaultChoiceResult = {
@@ -455,4 +454,29 @@ export type PdfAnnotationRecord = {
   syncState: string
   updatedAt: number
   sortIndex?: string
+}
+
+export type DeepLinkPayload =
+  | {
+      action: "open"
+      itemKey: string
+      page?: number
+      tab?: "read" | "overview" | "notes" | "cite"
+      noteKey?: string
+      annotationKey?: string
+      newWindow?: boolean
+    }
+  | {
+      action: "search"
+      query: string
+      mode?: SearchMode
+      collection?: string
+      tag?: string
+    }
+
+export type PdfFindResult = {
+  query: string
+  total: number
+  current: number
+  page: number | null
 }

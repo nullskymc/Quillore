@@ -1,0 +1,433 @@
+import type { TargetedEvent } from "preact"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { bridgeAvailable, callBridge } from "../bridge"
+import { beginNoteEdit, openAddItemModal, showEditToast } from "../edit-state"
+import { t, type MessageKey } from "../i18n"
+import { authorShort, findItem, itemsFor, primaryPdf } from "../library"
+import { queryLibrarySearch } from "../search"
+import {
+  commandPaletteOpen,
+  focusMode,
+  openItemInNewWindow,
+  openItemPdf,
+  openSearchHit,
+  openSettings,
+  searchMode,
+  selectedCollectionKey,
+  selectedItem,
+  standaloneMode,
+} from "../state"
+import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { DocIcon, ExternalIcon, GearIcon, NoteIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+
+type QuickAction = {
+  id: string
+  label: string
+  shortcut?: string
+  icon: "plus" | "note" | "sync" | "focus" | "settings"
+  run: () => void
+}
+
+type PaletteEntry =
+  | { kind: "action"; action: QuickAction }
+  | { kind: "paper"; item: LibraryItem; hit?: SearchHit }
+
+const modes: { id: SearchMode; labelKey: MessageKey }[] = [
+  { id: "hybrid", labelKey: "modeHybrid" },
+  { id: "semantic", labelKey: "modeSemantic" },
+  { id: "lexical", labelKey: "modeLexical" },
+]
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function renderSnippet(snippet: string, queryText: string) {
+  const tokens = [...new Set(queryText.trim().split(/\s+/).filter((token) => token.length >= 2 || /[^\x00-\x7f]/.test(token)))]
+  if (tokens.length === 0) return snippet
+  tokens.sort((left, right) => right.length - left.length)
+  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join("|")})`, "gi")
+  const parts = snippet.split(pattern)
+  if (parts.length === 1) return snippet
+  const lookup = new Set(tokens.map((token) => token.toLowerCase()))
+  return parts.map((part, index) => (lookup.has(part.toLowerCase()) ? <mark key={index} className="snippet-hit">{part}</mark> : part))
+}
+
+function ActionGlyph({ kind }: { kind: QuickAction["icon"] }) {
+  switch (kind) {
+    case "plus":
+      return <PlusIcon size={14} />
+    case "note":
+      return <NoteIcon size={14} />
+    case "sync":
+      return <SyncIcon size={14} />
+    case "focus":
+      return <SidebarIcon size={14} />
+    case "settings":
+      return <GearIcon size={14} />
+  }
+}
+
+export function CommandPalette() {
+  const open = commandPaletteOpen.value
+  const isStandalone = standaloneMode.value
+  const [input, setInput] = useState("")
+  const [mode, setMode] = useState<SearchMode>(searchMode.value)
+  const [hits, setHits] = useState<SearchHit[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const requestSeq = useRef(0)
+
+  useEffect(() => {
+    if (!open) return
+    setInput("")
+    setMode(searchMode.value)
+    setHits(null)
+    setLoading(false)
+    setError(null)
+    setActiveIndex(0)
+    requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    })
+  }, [open])
+
+  const trimmed = input.trim()
+  const isCommandOnly = trimmed.startsWith(">")
+  const commandFilter = isCommandOnly ? trimmed.slice(1).trim().toLowerCase() : ""
+
+  useEffect(() => {
+    if (!open || isCommandOnly || !trimmed) {
+      setHits(null)
+      setLoading(false)
+      setError(null)
+      return
+    }
+    const seq = ++requestSeq.current
+    setLoading(true)
+    setError(null)
+    const timer = window.setTimeout(() => {
+      void queryLibrarySearch({ text: trimmed, mode, top: 12 })
+        .then((res) => {
+          if (requestSeq.current !== seq) return
+          setHits(res.results)
+          setError(null)
+        })
+        .catch((err) => {
+          if (requestSeq.current !== seq) return
+          setHits(null)
+          setError(err instanceof Error ? err.message : String(err))
+        })
+        .finally(() => {
+          if (requestSeq.current === seq) setLoading(false)
+        })
+    }, 180)
+    return () => window.clearTimeout(timer)
+  }, [open, trimmed, mode, isCommandOnly])
+
+  const quickActions = useMemo<QuickAction[]>(() => {
+    const currentItem = selectedItem.value
+    const realCol =
+      selectedCollectionKey.value === "all" ||
+      selectedCollectionKey.value === "recent" ||
+      selectedCollectionKey.value === "unfiled"
+        ? null
+        : selectedCollectionKey.value
+    const actions: QuickAction[] = []
+    if (!isStandalone) {
+      actions.push({
+        id: "new-item",
+        label: t("commandPaletteActionNewItem"),
+        shortcut: "⌘N",
+        icon: "plus",
+        run: () => openAddItemModal(realCol),
+      })
+    }
+    if (currentItem) {
+      actions.push({
+        id: "new-note",
+        label: t("commandPaletteActionNewNote"),
+        icon: "note",
+        run: () => beginNoteEdit(currentItem.key, null),
+      })
+    }
+    actions.push({
+      id: "sync-now",
+      label: t("commandPaletteActionSync"),
+      icon: "sync",
+      run: () => {
+        if (bridgeAvailable()) {
+          void callBridge("sync.runNow", {}, 60_000).catch((err) => {
+            showEditToast(err instanceof Error ? err.message : t("operationFailed"))
+          })
+        }
+      },
+    })
+    if (!isStandalone) {
+      actions.push({
+        id: "toggle-focus",
+        label: t("commandPaletteActionFocus"),
+        shortcut: "⌘\\",
+        icon: "focus",
+        run: () => {
+          focusMode.value = !focusMode.value
+        },
+      })
+      actions.push({
+        id: "open-settings",
+        label: t("commandPaletteActionSettings"),
+        shortcut: "⌘,",
+        icon: "settings",
+        run: () => openSettings(),
+      })
+    }
+    return actions
+  }, [isStandalone, selectedItem.value?.key, selectedCollectionKey.value])
+
+  const entries = useMemo<PaletteEntry[]>(() => {
+    if (isCommandOnly) {
+      const filtered = commandFilter
+        ? quickActions.filter((action) => action.label.toLowerCase().includes(commandFilter))
+        : quickActions
+      return filtered.map((action) => ({ kind: "action", action }))
+    }
+    if (!trimmed) {
+      const recentPapers = itemsFor("recent", "").slice(0, 6)
+      const fallbackPapers = recentPapers.length > 0 ? recentPapers : itemsFor("all", "").slice(0, 6)
+      return [
+        ...fallbackPapers.map((item): PaletteEntry => ({ kind: "paper", item })),
+        ...quickActions.map((action): PaletteEntry => ({ kind: "action", action })),
+      ]
+    }
+    const result: PaletteEntry[] = []
+    const seen = new Set<string>()
+    if (hits && hits.length > 0) {
+      for (const hit of hits) {
+        const item = findItem(hit.itemKey)
+        if (!item || seen.has(item.key)) continue
+        seen.add(item.key)
+        result.push({ kind: "paper", item, hit })
+      }
+    } else {
+      for (const item of itemsFor("all", trimmed).slice(0, 10)) {
+        if (seen.has(item.key)) continue
+        seen.add(item.key)
+        result.push({ kind: "paper", item })
+      }
+    }
+    return result
+  }, [isCommandOnly, commandFilter, trimmed, hits, quickActions])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [trimmed, mode, hits?.length])
+
+  useEffect(() => {
+    const row = listRef.current?.querySelector(`[data-palette-index="${activeIndex}"]`)
+    if (row instanceof HTMLElement) {
+      row.scrollIntoView({ block: "nearest" })
+    }
+  }, [activeIndex])
+
+  if (!open) return null
+
+  function close(): void {
+    commandPaletteOpen.value = false
+  }
+
+  function executeEntry(entry: PaletteEntry, newWindow: boolean): void {
+    close()
+    if (entry.kind === "action") {
+      entry.action.run()
+      return
+    }
+    const { item, hit } = entry
+    const hasPdf = primaryPdf(item) !== null
+    if (newWindow) {
+      openItemInNewWindow(item.key, {
+        tab: hit?.page || hasPdf ? "read" : "overview",
+        page: hit?.page ?? null,
+      })
+      return
+    }
+    if (hit) {
+      openSearchHit(hit, trimmed)
+    } else {
+      openItemPdf(item.key)
+    }
+  }
+
+  function handleKeyDown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      return
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault()
+      if (entries.length > 0) setActiveIndex((prev) => (prev + 1) % entries.length)
+      return
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault()
+      if (entries.length > 0) setActiveIndex((prev) => (prev - 1 + entries.length) % entries.length)
+      return
+    }
+    if (event.key === "Enter") {
+      const target = entries[activeIndex]
+      if (!target) return
+      event.preventDefault()
+      executeEntry(target, event.metaKey || event.ctrlKey)
+    }
+  }
+
+  return (
+    <div
+      className="palette-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) close()
+      }}
+    >
+      <div
+        className="palette-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("commandPaletteAria")}
+        onKeyDown={handleKeyDown}
+      >
+        <div className="palette-input-row">
+          <SearchIcon size={16} />
+          <input
+            ref={inputRef}
+            type="text"
+            className="palette-input"
+            placeholder={t("commandPalettePlaceholder")}
+            value={input}
+            spellcheck={false}
+            onInput={(event: TargetedEvent<HTMLInputElement>) => setInput(event.currentTarget.value)}
+          />
+          {!isCommandOnly ? (
+            <div className="segmented palette-modes" role="radiogroup" aria-label={t("searchModeAria")}>
+              {modes.map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === entry.id}
+                  className={mode === entry.id ? "segment active" : "segment"}
+                  onClick={() => setMode(entry.id)}
+                >
+                  {t(entry.labelKey)}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="palette-results scroll" ref={listRef}>
+          {loading && entries.length === 0 ? (
+            <div className="palette-empty">{t("commandPaletteSearching")}</div>
+          ) : error ? (
+            <div className="palette-empty palette-error">{t("searchFailed", error)}</div>
+          ) : entries.length === 0 ? (
+            <div className="palette-empty">{t("commandPaletteNoResults")}</div>
+          ) : (
+            entries.map((entry, index) => {
+              const isActive = index === activeIndex
+              const prevKind = index > 0 ? entries[index - 1]?.kind : null
+              const showSection =
+                !trimmed && entry.kind !== prevKind
+                  ? entry.kind === "paper"
+                    ? t("commandPalettePapers")
+                    : t("commandPaletteQuickActions")
+                  : null
+
+              if (entry.kind === "action") {
+                return (
+                  <div key={`action-${entry.action.id}`}>
+                    {showSection ? <div className="palette-section">{showSection}</div> : null}
+                    <button
+                      type="button"
+                      data-palette-index={index}
+                      className={isActive ? "palette-row active" : "palette-row"}
+                      onMouseEnter={() => setActiveIndex(index)}
+                      onClick={() => executeEntry(entry, false)}
+                    >
+                      <span className="palette-row-icon">
+                        <ActionGlyph kind={entry.action.icon} />
+                      </span>
+                      <span className="palette-row-body">
+                        <span className="palette-row-title">{entry.action.label}</span>
+                      </span>
+                      {entry.action.shortcut ? <kbd className="palette-kbd">{entry.action.shortcut}</kbd> : null}
+                    </button>
+                  </div>
+                )
+              }
+
+              const { item, hit } = entry
+              const meta = [authorShort(item.authors), item.year > 0 ? String(item.year) : "", item.venue].filter(Boolean).join(" · ")
+              const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
+
+              return (
+                <div key={`paper-${item.key}`}>
+                  {showSection ? <div className="palette-section">{showSection}</div> : null}
+                  <div
+                    data-palette-index={index}
+                    className={isActive ? "palette-row active" : "palette-row"}
+                    onMouseEnter={() => setActiveIndex(index)}
+                    onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
+                  >
+                    <span className="palette-row-icon">
+                      <DocIcon size={14} />
+                    </span>
+                    <span className="palette-row-body">
+                      <span className="palette-row-head">
+                        <span className="palette-row-title">{item.title}</span>
+                        {hit?.page ? <span className="row-page">p.{hit.page}</span> : null}
+                      </span>
+                      {meta ? <span className="palette-row-meta">{meta}</span> : null}
+                      {hasSnippet && hit?.snippet ? (
+                        <span className="palette-row-snippet">{renderSnippet(hit.snippet, trimmed)}</span>
+                      ) : null}
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-btn palette-newwin-btn"
+                      title={t("openInNewWindow")}
+                      aria-label={t("openInNewWindow")}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        executeEntry(entry, true)
+                      }}
+                    >
+                      <ExternalIcon size={12} />
+                    </button>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+
+        <footer className="palette-footer">
+          <span className="palette-hint">
+            <kbd>↩</kbd> {t("commandPaletteHintOpen")}
+          </span>
+          <span className="palette-hint">
+            <kbd>⌘↩</kbd> {t("commandPaletteHintNewWindow")}
+          </span>
+          <span className="palette-hint">
+            <kbd>Esc</kbd> {t("commandPaletteHintClose")}
+          </span>
+          {loading && entries.length > 0 ? <span className="palette-status">{t("searching")}</span> : null}
+        </footer>
+      </div>
+    </div>
+  )
+}

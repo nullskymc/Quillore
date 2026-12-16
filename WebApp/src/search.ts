@@ -1,39 +1,86 @@
 import { bridgeAvailable, callBridge } from "./bridge"
-import { query, searchHits, searchMode, searchWarning, selectedCollectionKey } from "./state"
-import type { SearchHit, SearchQueryResult } from "./types"
+import { query, searchError, searchHits, searchLoading, searchMode, searchWarning, selectedCollectionKey, selectedTags } from "./state"
+import type { SearchHit, SearchMode, SearchQueryResult } from "./types"
 
 const virtual = new Set(["all", "recent", "unfiled"])
+
+export async function queryLibrarySearch(options: {
+  text: string
+  mode: SearchMode
+  collectionKey?: string
+  tag?: string
+  top?: number
+}): Promise<SearchQueryResult> {
+  const params: Record<string, unknown> = {
+    query: options.text,
+    mode: options.mode,
+    top: options.top ?? 20,
+  }
+  if (options.collectionKey) params.collectionKey = options.collectionKey
+  if (options.tag) params.tag = options.tag
+  const raw = bridgeAvailable()
+    ? await callBridge("search.query", params, 30_000)
+    : await devSearch(options.text, options.mode, options.collectionKey, options.tag, options.top ?? 20)
+  if (!raw) {
+    return { results: [], mode: options.mode, elapsedMs: 0, warning: null }
+  }
+  return parseSearch(raw)
+}
 
 export async function runLibrarySearch(): Promise<void> {
   const text = query.value.trim()
   const mode = searchMode.value
+  const tagsSnapshot = selectedTags.value
+  const tagKey = tagsSnapshot.join("\u0000")
   if (!text) {
     searchHits.value = null
     searchWarning.value = null
+    searchError.value = null
+    searchLoading.value = false
     return
   }
   const collection = selectedCollectionKey.value
   const collectionKey = virtual.has(collection) ? undefined : collection
-  const params: Record<string, unknown> = { query: text, mode, top: 20 }
-  if (collectionKey) params.collectionKey = collectionKey
+  const firstTag = tagsSnapshot.length > 0 ? tagsSnapshot[0] : undefined
+  searchLoading.value = true
+  searchError.value = null
   try {
-    const raw = bridgeAvailable() ? await callBridge("search.query", params, 30_000) : await devSearch(text, mode, collectionKey)
-    if (query.value.trim() !== text || searchMode.value !== mode) return
-    if (!raw) return
-    const parsed = parseSearch(raw)
+    const parsed = await queryLibrarySearch({
+      text,
+      mode,
+      collectionKey,
+      tag: firstTag,
+      top: 20,
+    })
+    if (query.value.trim() !== text || searchMode.value !== mode || selectedTags.value.join("\u0000") !== tagKey) {
+      return
+    }
     searchHits.value = parsed.results
     searchWarning.value = parsed.warning?.trim() || null
-  } catch {
-    if (query.value.trim() !== text) return
+    searchError.value = null
+  } catch (error) {
+    if (query.value.trim() !== text || searchMode.value !== mode) return
     searchHits.value = null
     searchWarning.value = null
+    searchError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (query.value.trim() === text && searchMode.value === mode) {
+      searchLoading.value = false
+    }
   }
 }
 
-async function devSearch(text: string, mode: string, collectionKey?: string): Promise<unknown | null> {
+async function devSearch(
+  text: string,
+  mode: string,
+  collectionKey?: string,
+  tag?: string,
+  top = 20,
+): Promise<unknown | null> {
   if (!import.meta.env.DEV) return null
-  const params = new URLSearchParams({ q: text, mode, top: "20" })
+  const params = new URLSearchParams({ q: text, mode, top: String(top) })
   if (collectionKey) params.set("collectionKey", collectionKey)
+  if (tag) params.set("tag", tag)
   const response = await fetch(`/__quillore/search?${params}`)
   if (!response.ok) return null
   return response.json()

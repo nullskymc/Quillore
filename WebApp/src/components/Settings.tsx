@@ -2,7 +2,7 @@ import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t, type MessageKey } from "../i18n"
-import { closeSettings, noteZoteroStatus, syncStatus } from "../state"
+import { closeSettings } from "../state"
 import type {
   BlobSettings,
   CLIStatus,
@@ -12,13 +12,11 @@ import type {
   SettingsSnapshot,
   VaultChoiceResult,
   VaultStatus,
-  ZoteroAccountStatus,
 } from "../types"
 import {
   BooksIcon,
   CloseIcon,
   InfoIcon,
-  PersonCircleIcon,
   SlidersIcon,
   SparklesIcon,
   StorageIcon,
@@ -31,10 +29,9 @@ import { LibrarySection } from "./settings/LibrarySection"
 import { SearchSection } from "./settings/SearchSection"
 import { presentError } from "./settings/SettingsPrimitives"
 import { StorageSection } from "./settings/StorageSection"
-import { ZoteroSection } from "./settings/ZoteroSection"
 import "./settings/settings.css"
 
-export type SettingsSectionId = "general" | "library" | "zotero" | "storage" | "search" | "cli" | "about"
+export type SettingsSectionId = "general" | "library" | "storage" | "search" | "cli" | "about"
 
 type SectionMeta = {
   id: SettingsSectionId
@@ -54,7 +51,6 @@ const sectionGroups: { groupKey: MessageKey; items: SectionMeta[] }[] = [
     groupKey: "settingsGroupLibrarySync",
     items: [
       { id: "library", labelKey: "settingsLibrary", descKey: "settingsLibraryDesc", icon: () => <BooksIcon size={15} /> },
-      { id: "zotero", labelKey: "settingsZotero", descKey: "settingsZoteroDesc", icon: () => <PersonCircleIcon size={15} /> },
       { id: "storage", labelKey: "settingsStorage", descKey: "settingsStorageDesc", icon: () => <StorageIcon size={15} /> },
     ],
   },
@@ -94,11 +90,9 @@ export function SettingsPanel() {
   const [section, setSection] = useState<SettingsSectionId>("general")
   const [appVersion, setAppVersion] = useState<string | null>(null)
   const [vault, setVault] = useState<VaultStatus>(emptyVault)
-  const [zotero, setZotero] = useState<ZoteroAccountStatus>({ connected: false })
   const [loaded, setLoaded] = useState(!inApp)
-  const [busy, setBusy] = useState<"verify" | "disconnect" | "vault" | null>(null)
+  const [busy, setBusy] = useState<"vault" | null>(null)
   const [formError, setFormError] = useState("")
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [drive, setDrive] = useState<GoogleDriveStatus>({
     state: "signedOut",
     rootFolderReady: false,
@@ -137,8 +131,6 @@ export function SettingsPanel() {
         const snapshot = result as SettingsSnapshot
         setAppVersion(snapshot.appVersion)
         setVault(snapshot.vault)
-        setZotero(snapshot.zotero)
-        noteZoteroStatus(snapshot.zotero)
         setLoaded(true)
       })
       .catch((error) => {
@@ -167,7 +159,6 @@ export function SettingsPanel() {
   function selectSection(next: SettingsSectionId) {
     setSection(next)
     setFormError("")
-    setConfirmDisconnect(false)
   }
 
   function handleNavKeyDown(event: KeyboardEvent, currentId: SettingsSectionId) {
@@ -181,44 +172,6 @@ export function SettingsPanel() {
     selectSection(next.id)
     const targetBtn = dialog.current?.querySelector(`[data-settings-nav="${next.id}"]`) as HTMLElement | null
     targetBtn?.focus()
-  }
-
-  function acceptZotero(next: ZoteroAccountStatus) {
-    setZotero(next)
-    noteZoteroStatus(next)
-    setFormError("")
-    setConfirmDisconnect(false)
-  }
-
-  async function reverify() {
-    if (!inApp || busy) return
-    setBusy("verify")
-    setFormError("")
-    try {
-      const result = (await callBridge("sync.zoteroStatus", { verify: true }, 25_000)) as ZoteroAccountStatus
-      setZotero(result)
-      noteZoteroStatus(result)
-    } catch (error) {
-      setFormError(presentError(error))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function disconnect() {
-    if (!inApp || busy) return
-    setBusy("disconnect")
-    setFormError("")
-    try {
-      const result = (await callBridge("sync.disconnectZotero")) as ZoteroAccountStatus
-      setZotero(result)
-      setConfirmDisconnect(false)
-      noteZoteroStatus(result)
-    } catch (error) {
-      setFormError(presentError(error))
-    } finally {
-      setBusy(null)
-    }
   }
 
   async function chooseVault() {
@@ -247,12 +200,6 @@ export function SettingsPanel() {
     switch (id) {
       case "library":
         if (vault.path && (!vault.exists || !vault.isVault)) return "warn"
-        return null
-      case "zotero":
-        if (!zotero.connected) return null
-        if (syncStatus.value.conflicts > 0 || syncStatus.value.state === "error" || zotero.permissions?.write === false) {
-          return "warn"
-        }
         return null
       case "storage":
         if (savedBlob.activeBlobBackend === "gdrive") {
@@ -361,24 +308,6 @@ export function SettingsPanel() {
                 error={formError}
                 onChoose={() => void chooseVault()}
                 onNavigate={selectSection}
-              />
-            ) : null}
-
-            {loaded && section === "zotero" ? (
-              <ZoteroSection
-                locked={locked}
-                busy={busy}
-                account={zotero}
-                error={formError}
-                confirmDisconnect={confirmDisconnect}
-                onAccount={acceptZotero}
-                onVerify={() => void reverify()}
-                onAskDisconnect={() => {
-                  setFormError("")
-                  setConfirmDisconnect(true)
-                }}
-                onCancelDisconnect={() => setConfirmDisconnect(false)}
-                onDisconnect={() => void disconnect()}
               />
             ) : null}
 

@@ -14,9 +14,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "full",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(report.uploaded, 1)
         XCTAssertEqual(report.failed, [])
@@ -50,9 +48,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "on_demand",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(report.moved, 1)
         XCTAssertEqual(report.uploaded, 0)
@@ -87,9 +83,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "on_demand",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(discovered.discovered, 1)
         XCTAssertEqual(discovered.downloaded, 0)
@@ -102,9 +96,7 @@ final class AttachmentFileSyncTests: XCTestCase {
         let counting = CountingBlobStore(box.blobStore)
         let materializer = AttachmentMaterializer(
             vaultRoot: box.root,
-            store: counting,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            store: counting
         )
         let notifier = RecordingVaultNotifier()
         VaultChangeNotifier.shared.replaceBackend(notifier)
@@ -154,9 +146,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "on_demand",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(first.discovered, 1)
         XCTAssertEqual(first.failed, [])
@@ -172,9 +162,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "on_demand",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(second.moved, 0)
         XCTAssertEqual(second.discovered, 0)
@@ -204,9 +192,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "full",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(report.downloaded, 0)
         XCTAssertEqual(report.failed.count, 1)
@@ -241,9 +227,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: box.blobStore,
             cachePolicy: "full",
             maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(report.downloaded, 2)
         XCTAssertEqual(report.failed, [])
@@ -295,9 +279,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             store: counting,
             cachePolicy: "on_demand",
             maxCacheGB: 0.0000001,
-            dryRun: false,
-            zoteroAuth: nil,
-            transport: ExplodingTransport()
+            dryRun: false
         )
         XCTAssertEqual(report.evicted, 1)
         XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "KEEP0001")["local_state"] as String?, "missing")
@@ -310,83 +292,6 @@ final class AttachmentFileSyncTests: XCTestCase {
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM chunks WHERE attachment_key = 'KEEP0001'") ?? 0
         }
         XCTAssertEqual(chunks, 1)
-    }
-
-    func testZoteroFileRedirectThenUpload() async throws {
-        let box = try BlobSyncFixture.make()
-        let body = Data("zotero-pdf-bytes".utf8)
-        let md5 = Insecure.MD5.hash(data: body).map { String(format: "%02x", $0) }.joined()
-        _ = try BlobSyncFixture.addItem(
-            box,
-            itemKey: "ITEMKEY1",
-            attachmentKey: "ATTKEY01",
-            localState: "missing",
-            remoteEtag: md5,
-            linkMode: "imported_file",
-            writeFile: false
-        )
-        let transport = ScriptedHTTPTransport([
-            .init(status: 302, headers: ["Location": "https://files.example.test/paper.pdf"]),
-            .init(status: 200, body: body),
-        ])
-        let report = try await AttachmentFileSync.run(
-            vaultRoot: box.root,
-            store: box.blobStore,
-            cachePolicy: "on_demand",
-            maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: InMemoryPersonalKeyAuthProvider(userID: "42", apiKey: "test-key"),
-            transport: transport
-        )
-        XCTAssertEqual(report.downloaded, 1)
-        XCTAssertEqual(report.uploaded, 1)
-        XCTAssertEqual(report.failed, [])
-        let requests = transport.recorded()
-        XCTAssertEqual(requests.count, 2)
-        XCTAssertTrue(requests[0].url.path.hasSuffix("/users/42/items/ATTKEY01/file"))
-        XCTAssertEqual(requests[0].header("Zotero-API-Key"), "test-key")
-        XCTAssertEqual(requests[1].url.absoluteString, "https://files.example.test/paper.pdf")
-        XCTAssertNil(requests[1].header("Zotero-API-Key"))
-        let relative = BlobSyncFixture.folder(key: "ITEMKEY1") + "/paper.pdf"
-        let file = try VaultLayout(root: box.root).url(relativePath: relative)
-        XCTAssertEqual(try Data(contentsOf: file), body)
-        let stored = try await box.blobStore.stat(objectKey: relative, providerId: nil)
-        XCTAssertNotNil(stored)
-        let row = try BlobSyncFixture.attachment(box, key: "ATTKEY01")
-        XCTAssertEqual(row["local_state"] as String?, "present")
-        XCTAssertEqual(row["remote_backend"] as String?, "local")
-    }
-
-    func testZoteroMD5MismatchDoesNotLand() async throws {
-        let box = try BlobSyncFixture.make()
-        _ = try BlobSyncFixture.addItem(
-            box,
-            itemKey: "ITEMKEY1",
-            attachmentKey: "ATTKEY01",
-            localState: "missing",
-            remoteEtag: String(repeating: "ab", count: 16),
-            linkMode: "imported_url",
-            writeFile: false
-        )
-        let transport = ScriptedHTTPTransport([
-            .init(status: 302, headers: ["Location": "https://files.example.test/paper.pdf"]),
-            .init(status: 200, body: Data("nope".utf8)),
-        ])
-        let report = try await AttachmentFileSync.run(
-            vaultRoot: box.root,
-            store: box.blobStore,
-            cachePolicy: "full",
-            maxCacheGB: 10,
-            dryRun: false,
-            zoteroAuth: InMemoryPersonalKeyAuthProvider(userID: "42", apiKey: "test-key"),
-            transport: transport
-        )
-        XCTAssertEqual(report.uploaded, 0)
-        XCTAssertEqual(report.failed.count, 1)
-        let file = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY1") + "/paper.pdf")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path(percentEncoded: false)))
-        let stored = try await box.blobStore.stat(objectKey: BlobSyncFixture.folder(key: "ITEMKEY1") + "/paper.pdf", providerId: nil)
-        XCTAssertNil(stored)
     }
 
     func testConfigRoundTripKeepsUnknownKeys() throws {

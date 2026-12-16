@@ -1,5 +1,21 @@
 import Foundation
 
+public enum EmptyLibraryError: Error, Equatable, Sendable, CustomStringConvertible, LocalizedError {
+    case vaultNotEmpty(String)
+    case vaultAlreadyExists(String)
+
+    public var errorDescription: String? { description }
+
+    public var description: String {
+        switch self {
+        case .vaultNotEmpty(let path):
+            return "Vault directory is not empty: \(path)"
+        case .vaultAlreadyExists(let path):
+            return "A Quillore library already exists at \(path)"
+        }
+    }
+}
+
 /// Creates a Quillore vault with the documented directories, `config.json`, and `library.sqlite`.
 public enum EmptyLibrary {
     /// `root` must not exist, or must be an empty directory. An existing library is refused.
@@ -17,17 +33,17 @@ public enum EmptyLibrary {
         let path = vault.standardizedFileURL.path
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return }
         guard isDirectory.boolValue else {
-            throw ZoteroMigrationError.vaultNotEmpty(path)
+            throw EmptyLibraryError.vaultNotEmpty(path)
         }
         let database = vault
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
         if FileManager.default.fileExists(atPath: database.storagePath) {
-            throw ZoteroMigrationError.vaultAlreadyExists(database.storagePath)
+            throw EmptyLibraryError.vaultAlreadyExists(database.storagePath)
         }
         let contents = try FileManager.default.contentsOfDirectory(atPath: path).filter { $0 != ".DS_Store" }
         if !contents.isEmpty {
-            throw ZoteroMigrationError.vaultNotEmpty(path)
+            throw EmptyLibraryError.vaultNotEmpty(path)
         }
     }
 }

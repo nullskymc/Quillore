@@ -265,7 +265,7 @@ private enum PDFScheme {
         ]
     }
 
-    /// Backend configured, and either a remote blob record or a Zotero imported file with credentials.
+    /// Backend configured and a remote blob record exists.
     private static func downloadable(vaultRoot: URL, key: String) -> Bool {
         guard let facts = try? PDFAttachmentAvailability.facts(vaultRoot: vaultRoot, key: key) else { return false }
         let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
@@ -273,16 +273,8 @@ private enum PDFScheme {
             backendConfigured: PDFAttachmentAvailability.backendConfigured(config),
             remoteBackend: facts.remoteBackend,
             linkMode: facts.linkMode,
-            zoteroConfigured: zoteroConfigured()
+            zoteroConfigured: false
         )
-    }
-
-    private static func zoteroConfigured() -> Bool {
-        let store = QuilloreCredentials.production()
-        let service = KeychainPersonalKeyAuthProvider.keychainService
-        let user = (try? store.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.userIDAccount)) ?? ""
-        let key = (try? store.copyPassword(service: service, account: KeychainPersonalKeyAuthProvider.apiKeyAccount)) ?? ""
-        return !user.isEmpty && !key.isEmpty
     }
 
     private static func status(_ code: Int, _ object: [String: Any]) -> PDFSchemePlan {
@@ -376,8 +368,8 @@ private final class DownloadByteBox: @unchecked Sendable {
 final class AttachmentDownloadCenter {
     static let shared = AttachmentDownloadCenter()
 
-    private weak var bridge: QuilloreBridge?
-    private weak var schemeHandler: QuilloreSchemeHandler?
+    private let bridges = NSHashTable<QuilloreBridge>.weakObjects()
+    private let schemeHandlers = NSHashTable<QuilloreSchemeHandler>.weakObjects()
     private let cache = AttachmentMaterializerCache()
     private let clock = ContinuousClock()
     private var lastEmit: [String: ContinuousClock.Instant] = [:]
@@ -385,8 +377,8 @@ final class AttachmentDownloadCenter {
     private var nextEpoch = 0
 
     func attach(bridge: QuilloreBridge, schemeHandler: QuilloreSchemeHandler) {
-        self.bridge = bridge
-        self.schemeHandler = schemeHandler
+        bridges.add(bridge)
+        schemeHandlers.add(schemeHandler)
         Task { await self.refreshResolver() }
     }
 
@@ -403,7 +395,9 @@ final class AttachmentDownloadCenter {
         let box = DownloadByteBox()
         do {
             let made = try await cache.materializer(for: root)
-            schemeHandler?.missingPDFResolver = made
+            for handler in schemeHandlers.allObjects {
+                handler.missingPDFResolver = made
+            }
             guard let made else {
                 let reply = SettingsReply.failure(LocalizedBridgeError(message: "未配置附件存储，无法下载", category: "unavailable"))
                 emit(key: attachmentKey, epoch: epoch, state: "failed", bytes: 0, total: 0, message: Self.replyMessage(reply), force: true)
@@ -442,14 +436,21 @@ final class AttachmentDownloadCenter {
 
     private func refreshResolver() async {
         guard let path = QuilloreVaultRoot.currentPath() else {
-            schemeHandler?.missingPDFResolver = nil
+            for handler in schemeHandlers.allObjects {
+                handler.missingPDFResolver = nil
+            }
             return
         }
         let root = URL(fileURLWithPath: path, isDirectory: true)
         do {
-            schemeHandler?.missingPDFResolver = try await cache.materializer(for: root)
+            let resolved = try await cache.materializer(for: root)
+            for handler in schemeHandlers.allObjects {
+                handler.missingPDFResolver = resolved
+            }
         } catch {
-            schemeHandler?.missingPDFResolver = nil
+            for handler in schemeHandlers.allObjects {
+                handler.missingPDFResolver = nil
+            }
         }
     }
 
@@ -475,7 +476,9 @@ final class AttachmentDownloadCenter {
         if let message, !message.isEmpty {
             payload["message"] = message
         }
-        bridge?.emit(name: "attachment.download", payload: payload)
+        for bridge in bridges.allObjects {
+            bridge.emit(name: "attachment.download", payload: payload)
+        }
     }
 
     private func shouldEmit(key: String, force: Bool) -> Bool {

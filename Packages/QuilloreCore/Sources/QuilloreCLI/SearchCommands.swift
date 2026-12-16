@@ -272,8 +272,13 @@ struct ReadCommand: AsyncParsableCommand {
             maxCharacters: maxChars,
             includeOutline: outline
         )
+        let firstPage = document.pages.first?.page
+        let deepLink = target.itemKey.map {
+            QuilloreDeepLink.open(itemKey: $0, page: firstPage, tab: .read).urlString
+        }
         let output = ReadOutput(
             path: document.path,
+            deepLink: deepLink,
             pages: document.pages,
             outline: outline ? document.outline : nil,
             outlineSource: outline ? document.outlineSource?.rawValue : nil,
@@ -460,6 +465,7 @@ struct RenderCommand: AsyncParsableCommand {
 
 private struct ReadOutput: Encodable {
     var path: String
+    var deepLink: String?
     var pages: [ReadPage]
     var outline: [OutlineEntry]?
     var outlineSource: String?
@@ -469,6 +475,7 @@ private struct ReadOutput: Encodable {
 
     enum CodingKeys: String, CodingKey {
         case path
+        case deepLink = "deep_link"
         case pages
         case outline
         case outlineSource = "outline_source"

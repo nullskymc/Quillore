@@ -254,6 +254,16 @@ public final class DatabaseStore: Sendable {
             updated_at INTEGER NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS sync_entity_meta (
+            entity_type TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            hlc TEXT NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_key)
+        )
+        """,
     ]
 }
 

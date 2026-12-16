@@ -1,23 +1,31 @@
 import AppKit
+import QuilloreCore
 import SwiftUI
 import WebKit
 
 struct QuilloreShellView: View {
+    var detachedRequest: ReaderWindowRequest? = nil
+
     var body: some View {
-        QuilloreWebRepresentable()
+        QuilloreWebRepresentable(detachedRequest: detachedRequest)
             .ignoresSafeArea()
     }
 }
 
 struct QuilloreWebRepresentable: NSViewRepresentable {
+    let detachedRequest: ReaderWindowRequest?
+
     func makeNSView(context: Context) -> QuilloreHostView {
-        QuilloreHostView()
+        QuilloreHostView(detachedRequest: detachedRequest)
     }
 
     func updateNSView(_ nsView: QuilloreHostView, context: Context) {}
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: QuilloreHostView, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 1280, height: proposal.height ?? 840)
+        if detachedRequest != nil {
+            return CGSize(width: proposal.width ?? 960, height: proposal.height ?? 820)
+        }
+        return CGSize(width: proposal.width ?? 1280, height: proposal.height ?? 840)
     }
 }
 
@@ -25,9 +33,13 @@ struct QuilloreWebRepresentable: NSViewRepresentable {
 /// leading traffic-light lane and a thin top edge, so the page stays clickable.
 @MainActor
 final class QuilloreHostView: NSView {
+    static let mainWindowIdentifier = "quillore.main"
+    static let readerWindowIdentifierPrefix = "quillore.reader."
+
     let bridge: QuilloreBridge
     let webView: WKWebView
     let pdfContainer: NativePDFContainerView
+    let detachedRequest: ReaderWindowRequest?
     private let schemeHandler: QuilloreSchemeHandler
     private let navigation: QuilloreNavigationGuard
     private let vaultCenter = VaultDidChangeCenter()
@@ -40,10 +52,13 @@ final class QuilloreHostView: NSView {
         return view
     }()
     private weak var observedWindow: NSWindow?
+    private var isPageLoaded = false
+    private var queuedDeepLink: QuilloreDeepLink?
 
     override var isFlipped: Bool { true }
 
-    init() {
+    init(detachedRequest: ReaderWindowRequest? = nil) {
+        self.detachedRequest = detachedRequest
         let bridge = QuilloreBridge()
         let schemeHandler = QuilloreSchemeHandler()
         let navigation = QuilloreNavigationGuard()
@@ -54,7 +69,8 @@ final class QuilloreHostView: NSView {
         self.navigation = navigation
         self.webView = webView
         self.pdfContainer = pdfContainer
-        super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
+        let initialSize = detachedRequest != nil ? NSSize(width: 960, height: 820) : NSSize(width: 1280, height: 840)
+        super.init(frame: NSRect(origin: .zero, size: initialSize))
 
         vibrancyView.frame = bounds
         vibrancyView.autoresizingMask = [.width, .height]
@@ -75,23 +91,49 @@ final class QuilloreHostView: NSView {
 
         bridge.webView = webView
         bridge.pdfContainer = pdfContainer
-        BackgroundSync.shared.attach(bridge: bridge)
+        bridge.onSetWindowTitle = { [weak self] title in
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            self?.window?.title = trimmed.isEmpty ? "Quillore" : trimmed
+        }
+        if detachedRequest == nil {
+            BackgroundSync.shared.attach(bridge: bridge)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(openSettingsFromMenu),
+                name: .quilloreOpenSettings,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleDeepLinkNotification(_:)),
+                name: .quilloreDeepLink,
+                object: nil
+            )
+        } else if let request = detachedRequest {
+            AppDelegate.shared?.registerDetachedHost(self, itemKey: request.itemKey)
+        }
         AttachmentDownloadCenter.shared.attach(bridge: bridge, schemeHandler: schemeHandler)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(openSettingsFromMenu),
-            name: .quilloreOpenSettings,
-            object: nil
-        )
         navigation.onFinish = { [weak self] in
             guard let self else { return }
+            self.isPageLoaded = true
             self.emitWindowState()
-            if AppDelegate.shared?.pendingOpenSettings == true {
-                AppDelegate.shared?.pendingOpenSettings = false
-                self.openSettingsFromMenu()
+            if self.detachedRequest == nil {
+                if AppDelegate.shared?.pendingOpenSettings == true {
+                    AppDelegate.shared?.pendingOpenSettings = false
+                    self.openSettingsFromMenu()
+                }
+                if let pending = AppDelegate.shared?.pendingDeepLink {
+                    AppDelegate.shared?.pendingDeepLink = nil
+                    self.bridge.emit(name: "app.deepLink", payload: pending.bridgePayload())
+                }
+            }
+            if let queued = self.queuedDeepLink {
+                self.queuedDeepLink = nil
+                self.bridge.emit(name: "app.deepLink", payload: queued.bridgePayload())
             }
         }
         navigation.onTerminate = { [weak self] in
+            self?.isPageLoaded = false
             self?.pdfContainer.close()
             self?.loadInitialPage()
         }
@@ -107,6 +149,26 @@ final class QuilloreHostView: NSView {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    func deliverDeepLink(_ deepLink: QuilloreDeepLink) {
+        if isPageLoaded, !webView.isLoading, webView.url != nil {
+            bridge.emit(name: "app.deepLink", payload: deepLink.bridgePayload())
+        } else {
+            queuedDeepLink = deepLink
+        }
+    }
+
+    @objc private nonisolated func handleDeepLinkNotification(_ notification: Notification) {
+        let link = notification.object as? QuilloreDeepLink
+        Task { @MainActor [weak self] in
+            guard let self, let link else { return }
+            guard self.isPageLoaded, !self.webView.isLoading, self.webView.url != nil else { return }
+            if AppDelegate.shared?.pendingDeepLink == link {
+                AppDelegate.shared?.pendingDeepLink = nil
+            }
+            self.bridge.emit(name: "app.deepLink", payload: link.bridgePayload())
+        }
     }
 
     @objc private nonisolated func handleWindowStateNotification() {
@@ -153,6 +215,11 @@ final class QuilloreHostView: NSView {
 
         guard let window else { return }
         observedWindow = window
+        if let request = detachedRequest {
+            window.identifier = NSUserInterfaceItemIdentifier("\(Self.readerWindowIdentifierPrefix)\(request.itemKey)")
+        } else {
+            window.identifier = NSUserInterfaceItemIdentifier(Self.mainWindowIdentifier)
+        }
         window.isOpaque = false
         window.backgroundColor = .clear
         window.titlebarAppearsTransparent = true
@@ -190,18 +257,44 @@ final class QuilloreHostView: NSView {
         case .remote(let url):
             navigation.allowedRemote = url
             navigation.allowedDirectory = nil
-            webView.load(URLRequest(url: url))
+            webView.load(URLRequest(url: appendDetachedQuery(to: url)))
         case .dist:
             // file:// pages cannot load ES modules or module workers (pdf.js), so the
             // bundle is served from the same tree through quillore://app/.
             navigation.allowedRemote = nil
             navigation.allowedDirectory = nil
-            webView.load(URLRequest(url: URL(string: "\(QuilloreSchemeHandler.scheme)://app/index.html")!))
+            let base = URL(string: "\(QuilloreSchemeHandler.scheme)://app/index.html")!
+            webView.load(URLRequest(url: appendDetachedQuery(to: base)))
         case .fallback:
             navigation.allowedRemote = nil
             navigation.allowedDirectory = nil
             showFallback(reason: "找不到阅读器页面")
         }
+    }
+
+    private func appendDetachedQuery(to base: URL) -> URL {
+        guard let request = detachedRequest,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        else {
+            return base
+        }
+        var items = components.queryItems ?? []
+        items.append(URLQueryItem(name: "standalone", value: "1"))
+        items.append(URLQueryItem(name: "item", value: request.itemKey))
+        if let tab = request.tab, !tab.isEmpty {
+            items.append(URLQueryItem(name: "tab", value: tab))
+        }
+        if let page = request.page, page >= 1 {
+            items.append(URLQueryItem(name: "page", value: String(page)))
+        }
+        if let noteKey = request.noteKey, !noteKey.isEmpty {
+            items.append(URLQueryItem(name: "note", value: noteKey))
+        }
+        if let annotationKey = request.annotationKey, !annotationKey.isEmpty {
+            items.append(URLQueryItem(name: "annotation", value: annotationKey))
+        }
+        components.queryItems = items
+        return components.url ?? base
     }
 
     /// Bundled `Fallback.html`, with the failure reason in the visible subtitle.

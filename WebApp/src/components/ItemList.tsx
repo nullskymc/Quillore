@@ -40,12 +40,15 @@ import {
   focusedChildKey,
   listDensity,
   openChild,
+  openItemInNewWindow,
   openItemPdf,
   openItemTab,
   openSearchHit,
   openTabs,
   query,
+  searchError,
   searchHits,
+  searchLoading,
   searchMode,
   searchWarning,
   selectItem,
@@ -169,13 +172,15 @@ export function ItemList() {
     if (!text) {
       searchHits.value = null
       searchWarning.value = null
+      searchError.value = null
+      searchLoading.value = false
       return
     }
     const timer = window.setTimeout(() => {
       void runLibrarySearch()
     }, 300)
     return () => window.clearTimeout(timer)
-  }, [query.value, searchMode.value, selectedCollectionKey.value])
+  }, [query.value, searchMode.value, selectedCollectionKey.value, selectedTags.value.join("\u0000")])
 
   return (
     <section className="pane list" aria-label={t("itemListLabel")}>
@@ -298,7 +303,11 @@ export function ItemList() {
             </button>
           </div>
         ) : null}
-        {searchWarning.value ? <p className="search-note">{searchWarning.value}</p> : null}
+        {searchLoading.value ? <p className="search-note search-loading">{t("searching")}</p> : null}
+        {!searchLoading.value && searchError.value ? (
+          <p className="search-note search-error">{t("searchFailed", searchError.value)}</p>
+        ) : null}
+        {!searchLoading.value && !searchError.value && searchWarning.value ? <p className="search-note">{searchWarning.value}</p> : null}
       </div>
       <div
         className="scroll list-scroll"
@@ -421,6 +430,14 @@ export function ItemList() {
                         onSelect: () => {
                           if (item.key !== selectedItemKey.value && !approveNoteLeave()) return
                           openItemTab(item.key, { pinned: true, view: pdf ? "read" : "overview" })
+                        },
+                      },
+                      {
+                        type: "item",
+                        label: t("openInNewWindow"),
+                        shortcut: "⌘⇧O",
+                        onSelect: () => {
+                          openItemInNewWindow(item.key, { tab: pdf ? "read" : "overview" })
                         },
                       },
                       {

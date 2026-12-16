@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import { bridgeAvailable, setPdfShortcutListener, vaultRevision } from "./bridge"
+import { bridgeAvailable, callBridge, setDeepLinkListener, setPdfShortcutListener, vaultRevision } from "./bridge"
 import { Collections } from "./components/Collections"
-import { ConflictsPanel } from "./components/Conflicts"
+import { CommandPalette } from "./components/CommandPalette"
 import { GlobalContextMenu } from "./components/ContextMenu"
 import { ItemList, searchInput } from "./components/ItemList"
 import { AddItemModal, CollectionModal, EditItemModal } from "./components/ItemModals"
@@ -14,18 +14,25 @@ import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
   activeTabId,
+  applyDeepLink,
   closeTab,
-  conflictsOpen,
+  commandPaletteOpen,
+  flushPendingDeepLink,
   focusMode,
   LIST_WIDTH_DEFAULT,
   LIST_WIDTH_MAX,
   LIST_WIDTH_MIN,
   listWidth,
   moveSelection,
+  openItemInNewWindow,
   openSettings,
   openTabs,
+  parseDeepLinkPayload,
   query,
+  readerPage,
+  readerTab,
   selectedCollectionKey,
+  selectedItemKey,
   setBeforeLeaveGuard,
   setListWidth,
   setReaderTab,
@@ -35,9 +42,11 @@ import {
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   sidebarWidth,
+  standaloneMode,
   switchTabRelative,
 } from "./state"
 import type { ReaderTab } from "./state"
+import type { DeepLinkPayload } from "./types"
 
 setBeforeLeaveGuard(approveNoteLeave)
 
@@ -52,15 +61,66 @@ function activeRealCollectionKey(): string | null {
   return key === "all" || key === "recent" || key === "unfiled" ? null : key
 }
 
+function parseStandaloneStartup(): { standalone: boolean; initialLink: DeepLinkPayload | null } {
+  const params = new URLSearchParams(window.location.search)
+  const standalone = params.get("standalone") === "1"
+  const itemKey = params.get("item")?.trim() || ""
+  if (!standalone || !itemKey) {
+    return { standalone, initialLink: null }
+  }
+  const rawTab = params.get("tab")?.trim().toLowerCase()
+  const tab = rawTab === "read" || rawTab === "overview" || rawTab === "notes" || rawTab === "cite" ? rawTab : undefined
+  const rawPage = params.get("page")
+  const parsedPage = rawPage ? Number.parseInt(rawPage, 10) : NaN
+  const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : undefined
+  const noteKey = params.get("note")?.trim() || undefined
+  const annotationKey = params.get("annotation")?.trim() || undefined
+  return {
+    standalone: true,
+    initialLink: {
+      action: "open",
+      itemKey,
+      tab,
+      page,
+      noteKey,
+      annotationKey,
+    },
+  }
+}
+
+const startupInfo = parseStandaloneStartup()
+if (startupInfo.standalone) {
+  standaloneMode.value = true
+}
+
 function triggerShortcutKey(key: string): boolean {
-  if (conflictsOpen.value || settingsOpen.value || anyEditModalOpen()) return false
-  if (key === "n") {
-    openAddItemModal(activeRealCollectionKey())
+  if (settingsOpen.value || anyEditModalOpen()) return false
+  if (key === "k") {
+    commandPaletteOpen.value = !commandPaletteOpen.value
     return true
   }
-  if (key === "k") {
-    focusMode.value = false
-    requestAnimationFrame(() => searchInput.current?.select())
+  if (commandPaletteOpen.value) return false
+  if (key === "f") {
+    if (readerTab.value === "read" && selectedItemKey.value) {
+      window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
+      return true
+    }
+    return false
+  }
+  if (standaloneMode.value) {
+    if (key === "w") {
+      if (bridgeAvailable()) void callBridge("window.close").catch(() => {})
+      else window.close()
+      return true
+    }
+    if (tabKeys[key]) {
+      setReaderTab(tabKeys[key] as ReaderTab)
+      return true
+    }
+    return false
+  }
+  if (key === "n") {
+    openAddItemModal(activeRealCollectionKey())
     return true
   }
   if (key === "\\") {
@@ -90,18 +150,26 @@ function triggerShortcutKey(key: string): boolean {
 
 function onKeyDown(event: KeyboardEvent): void {
   const mod = event.metaKey || event.ctrlKey
-  if (mod && event.key === "," && !event.altKey && !event.shiftKey) {
+  if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
     event.preventDefault()
     openSettings()
     return
   }
-  if (conflictsOpen.value || settingsOpen.value || anyEditModalOpen()) return
-  if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
+  if (settingsOpen.value || anyEditModalOpen()) return
+  if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
+    const key = selectedItemKey.value
+    if (key && !standaloneMode.value) {
+      event.preventDefault()
+      openItemInNewWindow(key, { tab: readerTab.value, page: readerPage.value })
+    }
+    return
+  }
+  if (!standaloneMode.value && event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
     event.preventDefault()
     switchTabRelative(event.shiftKey ? -1 : 1)
     return
   }
-  if (event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey) {
+  if (!standaloneMode.value && event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey) {
     if (event.key === "[" || event.key === "{" || event.code === "BracketLeft") {
       event.preventDefault()
       switchTabRelative(-1)
@@ -117,7 +185,7 @@ function onKeyDown(event: KeyboardEvent): void {
     event.preventDefault()
     return
   }
-  if (contextMenuOpen.value) return
+  if (commandPaletteOpen.value || contextMenuOpen.value || standaloneMode.value) return
   const inSearch = event.target === searchInput.current
   if (event.key === "Escape" && inSearch) {
     if (query.value) query.value = ""
@@ -143,9 +211,17 @@ export function App() {
       const key = (payload as { key?: unknown }).key
       if (typeof key === "string") triggerShortcutKey(key.toLowerCase())
     })
+    setDeepLinkListener((payload) => {
+      const parsed = parseDeepLinkPayload(payload)
+      if (parsed) applyDeepLink(parsed)
+    })
+    if (startupInfo.initialLink) {
+      applyDeepLink(startupInfo.initialLink)
+    }
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       setPdfShortcutListener(() => {})
+      setDeepLinkListener(() => {})
     }
   }, [])
 
@@ -157,6 +233,13 @@ export function App() {
 
   const preview = onboardingPreview()
   const phase = libraryPhase.value
+
+  useEffect(() => {
+    if (phase !== "loading") {
+      flushPendingDeepLink()
+    }
+  }, [phase, revision])
+
   const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() => {
     if (preview) return "onboarding"
     if (libraryPhase.value === "loading") return "boot"
@@ -186,6 +269,19 @@ export function App() {
       <div className="library-gate">
         <p className="reader-empty-title">{t("openingLibrary")}</p>
       </div>
+    )
+  }
+
+  if (startupInfo.standalone) {
+    return (
+      <>
+        <div ref={appRef} className="app standalone" data-vault-revision={vaultRevision.value}>
+          <Reader standalone />
+        </div>
+        <EditItemModal />
+        <CommandPalette />
+        <GlobalContextMenu />
+      </>
     )
   }
 
@@ -268,10 +364,10 @@ export function App() {
         />
       </div>
       {settingsVisible ? <SettingsPanel /> : null}
-      {conflictsOpen.value ? <ConflictsPanel /> : null}
       <AddItemModal />
       <EditItemModal />
       <CollectionModal />
+      <CommandPalette />
       <GlobalContextMenu />
     </>
   )

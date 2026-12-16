@@ -41,9 +41,9 @@ enum LibraryCLI {
         case let library as LibraryError:
             code = library.exitCode
             message = library.description
-        case let migration as ZoteroMigrationError:
+        case let empty as EmptyLibraryError:
             code = 1
-            message = migration.description
+            message = empty.description
         default:
             code = 1
             message = String(describing: error)

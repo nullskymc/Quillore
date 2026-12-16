@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 
 /// Citation keys stored on `items.cite_key`.
 ///
@@ -108,7 +109,7 @@ public enum CiteKey {
     }
 
     /// 0 → `a`, 25 → `z`, 26 → `aa`.
-    private static func letterSuffix(_ index: Int) -> String {
+    static func letterSuffix(_ index: Int) -> String {
         var value = index
         var characters: [Character] = []
         repeat {
@@ -218,4 +219,22 @@ enum ZoteroTime {
         guard let date = formatter.date(from: trimmed) else { return 0 }
         return Int64(date.timeIntervalSince1970.rounded())
     }
+}
+
+func uniqueCiteKey(_ db: Database, preferred: String, owner: String) throws -> String {
+    let base = preferred.isEmpty ? "UnknownUntitled" : preferred
+    let used = Set(
+        try String.fetchAll(
+            db,
+            sql: "SELECT cite_key FROM items WHERE cite_key IS NOT NULL AND zotero_key != ?",
+            arguments: [owner]
+        )
+    )
+    var candidate = base
+    var suffixIndex = 0
+    while used.contains(candidate) {
+        candidate = base + CiteKey.letterSuffix(suffixIndex)
+        suffixIndex += 1
+    }
+    return candidate
 }

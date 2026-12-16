@@ -140,7 +140,7 @@ final class BackgroundSync {
             }
             next = SyncStatusSnapshot(state: "idle", lastSyncedAt: at, message: notice, conflicts: counts.conflicts, pending: counts.pending)
         case .offline:
-            next = SyncStatusSnapshot(state: "offline", lastSyncedAt: status.lastSyncedAt, message: "无法连接 Zotero", conflicts: counts.conflicts, pending: counts.pending)
+            next = SyncStatusSnapshot(state: "offline", lastSyncedAt: status.lastSyncedAt, message: "无法连接云存储", conflicts: counts.conflicts, pending: counts.pending)
         case .failed(let message, let didWrite):
             if didWrite {
                 DarwinVaultChangeNotifier().vaultDidChange()
@@ -178,14 +178,14 @@ private enum SyncProgressText {
     static func message(for event: VaultSyncProgress) -> String {
         switch event.phase {
         case .pullingMetadata:
-            return "正在拉取 Zotero"
+            return "正在拉取云端元数据"
         case .transferringFiles:
             if event.total > 0 {
-                return "正在上传附件 \(event.completed)/\(event.total)"
+                return "正在同步附件 \(event.completed)/\(event.total)"
             }
-            return "正在上传附件"
+            return "正在同步附件与笔记"
         case .pushingMetadata:
-            return "正在推送 Zotero"
+            return "正在推送云端元数据"
         case .indexing:
             return "正在建索引"
         case .done:
@@ -208,10 +208,16 @@ private enum SyncLaunchGate {
     }
 
     static func current() -> Gate {
-        let connected = (try? ZoteroCredentialCenter.production().status().connected) ?? false
-        guard connected, let path = QuilloreVaultRoot.currentPath() else { return .unconfigured }
+        guard let path = QuilloreVaultRoot.currentPath() else { return .unconfigured }
         let inspected = VaultInspector.inspect(path)
         guard inspected.exists, inspected.isVault else { return .unconfigured }
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        guard let config = try? VaultBlobConfig.load(vaultRoot: root),
+              let backend = config.activeBlobBackend,
+              !backend.isEmpty,
+              backend != "none" else {
+            return .unconfigured
+        }
         return .ready(path)
     }
 
@@ -234,7 +240,6 @@ private enum SyncLaunchGate {
                 vaultRoot: root,
                 options: VaultSyncOptions(),
                 dependencies: VaultSyncDependencies(
-                    zoteroAuth: KeychainPersonalKeyAuthProvider.production(),
                     transport: URLSessionHTTPTransport(),
                     keychain: QuilloreCredentials.production(),
                     sleeper: TaskRetrySleeper(),
@@ -262,12 +267,9 @@ private enum SyncLaunchGate {
 
     private static func isOffline(_ error: Error) -> Bool {
         if error is URLError { return true }
-        if let error = error as? ZoteroCredentialError, error.category == "network" || error.category == "rateLimited" {
-            return true
-        }
-        if case ZoteroSyncError.unexpectedStatus(let status, _) = error {
+        if case BlobStoreError.unexpectedStatus(_, let status, _) = error {
             return [408, 429, 500, 502, 503, 504].contains(status)
         }
-        return ZoteroSyncExit.code(for: error) == 5
+        return SyncExitCode.code(for: error) == 5
     }
 }

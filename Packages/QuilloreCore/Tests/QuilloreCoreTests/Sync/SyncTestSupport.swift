@@ -96,23 +96,3 @@ func syncFixedDate() -> Date {
     components.second = 0
     return components.date!
 }
-
-func syncSnapshot(
-    title: String = "Tent",
-    year: String? = "2021",
-    tags: [String] = [],
-    note: String = "",
-    comment: String? = nil,
-    modifiedAt: Date = Date(timeIntervalSince1970: 1_700_000_000)
-) -> ItemFieldSnapshot {
-    ItemFieldSnapshot(
-        title: title,
-        year: year,
-        doi: "10.0000/example",
-        venue: "arXiv",
-        tags: tags,
-        noteMarkdown: note,
-        annotationComment: comment,
-        modifiedAt: modifiedAt
-    )
-}

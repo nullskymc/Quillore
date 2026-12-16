@@ -100,13 +100,4 @@ final class FileCredentialStoreTests: XCTestCase {
         XCTAssertNil(try legacy.copyPassword(service: "com.nullskymc.quillore.zotero", account: "userID"))
         XCTAssertNil(try store.copyPassword(service: "com.nullskymc.quillore.zotero", account: "userID"))
     }
-
-    func testPersonalKeyProviderReadsFromTheFileStore() async throws {
-        let primary = FileCredentialStore(directory: directory)
-        try primary.setPassword(service: KeychainPersonalKeyAuthProvider.keychainService, account: KeychainPersonalKeyAuthProvider.userIDAccount, value: "42")
-        try primary.setPassword(service: KeychainPersonalKeyAuthProvider.keychainService, account: KeychainPersonalKeyAuthProvider.apiKeyAccount, value: "secret")
-        let provider = KeychainPersonalKeyAuthProvider(keychain: MigratingCredentialStore(primary: primary, legacy: InMemoryKeychain()))
-        let credentials = try await provider.credentials()
-        XCTAssertEqual(credentials, ZoteroCredentials(userID: "42", apiKey: "secret"))
-    }
 }

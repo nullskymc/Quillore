@@ -3,22 +3,15 @@ import Foundation
 /// Downloads one attachment into the vault. Concurrent callers for the same key share one transfer.
 public actor AttachmentMaterializer: PDFMissingFileResolver {
     private let vaultRoot: URL
-    /// `nil` when the vault has no blob backend; Zotero-stored files still download, and stay local.
     private let store: (any BlobStore)?
-    private let zoteroAuth: (any ZoteroAuthProvider)?
-    private let transport: any HTTPTransport
     private var inflight: [String: InflightDownload] = [:]
 
     public init(
         vaultRoot: URL,
-        store: (any BlobStore)?,
-        zoteroAuth: (any ZoteroAuthProvider)?,
-        transport: any HTTPTransport
+        store: (any BlobStore)?
     ) {
         self.vaultRoot = vaultRoot
         self.store = store
-        self.zoteroAuth = zoteroAuth
-        self.transport = transport
     }
 
     /// Returns the local file. A file that is already on disk only updates `last_accessed_at`.
@@ -93,8 +86,7 @@ public actor AttachmentMaterializer: PDFMissingFileResolver {
             transport: transport,
             keychain: keychain
         )
-        let auth = KeychainPersonalKeyAuthProvider(keychain: keychain)
-        return AttachmentMaterializer(vaultRoot: vaultRoot, store: store, zoteroAuth: auth, transport: transport)
+        return AttachmentMaterializer(vaultRoot: vaultRoot, store: store)
     }
 
     private func cachedFile(library: LibraryStore, key: String) async throws -> URL? {
@@ -153,39 +145,6 @@ public actor AttachmentMaterializer: PDFMissingFileResolver {
                 expectedSHA256: row.sha256 ?? descriptor.sha256,
                 onProgress: { progress.emit($0) }
             )
-        } else if row.linkMode == "imported_file" || row.linkMode == "imported_url", let zoteroAuth {
-            let data = try await ZoteroAttachmentFile.download(
-                itemKey: key,
-                auth: zoteroAuth,
-                transport: transport,
-                baseURL: URL(string: "https://api.zotero.org")!,
-                expectedMD5: zoteroMD5(row.remoteEtag)
-            )
-            progress.emit(BlobTransferProgress(bytesCompleted: Int64(data.count), totalBytes: Int64(data.count)))
-            try AttachmentBytes.writeAtomically(data, to: destination, expectedSHA256: row.sha256)
-            let digest = ContentHash.sha256Hex(data: data)
-            let size = try AttachmentBytes.fileSize(destination)
-            try AttachmentCatalog.markPresent(library, key: key, sha256: digest, size: size, now: now)
-            if let store {
-                let descriptor = try await store.put(
-                    localURL: destination,
-                    objectKey: row.relPath,
-                    contentType: row.contentType.isEmpty ? "application/pdf" : row.contentType,
-                    sha256: digest,
-                    onProgress: nil
-                )
-                try AttachmentCatalog.markUploaded(
-                    library,
-                    key: key,
-                    descriptor: descriptor,
-                    backend: store.backendKind,
-                    sha256: digest,
-                    now: now
-                )
-            }
-            _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
-            VaultChangeNotifier.shared.vaultDidChange()
-            return destination
         } else {
             throw BlobStoreError.objectNotFound(objectKey: row.relPath)
         }
@@ -215,13 +174,6 @@ public actor AttachmentMaterializer: PDFMissingFileResolver {
     private func directory(_ url: URL) -> Bool {
         var isDirectory = ObjCBool(false)
         return FileManager.default.fileExists(atPath: url.storagePath, isDirectory: &isDirectory) && isDirectory.boolValue
-    }
-
-    private func zoteroMD5(_ etag: String?) -> String? {
-        guard let etag else { return nil }
-        let trimmed = etag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard trimmed.count == 32, trimmed.allSatisfy(\.isHexDigit) else { return nil }
-        return trimmed
     }
 }
 

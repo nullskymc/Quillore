@@ -46,33 +46,6 @@ enum OnboardingBridge {
         ))
     }
 
-    static func linkedBacklog() -> SettingsReply {
-        guard let vault = QuilloreVaultRoot.currentPath() else {
-            return .failure(LocalizedBridgeError(message: "还没有文献库", category: "vault"))
-        }
-        do {
-            return .success(try LinkedAttachmentImporter.backlog(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true)))
-        } catch {
-            return reply(for: error)
-        }
-    }
-
-    static func importLinked(folder: String?, progress: @escaping @Sendable (Int, Int) -> Void) -> SettingsReply {
-        guard let vault = QuilloreVaultRoot.currentPath() else {
-            return .failure(LocalizedBridgeError(message: "还没有文献库", category: "vault"))
-        }
-        do {
-            let report = try LinkedAttachmentImporter.importFiles(
-                vaultRoot: URL(fileURLWithPath: vault, isDirectory: true),
-                folder: folder.map { URL(fileURLWithPath: $0, isDirectory: true) },
-                progress: progress
-            )
-            return .success(report)
-        } catch {
-            return reply(for: error)
-        }
-    }
-
     static func describeLocation(_ path: String) -> SettingsReply {
         let expanded = QuilloreUserConfigStore.absolutePath(path)
         return .success(OnboardingLocationChoice(
@@ -134,7 +107,7 @@ enum OnboardingBridge {
     }
 
     private static func userMessage(_ error: Error) -> String {
-        switch error as? ZoteroMigrationError {
+        switch error as? EmptyLibraryError {
         case .vaultNotEmpty, .vaultAlreadyExists:
             return "这个位置已经有内容，请换一个文件夹"
         default:

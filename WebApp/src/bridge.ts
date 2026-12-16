@@ -26,6 +26,7 @@ let pdfStateImpl = (_payload: unknown): void => {}
 let annotationsChangedImpl = (_payload: unknown): void => {}
 let pdfShortcutImpl = (_payload: unknown): void => {}
 let pdfErrorImpl = (_payload: unknown): void => {}
+let deepLinkImpl = (_payload: unknown): void => {}
 
 export function setPdfStateListener(handler: (payload: unknown) => void): void {
   pdfStateImpl = handler
@@ -41,6 +42,10 @@ export function setPdfShortcutListener(handler: (payload: unknown) => void): voi
 
 export function setPdfErrorListener(handler: (payload: unknown) => void): void {
   pdfErrorImpl = handler
+}
+
+export function setDeepLinkListener(handler: (payload: unknown) => void): void {
+  deepLinkImpl = handler
 }
 
 export function setModelProgressListener(handler: (payload: unknown) => void): void {
@@ -194,6 +199,7 @@ window.quillore = {
       if (event === "annotations.changed") annotationsChangedImpl(payload)
       if (event === "pdf.shortcut") pdfShortcutImpl(payload)
       if (event === "pdf.error") pdfErrorImpl(payload)
+      if (event === "app.deepLink") deepLinkImpl(payload)
       if (event === "window.state" && payload && typeof payload === "object") {
         const state = payload as { nativeVibrancy?: unknown; focused?: unknown; fullscreen?: unknown }
         const root = document.documentElement
