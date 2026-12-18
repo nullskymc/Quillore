@@ -15,13 +15,6 @@
   color: var(--text);
 }
 
-.note-block .md {
-  font-family: var(--sans);
-  font-size: 15px;
-  line-height: 1.7;
-  margin-bottom: 10px;
-}
-
 .md .blk > :first-child { margin-top: 0; }
 .md > .blk:first-child > :first-child { margin-top: 0; }
 .md > .blk:last-child > :last-child { margin-bottom: 0; }

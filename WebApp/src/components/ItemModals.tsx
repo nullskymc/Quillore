@@ -6,6 +6,7 @@ import {
   closeAddItemModal,
   closeCollectionModal,
   closeEditItemModal,
+  closeTagModal,
   collectionModalState,
   createCollection,
   createItem,
@@ -14,6 +15,8 @@ import {
   ingestItem,
   lastEditError,
   renameCollection,
+  renameTagGlobal,
+  tagModalState,
   updateItem,
 } from "../edit-state"
 import { locale, t, type MessageKey } from "../i18n"
@@ -981,6 +984,103 @@ export function CollectionModal(): JSX.Element | null {
             <button type="submit" className="modal-btn primary" disabled={busy || !name.trim()}>
               {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
               {state.mode === "rename" ? t("save") : t("create")}
+            </button>
+          </footer>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+export function TagModal(): JSX.Element | null {
+  const state = tagModalState.value
+  const [name, setName] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [localError, setLocalError] = useState("")
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!state) return
+    setBusy(false)
+    setLocalError("")
+    setName(state.mode === "rename" ? state.tag : "")
+    requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      if (state.mode === "rename") inputRef.current?.select()
+    })
+  }, [state])
+
+  useEffect(() => {
+    if (!state) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || busy) return
+      event.preventDefault()
+      event.stopPropagation()
+      closeTagModal()
+    }
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => window.removeEventListener("keydown", onKeyDown, true)
+  }, [state, busy])
+
+  if (!state) return null
+
+  const title = state.mode === "merge" ? t("mergeTagTitle") : t("renameTagTitle")
+  const placeholder = state.mode === "merge" ? t("mergeTargetTagPlaceholder") : t("newTagNamePlaceholder")
+  const displayError = localError || lastEditError.value || ""
+
+  async function handleSubmit(event: Event): Promise<void> {
+    event.preventDefault()
+    if (!state || busy) return
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setLocalError(placeholder)
+      return
+    }
+    setLocalError("")
+    setBusy(true)
+    try {
+      const ok = await renameTagGlobal(state.tag, trimmed)
+      if (ok) closeTagModal()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (!busy && event.target === event.currentTarget) closeTagModal()
+      }}
+    >
+      <div className="modal-window compact" role="dialog" aria-modal="true" aria-labelledby="tag-modal-title">
+        <ModalHeader title={title} titleId="tag-modal-title" onClose={closeTagModal} disabled={busy} />
+        <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="modal-body">
+            <div className="modal-parent-pill">#{state.tag}</div>
+            <label className="modal-field">
+              <span className="modal-label">
+                {title}<span className="modal-label-req">*</span>
+              </span>
+              <input
+                ref={inputRef}
+                type="text"
+                className="modal-input"
+                placeholder={placeholder}
+                value={name}
+                disabled={busy}
+                onInput={(event) => setName(event.currentTarget.value)}
+              />
+            </label>
+            {displayError ? <div className="modal-error">{displayError}</div> : null}
+          </div>
+          <footer className="modal-foot">
+            <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeTagModal}>
+              {t("cancel")}
+            </button>
+            <button type="submit" className="modal-btn primary" disabled={busy || !name.trim()}>
+              {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
+              {t("save")}
             </button>
           </footer>
         </form>

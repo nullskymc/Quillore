@@ -26,6 +26,88 @@ public struct IngestService: Sendable {
         try await fetch(try IngestSource.parse(raw))
     }
 
+    /// Queries Crossref / arXiv for an existing item without touching user collections, tags, notes, or attachments.
+    public func proposeMetadataRefresh(for item: AppLibraryItem) async throws -> MetadataRefreshProposal {
+        let candidate: IngestCandidate
+        let cleanDOI = item.doi?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArxiv = item.arxiv?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let doi = cleanDOI, !doi.isEmpty, !IngestText.isDataCiteArxivDOI(doi) {
+            candidate = try await fetch(.doi(doi))
+        } else if let arxivID = cleanArxiv, !arxivID.isEmpty {
+            let parsed = IngestSource.canonicalArxivID(in: arxivID)
+            let arxivCand = try await fetch(.arxiv(id: parsed?.id ?? arxivID, version: parsed?.version))
+            if let discoveredDOI = arxivCand.identifiers.doi,
+               !IngestText.isDataCiteArxivDOI(discoveredDOI) {
+                candidate = (try? await fetch(.doi(discoveredDOI))) ?? arxivCand
+            } else {
+                candidate = arxivCand
+            }
+        } else if let doi = cleanDOI, !doi.isEmpty {
+            candidate = try await fetch(.doi(doi))
+        } else {
+            throw IngestError.invalidResponse("该文献缺少 DOI 或 arXiv ID，无法自动匹配正式发表信息")
+        }
+
+        let fetched = candidate.itemData
+        var patch = UpdateItemInput()
+        var changes: [MetadataFieldDiff] = []
+
+        func consider(_ field: String, current: String?, next: String?, assign: (String) -> Void) {
+            let currTrim = current?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextTrim = next?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let nextVal = nextTrim, !nextVal.isEmpty else { return }
+            if let currVal = currTrim, !currVal.isEmpty {
+                if currVal == nextVal { return }
+                let currLower = currVal.lowercased()
+                let canUpgradeVenue = field == "venue" && (currLower == "arxiv" || currLower == "biorxiv" || currLower == "preprint")
+                let canUpgradeType = field == "itemType" && currLower == "preprint" && nextVal != "preprint"
+                let canUpgradeDOI = field == "doi" && IngestText.isDataCiteArxivDOI(currVal) && !IngestText.isDataCiteArxivDOI(nextVal)
+                guard canUpgradeVenue || canUpgradeType || canUpgradeDOI else { return }
+            }
+            changes.append(MetadataFieldDiff(field: field, oldValue: currTrim, newValue: nextVal))
+            assign(nextVal)
+        }
+
+        let fetchedVenue = fetched.publicationTitle ?? fetched.proceedingsTitle ?? fetched.bookTitle
+        consider("itemType", current: item.kind, next: fetched.itemType) { patch.itemType = $0 }
+        consider("venue", current: item.venue, next: fetchedVenue) { patch.venue = $0 }
+        consider("doi", current: item.doi, next: fetched.DOI) { patch.doi = $0 }
+        consider("publisher", current: item.publisher, next: fetched.publisher) { patch.publisher = $0 }
+        consider("volume", current: item.volume, next: fetched.volume) { patch.volume = $0 }
+        consider("issue", current: item.issue, next: fetched.issue) { patch.issue = $0 }
+        consider("pages", current: item.pages, next: fetched.pages) { patch.pages = $0 }
+        consider("url", current: item.url, next: fetched.url) { patch.url = $0 }
+
+        if let fetchedDate = fetched.date,
+           let parsedYear = PublicationYear.parse(fetchedDate),
+           parsedYear > 0,
+           (item.year <= 0 || (item.year != parsedYear && candidate.provenance.source == .crossref)) {
+            let oldText = item.year > 0 ? String(item.year) : nil
+            let newText = String(parsedYear)
+            if oldText != newText {
+                changes.append(MetadataFieldDiff(field: "year", oldValue: oldText, newValue: newText))
+                patch.year = parsedYear
+                patch.dateRaw = fetchedDate
+            }
+        }
+
+        return MetadataRefreshProposal(
+            itemKey: item.key,
+            source: candidate.provenance.source.rawValue,
+            changes: changes,
+            patch: patch
+        )
+    }
+
+    public func proposeMetadataRefresh(vaultRoot: URL, itemKey: String) async throws -> MetadataRefreshProposal {
+        let snapshot = try LibraryStore.appSnapshot(vaultRoot: vaultRoot)
+        guard let item = snapshot.items.first(where: { $0.key == itemKey }) else {
+            throw LibraryError.itemNotFound(itemKey)
+        }
+        return try await proposeMetadataRefresh(for: item)
+    }
+
     public func fetch(_ source: IngestSource) async throws -> IngestCandidate {
         if options.offline {
             guard case .localPDF = source else {
@@ -430,6 +512,32 @@ public struct IngestService: Sendable {
             throw IngestError.invalidResponse("Could not read the size of \(url.path)")
         }
         return size
+    }
+}
+
+public struct MetadataFieldDiff: Codable, Equatable, Sendable {
+    public var field: String
+    public var oldValue: String?
+    public var newValue: String?
+
+    public init(field: String, oldValue: String?, newValue: String?) {
+        self.field = field
+        self.oldValue = oldValue
+        self.newValue = newValue
+    }
+}
+
+public struct MetadataRefreshProposal: Codable, Equatable, Sendable {
+    public var itemKey: String
+    public var source: String
+    public var changes: [MetadataFieldDiff]
+    public var patch: UpdateItemInput
+
+    public init(itemKey: String, source: String, changes: [MetadataFieldDiff], patch: UpdateItemInput) {
+        self.itemKey = itemKey
+        self.source = source
+        self.changes = changes
+        self.patch = patch
     }
 }
 

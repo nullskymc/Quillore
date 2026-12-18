@@ -72,9 +72,6 @@ public struct IngestOptions: Equatable, Sendable {
         self.offline = offline
     }
 
-    public static let defaultMaxHTMLBytes = 5 * 1024 * 1024
-    public static let defaultMaxPDFBytes = 300 * 1024 * 1024
-
     /// `Quillore/<version>` plus an optional `(mailto:…)` comment.
     public func resolvedUserAgent() -> String {
         let base = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -531,25 +528,6 @@ public enum ZoteroItemSchema {
             }
         }
         return result
-    }
-
-    /// Sanitizes any outbox Zotero JSON object (item, attachment, or note).
-    public static func sanitizeOutboxObject(_ object: [String: Any], entityType: String) -> [String: Any] {
-        if entityType == "attachment" || (object["itemType"] as? String) == "attachment" {
-            return sanitizeAttachmentObject(object)
-        }
-        if entityType == "note" || (object["itemType"] as? String) == "note" {
-            var result = object
-            result.removeValue(forKey: "title")
-            if let parent = result["parentItem"] as? String, !parent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                result.removeValue(forKey: "collections")
-            }
-            return result
-        }
-        if entityType == "item" {
-            return sanitizeItemObject(object)
-        }
-        return object
     }
 
     private static func mergingArchiveID(_ archiveValue: String, intoExtra existingExtra: String?) -> String {

@@ -137,6 +137,9 @@ final class BackgroundSync {
         case .synced(let at, let notice, let didWrite):
             if didWrite {
                 DarwinVaultChangeNotifier().vaultDidChange()
+                Task.detached(priority: .utility) {
+                    _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
+                }
             }
             next = SyncStatusSnapshot(state: "idle", lastSyncedAt: at, message: notice, conflicts: counts.conflicts, pending: counts.pending)
         case .offline:
@@ -144,6 +147,9 @@ final class BackgroundSync {
         case .failed(let message, let didWrite):
             if didWrite {
                 DarwinVaultChangeNotifier().vaultDidChange()
+                Task.detached(priority: .utility) {
+                    _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
+                }
             }
             next = SyncStatusSnapshot(state: "error", lastSyncedAt: status.lastSyncedAt, message: message, conflicts: counts.conflicts, pending: counts.pending)
         }
@@ -227,7 +233,7 @@ private enum SyncLaunchGate {
               let store = try? LibraryStore(vaultRoot: root),
               let outbox = try? SyncOutbox(database: store.database)
         else { return (0, 0) }
-        let conflicts = (try? outbox.conflicts().count) ?? 0
+        let conflicts = SyncConflictResolver.count(vaultRoot: root)
         let pending = (try? outbox.pending().count) ?? 0
         return (conflicts, pending)
     }

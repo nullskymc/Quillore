@@ -35,7 +35,7 @@ import {
 
 type SearchSubTab = "local" | "client" | "host"
 
-export const previewModelStatus: ModelStatus = {
+const previewModelStatus: ModelStatus = {
   embedderID: "qwen3-embedding-0.6b-s128-int8",
   installed: false,
   isManagedInstall: false,
@@ -49,7 +49,7 @@ export const previewModelStatus: ModelStatus = {
   expectedSHA256: "",
 }
 
-export const previewRemoteSnapshot: RemoteSearchSettingsSnapshot = {
+const previewRemoteSnapshot: RemoteSearchSettingsSnapshot = {
   client: {
     policy: "off",
     url: "",

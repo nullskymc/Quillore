@@ -76,8 +76,6 @@ final class QuilloreBridge: NSObject {
             }
         case "system.openExternal":
             deliver(SettingsBridge.openExternal(params["url"] as? String ?? ""), id: id)
-        case "system.revealInFinder":
-            deliver(FinderBridge.reveal(params["path"] as? String ?? ""), id: id)
         case "system.showContextMenu":
             let requestID = id
             let x = (params["x"] as? NSNumber)?.doubleValue ?? 0
@@ -176,13 +174,123 @@ final class QuilloreBridge: NSObject {
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
-        case "items.delete":
-            let deleteItemID = id
+        case "items.updateState":
+            let updateStateID = id
             do {
-                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
-                mutate(deleteItemID) { EditBridge.deleteItem(key: itemKey) }
+                let parsed = try EditBridge.parseUpdateItemState(params)
+                mutate(updateStateID) {
+                    EditBridge.updateItemState(
+                        key: parsed.itemKey,
+                        starred: parsed.starred,
+                        readStatus: parsed.readStatus,
+                        coverAnnotationKey: parsed.coverAnnotationKey
+                    )
+                }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.trash":
+            let trashID = id
+            do {
+                let itemKeys = try EditBridge.parseItemKeys(params)
+                mutate(trashID) { EditBridge.trashItems(keys: itemKeys) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.restore":
+            let restoreID = id
+            do {
+                let itemKeys = try EditBridge.parseItemKeys(params)
+                mutate(restoreID) { EditBridge.restoreItems(keys: itemKeys) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.purge":
+            let purgeID = id
+            do {
+                let itemKeys = try EditBridge.parseItemKeys(params)
+                mutate(purgeID) { EditBridge.purgeItems(keys: itemKeys) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.batchOrganize":
+            let batchOrgID = id
+            do {
+                let parsed = try EditBridge.parseBatchOrganize(params)
+                mutate(batchOrgID) { EditBridge.batchOrganize(parsed) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "tags.rename":
+            let renameTagID = id
+            do {
+                let parsed = try EditBridge.parseRenameTag(params)
+                mutate(renameTagID) { EditBridge.renameTag(from: parsed.from, to: parsed.to) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "tags.delete":
+            let deleteTagID = id
+            do {
+                let tag = try EditBridge.requiredString(params, key: "tag", message: "请指定标签")
+                mutate(deleteTagID) { EditBridge.deleteTag(tag) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "items.refreshMetadata":
+            let refreshID = id
+            let itemKey = (params["itemKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let apply = Self.boolParam(params["apply"])
+            guard !itemKey.isEmpty else {
+                deliver(id: id, ok: false, result: nil, error: ["message": "请指定文献", "category": "invalidFormat"])
+                return
+            }
+            if apply {
+                mutate(refreshID) { await EditBridge.refreshMetadata(itemKey: itemKey, apply: true) }
+            } else {
+                finish(refreshID) { await EditBridge.refreshMetadata(itemKey: itemKey, apply: false) }
+            }
+        case "collections.setAutoExportBib":
+            let exportID = id
+            let collectionKey = (params["collectionKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let enabled = params["enabled"] as? Bool ?? true
+            let chooseFile = Self.boolParam(params["chooseFile"])
+            var outputPath = (params["outputPath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collectionKey.isEmpty else {
+                deliver(id: id, ok: false, result: nil, error: ["message": "请指定分类", "category": "invalidFormat"])
+                return
+            }
+            Task { @MainActor in
+                if enabled && (chooseFile || outputPath == nil || outputPath?.isEmpty == true) {
+                    guard let chosen = self.pickBibOutputPath(suggestedName: "refs.bib") else {
+                        self.deliver(id: exportID, ok: true, result: ["cancelled": true], error: nil)
+                        return
+                    }
+                    outputPath = chosen
+                }
+                let finalPath = outputPath
+                let reply = await Task.detached {
+                    EditBridge.setAutoExportBib(collectionKey: collectionKey, outputPath: finalPath, enabled: enabled)
+                }.value
+                self.deliver(reply, id: exportID)
+            }
+        case "sync.listConflicts":
+            finish(id) { EditBridge.listConflicts() }
+        case "sync.resolveConflict":
+            let resolveID = id
+            let conflictID = (params["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let strategyRaw = (params["strategy"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let mergedContent = params["mergedContent"] as? String
+            Task { @MainActor in
+                let reply = await Task.detached {
+                    EditBridge.resolveConflict(id: conflictID, strategyRaw: strategyRaw, mergedContent: mergedContent)
+                }.value
+                self.deliver(reply, id: resolveID)
+                if reply.ok {
+                    self.notifyVaultDidChange()
+                    DarwinVaultChangeNotifier().vaultDidChange()
+                    _ = await BackgroundSync.shared.statusReply()
+                }
             }
         case "items.ingest":
             let ingestID = id
@@ -238,14 +346,6 @@ final class QuilloreBridge: NSObject {
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
-        case "attachments.delete":
-            let deleteAttachmentID = id
-            do {
-                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
-                mutate(deleteAttachmentID) { EditBridge.deleteAttachment(attachmentKey: attachmentKey) }
-            } catch {
-                deliver(EditBridge.reply(for: error), id: id)
-            }
         case "items.reveal":
             let revealItemID = id
             do {
@@ -260,25 +360,6 @@ final class QuilloreBridge: NSObject {
                         self.deliver(id: revealItemID, ok: true, result: ["revealed": true], error: nil)
                     case .failure(let reply):
                         self.deliver(reply, id: revealItemID)
-                    }
-                }
-            } catch {
-                deliver(EditBridge.reply(for: error), id: id)
-            }
-        case "attachments.reveal":
-            let revealID = id
-            do {
-                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
-                Task { @MainActor in
-                    let outcome = await Task.detached {
-                        EditBridge.resolveAttachmentURL(attachmentKey: attachmentKey)
-                    }.value
-                    switch outcome {
-                    case .success(let url):
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                        self.deliver(id: revealID, ok: true, result: ["revealed": true], error: nil)
-                    case .failure(let reply):
-                        self.deliver(reply, id: revealID)
                     }
                 }
             } catch {
@@ -417,6 +498,26 @@ final class QuilloreBridge: NSObject {
         case "pdf.clearFind":
             pdfContainer?.clearFind()
             deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.goBack":
+            pdfContainer?.goBack()
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.goForward":
+            pdfContainer?.goForward()
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
+        case "pdf.setViewOptions":
+            let autoCrop = params["autoCrop"] as? Bool
+            let paperTone = params["paperTone"] as? String
+            let rotateDelta = Self.intParam(params["rotateDelta"])
+            let areaSelectMode = params["areaSelectMode"] as? Bool
+            let displayMode = params["displayMode"] as? String
+            pdfContainer?.setViewOptions(
+                autoCrop: autoCrop,
+                paperTone: paperTone,
+                rotateDelta: rotateDelta,
+                areaSelectMode: areaSelectMode,
+                displayMode: displayMode
+            )
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
         case "cli.status":
             finish(id) { CLIBridge.status() }
         case "cli.install":
@@ -454,30 +555,6 @@ final class QuilloreBridge: NSObject {
         case "annotations.list":
             let listKey = params["attachmentKey"] as? String ?? ""
             finish(id) { AnnotationBridge.list(attachmentKey: listKey) }
-        case "annotations.create":
-            let createRequest = AnnotationCreateRequest(params)
-            let createID = id
-            Task { @MainActor in
-                let reply = await Task.detached { AnnotationBridge.create(createRequest) }.value
-                self.deliver(reply, id: createID)
-                if reply.ok { self.notifyVaultDidChange() }
-            }
-        case "annotations.update":
-            let updateRequest = AnnotationUpdateRequest(params)
-            let updateID = id
-            Task { @MainActor in
-                let reply = await Task.detached { AnnotationBridge.update(updateRequest) }.value
-                self.deliver(reply, id: updateID)
-                if reply.ok { self.notifyVaultDidChange() }
-            }
-        case "annotations.delete":
-            let deleteKey = params["key"] as? String ?? ""
-            let annotationDeleteID = id
-            Task { @MainActor in
-                let reply = await Task.detached { AnnotationBridge.delete(key: deleteKey) }.value
-                self.deliver(reply, id: annotationDeleteID)
-                if reply.ok { self.notifyVaultDidChange() }
-            }
         case "onboarding.inspect":
             finish(id) { OnboardingBridge.inspect() }
         case "onboarding.chooseLocation":
@@ -532,7 +609,11 @@ final class QuilloreBridge: NSObject {
         let point = NSPoint(x: x, y: y)
         // Pop up asynchronously on the next run-loop turn so the JS message handler returns cleanly.
         DispatchQueue.main.async { [weak self, weak hostView] in
-            guard let self, let hostView else { return }
+            guard let self else { return }
+            guard let hostView else {
+                self.deliver(id: requestID, ok: true, result: ["selectedId": NSNull()], error: nil)
+                return
+            }
             _ = menu.popUp(positioning: nil, at: point, in: hostView)
             if let selected = target.selectedID {
                 self.deliver(id: requestID, ok: true, result: ["selectedId": selected], error: nil)
@@ -554,11 +635,13 @@ final class QuilloreBridge: NSObject {
             let label = entry["label"] as? String ?? ""
             let disabled = (entry["disabled"] as? Bool) ?? false
             let danger = (entry["danger"] as? Bool) ?? false
+            let checked = (entry["checked"] as? Bool) ?? false
             let shortcut = entry["shortcut"] as? String
             let children = entry["children"] as? [[String: Any]]
 
             let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
             item.isEnabled = !disabled
+            item.state = checked ? .on : .off
             if let shortcut, !shortcut.isEmpty {
                 Self.applyShortcut(shortcut, to: item)
             }
@@ -649,6 +732,12 @@ final class QuilloreBridge: NSObject {
             self.deliver(reply, id: id)
             if reply.ok {
                 self.notifyVaultDidChange()
+                DarwinVaultChangeNotifier().vaultDidChange()
+                Task.detached(priority: .utility) {
+                    if let vault = QuilloreVaultRoot.currentPath() {
+                        _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
+                    }
+                }
             }
         }
     }
@@ -680,6 +769,19 @@ final class QuilloreBridge: NSObject {
         return panel.url
     }
 
+    private func pickBibOutputPath(suggestedName: String) -> String? {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = suggestedName
+        if let bibType = UTType(filenameExtension: "bib") {
+            panel.allowedContentTypes = [bibType]
+        }
+        panel.prompt = "绑定"
+        panel.message = "选择自动导出 refs.bib 的保存位置"
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url?.path
+    }
+
     private func pickDirectory(message: String, startingAt: String? = nil) -> String? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -703,14 +805,6 @@ final class QuilloreBridge: NSObject {
         }
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         return url.path
-    }
-
-    private static func int64Param(_ value: Any?) -> Int64? {
-        if let number = value as? Int64 { return number }
-        if let number = value as? Int { return Int64(number) }
-        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.int64Value }
-        if let text = value as? String { return Int64(text) }
-        return nil
     }
 
     private static func intParam(_ value: Any?) -> Int? {
@@ -1035,14 +1129,22 @@ private struct OpenedExternalURL: Encodable {
     var opened: Bool
 }
 
+private struct ExtendedSettingsSnapshot: Encodable {
+    var appVersion: String
+    var vault: VaultSnapshot
+    var autoExportBib: [AutoExportBibRule]
+}
+
 /// Keychain and network work for the settings bridge. Not isolated to the main actor.
 private enum SettingsBridge {
     static func snapshot() -> SettingsReply {
         do {
             let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
-            let snapshot = SettingsSnapshot(
+            let rules = (try? store.autoExportBibRules()) ?? []
+            let snapshot = ExtendedSettingsSnapshot(
                 appVersion: QuilloreVersion.current,
-                vault: VaultInspector.inspect(try store.vaultRoot())
+                vault: VaultInspector.inspect(try store.vaultRoot()),
+                autoExportBib: rules
             )
             return .success(snapshot)
         } catch {

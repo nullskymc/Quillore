@@ -368,13 +368,23 @@ public struct AppAttachment: Sendable, Equatable {
     public var sizeBytes: Int64?
     public var pageCount: Int?
     public var annotationCount: Int
+    public var lastReadPage: Int? = nil
+    public var lastReadScale: Double? = nil
+    public var lastReadZoomMode: String? = nil
+    public var lastReadDestY: Double? = nil
+    public var autoCrop: Bool? = nil
 
     public func jsonObject() -> [String: Any] {
         [
             "annotationCount": annotationCount,
+            "autoCrop": StableJSON.value(autoCrop),
             "contentType": contentType,
             "filename": StableJSON.value(filename),
             "key": key,
+            "lastReadDestY": StableJSON.value(lastReadDestY),
+            "lastReadPage": StableJSON.value(lastReadPage),
+            "lastReadScale": StableJSON.value(lastReadScale),
+            "lastReadZoomMode": StableJSON.value(lastReadZoomMode),
             "linkMode": linkMode,
             "localState": localState,
             "pageCount": StableJSON.value(pageCount),
@@ -433,6 +443,11 @@ public struct AppLibraryItem: Sendable, Equatable {
     public var place: String?
     public var createdAt: Int64?
     public var updatedAt: Int64?
+    public var starred: Bool = false
+    public var readStatus: String? = nil
+    public var effectiveReadStatus: String = "inbox"
+    public var trashedAt: Int64? = nil
+    public var coverAnnotationKey: String? = nil
 
     public func jsonObject() -> [String: Any] {
         [
@@ -442,9 +457,11 @@ public struct AppLibraryItem: Sendable, Equatable {
             "authors": authors,
             "collectionKeys": collectionKeys,
             "conferenceName": StableJSON.value(conferenceName),
+            "coverAnnotationKey": StableJSON.value(coverAnnotationKey),
             "createdAt": jsonInteger(createdAt),
             "dateRaw": StableJSON.value(dateRaw),
             "doi": StableJSON.value(doi),
+            "effectiveReadStatus": effectiveReadStatus,
             "issue": StableJSON.value(issue),
             "key": key,
             "kind": kind,
@@ -454,9 +471,12 @@ public struct AppLibraryItem: Sendable, Equatable {
             "place": StableJSON.value(place),
             "proceedingsTitle": StableJSON.value(proceedingsTitle),
             "publisher": StableJSON.value(publisher),
+            "readStatus": StableJSON.value(readStatus),
             "recent": recent,
+            "starred": starred,
             "tags": tags,
             "title": title,
+            "trashedAt": jsonInteger(trashedAt),
             "updatedAt": jsonInteger(updatedAt),
             "url": StableJSON.value(url),
             "venue": venue,

@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import QuilloreCore
 import WebKit
 
@@ -7,10 +8,6 @@ import WebKit
 @MainActor
 final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "quillore"
-
-    /// The cached `AttachmentMaterializer`. Missing files still return 404 immediately;
-    /// the page downloads them with `attachments.materialize`.
-    var missingPDFResolver: (any PDFMissingFileResolver)?
 
     private var activeTasks = Set<ObjectIdentifier>()
 
@@ -21,8 +18,8 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
             finish(urlSchemeTask, id: taskID, error: URLError(.badURL))
             return
         }
-        if url.host?.lowercased() == "pdf" {
-            servePDF(urlSchemeTask, id: taskID, url: url)
+        if url.host?.lowercased() == "figure" {
+            serveFigure(urlSchemeTask, id: taskID, url: url)
             return
         }
         guard let resource = WebContentLocator.resource(forLocalURL: url) else {
@@ -56,35 +53,69 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
         task.didFailWithError(error)
     }
 
-    private func servePDF(_ task: any WKURLSchemeTask, id: ObjectIdentifier, url: URL) {
-        let method = task.request.httpMethod?.uppercased() ?? "GET"
-        let range = task.request.value(forHTTPHeaderField: "Range")
+    private func serveFigure(_ task: any WKURLSchemeTask, id: ObjectIdentifier, url: URL) {
         Task { @MainActor in
             guard self.activeTasks.contains(id) else { return }
-            if method == "OPTIONS" {
-                self.complete(task, id: id, status: 204, headers: PDFScheme.corsHeaders, body: Data())
+            let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let key = raw.removingPercentEncoding ?? raw
+            guard !key.isEmpty, !key.contains("/"), ZoteroKey.isValid(key) else {
+                self.finish(task, id: id, error: URLError(.fileDoesNotExist))
                 return
             }
-            guard method == "GET" || method == "HEAD" else {
-                let body = PDFScheme.json(["category": "method", "local_state": "missing"])
-                self.complete(task, id: id, status: 405, headers: PDFScheme.jsonHeaders, body: body)
-                return
-            }
-            let plan = await Task.detached {
-                await PDFScheme.plan(url: url, range: range)
+            let pngData: Data? = await Task.detached {
+                Self.loadOrRenderFigure(annotationKey: key)
             }.value
             guard self.activeTasks.contains(id) else { return }
-            switch plan {
-            case .bytes(let status, let headers, let body):
-                self.complete(task, id: id, status: status, headers: headers, body: method == "HEAD" ? Data() : body)
-            case .file(let file):
-                if method == "HEAD" {
-                    self.complete(task, id: id, status: file.status, headers: file.headers, body: Data())
-                } else {
-                    await self.streamFile(task, id: id, file: file)
-                }
+            guard let pngData else {
+                self.finish(task, id: id, error: URLError(.fileDoesNotExist))
+                return
             }
+            let headers = [
+                "Content-Type": "image/png",
+                "Content-Length": String(pngData.count),
+                "Cache-Control": "private, max-age=3600",
+                "Access-Control-Allow-Origin": "*",
+            ]
+            self.complete(task, id: id, status: 200, headers: headers, body: pngData)
         }
+    }
+
+    private nonisolated static func loadOrRenderFigure(annotationKey: String) -> Data? {
+        guard let vaultPath = QuilloreVaultRoot.currentPath() else { return nil }
+        let vaultRoot = URL(fileURLWithPath: vaultPath, isDirectory: true)
+        let cachedURL = PDFFigureRenderer.cacheURL(vaultRoot: vaultRoot, annotationKey: annotationKey)
+        if FileManager.default.fileExists(atPath: cachedURL.path),
+           let existing = try? Data(contentsOf: cachedURL),
+           !existing.isEmpty {
+            return existing
+        }
+        guard let store = try? AnnotationStore(vaultRoot: vaultRoot),
+              let annotation = try? store.annotation(key: annotationKey),
+              let located = try? LibraryStore.pdfAttachment(vaultRoot: vaultRoot, key: annotation.attachmentKey),
+              case .allowed(let pdfURL) = PDFByteRange.resolve(vaultRoot: vaultRoot, relativePath: located.relativePath),
+              FileManager.default.fileExists(atPath: pdfURL.path),
+              let document = PDFDocument(url: pdfURL),
+              annotation.pageIndex >= 0,
+              annotation.pageIndex < document.pageCount,
+              let page = document.page(at: annotation.pageIndex) else {
+            return nil
+        }
+        let cgRects: [CGRect] = annotation.rects.compactMap { row in
+            guard row.count >= 4 else { return nil }
+            return CGRect(
+                x: min(row[0], row[2]),
+                y: min(row[1], row[3]),
+                width: max(1, abs(row[2] - row[0])),
+                height: max(1, abs(row[3] - row[1]))
+            )
+        }
+        guard let first = cgRects.first else { return nil }
+        let pdfRect = cgRects.dropFirst().reduce(first) { $0.union($1) }
+        guard let rendered = PDFFigureRenderer.renderPNG(page: page, pdfRect: pdfRect, scale: 2.5) else {
+            return nil
+        }
+        try? PDFFigureRenderer.saveCache(data: rendered, vaultRoot: vaultRoot, annotationKey: annotationKey)
+        return rendered
     }
 
     private func complete(_ task: any WKURLSchemeTask, id: ObjectIdentifier, status: Int, headers: [String: String], body: Data) {
@@ -101,213 +132,6 @@ final class QuilloreSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         guard activeTasks.remove(id) != nil else { return }
         task.didFinish()
-    }
-
-    /// Reads the requested slice with `FileHandle` and forwards each chunk. The file is not loaded whole.
-    private func streamFile(_ task: any WKURLSchemeTask, id: ObjectIdentifier, file: PDFSchemeFile) async {
-        guard activeTasks.contains(id), let url = task.request.url,
-              let response = HTTPURLResponse(url: url, statusCode: file.status, httpVersion: "HTTP/1.1", headerFields: file.headers)
-        else {
-            activeTasks.remove(id)
-            return
-        }
-        task.didReceive(response)
-        if file.count <= 0 {
-            guard activeTasks.remove(id) != nil else { return }
-            task.didFinish()
-            return
-        }
-        let source = file.url
-        let start = file.start
-        let count = file.count
-        let chunks = AsyncStream<Data> { continuation in
-            let reader = Task.detached {
-                do {
-                    let handle = try FileHandle(forReadingFrom: source)
-                    defer { try? handle.close() }
-                    try handle.seek(toOffset: UInt64(start))
-                    var left = count
-                    while left > 0 {
-                        if Task.isCancelled { break }
-                        let data = handle.readData(ofLength: Int(min(left, 256 * 1024)))
-                        if data.isEmpty { break }
-                        left -= Int64(data.count)
-                        continuation.yield(data)
-                    }
-                } catch {
-                    continuation.finish()
-                    return
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in
-                reader.cancel()
-            }
-        }
-        for await data in chunks {
-            if !activeTasks.contains(id) { return }
-            task.didReceive(data)
-        }
-        guard activeTasks.remove(id) != nil else { return }
-        task.didFinish()
-    }
-}
-
-private struct PDFSchemeFile: Sendable {
-    var url: URL
-    var status: Int
-    var start: Int64
-    var count: Int64
-    var headers: [String: String]
-}
-
-private enum PDFSchemePlan: Sendable {
-    case bytes(status: Int, headers: [String: String], body: Data)
-    case file(PDFSchemeFile)
-}
-
-/// Looks up `quillore://pdf/<key>` and decides the HTTP response. File bytes are read later.
-private enum PDFScheme {
-    static let corsHeaders = [
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "Range",
-        "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range, Content-Type",
-        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    ]
-
-    static var jsonHeaders: [String: String] {
-        var headers = corsHeaders
-        headers["Content-Type"] = "application/json"
-        headers["Cache-Control"] = "no-store"
-        return headers
-    }
-
-    static func plan(url: URL, range: String?) async -> PDFSchemePlan {
-        guard let key = attachmentKey(url) else {
-            return status(400, ["category": "invalid_key", "local_state": "missing"])
-        }
-        guard let vault = QuilloreVaultRoot.currentPath() else {
-            return status(404, ["category": "vault", "local_state": "missing"])
-        }
-        let root = URL(fileURLWithPath: vault, isDirectory: true)
-        let located: PDFAttachmentLocation?
-        do {
-            located = try LibraryStore.pdfAttachment(vaultRoot: root, key: key)
-        } catch {
-            return status(404, missing(localState: "missing", downloadable: false))
-        }
-        guard let located else {
-            return status(404, missing(localState: "missing", downloadable: false))
-        }
-        let relative = located.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !relative.isEmpty else {
-            return status(404, missing(localState: located.localState, downloadable: downloadable(vaultRoot: root, key: key)))
-        }
-        guard case .allowed(let resolved) = PDFByteRange.resolve(vaultRoot: root, relativePath: relative) else {
-            return status(403, ["category": "forbidden", "local_state": located.localState])
-        }
-        let file = resolved
-        if !isRegularFile(file) {
-            return status(404, missing(localState: located.localState, downloadable: downloadable(vaultRoot: root, key: key)))
-        }
-        let length = fileLength(file)
-        switch PDFByteRange.parse(header: range, fileLength: length) {
-        case .unsatisfiable:
-            var headers = corsHeaders
-            headers["Content-Type"] = "application/pdf"
-            headers["Accept-Ranges"] = "bytes"
-            headers["Content-Range"] = "bytes */\(length)"
-            headers["Content-Length"] = "0"
-            headers["Cache-Control"] = "no-store"
-            return .bytes(status: 416, headers: headers, body: Data())
-        case .complete:
-            noteAccess(vaultRoot: root, key: key)
-            return .file(PDFSchemeFile(
-                url: file,
-                status: 200,
-                start: 0,
-                count: length,
-                headers: fileHeaders(status: 200, start: 0, count: length, total: length)
-            ))
-        case .partial(let start, let end):
-            if start == 0 {
-                noteAccess(vaultRoot: root, key: key)
-            }
-            let count = end - start + 1
-            return .file(PDFSchemeFile(
-                url: file,
-                status: 206,
-                start: start,
-                count: count,
-                headers: fileHeaders(status: 206, start: start, count: count, total: length)
-            ))
-        }
-    }
-
-    private static func noteAccess(vaultRoot: URL, key: String) {
-        Task.detached(priority: .utility) {
-            try? AttachmentAccessRecorder.record(vaultRoot: vaultRoot, attachmentKey: key)
-        }
-    }
-
-    private static func attachmentKey(_ url: URL) -> String? {
-        let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !raw.isEmpty, !raw.contains("/") else { return nil }
-        let key = raw.removingPercentEncoding ?? raw
-        return ZoteroKey.isValid(key) ? key : nil
-    }
-
-    private static func missing(localState: String, downloadable: Bool) -> [String: Any] {
-        [
-            "category": "missing",
-            "downloadable": downloadable,
-            "local_state": localState,
-        ]
-    }
-
-    /// Backend configured and a remote blob record exists.
-    private static func downloadable(vaultRoot: URL, key: String) -> Bool {
-        guard let facts = try? PDFAttachmentAvailability.facts(vaultRoot: vaultRoot, key: key) else { return false }
-        let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
-        return PDFAttachmentAvailability.isDownloadable(
-            backendConfigured: PDFAttachmentAvailability.backendConfigured(config),
-            remoteBackend: facts.remoteBackend,
-            linkMode: facts.linkMode,
-            zoteroConfigured: false
-        )
-    }
-
-    private static func status(_ code: Int, _ object: [String: Any]) -> PDFSchemePlan {
-        var headers = jsonHeaders
-        let body = json(object)
-        headers["Content-Length"] = String(body.count)
-        return .bytes(status: code, headers: headers, body: body)
-    }
-
-    static func json(_ object: [String: Any]) -> Data {
-        (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
-    }
-
-    private static func fileHeaders(status: Int, start: Int64, count: Int64, total: Int64) -> [String: String] {
-        var headers = corsHeaders
-        headers["Content-Type"] = "application/pdf"
-        headers["Accept-Ranges"] = "bytes"
-        headers["Content-Length"] = String(count)
-        headers["Cache-Control"] = "no-store"
-        if status == 206 {
-            let end = count > 0 ? start + count - 1 : start
-            headers["Content-Range"] = "bytes \(start)-\(end)/\(total)"
-        }
-        return headers
-    }
-
-    private static func isRegularFile(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-    }
-
-    private static func fileLength(_ url: URL) -> Int64 {
-        let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        return Int64(size ?? 0)
     }
 }
 
@@ -369,17 +193,14 @@ final class AttachmentDownloadCenter {
     static let shared = AttachmentDownloadCenter()
 
     private let bridges = NSHashTable<QuilloreBridge>.weakObjects()
-    private let schemeHandlers = NSHashTable<QuilloreSchemeHandler>.weakObjects()
     private let cache = AttachmentMaterializerCache()
     private let clock = ContinuousClock()
     private var lastEmit: [String: ContinuousClock.Instant] = [:]
     private var closedEpochs: Set<String> = []
     private var nextEpoch = 0
 
-    func attach(bridge: QuilloreBridge, schemeHandler: QuilloreSchemeHandler) {
+    func attach(bridge: QuilloreBridge) {
         bridges.add(bridge)
-        schemeHandlers.add(schemeHandler)
-        Task { await self.refreshResolver() }
     }
 
     func materialize(attachmentKey: String) async -> SettingsReply {
@@ -395,9 +216,6 @@ final class AttachmentDownloadCenter {
         let box = DownloadByteBox()
         do {
             let made = try await cache.materializer(for: root)
-            for handler in schemeHandlers.allObjects {
-                handler.missingPDFResolver = made
-            }
             guard let made else {
                 let reply = SettingsReply.failure(LocalizedBridgeError(message: "未配置附件存储，无法下载", category: "unavailable"))
                 emit(key: attachmentKey, epoch: epoch, state: "failed", bytes: 0, total: 0, message: Self.replyMessage(reply), force: true)
@@ -432,26 +250,6 @@ final class AttachmentDownloadCenter {
 
     func sharedMaterializer(vaultRoot: URL) async -> AttachmentMaterializer? {
         try? await cache.materializer(for: vaultRoot)
-    }
-
-    private func refreshResolver() async {
-        guard let path = QuilloreVaultRoot.currentPath() else {
-            for handler in schemeHandlers.allObjects {
-                handler.missingPDFResolver = nil
-            }
-            return
-        }
-        let root = URL(fileURLWithPath: path, isDirectory: true)
-        do {
-            let resolved = try await cache.materializer(for: root)
-            for handler in schemeHandlers.allObjects {
-                handler.missingPDFResolver = resolved
-            }
-        } catch {
-            for handler in schemeHandlers.allObjects {
-                handler.missingPDFResolver = nil
-            }
-        }
     }
 
     private func openEpoch(_ key: String) -> Int {

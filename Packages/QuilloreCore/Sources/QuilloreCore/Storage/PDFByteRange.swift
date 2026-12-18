@@ -16,26 +16,6 @@ public enum PDFVaultPath: Equatable, Sendable {
     case rejected
 }
 
-/// Downloads a missing attachment into the vault.
-///
-/// `materialize(attachmentKey:relativePath:localState:)` is the original lookup used by
-/// `quillore://pdf`. The progress overload is optional for callers that can show transfer UI.
-public protocol PDFMissingFileResolver: Sendable {
-    func materialize(attachmentKey: String, relativePath: String, localState: String) async throws -> URL
-    func materialize(attachmentKey: String, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> URL
-}
-
-extension PDFMissingFileResolver {
-    /// Default ignores progress and uses the path already stored for the attachment.
-    public func materialize(
-        attachmentKey: String,
-        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
-    ) async throws -> URL {
-        _ = onProgress
-        return try await materialize(attachmentKey: attachmentKey, relativePath: "", localState: "missing")
-    }
-}
-
 /// Pure range parsing and vault path checks for `quillore://pdf/<key>`.
 public enum PDFByteRange {
     /// Parse one `Range` header.
@@ -94,15 +74,6 @@ public enum PDFByteRange {
         let filePath = resolved.storagePath
         guard filePath.hasPrefix(libraryPrefix) else { return .rejected }
         return .allowed(resolved)
-    }
-
-    /// Whether `file` still sits inside `<vault>/library/` after symlink resolution.
-    public static func contains(vaultRoot: URL, file: URL) -> Bool {
-        let library = vaultRoot.standardizedFileURL
-            .appendingPathComponent("library", isDirectory: true)
-            .resolvingSymlinksInPath()
-        let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
-        return resolved.storagePath.hasPrefix(directoryPrefix(library))
     }
 
     private static func byteSpec(_ header: String) -> String? {

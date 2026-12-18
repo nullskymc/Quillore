@@ -78,14 +78,114 @@ enum EditBridge {
         }
     }
 
-    static func deleteItem(key: String) -> SettingsReply {
+    static func updateItemState(
+        key: String,
+        starred: Bool?,
+        readStatus: PatchField<String>,
+        coverAnnotationKey: PatchField<String>
+    ) -> SettingsReply {
         switch openStore() {
         case .reply(let reply):
             return reply
         case .store(let store):
             do {
-                try store.deleteItem(key: key)
+                try store.updateItemState(
+                    key: key,
+                    starred: starred,
+                    readStatus: readStatus,
+                    coverAnnotationKey: coverAnnotationKey
+                )
                 return .success(ItemKeyResult(itemKey: key))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func trashItems(keys: [String]) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.trashItems(keys: keys)
+                return .success(ItemKeysResult(itemKeys: keys))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func restoreItems(keys: [String]) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.restoreItems(keys: keys)
+                return .success(ItemKeysResult(itemKeys: keys))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func purgeItems(keys: [String]) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.purgeItems(keys: keys)
+                return .success(ItemKeysResult(itemKeys: keys))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func batchOrganize(_ request: BatchOrganizeRequest) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.batchOrganize(
+                    itemKeys: request.itemKeys,
+                    addCollections: request.addCollections,
+                    removeCollections: request.removeCollections,
+                    addTags: request.addTags,
+                    removeTags: request.removeTags
+                )
+                return .success(ItemKeysResult(itemKeys: request.itemKeys))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func renameTag(from: String, to: String) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.renameTag(from: from, to: to)
+                return .success(TagRenameResult(from: from, to: to))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func deleteTag(_ tag: String) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.deleteTag(tag)
+                return .success(TagDeleteResult(tag: tag))
             } catch {
                 return reply(for: error)
             }
@@ -147,36 +247,6 @@ enum EditBridge {
                 return .success(AttachedPDFResult(cancelled: false, attachmentKey: attachmentKey))
             } catch {
                 return reply(for: error)
-            }
-        }
-    }
-
-    static func deleteAttachment(attachmentKey: String) -> SettingsReply {
-        switch openStore() {
-        case .reply(let reply):
-            return reply
-        case .store(let store):
-            do {
-                try store.deleteAttachment(attachmentKey: attachmentKey)
-                return .success(AttachmentKeyResult(attachmentKey: attachmentKey))
-            } catch {
-                return reply(for: error)
-            }
-        }
-    }
-
-    static func resolveAttachmentURL(attachmentKey: String) -> Result<URL, SettingsReply> {
-        switch openStore() {
-        case .reply(let reply):
-            return .failure(reply)
-        case .store(let store):
-            do {
-                guard let url = try store.attachmentFileURL(attachmentKey: attachmentKey) else {
-                    return .failure(.failure(LocalizedBridgeError(message: "找不到本地附件文件", category: "notFound")))
-                }
-                return .success(url)
-            } catch {
-                return .failure(reply(for: error))
             }
         }
     }
@@ -320,6 +390,66 @@ enum EditBridge {
         let collectionKey = try requiredString(params, key: "collectionKey", message: "请指定分类")
         let name = try requiredString(params, key: "name", message: "请输入分类名称")
         return (collectionKey, name)
+    }
+
+    static func parseUpdateItemState(_ params: [String: Any]) throws -> (
+        itemKey: String,
+        starred: Bool?,
+        readStatus: PatchField<String>,
+        coverAnnotationKey: PatchField<String>
+    ) {
+        let itemKey = try requiredString(params, key: "itemKey", message: "请指定文献")
+        let starred: Bool?
+        if let rawStarred = params["starred"], !(rawStarred is NSNull) {
+            guard let boolVal = rawStarred as? Bool else {
+                throw LibraryError.invalidArgument("星标参数格式不正确")
+            }
+            starred = boolVal
+        } else {
+            starred = nil
+        }
+        let readStatus = try parsePatchString(params, key: "readStatus")
+        let coverAnnotationKey = try parsePatchString(params, key: "coverAnnotationKey")
+        return (itemKey, starred, readStatus, coverAnnotationKey)
+    }
+
+    static func parseItemKeys(_ params: [String: Any]) throws -> [String] {
+        let keys = try stringList(params["itemKeys"], message: "文献列表格式不正确")
+        guard !keys.isEmpty else {
+            throw LibraryError.invalidArgument("请至少选择一篇文献")
+        }
+        return keys
+    }
+
+    static func parseBatchOrganize(_ params: [String: Any]) throws -> BatchOrganizeRequest {
+        let itemKeys = try parseItemKeys(params)
+        return BatchOrganizeRequest(
+            itemKeys: itemKeys,
+            addCollections: try stringList(params["addCollections"], message: "分类参数格式不正确"),
+            removeCollections: try stringList(params["removeCollections"], message: "分类参数格式不正确"),
+            addTags: try stringList(params["addTags"], message: "标签参数格式不正确"),
+            removeTags: try stringList(params["removeTags"], message: "标签参数格式不正确")
+        )
+    }
+
+    static func parseRenameTag(_ params: [String: Any]) throws -> (from: String, to: String) {
+        let from = try requiredString(params, key: "from", message: "请指定原标签名")
+        let to = try requiredString(params, key: "to", message: "请输入新标签名")
+        return (from, to)
+    }
+
+    private static func parsePatchString(_ params: [String: Any], key: String) throws -> PatchField<String> {
+        guard params.keys.contains(key), let value = params[key] else {
+            return .unchanged
+        }
+        if value is NSNull {
+            return .clear
+        }
+        guard let text = value as? String else {
+            throw LibraryError.invalidArgument("参数 \(key) 格式不正确")
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? .clear : .set(trimmed)
     }
 
     static func requiredString(_ params: [String: Any], key: String, message: String) throws -> String {
@@ -476,10 +606,6 @@ private struct AttachedPDFResult: Encodable {
     var attachmentKey: String
 }
 
-private struct AttachmentKeyResult: Encodable {
-    var attachmentKey: String
-}
-
 private struct RenamedCollectionResult: Encodable {
     var key: String
     var name: String
@@ -487,4 +613,310 @@ private struct RenamedCollectionResult: Encodable {
 
 private struct DeletedCollectionResult: Encodable {
     var collectionKey: String
+}
+
+private struct ItemKeysResult: Encodable {
+    var itemKeys: [String]
+}
+
+struct BatchOrganizeRequest: Sendable {
+    var itemKeys: [String]
+    var addCollections: [String]
+    var removeCollections: [String]
+    var addTags: [String]
+    var removeTags: [String]
+}
+
+private struct TagRenameResult: Encodable {
+    var from: String
+    var to: String
+}
+
+private struct TagDeleteResult: Encodable {
+    var tag: String
+}
+
+extension EditBridge {
+    static func refreshMetadata(itemKey: String, apply: Bool) async -> SettingsReply {
+        switch validatedVaultURL() {
+        case .failure(let reply):
+            return reply
+        case .success(let vaultRoot):
+            do {
+                let service = IngestService(transport: URLSessionHTTPTransport())
+                let proposal = try await service.proposeMetadataRefresh(vaultRoot: vaultRoot, itemKey: itemKey)
+                if apply, !proposal.changes.isEmpty {
+                    let store = try LibraryStore(vaultRoot: vaultRoot)
+                    try store.updateItem(key: itemKey, patch: proposal.patch)
+                    _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
+                }
+                return .success(MetadataRefreshReply(
+                    source: proposal.source,
+                    changes: proposal.changes,
+                    applied: apply && !proposal.changes.isEmpty
+                ))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func setAutoExportBib(collectionKey: String, outputPath: String?, enabled: Bool) -> SettingsReply {
+        let configStore = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+        do {
+            if !enabled {
+                try configStore.removeAutoExportBibRule(collectionKey: collectionKey)
+                let rules = try configStore.autoExportBibRules()
+                return .success(AutoExportBibSetReply(cancelled: false, rule: nil, rules: rules))
+            }
+            guard let outputPath, !outputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(LocalizedBridgeError(message: "请选择导出 refs.bib 路径", category: "invalidFormat"))
+            }
+            let rule = AutoExportBibRule(collectionKey: collectionKey, outputPath: outputPath, enabled: true)
+            try configStore.setAutoExportBibRule(rule)
+            if let vault = QuilloreVaultRoot.currentPath(),
+               let store = try? LibraryStore(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true)) {
+                _ = try? AutoExportBibRunner.export(rule: rule, store: store)
+            }
+            let rules = try configStore.autoExportBibRules()
+            return .success(AutoExportBibSetReply(cancelled: false, rule: rule, rules: rules))
+        } catch {
+            return reply(for: error)
+        }
+    }
+
+    static func listConflicts() -> SettingsReply {
+        switch validatedVaultURL() {
+        case .failure(let reply):
+            return reply
+        case .success(let vaultRoot):
+            do {
+                let entries = try SyncConflictResolver.list(vaultRoot: vaultRoot)
+                return .success(ConflictListReply(conflicts: entries))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func resolveConflict(id: String, strategyRaw: String, mergedContent: String?) -> SettingsReply {
+        guard let strategy = SyncConflictResolutionStrategy(rawValue: strategyRaw) else {
+            return .failure(LocalizedBridgeError(message: "未知的冲突解决策略", category: "invalidFormat"))
+        }
+        switch validatedVaultURL() {
+        case .failure(let reply):
+            return reply
+        case .success(let vaultRoot):
+            do {
+                try SyncConflictResolver.resolve(
+                    vaultRoot: vaultRoot,
+                    id: id,
+                    strategy: strategy,
+                    mergedContent: mergedContent
+                )
+                return .success(ConflictResolveReply(id: id, resolved: true))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+}
+
+private struct MetadataRefreshReply: Encodable {
+    var source: String
+    var changes: [MetadataFieldDiff]
+    var applied: Bool
+}
+
+private struct AutoExportBibSetReply: Encodable {
+    var cancelled: Bool
+    var rule: AutoExportBibRule?
+    var rules: [AutoExportBibRule]
+}
+
+private struct ConflictListReply: Encodable {
+    var conflicts: [SyncConflictEntry]
+}
+
+private struct ConflictResolveReply: Encodable {
+    var id: String
+    var resolved: Bool
+}
+
+/// Manages background batch ingest of `.pdf`, `.bib`, and deep-link `quillore://ingest` jobs.
+@MainActor
+final class IngestQueueManager {
+    static let shared = IngestQueueManager()
+
+    private struct JobSpec: Sendable {
+        var jobId: String
+        var source: String
+        var title: String
+        var isBibTeX: Bool
+        var collectionKeys: [String]
+        var tags: [String]
+    }
+
+    private weak var bridge: QuilloreBridge?
+    private var pending: [JobSpec] = []
+    private var activeCount = 0
+    private let maxConcurrent = 2
+
+    private init() {}
+
+    func attach(bridge: QuilloreBridge) {
+        self.bridge = bridge
+    }
+
+    func enqueueFiles(_ urls: [URL], collectionKeys: [String], tags: [String]) {
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            let jobId = UUID().uuidString
+            let spec = JobSpec(
+                jobId: jobId,
+                source: url.path,
+                title: url.lastPathComponent,
+                isBibTeX: ext == "bib",
+                collectionKeys: collectionKeys,
+                tags: tags
+            )
+            pending.append(spec)
+            emit(jobId: jobId, source: spec.source, title: spec.title, status: "queued")
+        }
+        pump()
+    }
+
+    func enqueueSources(_ sources: [String], collectionKeys: [String], tags: [String]) {
+        for raw in sources {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let isBib = trimmed.lowercased().hasSuffix(".bib")
+            let jobId = UUID().uuidString
+            let label = URL(string: trimmed)?.lastPathComponent.isEmpty == false
+                ? (URL(string: trimmed)?.lastPathComponent ?? trimmed)
+                : trimmed
+            let spec = JobSpec(
+                jobId: jobId,
+                source: trimmed,
+                title: label,
+                isBibTeX: isBib,
+                collectionKeys: collectionKeys,
+                tags: tags
+            )
+            pending.append(spec)
+            emit(jobId: jobId, source: trimmed, title: label, status: "queued")
+        }
+        pump()
+    }
+
+    private func pump() {
+        while activeCount < maxConcurrent, !pending.isEmpty {
+            let spec = pending.removeFirst()
+            activeCount += 1
+            emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "running")
+            Task { @MainActor [weak self] in
+                await self?.execute(spec)
+            }
+        }
+    }
+
+    private func execute(_ spec: JobSpec) async {
+        defer {
+            activeCount = max(0, activeCount - 1)
+            pump()
+        }
+        guard let vaultPath = QuilloreVaultRoot.currentPath() else {
+            emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: "尚未连接文献库")
+            return
+        }
+        let vaultRoot = URL(fileURLWithPath: vaultPath, isDirectory: true)
+        if spec.isBibTeX {
+            let outcome = await Task.detached { () -> Result<BibTeXImportSummary, Error> in
+                do {
+                    let store = try LibraryStore(vaultRoot: vaultRoot)
+                    let summary = try store.importBibTeX(
+                        from: URL(fileURLWithPath: spec.source),
+                        collectionKeys: spec.collectionKeys,
+                        tags: spec.tags
+                    )
+                    _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
+                    return .success(summary)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch outcome {
+            case .success(let summary):
+                emit(
+                    jobId: spec.jobId,
+                    source: spec.source,
+                    title: "\(spec.title) (\(summary.importedCount))",
+                    status: "done",
+                    itemKey: summary.itemKeys.first,
+                    duplicate: summary.importedCount == 0 && summary.duplicateCount > 0
+                )
+                notifyVaultUpdated()
+            case .failure(let error):
+                emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: String(describing: error))
+            }
+            return
+        }
+
+        let outcome = await Task.detached { () -> Result<IngestedItemSummary, Error> in
+            do {
+                let summary = try await LibraryStore.ingestSourceIntoVault(
+                    vaultRoot: vaultRoot,
+                    source: spec.source,
+                    collectionKeys: spec.collectionKeys,
+                    tags: spec.tags
+                )
+                _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
+                return .success(summary)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch outcome {
+        case .success(let summary):
+            emit(
+                jobId: spec.jobId,
+                source: spec.source,
+                title: summary.title,
+                status: "done",
+                itemKey: summary.itemKey,
+                duplicate: summary.duplicate
+            )
+            notifyVaultUpdated()
+        case .failure(let error):
+            let msg = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: msg)
+        }
+    }
+
+    private func notifyVaultUpdated() {
+        bridge?.notifyVaultDidChange()
+        DarwinVaultChangeNotifier().vaultDidChange()
+    }
+
+    private func emit(
+        jobId: String,
+        source: String,
+        title: String,
+        status: String,
+        itemKey: String? = nil,
+        duplicate: Bool? = nil,
+        error: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "jobId": jobId,
+            "source": source,
+            "title": title,
+            "status": status,
+        ]
+        if let itemKey { payload["itemKey"] = itemKey }
+        if let duplicate { payload["duplicate"] = duplicate }
+        if let error { payload["error"] = error }
+        bridge?.emit(name: "ingest.progress", payload: payload)
+    }
 }

@@ -20,13 +20,15 @@ type Pending = {
 let openSettingsImpl = (): void => {}
 let syncStatusImpl = (_payload: unknown): void => {}
 let attachmentDownloadImpl = (_payload: unknown): void => {}
-let onboardingProgressImpl = (_payload: unknown): void => {}
 let modelProgressImpl = (_payload: unknown): void => {}
 let pdfStateImpl = (_payload: unknown): void => {}
 let annotationsChangedImpl = (_payload: unknown): void => {}
 let pdfShortcutImpl = (_payload: unknown): void => {}
 let pdfErrorImpl = (_payload: unknown): void => {}
+let pdfExcerptToNoteImpl = (_payload: unknown): void => {}
 let deepLinkImpl = (_payload: unknown): void => {}
+let ingestProgressImpl = (_payload: unknown): void => {}
+let externalFileDragImpl = (_payload: unknown): void => {}
 
 export function setPdfStateListener(handler: (payload: unknown) => void): void {
   pdfStateImpl = handler
@@ -44,16 +46,24 @@ export function setPdfErrorListener(handler: (payload: unknown) => void): void {
   pdfErrorImpl = handler
 }
 
+export function setPdfExcerptToNoteListener(handler: (payload: unknown) => void): void {
+  pdfExcerptToNoteImpl = handler
+}
+
 export function setDeepLinkListener(handler: (payload: unknown) => void): void {
   deepLinkImpl = handler
 }
 
-export function setModelProgressListener(handler: (payload: unknown) => void): void {
-  modelProgressImpl = handler
+export function setIngestProgressListener(handler: (payload: unknown) => void): void {
+  ingestProgressImpl = handler
 }
 
-export function setOnboardingProgressListener(handler: (payload: unknown) => void): void {
-  onboardingProgressImpl = handler
+export function setExternalFileDragListener(handler: (payload: unknown) => void): void {
+  externalFileDragImpl = handler
+}
+
+export function setModelProgressListener(handler: (payload: unknown) => void): void {
+  modelProgressImpl = handler
 }
 
 export function setAttachmentDownloadListener(handler: (payload: unknown) => void): void {
@@ -112,7 +122,7 @@ function nextId(): string {
   return `q-${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
-export function formatVersion(result: unknown): string {
+function formatVersion(result: unknown): string {
   if (typeof result === "string") return result.trim()
   if (typeof result === "number" && Number.isFinite(result)) return String(result)
   if (result && typeof result === "object") {
@@ -193,13 +203,15 @@ window.quillore = {
     if (typeof event === "string") {
       if (event === "sync.status") syncStatusImpl(payload)
       if (event === "attachment.download") attachmentDownloadImpl(payload)
-      if (event === "onboarding.progress") onboardingProgressImpl(payload)
       if (event === "model.progress") modelProgressImpl(payload)
       if (event === "pdf.state") pdfStateImpl(payload)
       if (event === "annotations.changed") annotationsChangedImpl(payload)
       if (event === "pdf.shortcut") pdfShortcutImpl(payload)
       if (event === "pdf.error") pdfErrorImpl(payload)
+      if (event === "pdf.excerptToNote") pdfExcerptToNoteImpl(payload)
       if (event === "app.deepLink") deepLinkImpl(payload)
+      if (event === "ingest.progress") ingestProgressImpl(payload)
+      if (event === "window.externalFileDrag") externalFileDragImpl(payload)
       if (event === "window.state" && payload && typeof payload === "object") {
         const state = payload as { nativeVibrancy?: unknown; focused?: unknown; fullscreen?: unknown }
         const root = document.documentElement

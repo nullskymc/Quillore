@@ -37,7 +37,7 @@ final class QuilloreHostView: NSView {
     static let readerWindowIdentifierPrefix = "quillore.reader."
 
     let bridge: QuilloreBridge
-    let webView: WKWebView
+    let webView: QuilloreWebView
     let pdfContainer: NativePDFContainerView
     let detachedRequest: ReaderWindowRequest?
     private let schemeHandler: QuilloreSchemeHandler
@@ -91,12 +91,16 @@ final class QuilloreHostView: NSView {
 
         bridge.webView = webView
         bridge.pdfContainer = pdfContainer
+        webView.externalDropHost = self
+        pdfContainer.setExternalDropHost(self)
+        registerForDraggedTypes([.fileURL])
         bridge.onSetWindowTitle = { [weak self] title in
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             self?.window?.title = trimmed.isEmpty ? "Quillore" : trimmed
         }
         if detachedRequest == nil {
             BackgroundSync.shared.attach(bridge: bridge)
+            IngestQueueManager.shared.attach(bridge: bridge)
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(openSettingsFromMenu),
@@ -112,7 +116,7 @@ final class QuilloreHostView: NSView {
         } else if let request = detachedRequest {
             AppDelegate.shared?.registerDetachedHost(self, itemKey: request.itemKey)
         }
-        AttachmentDownloadCenter.shared.attach(bridge: bridge, schemeHandler: schemeHandler)
+        AttachmentDownloadCenter.shared.attach(bridge: bridge)
         navigation.onFinish = { [weak self] in
             guard let self else { return }
             self.isPageLoaded = true
@@ -256,18 +260,15 @@ final class QuilloreHostView: NSView {
         switch WebContentLocator.resolve() {
         case .remote(let url):
             navigation.allowedRemote = url
-            navigation.allowedDirectory = nil
             webView.load(URLRequest(url: appendDetachedQuery(to: url)))
         case .dist:
-            // file:// pages cannot load ES modules or module workers (pdf.js), so the
+            // file:// pages cannot load ES modules or module workers, so the
             // bundle is served from the same tree through quillore://app/.
             navigation.allowedRemote = nil
-            navigation.allowedDirectory = nil
             let base = URL(string: "\(QuilloreSchemeHandler.scheme)://app/index.html")!
             webView.load(URLRequest(url: appendDetachedQuery(to: base)))
         case .fallback:
             navigation.allowedRemote = nil
-            navigation.allowedDirectory = nil
             showFallback(reason: "找不到阅读器页面")
         }
     }
@@ -313,11 +314,6 @@ final class QuilloreHostView: NSView {
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private static let paper = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 27.0 / 255.0, green: 27.0 / 255.0, blue: 29.0 / 255.0, alpha: 1)
-            : NSColor(srgbRed: 236.0 / 255.0, green: 236.0 / 255.0, blue: 239.0 / 255.0, alpha: 1)
-    }
     private var showingFallback = false
 
     private static var fallbackDocument: String {
@@ -340,22 +336,81 @@ final class QuilloreHostView: NSView {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
+    static func extractExternalDropURLs(from sender: NSDraggingInfo) -> [URL] {
+        guard sender.draggingSource == nil else { return [] }
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+            return []
+        }
+        return urls.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "pdf" || ext == "bib"
+        }
+    }
+
+    func handleExternalDraggingEntered(_ urls: [URL]) -> NSDragOperation {
+        let exts = Array(Set(urls.map { $0.pathExtension.lowercased() })).sorted()
+        bridge.emit(name: "window.externalFileDrag", payload: [
+            "active": true,
+            "count": urls.count,
+            "extensions": exts,
+        ])
+        return .copy
+    }
+
+    func handleExternalDraggingExited() {
+        bridge.emit(name: "window.externalFileDrag", payload: [
+            "active": false,
+            "count": 0,
+            "extensions": [],
+        ])
+    }
+
+    func handleExternalPerformDrop(_ urls: [URL]) -> Bool {
+        handleExternalDraggingExited()
+        guard !urls.isEmpty else { return false }
+        IngestQueueManager.shared.enqueueFiles(urls, collectionKeys: [], tags: [])
+        return true
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = Self.extractExternalDropURLs(from: sender)
+        guard !urls.isEmpty else { return super.draggingEntered(sender) }
+        return handleExternalDraggingEntered(urls)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = Self.extractExternalDropURLs(from: sender)
+        return urls.isEmpty ? super.draggingUpdated(sender) : .copy
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        handleExternalDraggingExited()
+        super.draggingExited(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = Self.extractExternalDropURLs(from: sender)
+        guard !urls.isEmpty else { return super.performDragOperation(sender) }
+        return handleExternalPerformDrop(urls)
+    }
+
     private static func makeWebView(
         bridge: QuilloreBridge,
         schemeHandler: QuilloreSchemeHandler,
         navigation: QuilloreNavigationGuard
-    ) -> WKWebView {
+    ) -> QuilloreWebView {
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(schemeHandler, forURLScheme: QuilloreSchemeHandler.scheme)
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.isElementFullscreenEnabled = false
         QuilloreBridge.installScripts(on: configuration.userContentController, bridge: bridge)
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 840), configuration: configuration)
-        webView.underPageBackgroundColor = paper
+        let webView = QuilloreWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 840), configuration: configuration)
         webView.allowsMagnification = false
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = navigation
         webView.uiDelegate = navigation
+        webView.registerForDraggedTypes([.fileURL])
         #if DEBUG
         webView.isInspectable = true
         #endif
@@ -366,7 +421,6 @@ final class QuilloreHostView: NSView {
 @MainActor
 final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegate {
     var allowedRemote: URL?
-    var allowedDirectory: URL?
     var onFinish: (() -> Void)?
     var onTerminate: (() -> Void)?
     var onFailure: ((Error) -> Void)?
@@ -451,7 +505,6 @@ final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegat
         guard let url = navigationAction.request.url else { return .cancel }
         if url.scheme?.lowercased() == QuilloreSchemeHandler.scheme { return .allow }
         if url.isFileURL {
-            if fileAllowed(url) { return .allow }
             if navigationAction.navigationType == .linkActivated {
                 NSWorkspace.shared.open(url)
             }
@@ -490,14 +543,6 @@ final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegat
         onFailure?(error)
     }
 
-    private func fileAllowed(_ url: URL) -> Bool {
-        guard let root = allowedDirectory?.standardizedFileURL else { return false }
-        let file = url.standardizedFileURL
-        if file.path == root.path { return true }
-        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        return file.path.hasPrefix(prefix)
-    }
-
     private func sameOrigin(_ url: URL, _ allowed: URL) -> Bool {
         guard url.scheme?.lowercased() == allowed.scheme?.lowercased(),
               url.host?.lowercased() == allowed.host?.lowercased()
@@ -519,8 +564,8 @@ final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegat
 /// the thin top edge fall through to the page.
 final class TitlebarDragStrip: NSView {
     static let height: CGFloat = 28
-    private static let leadingLane: CGFloat = 92
-    private static let topEdge: CGFloat = 8
+    private static let leadingLane: CGFloat = 84
+    private static let topEdge: CGFloat = 6
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
@@ -547,5 +592,38 @@ final class TitlebarDragStrip: NSView {
             return
         }
         window.performDrag(with: event)
+    }
+}
+
+/// Forwards external Finder `.pdf`/`.bib` file drops to `QuilloreHostView` while preserving internal DOM drag-drop.
+@MainActor
+final class QuilloreWebView: WKWebView {
+    weak var externalDropHost: QuilloreHostView?
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
+        if !urls.isEmpty, let host = externalDropHost {
+            return host.handleExternalDraggingEntered(urls)
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
+        if !urls.isEmpty { return .copy }
+        return super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        externalDropHost?.handleExternalDraggingExited()
+        super.draggingExited(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
+        if !urls.isEmpty, let host = externalDropHost {
+            return host.handleExternalPerformDrop(urls)
+        }
+        return super.performDragOperation(sender)
     }
 }

@@ -6,7 +6,15 @@ extension LibraryStore {
         try database.read { db in
             let collections = try Self.fetchCollections(db)
             let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
-            let memberships = try Row.fetchAll(db, sql: "SELECT collection_key, item_key FROM collection_items")
+            let memberships = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT ci.collection_key, ci.item_key
+                FROM collection_items ci
+                JOIN items i ON i.zotero_key = ci.item_key
+                WHERE i.trashed_at IS NULL
+                """
+            )
             var direct: [String: Set<String>] = [:]
             for row in memberships {
                 let collection: String = row["collection_key"]
@@ -46,7 +54,8 @@ extension LibraryStore {
                 db,
                 sql: """
                 SELECT COUNT(*) FROM items i
-                WHERE NOT EXISTS (
+                WHERE i.trashed_at IS NULL
+                  AND NOT EXISTS (
                     SELECT 1 FROM collection_items ci WHERE ci.item_key = i.zotero_key
                 )
                 """
@@ -322,7 +331,7 @@ extension LibraryStore {
             throw LibraryError.invalidArgument("--keys must include at least one id")
         }
         return try database.read { db in
-            var keys = Set(try String.fetchAll(db, sql: "SELECT zotero_key FROM items"))
+            var keys = Set(try String.fetchAll(db, sql: "SELECT zotero_key FROM items WHERE trashed_at IS NULL"))
             if let collection {
                 let collectionKey = try Self.resolveCollectionKey(collection, db: db)
                 keys.formIntersection(try Self.itemKeys(in: collectionKey, db: db))
@@ -598,6 +607,7 @@ extension LibraryStore {
             sql: """
             SELECT zotero_key, cite_key, title, year, item_type, creators_json, created_at
             FROM items
+            WHERE trashed_at IS NULL
             """
         )
         let memberships = try Row.fetchAll(db, sql: "SELECT collection_key, item_key FROM collection_items")
@@ -662,7 +672,7 @@ extension LibraryStore {
         }
     }
 
-    private static func syncItemSnapshot(_ db: Database, itemKey: String) throws {
+    static func syncItemSnapshot(_ db: Database, itemKey: String) throws {
         guard let row = try Row.fetchOne(
             db,
             sql: "SELECT raw_zotero_json, version FROM items WHERE zotero_key = ?",

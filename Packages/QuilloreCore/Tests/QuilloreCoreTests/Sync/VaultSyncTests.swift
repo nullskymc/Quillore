@@ -72,6 +72,88 @@ final class VaultSyncTests: XCTestCase {
         XCTAssertTrue(phases.values.contains(.done))
     }
 
+    func testSkipsLoadingEmbedderWhenNothingNeedsIndexing() async throws {
+        let box = try BlobSyncFixture.make()
+        let oldFile = try BlobSyncFixture.addItem(
+            box,
+            itemKey: "ITEMOLD1",
+            attachmentKey: "ATTOLD01",
+            title: "Old Paper",
+            text: "already indexed",
+            localState: "present"
+        )
+        let oldDigest = try ContentHash.sha256Hex(file: oldFile)
+        let oldKey = BlobSyncFixture.folder(key: "ITEMOLD1", title: "Old Paper") + "/paper.pdf"
+        try box.store.database.write { db in
+            try db.execute(
+                sql: "UPDATE attachments SET sha256 = ?, remote_backend = 'local', remote_object_key = ?, remote_etag = ? WHERE zotero_key = ?",
+                arguments: [oldDigest, oldKey, oldDigest, "ATTOLD01"]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachment_index (attachment_key, content_sha256, embedder_id, indexed_at)
+                VALUES ('ATTOLD01', ?, ?, 1)
+                """,
+                arguments: [oldDigest, EmbeddingContract.embedderID]
+            )
+        }
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", localBlobPath: box.blobs.path)
+        try config.save(vaultRoot: box.root)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var loads = 0
+            func increment() {
+                lock.lock()
+                loads += 1
+                lock.unlock()
+            }
+        }
+        let counter = Counter()
+        let report = try await VaultSync.run(
+            vaultRoot: box.root,
+            options: VaultSyncOptions(),
+            dependencies: dependencies(transport: ScriptedHTTPTransport([.init(status: 304)]), box: box) {
+                counter.increment()
+                return UnitEmbedder()
+            },
+            progress: nil
+        )
+        XCTAssertEqual(counter.loads, 0)
+        XCTAssertEqual(report.index?.indexedAttachments, 0)
+        XCTAssertEqual(report.files.uploaded, 0)
+    }
+
+    func testSkipsLocalIndexingWhenRemoteSearchEnabled() async throws {
+        let box = try preparedBox()
+        let phases = PhaseLog()
+        let remoteConfig = RemoteSearchConfiguration(
+            endpointURL: URL(string: "http://10.1.1.5:7420")!,
+            token: "test-token",
+            policy: .remote
+        )
+        let deps = VaultSyncDependencies(
+            transport: ScriptedHTTPTransport([.init(status: 304)]),
+            keychain: InMemoryKeychain(),
+            blobStore: box.blobStore,
+            embedderFactory: {
+                XCTFail("embedderFactory must not be called when remote search is enabled")
+                return UnitEmbedder()
+            },
+            remoteSearchConfigurationProvider: { remoteConfig }
+        )
+        let report = try await VaultSync.run(
+            vaultRoot: box.root,
+            options: VaultSyncOptions(),
+            dependencies: deps,
+            progress: { phases.add($0.phase) }
+        )
+        XCTAssertNil(report.index)
+        XCTAssertFalse(phases.values.contains(.indexing))
+        XCTAssertTrue(report.warnings.isEmpty)
+        XCTAssertEqual(report.files.uploaded, 1)
+    }
+
     private struct Run {
         var box: BlobSyncBox
         var report: VaultSyncReport
@@ -141,7 +223,8 @@ final class VaultSyncTests: XCTestCase {
             transport: transport,
             keychain: InMemoryKeychain(),
             blobStore: box.blobStore,
-            embedderFactory: factory
+            embedderFactory: factory,
+            remoteSearchConfigurationProvider: { nil }
         )
     }
 

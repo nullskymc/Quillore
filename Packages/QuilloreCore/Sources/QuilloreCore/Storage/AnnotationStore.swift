@@ -288,6 +288,12 @@ public struct AnnotationStore: Sendable {
         self.notifier = notifier ?? VaultChangeNotifier.shared
     }
 
+    public func annotation(key: String) throws -> StoredAnnotation? {
+        try library.database.read { db in
+            try Self.fetch(db, key: key)
+        }
+    }
+
     public func list(attachmentKey: String) throws -> [StoredAnnotation] {
         try library.database.read { db in
             let rows = try Row.fetchAll(
@@ -372,6 +378,7 @@ public struct AnnotationStore: Sendable {
             )
             let payload = try Self.zoteroPayload(stored)
             try Self.replaceUpsert(db, key: key, payload: payload, now: now)
+            try LibraryStore.refreshSearchIndex(db, itemKey: parent.itemKey)
             return stored
         }
         try project(itemKey: record.parentItemKey)
@@ -413,6 +420,7 @@ public struct AnnotationStore: Sendable {
             )
             let payload = try Self.zoteroPayload(current)
             try Self.replaceUpsert(db, key: key, payload: payload, now: now)
+            try LibraryStore.refreshSearchIndex(db, itemKey: current.parentItemKey)
             return current
         }
         try project(itemKey: record.parentItemKey)
@@ -450,6 +458,27 @@ public struct AnnotationStore: Sendable {
                 )
             }
             try db.execute(sql: "DELETE FROM annotations WHERE zotero_key = ?", arguments: [key])
+            let coverRows = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM items WHERE cover_annotation_key = ?",
+                arguments: [key]
+            )
+            if !coverRows.isEmpty {
+                try db.execute(
+                    sql: "UPDATE items SET cover_annotation_key = NULL WHERE cover_annotation_key = ?",
+                    arguments: [key]
+                )
+                for itemKey in coverRows {
+                    if let rawJSON = try String.fetchOne(
+                        db,
+                        sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                        arguments: [itemKey]
+                    ) {
+                        try LibraryStore.markDirty(db, entityType: "item", entityKey: itemKey, table: "items", payload: rawJSON, now: Self.now())
+                    }
+                }
+            }
+            try LibraryStore.refreshSearchIndex(db, itemKey: current.parentItemKey)
             return current.parentItemKey
         }
         try project(itemKey: parent)

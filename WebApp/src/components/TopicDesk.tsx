@@ -1,0 +1,692 @@
+import type { JSX } from "preact"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { bridgeAvailable } from "../bridge"
+import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
+import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { collectionName, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
+import { queryLibrarySearch } from "../search"
+import {
+  browseScrollTop,
+  clearTagFilters,
+  deskActiveKey,
+  deskFilterText,
+  deskInspectorOpen,
+  deskInspectorRatio,
+  deskOrderedKeys,
+  deskView,
+  deskYearFilter,
+  focusMode,
+  groupBy,
+  resetDeskInspectorRatio,
+  searchMode,
+  selectedCollectionKey,
+  selectedTags,
+  setDeskInspectorRatio,
+  setDeskView,
+  setGroupBy,
+  setSortBy,
+  sortBy,
+  sortDir,
+  toggleDeskInspector,
+  toggleSortDir,
+  toggleTagFilter,
+  type GroupByMode,
+  type SortBy,
+} from "../state"
+import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { BatchActionBar } from "./BatchActionBar"
+import { openContextMenuAt } from "./ContextMenu"
+import { DeskInspector } from "./DeskInspector"
+import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
+import {
+  CloseIcon,
+  GridIcon,
+  ListCompactIcon,
+  PanelRightIcon,
+  PlusIcon,
+  RestoreIcon,
+  SearchIcon,
+  SidebarIcon,
+  SlidersIcon,
+  TrashIcon,
+} from "./Icons"
+
+const deskFilterInput = { current: null as HTMLInputElement | null }
+
+const DESK_SEARCH_MODES: { id: SearchMode; labelKey: MessageKey }[] = [
+  { id: "hybrid", labelKey: "modeHybrid" },
+  { id: "semantic", labelKey: "modeSemantic" },
+  { id: "lexical", labelKey: "modeLexical" },
+]
+
+function filterScopeItems(items: LibraryItem[]): LibraryItem[] {
+  const activeTags = selectedTags.value
+  const yearFilter = deskYearFilter.value
+  return items.filter((item) => {
+    if (activeTags.length > 0 && !activeTags.every((tag) => item.tags.includes(tag))) return false
+    if (yearFilter !== null && item.year !== yearFilter) return false
+    return true
+  })
+}
+
+function filterDeskItems(items: LibraryItem[]): LibraryItem[] {
+  const scoped = filterScopeItems(items)
+  const needle = deskFilterText.value.trim().toLowerCase()
+  if (!needle) return scoped
+
+  return scoped.filter((item) => {
+    const parts = splitPaperTitle(item.title)
+    return (
+      (parts.shortName?.toLowerCase().includes(needle) ?? false) ||
+      item.title.toLowerCase().includes(needle) ||
+      item.authors.some((a) => a.toLowerCase().includes(needle)) ||
+      item.venue.toLowerCase().includes(needle) ||
+      item.tags.some((tag) => tag.toLowerCase().includes(needle)) ||
+      item.abstract.toLowerCase().includes(needle)
+    )
+  })
+}
+
+function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
+  if (mode === "none") {
+    return [{ id: "all", label: "", items }]
+  }
+  if (mode === "year") {
+    const byYear = new Map<number, LibraryItem[]>()
+    for (const item of items) {
+      const yr = item.year > 0 ? item.year : 0
+      const list = byYear.get(yr) ?? []
+      list.push(item)
+      byYear.set(yr, list)
+    }
+    return [...byYear.entries()]
+      .sort((a, b) => {
+        if (a[0] === 0) return 1
+        if (b[0] === 0) return -1
+        return b[0] - a[0]
+      })
+      .map(([yr, groupItems]) => ({
+        id: `year-${yr}`,
+        label: yr > 0 ? String(yr) : t("groupYearUnknown"),
+        items: groupItems,
+      }))
+  }
+  const byTag = new Map<string, LibraryItem[]>()
+  const untagged: LibraryItem[] = []
+  for (const item of items) {
+    if (item.tags.length === 0) {
+      untagged.push(item)
+      continue
+    }
+    for (const tag of item.tags) {
+      const list = byTag.get(tag) ?? []
+      list.push(item)
+      byTag.set(tag, list)
+    }
+  }
+  const loc = intlLocale()
+  const groups: DeskGroup[] = [...byTag.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], loc))
+    .map(([tag, groupItems]) => ({ id: `tag-${tag}`, label: `# ${tag}`, items: groupItems }))
+  if (untagged.length > 0) {
+    groups.push({ id: "tag-none", label: t("groupUntagged"), items: untagged })
+  }
+  return groups
+}
+
+export function TopicDesk(): JSX.Element {
+  const collectionKey = selectedCollectionKey.value
+  const activeTags = selectedTags.value
+  const activeTagsKey = activeTags.join("\u0000")
+  const yearFilter = deskYearFilter.value
+  const rawSearchText = deskFilterText.value
+  const trimmedSearch = rawSearchText.trim()
+  const currentSearchMode = searchMode.value
+  const view = deskView.value
+  const currentGroupBy = groupBy.value
+  const currentSortBy = sortBy.value
+  const currentSortDir = sortDir.value
+  const inspectorOpen = deskInspectorOpen.value
+  const inspectorRatio = deskInspectorRatio.value
+  const isTrash = collectionKey === "trash"
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const workspaceRef = useRef<HTMLDivElement>(null)
+  const inspectorDragCleanupRef = useRef<(() => void) | null>(null)
+  const searchSeqRef = useRef(0)
+
+  const [backendHits, setBackendHits] = useState<SearchHit[] | null>(null)
+  const [searchBusy, setSearchBusy] = useState(false)
+  const [searchWarn, setSearchWarn] = useState<string | null>(null)
+  const [searchErr, setSearchErr] = useState<string | null>(null)
+
+  const collectionItems = itemsFor(collectionKey, "")
+  const baseItems = useMemo(() => collectionItems, [collectionKey, collectionItems.length])
+  const availableYears = useMemo(
+    () =>
+      [...new Set(baseItems.map((item) => item.year).filter((y) => y > 0))].sort((a, b) => b - a),
+    [baseItems],
+  )
+
+  useEffect(() => {
+    if (!trimmedSearch || isTrash) {
+      searchSeqRef.current += 1
+      setBackendHits(null)
+      setSearchBusy(false)
+      setSearchWarn(null)
+      setSearchErr(null)
+      return
+    }
+    const seq = ++searchSeqRef.current
+    setSearchBusy(true)
+    setSearchErr(null)
+    const timer = window.setTimeout(() => {
+      void queryLibrarySearch({
+        text: trimmedSearch,
+        mode: currentSearchMode,
+        collectionKey: isVirtualCollection(collectionKey) ? undefined : collectionKey,
+        tag: activeTags.length > 0 ? activeTags[0] : undefined,
+        yearSpec: yearFilter !== null ? String(yearFilter) : undefined,
+        top: 50,
+      })
+        .then((res) => {
+          if (searchSeqRef.current !== seq) return
+          if (!bridgeAvailable() && res.results.length === 0 && !res.warning) {
+            setBackendHits(null)
+            setSearchWarn(null)
+            setSearchErr(null)
+            return
+          }
+          setBackendHits(res.results)
+          setSearchWarn(res.warning?.trim() || null)
+          setSearchErr(null)
+        })
+        .catch((err) => {
+          if (searchSeqRef.current !== seq) return
+          setBackendHits(null)
+          setSearchWarn(null)
+          setSearchErr(err instanceof Error ? err.message : String(err))
+        })
+        .finally(() => {
+          if (searchSeqRef.current === seq) setSearchBusy(false)
+        })
+    }, 220)
+    return () => window.clearTimeout(timer)
+  }, [trimmedSearch, currentSearchMode, collectionKey, activeTagsKey, yearFilter, isTrash])
+
+  const hitByKey = useMemo(() => {
+    if (!backendHits || backendHits.length === 0) return undefined
+    const map = new Map<string, SearchHit>()
+    for (const hit of backendHits) {
+      if (!map.has(hit.itemKey)) map.set(hit.itemKey, hit)
+    }
+    return map
+  }, [backendHits])
+
+  const usingBackendHits = Boolean(trimmedSearch && !isTrash && backendHits !== null)
+
+  const filteredItems = useMemo(() => {
+    if (usingBackendHits && backendHits) {
+      const scoped = filterScopeItems(collectionItems)
+      const byKey = new Map(scoped.map((item) => [item.key, item]))
+      const seen = new Set<string>()
+      const ordered: LibraryItem[] = []
+      for (const hit of backendHits) {
+        if (seen.has(hit.itemKey)) continue
+        const matched = byKey.get(hit.itemKey)
+        if (!matched) continue
+        seen.add(hit.itemKey)
+        ordered.push(matched)
+      }
+      return ordered
+    }
+    const filtered = filterDeskItems(collectionItems)
+    if (collectionKey === "recent" || collectionKey === "trash") {
+      return filtered
+    }
+    return sortLibraryItems(filtered, currentSortBy, currentSortDir, collectionKey)
+  }, [
+    usingBackendHits,
+    backendHits,
+    collectionKey,
+    activeTagsKey,
+    yearFilter,
+    rawSearchText,
+    currentSortBy,
+    currentSortDir,
+    collectionItems,
+  ])
+
+  const groups = useMemo(() => groupDeskItems(filteredItems, currentGroupBy), [filteredItems, currentGroupBy])
+  const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((i) => i.key)), [groups])
+
+  useEffect(() => {
+    deskOrderedKeys.value = orderedKeys
+  }, [orderedKeys])
+
+  const activePreviewItem = useMemo(() => {
+    const activeKey = deskActiveKey.value
+    if (activeKey) {
+      const matched = filteredItems.find((item) => item.key === activeKey)
+      if (matched) return matched
+    }
+    return filteredItems[0] ?? null
+  }, [filteredItems, deskActiveKey.value])
+
+  useEffect(() => () => inspectorDragCleanupRef.current?.(), [])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el && browseScrollTop.value > 0) {
+      el.scrollTop = browseScrollTop.value
+    }
+  }, [])
+
+  function startInspectorResize(event: PointerEvent): void {
+    if (event.button !== 0) return
+    event.preventDefault()
+    inspectorDragCleanupRef.current?.()
+    const containerWidth = workspaceRef.current?.getBoundingClientRect().width ?? 0
+    if (containerWidth <= 0) return
+    const startX = event.clientX
+    const startWidth = deskInspectorRatio.value * containerWidth
+    document.body.style.cursor = "col-resize"
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = startX - moveEvent.clientX
+      setDeskInspectorRatio((startWidth + delta) / containerWidth)
+    }
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", cleanup)
+      window.removeEventListener("pointercancel", cleanup)
+      document.body.style.cursor = ""
+      inspectorDragCleanupRef.current = null
+    }
+
+    inspectorDragCleanupRef.current = cleanup
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", cleanup)
+    window.addEventListener("pointercancel", cleanup)
+  }
+
+  const sortLabel =
+    currentSortBy === "year"
+      ? t("sortYear")
+      : currentSortBy === "title"
+        ? t("sortTitle")
+        : currentSortBy === "author"
+          ? t("sortAuthor")
+          : t("sortAdded")
+
+  const groupLabel =
+    currentGroupBy === "year"
+      ? t("groupByYear")
+      : currentGroupBy === "tag"
+        ? t("groupByTag")
+        : t("groupByNone")
+
+  const yearLabel = yearFilter !== null ? String(yearFilter) : t("deskAllYears")
+  const hasActiveDeskFilter = yearFilter !== null || currentGroupBy !== "none"
+  const filterTooltip = `${t("sortButtonPrefix", sortLabel)} · ${yearLabel} · ${groupLabel}`
+
+  function openFilterMenu(event: MouseEvent): void {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const fields: { id: SortBy; label: string }[] = [
+      { id: "added", label: t("sortAdded") },
+      { id: "year", label: t("sortYear") },
+      { id: "title", label: t("sortTitle") },
+      { id: "author", label: t("sortAuthor") },
+    ]
+    const groupOptions: { id: GroupByMode; label: string }[] = [
+      { id: "none", label: t("groupByNone") },
+      { id: "year", label: t("groupByYear") },
+      { id: "tag", label: t("groupByTag") },
+    ]
+    openContextMenuAt(rect.left, rect.bottom + 4, [
+      {
+        type: "item",
+        label: `${t("sortButtonPrefix", sortLabel)} (${currentSortDir === "asc" ? "↑" : "↓"})`,
+        children: [
+          ...fields.map((f) => ({
+            type: "item" as const,
+            label: f.label,
+            checked: currentSortBy === f.id,
+            onSelect: () => setSortBy(f.id),
+          })),
+          { type: "separator" },
+          {
+            type: "item",
+            label: t("sortDirAsc"),
+            checked: currentSortDir === "asc",
+            onSelect: () => {
+              if (currentSortDir !== "asc") toggleSortDir()
+            },
+          },
+          {
+            type: "item",
+            label: t("sortDirDesc"),
+            checked: currentSortDir === "desc",
+            onSelect: () => {
+              if (currentSortDir !== "desc") toggleSortDir()
+            },
+          },
+        ],
+      },
+      {
+        type: "item",
+        label: `${t("sortYear")}: ${yearLabel}`,
+        children: [
+          {
+            type: "item",
+            label: t("deskAllYears"),
+            checked: deskYearFilter.value === null,
+            onSelect: () => {
+              deskYearFilter.value = null
+            },
+          },
+          ...(availableYears.length > 0 ? [{ type: "separator" as const }] : []),
+          ...availableYears.map((yr) => ({
+            type: "item" as const,
+            label: String(yr),
+            checked: deskYearFilter.value === yr,
+            onSelect: () => {
+              deskYearFilter.value = yr
+            },
+          })),
+        ],
+      },
+      {
+        type: "item",
+        label: groupLabel,
+        children: groupOptions.map((opt) => ({
+          type: "item" as const,
+          label: opt.label,
+          checked: currentGroupBy === opt.id,
+          onSelect: () => setGroupBy(opt.id),
+        })),
+      },
+      ...(hasActiveDeskFilter
+        ? [
+            { type: "separator" as const },
+            {
+              type: "item" as const,
+              label: t("clear"),
+              onSelect: () => {
+                deskYearFilter.value = null
+                setGroupBy("none")
+              },
+            },
+          ]
+        : []),
+    ])
+  }
+
+  const sidebarCollapsed = focusMode.value
+
+  return (
+    <main className="pane desk" aria-label={collectionName(collectionKey)}>
+      <div ref={workspaceRef} className="desk-workspace">
+        <div className="desk-main-col">
+          <header className={sidebarCollapsed ? "desk-header traffic-pad" : "desk-header"}>
+            <div className="desk-header-left">
+              {sidebarCollapsed ? (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("showSidebarShortcut")}
+                  aria-label={t("showSidebar")}
+                  onClick={() => (focusMode.value = false)}
+                >
+                  <SidebarIcon size={15} />
+                </button>
+              ) : null}
+              <h1 className="desk-title">{collectionName(collectionKey)}</h1>
+              <span className="desk-count">{formatItemCount(filteredItems.length)}</span>
+            </div>
+
+            <div className="desk-controls">
+              <label className="desk-search">
+                <SearchIcon size={13} />
+                <input
+                  ref={(el) => {
+                    deskFilterInput.current = el
+                  }}
+                  type="search"
+                  placeholder={t("deskFilterPlaceholder")}
+                  value={rawSearchText}
+                  spellcheck={false}
+                  onInput={(event) => {
+                    deskFilterText.value = event.currentTarget.value
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && deskFilterText.value) {
+                      event.stopPropagation()
+                      deskFilterText.value = ""
+                    }
+                  }}
+                />
+              </label>
+
+              <button
+                type="button"
+                className={hasActiveDeskFilter ? "icon-btn active" : "icon-btn"}
+                title={filterTooltip}
+                aria-label={filterTooltip}
+                aria-haspopup="menu"
+                onClick={openFilterMenu}
+              >
+                <SlidersIcon size={14} />
+              </button>
+
+              <div className="segmented desk-view-switch" role="radiogroup" aria-label={t("deskViewList")}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={view === "list"}
+                  className={view === "list" ? "segment active" : "segment"}
+                  title={`${t("deskViewList")} (⌘1)`}
+                  onClick={() => setDeskView("list")}
+                >
+                  <ListCompactIcon size={13} />
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={view === "cards"}
+                  className={view === "cards" ? "segment active" : "segment"}
+                  title={`${t("deskViewCards")} (⌘2)`}
+                  onClick={() => setDeskView("cards")}
+                >
+                  <GridIcon size={13} />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="desk-add-btn"
+                title={t("addItemShortcut")}
+                onClick={() => openAddItemModal(isVirtualCollection(collectionKey) ? null : collectionKey)}
+              >
+                <PlusIcon size={14} />
+              </button>
+
+              {!inspectorOpen || filteredItems.length === 0 ? (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-pressed={false}
+                  title={`${t("toggleInspector")} (⌘I)`}
+                  aria-label={t("toggleInspector")}
+                  onClick={toggleDeskInspector}
+                >
+                  <PanelRightIcon size={15} />
+                </button>
+              ) : null}
+            </div>
+          </header>
+
+          {trimmedSearch && !isTrash ? (
+            <div className="desk-search-bar">
+              <div className="segmented desk-search-modes" role="radiogroup" aria-label={t("searchModeAria")}>
+                {DESK_SEARCH_MODES.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={currentSearchMode === entry.id}
+                    className={currentSearchMode === entry.id ? "segment active" : "segment"}
+                    onClick={() => {
+                      searchMode.value = entry.id
+                    }}
+                  >
+                    {t(entry.labelKey)}
+                  </button>
+                ))}
+              </div>
+              <span
+                className={
+                  searchErr
+                    ? "desk-search-status error"
+                    : searchWarn
+                      ? "desk-search-status warn"
+                      : "desk-search-status"
+                }
+              >
+                {searchBusy
+                  ? t("searching")
+                  : searchErr
+                    ? t("searchFailed", searchErr)
+                    : searchWarn
+                      ? searchWarn
+                      : usingBackendHits
+                        ? t("sortByRelevance")
+                        : null}
+              </span>
+            </div>
+          ) : null}
+
+          {activeTags.length > 0 || yearFilter !== null ? (
+            <div className="desk-active-tags">
+              {yearFilter !== null ? (
+                <button
+                  type="button"
+                  className="desk-tag-chip"
+                  onClick={() => {
+                    deskYearFilter.value = null
+                  }}
+                >
+                  <span>{yearFilter}</span>
+                  <CloseIcon size={10} />
+                </button>
+              ) : null}
+              {activeTags.map((tag) => (
+                <button key={tag} type="button" className="desk-tag-chip" onClick={() => toggleTagFilter(tag)}>
+                  <span>#{tag}</span>
+                  <CloseIcon size={10} />
+                </button>
+              ))}
+              <button
+                type="button"
+                className="desk-clear-tags"
+                onClick={() => {
+                  deskYearFilter.value = null
+                  clearTagFilters()
+                }}
+              >
+                {t("clear")}
+              </button>
+            </div>
+          ) : null}
+
+          {isTrash && filteredItems.length > 0 ? (
+            <div className="desk-trash-banner">
+              <span>{formatItemCount(filteredItems.length)}</span>
+              <div className="desk-trash-banner-actions">
+                <button
+                  type="button"
+                  className="desk-pill-btn"
+                  onClick={() => void restoreItems(filteredItems.map((i) => i.key))}
+                >
+                  <RestoreIcon size={13} />
+                  <span>{t("restoreAllTrash")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="desk-pill-btn danger"
+                  onClick={() => {
+                    if (window.confirm(t("confirmEmptyTrash", filteredItems.length))) {
+                      void purgeItems(
+                        filteredItems.map((i) => i.key),
+                        true,
+                      )
+                    }
+                  }}
+                >
+                  <TrashIcon size={13} />
+                  <span>{t("emptyTrash")}</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div
+            ref={scrollRef}
+            className="desk-body scroll"
+            onScroll={(event) => {
+              browseScrollTop.value = event.currentTarget.scrollTop
+            }}
+          >
+            <div className="desk-body-inner">
+              {filteredItems.length === 0 ? (
+                <div className="desk-empty">
+                  <p className="desk-empty-title">
+                    {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
+                  </p>
+                  <p className="desk-empty-sub">
+                    {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}
+                  </p>
+                </div>
+              ) : view === "cards" ? (
+                <MinimalPaperGrid
+                  groups={groups}
+                  orderedKeys={orderedKeys}
+                  activeKey={activePreviewItem?.key ?? null}
+                  hitByKey={hitByKey}
+                  searchQuery={trimmedSearch}
+                />
+              ) : (
+                <PaperRowList
+                  groups={groups}
+                  orderedKeys={orderedKeys}
+                  activeKey={activePreviewItem?.key ?? null}
+                  hitByKey={hitByKey}
+                  searchQuery={trimmedSearch}
+                />
+              )}
+            </div>
+          </div>
+
+          <BatchActionBar />
+        </div>
+
+        {inspectorOpen && filteredItems.length > 0 ? (
+          <>
+            <div
+              className="desk-inspector-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              title={t("resizeTitle")}
+              onPointerDown={startInspectorResize}
+              onDblClick={resetDeskInspectorRatio}
+            />
+            <DeskInspector
+              item={activePreviewItem}
+              style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+            />
+          </>
+        ) : null}
+      </div>
+    </main>
+  )
+}

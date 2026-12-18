@@ -1,0 +1,256 @@
+import Foundation
+import GRDB
+import Testing
+@testable import QuilloreCore
+
+@Suite("Workspace redesign M4")
+struct WorkspaceRedesignM4Tests {
+    private func makeTempVault() throws -> (root: URL, store: LibraryStore) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-m4-\(UUID().uuidString)", isDirectory: true)
+        try EmptyLibrary.create(at: root)
+        let store = try LibraryStore(vaultRoot: root)
+        return (root, store)
+    }
+
+    @Test func bibTeXImporterParsesNestedBracesEscapesAndMultipleEntries() throws {
+        let sample = #"""
+        @comment{Should be skipped cleanly}
+
+        @article{Vaswani2017Attention,
+          title = {{Attention Is All You Need}: {A} Study of Transformers \& Beyond},
+          author = {Ashish Vaswani and Noam Shazeer and {Parmar, Niki}},
+          journal = {Advances in Neural Information Processing Systems\_30},
+          year = 2017,
+          pages = {5998--6008},
+          doi = {https://doi.org/10.5555/3295222.3295349}
+        }
+
+        @misc{Chen2024Arxiv,
+          title = {Fast Speculative Decoding},
+          author = {Charlie Chen},
+          eprint = {2402.01234},
+          archivePrefix = {arXiv},
+          year = {2024}
+        }
+        """#
+
+        let parsed = BibTeXImporter.parse(sample)
+        #expect(parsed.count == 2)
+
+        #expect(parsed[0].citeKey == "Vaswani2017Attention")
+        #expect(parsed[0].itemType == "journalArticle")
+        #expect(parsed[0].title == "Attention Is All You Need: A Study of Transformers & Beyond")
+        #expect(parsed[0].authors == ["Ashish Vaswani", "Noam Shazeer", "Parmar, Niki"])
+        #expect(parsed[0].venue == "Advances in Neural Information Processing Systems_30")
+        #expect(parsed[0].year == 2017)
+        #expect(parsed[0].pages == "5998-6008")
+        #expect(parsed[0].doi == "10.5555/3295222.3295349")
+
+        #expect(parsed[1].citeKey == "Chen2024Arxiv")
+        #expect(parsed[1].itemType == "preprint")
+        #expect(parsed[1].arxivID == "2402.01234")
+        #expect(parsed[1].year == 2024)
+    }
+
+    @Test func bibTeXImportDeduplicatesByDOIArxivCiteKeyAndExportsAtomically() throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let topic = try store.createCollection(name: "Agents", parentKey: nil)
+        let bib = #"""
+        @inproceedings{Wu2026Beyond,
+          title = {Beyond Static Tools},
+          author = {Alice Wu and Bob Lin},
+          booktitle = {ICML},
+          year = {2026},
+          doi = {10.1000/test.2026.1}
+        }
+
+        @misc{Lin2025Preprint,
+          title = {Adaptive Rollouts},
+          author = {Bob Lin},
+          eprint = {2501.09999},
+          archivePrefix = {arXiv},
+          year = {2025}
+        }
+        """#
+
+        let first = try store.importBibTeX(content: bib, collectionKeys: [topic.key], tags: ["v1"])
+        #expect(first.importedCount == 2)
+        #expect(first.duplicateCount == 0)
+        #expect(first.itemKeys.count == 2)
+
+        let topic2 = try store.createCollection(name: "Priority", parentKey: nil)
+        let second = try store.importBibTeX(content: bib, collectionKeys: [topic2.key], tags: ["v2"])
+        #expect(second.importedCount == 0)
+        #expect(second.duplicateCount == 2)
+
+        let snapshot = try store.appSnapshot()
+        #expect(snapshot.items.count == 2)
+        for item in snapshot.items {
+            #expect(item.collectionKeys.contains(topic.key))
+            #expect(item.collectionKeys.contains(topic2.key))
+            #expect(item.tags.contains("v1"))
+            #expect(item.tags.contains("v2"))
+        }
+
+        let outBibURL = root.appendingPathComponent("exports/refs.bib")
+        let exportedCount = try BibTeXExporter.exportAtomic(store: store, collectionKey: topic.key, to: outBibURL)
+        #expect(exportedCount == 2)
+        let exportedText = try String(contentsOf: outBibURL, encoding: .utf8)
+        #expect(exportedText.contains("Beyond Static Tools"))
+        #expect(exportedText.contains("Adaptive Rollouts"))
+    }
+
+    @Test func autoExportBibConfigAndRunnerWriteValidRefsBib() throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let configDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-cfg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: configDir) }
+
+        let col = try store.createCollection(name: "Robotics", parentKey: nil)
+        _ = try store.createItem(CreateItemInput(
+            itemType: "conferencePaper",
+            title: "Sim2Real Policy Transfer",
+            authors: ["Jane Doe"],
+            year: 2025,
+            venue: "CoRL",
+            collectionKeys: [col.key]
+        ))
+
+        let bibPath = root.appendingPathComponent("paper_draft/refs.bib").path
+        let cfg = QuilloreUserConfigStore(directory: configDir)
+        try cfg.setAutoExportBibRule(AutoExportBibRule(collectionKey: col.key, outputPath: bibPath, enabled: true))
+
+        let loadedRules = try cfg.autoExportBibRules()
+        #expect(loadedRules.count == 1)
+        #expect(loadedRules[0].collectionKey == col.key)
+
+        let total = AutoExportBibRunner.exportAll(vaultRoot: root, configDirectory: configDir)
+        #expect(total == 1)
+        let content = try String(contentsOfFile: bibPath, encoding: .utf8)
+        #expect(content.contains("Sim2Real Policy Transfer"))
+
+        try cfg.removeAutoExportBibRule(collectionKey: col.key)
+        #expect(try cfg.autoExportBibRules().isEmpty)
+    }
+
+    @Test func proposeMetadataRefreshUpgradesPreprintToPublishedWithoutTouchingTags() async throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let key = try store.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Learning World Models",
+            authors: ["Ada Lovelace"],
+            year: 2024,
+            venue: "arXiv",
+            doi: "10.1234/iclr.2025.42",
+            tags: ["must-keep"]
+        ))
+
+        let crossrefJSON = #"""
+        {
+          "status": "ok",
+          "message": {
+            "DOI": "10.1234/iclr.2025.42",
+            "type": "proceedings-article",
+            "title": ["Learning World Models"],
+            "author": [{"given": "Ada", "family": "Lovelace"}],
+            "container-title": ["International Conference on Learning Representations (ICLR)"],
+            "publisher": "OpenReview",
+            "volume": "13",
+            "page": "101-118",
+            "published-print": {"date-parts": [[2025]]}
+          }
+        }
+        """#
+
+        let transport = MockBibCrossrefTransport(body: Data(crossrefJSON.utf8))
+        let service = IngestService(transport: transport, sleeper: ImmediateRetrySleeper())
+        let proposal = try await service.proposeMetadataRefresh(vaultRoot: root, itemKey: key)
+
+        #expect(!proposal.changes.isEmpty)
+        #expect(proposal.patch.venue == "International Conference on Learning Representations (ICLR)")
+        #expect(proposal.patch.itemType == "conferencePaper")
+        #expect(proposal.patch.year == 2025)
+        #expect(proposal.patch.pages == "101-118")
+
+        try store.updateItem(key: key, patch: proposal.patch)
+        let after = try store.appSnapshot().items.first(where: { $0.key == key })
+        #expect(after?.venue == "International Conference on Learning Representations (ICLR)")
+        #expect(after?.tags == ["must-keep"])
+    }
+
+    @Test func syncConflictResolverListsAndResolvesOutboxAndNoteConflicts() throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let col = try store.createCollection(name: "SyncTest", parentKey: nil)
+        let itemKey = try store.createItem(CreateItemInput(
+            itemType: "journalArticle",
+            title: "Conflict Resolution Study",
+            authors: ["Alan Turing"],
+            year: 2025,
+            collectionKeys: [col.key]
+        ))
+
+        let localNote = try store.saveNote(itemKey: itemKey, noteKey: nil, markdown: "# Local Heading\nLocal body text.")
+        let noteKey = localNote.noteKey
+        let folderRelPath: String = try store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey]) ?? ""
+        }
+        let folderURL = try VaultLayout(root: root).url(relativePath: folderRelPath)
+        let conflictFile = "notes.conflict-20261217T100000Z.md"
+        let remoteRaw = """
+        <!-- quillore-conflict: remote notes.md was kept because both sides edited -->
+        <!-- quillore-note: \(noteKey) -->
+        # Remote Heading
+        Cloud body text.
+        """
+        try Data(remoteRaw.utf8).write(to: folderURL.appendingPathComponent(conflictFile), options: .atomic)
+        try store.database.write { db in
+            try db.execute(sql: "UPDATE notes SET sync_state = 'conflict' WHERE parent_item_key = ?", arguments: [itemKey])
+        }
+
+        // Also seed an outbox conflict
+        let outbox = try SyncOutbox(database: store.database)
+        let row = try outbox.enqueue(entityType: "item", entityKey: itemKey, operation: "upsert", payloadJSON: "{\"title\":\"Local\"}")
+        try outbox.markConflict(id: row.id, detail: "version mismatch 412")
+
+        let conflicts = try SyncConflictResolver.list(vaultRoot: root)
+        #expect(conflicts.contains(where: { $0.kind == "outbox" && $0.entityKey == itemKey }))
+        #expect(conflicts.contains(where: { $0.kind == "note" && $0.itemKey == itemKey && $0.remoteContent.contains("Cloud body text.") }))
+
+        let noteConflictID = "note:\(itemKey):\(conflictFile)"
+        try SyncConflictResolver.resolve(
+            vaultRoot: root,
+            id: noteConflictID,
+            strategy: .merged,
+            mergedContent: "<!-- quillore-note: \(noteKey) -->\n# Merged Heading\nBoth edits combined."
+        )
+        #expect(!FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(conflictFile).path))
+        let noteStates: [String] = try store.database.read { db in
+            try String.fetchAll(db, sql: "SELECT sync_state FROM notes WHERE parent_item_key = ?", arguments: [itemKey])
+        }
+        #expect(noteStates == ["dirty"])
+
+        try SyncConflictResolver.resolve(vaultRoot: root, id: "outbox:\(row.id)", strategy: .keepRemote)
+        #expect(SyncConflictResolver.count(vaultRoot: root) == 0)
+    }
+}
+
+private struct MockBibCrossrefTransport: HTTPTransport {
+    let body: Data
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        HTTPResponse(
+            statusCode: 200,
+            headers: ["Content-Type": "application/json"],
+            body: body
+        )
+    }
+}

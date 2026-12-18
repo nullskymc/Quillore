@@ -87,6 +87,80 @@ public struct QuilloreUserConfigStore: Sendable {
             throw error
         }
     }
+
+    public func autoExportBibRules() throws -> [AutoExportBibRule] {
+        let object = try readObject()
+        guard let rawList = object["autoExportBib"] else { return [] }
+        let data = try JSONSerialization.data(withJSONObject: rawList)
+        return (try? JSONDecoder().decode([AutoExportBibRule].self, from: data)) ?? []
+    }
+
+    public func setAutoExportBibRule(_ rule: AutoExportBibRule) throws {
+        var rules = try autoExportBibRules()
+        var normalized = rule
+        normalized.outputPath = Self.absolutePath(rule.outputPath)
+        if let idx = rules.firstIndex(where: { $0.collectionKey == normalized.collectionKey }) {
+            rules[idx] = normalized
+        } else {
+            rules.append(normalized)
+        }
+        try saveAutoExportBibRules(rules)
+    }
+
+    public func removeAutoExportBibRule(collectionKey: String) throws {
+        var rules = try autoExportBibRules()
+        rules.removeAll { $0.collectionKey == collectionKey }
+        try saveAutoExportBibRules(rules)
+    }
+
+    private func saveAutoExportBibRules(_ rules: [AutoExportBibRule]) throws {
+        var object = try readObject()
+        if rules.isEmpty {
+            object.removeValue(forKey: "autoExportBib")
+        } else {
+            let data = try JSONEncoder().encode(rules)
+            let jsonArray = try JSONSerialization.jsonObject(with: data)
+            object["autoExportBib"] = jsonArray
+        }
+        try writeObject(object)
+    }
+}
+
+public struct AutoExportBibRule: Codable, Equatable, Sendable {
+    public var collectionKey: String
+    public var outputPath: String
+    public var enabled: Bool
+
+    public init(collectionKey: String, outputPath: String, enabled: Bool = true) {
+        self.collectionKey = collectionKey
+        self.outputPath = outputPath
+        self.enabled = enabled
+    }
+}
+
+public enum AutoExportBibRunner {
+    @discardableResult
+    public static func exportAll(
+        vaultRoot: URL,
+        configDirectory: URL = QuilloreUserConfigStore.defaultDirectory()
+    ) -> Int {
+        let storeConfig = QuilloreUserConfigStore(directory: configDirectory)
+        guard let rules = try? storeConfig.autoExportBibRules(), !rules.isEmpty else { return 0 }
+        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return 0 }
+        var total = 0
+        for rule in rules where rule.enabled {
+            if let count = try? export(rule: rule, store: store) {
+                total += count
+            }
+        }
+        return total
+    }
+
+    @discardableResult
+    public static func export(rule: AutoExportBibRule, store: LibraryStore) throws -> Int {
+        let dest = URL(fileURLWithPath: QuilloreUserConfigStore.absolutePath(rule.outputPath))
+        return try BibTeXExporter.exportAtomic(store: store, collectionKey: rule.collectionKey, to: dest)
+    }
 }
 
 public struct VaultSnapshot: Codable, Equatable, Sendable {
@@ -141,16 +215,6 @@ public enum VaultInspector {
             cachePolicy: cachePolicy,
             activeBlobBackend: activeBlobBackend
         )
-    }
-}
-
-public struct SettingsSnapshot: Codable, Equatable, Sendable {
-    public var appVersion: String
-    public var vault: VaultSnapshot
-
-    public init(appVersion: String, vault: VaultSnapshot) {
-        self.appVersion = appVersion
-        self.vault = vault
     }
 }
 

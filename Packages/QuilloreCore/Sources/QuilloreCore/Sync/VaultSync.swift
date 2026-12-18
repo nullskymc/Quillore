@@ -23,6 +23,8 @@ public struct VaultSyncDependencies: Sendable {
     public var embedderFactory: (@Sendable () async throws -> any TextEmbedder)?
     /// Shared with the app so an in-flight open of the same PDF is reused instead of a second download.
     public var materializer: AttachmentMaterializer?
+    /// When enabled, semantic search runs on the remote host so sync skips local ANE indexing unless `--reindex` is requested.
+    public var remoteSearchConfigurationProvider: @Sendable () -> RemoteSearchConfiguration?
 
     public init(
         transport: any HTTPTransport,
@@ -31,7 +33,8 @@ public struct VaultSyncDependencies: Sendable {
         clock: any SyncClock = SystemSyncClock(),
         blobStore: (any BlobStore)? = nil,
         embedderFactory: (@Sendable () async throws -> any TextEmbedder)? = nil,
-        materializer: AttachmentMaterializer? = nil
+        materializer: AttachmentMaterializer? = nil,
+        remoteSearchConfigurationProvider: (@Sendable () -> RemoteSearchConfiguration?)? = nil
     ) {
         self.transport = transport
         self.keychain = keychain
@@ -40,6 +43,9 @@ public struct VaultSyncDependencies: Sendable {
         self.blobStore = blobStore
         self.embedderFactory = embedderFactory
         self.materializer = materializer
+        self.remoteSearchConfigurationProvider = remoteSearchConfigurationProvider ?? {
+            RemoteSearchConfiguration.load(credentials: keychain)
+        }
     }
 }
 
@@ -239,22 +245,18 @@ public enum VaultSync {
             warnings.append("未配置云存储（Google Drive / S3 / Local），已跳过云端同步")
         }
 
-        let shouldIndex = options.reindex || (!options.filesOnly && !options.metaOnly) || (options.filesOnly && options.reindex)
+        let usesRemoteSearch = dependencies.remoteSearchConfigurationProvider()?.isEnabled == true
+        let shouldIndex = options.reindex || (!usesRemoteSearch && !options.filesOnly && !options.metaOnly)
         let indexAll = options.reindex
         let changed = files.changedAttachmentKeys
         if !options.dryRun && shouldIndex {
             progress?(VaultSyncProgress(phase: .indexing, completed: 0, total: 1, message: "index"))
+            let factory: @Sendable () async throws -> any TextEmbedder =
+                dependencies.embedderFactory ?? { try await CoreMLEmbedder.load() }
             do {
-                let embedder: any TextEmbedder
-                if let factory = dependencies.embedderFactory {
-                    embedder = try await factory()
-                } else {
-                    embedder = try await CoreMLEmbedder.load()
-                }
-                defer { (embedder as? CoreMLEmbedder)?.release() }
                 index = try await LibraryIndex(store: LibraryStore(vaultRoot: vaultRoot)).run(
                     localAttachmentKeys: indexAll ? nil : changed,
-                    embedder: embedder,
+                    embedderFactory: factory,
                     blobStore: resolvedBlob,
                     remoteSkipReason: resolvedBlob == nil ? "未配置云存储" : nil,
                     materializer: dependencies.materializer,

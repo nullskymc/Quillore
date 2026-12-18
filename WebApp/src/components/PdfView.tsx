@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
-  annotationSidebarOpen,
   highlightColor,
   highlightMode,
   loadAnnotations,
   materializeAttachment,
   parseDownloadEvent,
-  type PdfAnnotation,
 } from "../annotations-state"
 import {
   bridgeAvailable,
@@ -20,16 +18,27 @@ import {
 import { editModalOpen } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
-import { commandPaletteOpen, focusMode, focusedChildKey, pendingAnnotationKey, pendingPdfFindQuery, settingsOpen } from "../state"
-import { persistedBoolSignal } from "../storage"
-import type { Attachment, LibraryItem, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
-import { AnnotationSidebar, AnnotationTools, DownloadPanel, rightInspectorTab } from "./Annotations"
-import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FitPageIcon, FitWidthIcon, MinusIcon, OutlineIcon, PlusIcon, SearchIcon } from "./Icons"
+import {
+  commandPaletteOpen,
+  companionOpen,
+  conflictsModalOpen,
+  DEFAULT_STUDIO_PDF_STATE,
+  externalDragActive,
+  focusedChildKey,
+  outlineSidebarOpen,
+  pendingAnnotationKey,
+  readerPage,
+  settingsOpen,
+  studioFindOpen,
+  studioPdfState,
+} from "../state"
+import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import { DownloadPanel } from "./Annotations"
+import { contextMenuOpen } from "./ContextMenu"
+import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
 import "./reader-inspector.css"
 
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
-
-const outlineSidebarOpen = persistedBoolSignal("quillore.outlineSidebarOpen", false)
 
 function chosenPdf(item: LibraryItem): Attachment | null {
   const focused = focusedChildKey.value
@@ -53,6 +62,15 @@ function resolveZoomMode(rawMode: unknown, rawFit: unknown): PdfZoomMode {
   return rawFit === true ? "fit-width" : "manual"
 }
 
+function resolvePaperTone(raw: unknown): PaperTone {
+  if (raw === "pureWhite" || raw === "warmMatte" || raw === "smartDark") return raw
+  return "warmMatte"
+}
+
+function resolveDisplayMode(raw: unknown): PdfDisplayMode {
+  return raw === "twoUp" ? "twoUp" : "single"
+}
+
 function parseStateEvent(payload: unknown): PdfStateEvent | null {
   if (!payload || typeof payload !== "object") return null
   const record = payload as Record<string, unknown>
@@ -67,6 +85,13 @@ function parseStateEvent(payload: unknown): PdfStateEvent | null {
     scale: Math.max(0.1, scale),
     fitMode: record.fitMode === true || zoomMode !== "manual",
     zoomMode,
+    canGoBack: record.canGoBack === true,
+    canGoForward: record.canGoForward === true,
+    autoCrop: record.autoCrop === true,
+    paperTone: resolvePaperTone(record.paperTone),
+    displayMode: resolveDisplayMode(record.displayMode),
+    areaSelectMode: record.areaSelectMode === true,
+    rotation: typeof record.rotation === "number" && Number.isFinite(record.rotation) ? Math.trunc(record.rotation) : 0,
   }
 }
 
@@ -240,10 +265,6 @@ export function PdfView({
 }) {
   const attachment = chosenPdf(item)
   const stageSlotRef = useRef<HTMLDivElement>(null)
-  const [pageCount, setPageCount] = useState(0)
-  const [current, setCurrent] = useState(1)
-  const [scale, setScale] = useState(1)
-  const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
   const [outline, setOutline] = useState<PdfOutlineNode[]>([])
   const [outlineLoading, setOutlineLoading] = useState(false)
   const [phase, setPhase] = useState<Phase>("loading")
@@ -251,29 +272,31 @@ export function PdfView({
   const [notice, setNotice] = useState("")
   const [progress, setProgress] = useState({ completed: 0, total: 0 })
   const [reloadToken, setReloadToken] = useState(0)
-  const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState("")
   const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
   const findInputRef = useRef<HTMLInputElement>(null)
   const demo = downloadDemo()
   const revision = vaultRevision.value
-  const modalOpen = settingsOpen.value || editModalOpen.value || commandPaletteOpen.value
-  const sidebarOpen = annotationSidebarOpen.value
-  const inspectorTab = rightInspectorTab.value
+  const occluded =
+    settingsOpen.value ||
+    editModalOpen.value ||
+    commandPaletteOpen.value ||
+    conflictsModalOpen.value ||
+    contextMenuOpen.value ||
+    externalDragActive.value !== null
+  const findOpen = studioFindOpen.value
   const outlineOpen = outlineSidebarOpen.value
-  const focused = focusMode.value
+  const companion = companionOpen.value
   const selecting = highlightMode.value
   const color = highlightColor.value
   const nativeAvailable = bridgeAvailable()
+  const current = studioPdfState.value.currentPage
 
   useEffect(() => {
     setPdfStateListener((payload) => {
       const next = parseStateEvent(payload)
       if (!next) return
-      setCurrent(next.currentPage)
-      setPageCount(next.pageCount)
-      setScale(next.scale)
-      setZoomMode(next.zoomMode ?? (next.fitMode ? "fit-width" : "manual"))
+      studioPdfState.value = { ...next, phase: "ready" }
     })
     setPdfErrorListener((payload) => {
       if (!payload || typeof payload !== "object") return
@@ -285,6 +308,7 @@ export function PdfView({
     return () => {
       setPdfStateListener(() => {})
       setPdfErrorListener(() => {})
+      studioPdfState.value = DEFAULT_STUDIO_PDF_STATE
     }
   }, [])
 
@@ -318,17 +342,15 @@ export function PdfView({
     if (!attachment || demo) return
     if (!nativeAvailable) {
       setPhase("error")
+      studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "error" }
       setMessage(t("pdfNeedsMacApp"))
       return
     }
     let cancelled = false
     setPhase("loading")
+    studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "loading" }
     setMessage("")
     setNotice("")
-    setPageCount(0)
-    setCurrent(1)
-    setScale(1)
-    setZoomMode("fit-width")
     setOutline([])
 
     void (async () => {
@@ -348,9 +370,11 @@ export function PdfView({
         if (result.status === "missing") {
           if (!result.downloadable) {
             setPhase("unavailable")
+            studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "unavailable" }
             return
           }
           setPhase("downloading")
+          studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "downloading" }
           setProgress({ completed: 0, total: 0 })
           let failure = ""
           setAttachmentDownloadListener((payload) => {
@@ -367,6 +391,7 @@ export function PdfView({
             if (cancelled) return
             setMessage(failure || (error instanceof Error ? error.message : t("downloadFailed")))
             setPhase("download-failed")
+            studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "download-failed" }
           } finally {
             setAttachmentDownloadListener(() => {})
           }
@@ -375,20 +400,32 @@ export function PdfView({
 
         if (result.status === "error") {
           setPhase("error")
+          studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "error" }
           setMessage(result.message || t("cannotOpenPdf"))
           return
         }
 
         if (result.status === "ready") {
-          setPageCount(result.pageCount ?? 0)
-          setCurrent(result.currentPage ?? 1)
-          setScale(result.scale ?? 1)
-          setZoomMode(result.zoomMode ?? (result.fitMode === false ? "manual" : "fit-width"))
+          const parsed = parseStateEvent(result)
+          if (parsed) {
+            studioPdfState.value = { ...parsed, phase: "ready" }
+          } else {
+            studioPdfState.value = {
+              ...DEFAULT_STUDIO_PDF_STATE,
+              pageCount: result.pageCount ?? 0,
+              currentPage: result.currentPage ?? 1,
+              scale: result.scale ?? 1,
+              zoomMode: result.zoomMode ?? (result.fitMode === false ? "manual" : "fit-width"),
+              displayMode: resolveDisplayMode(result.displayMode),
+              phase: "ready",
+            }
+          }
           setPhase("ready")
         }
       } catch (error) {
         if (cancelled) return
         setPhase("error")
+        studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "error" }
         setMessage(error instanceof Error ? error.message : t("cannotOpenPdf"))
       }
     })()
@@ -424,6 +461,9 @@ export function PdfView({
 
   useEffect(() => {
     if (!nativeAvailable || phase !== "ready" || !initialPage) return
+    // One-shot: consume the jump so a later reopen or the same deep link again
+    // does not snap back to this page.
+    readerPage.value = null
     void callBridge("pdf.goToPage", { page: initialPage }).catch(() => undefined)
   }, [initialPage, attachment?.key, phase, nativeAvailable])
 
@@ -435,29 +475,8 @@ export function PdfView({
   }, [pendingAnnotationKey.value, attachment?.key, phase, nativeAvailable])
 
   useEffect(() => {
-    const findQ = pendingPdfFindQuery.value
-    if (!nativeAvailable || phase !== "ready" || !findQ) return
-    pendingPdfFindQuery.value = null
-    const phrase = findQ.trim().split(/\s+/).find((token) => token.length >= 2 || /[^\x00-\x7f]/.test(token)) || findQ.trim()
-    if (!phrase) return
-    void callBridge("pdf.find", { query: phrase, preferredPage: initialPage ?? undefined })
-      .then((res) => {
-        if (res && typeof res === "object") {
-          const r = res as Partial<PdfFindResult>
-          setFindResult({
-            query: typeof r.query === "string" ? r.query : phrase,
-            total: typeof r.total === "number" ? r.total : 0,
-            current: typeof r.current === "number" ? r.current : 0,
-            page: typeof r.page === "number" ? r.page : null,
-          })
-        }
-      })
-      .catch(() => undefined)
-  }, [pendingPdfFindQuery.value, attachment?.key, phase, nativeAvailable])
-
-  useEffect(() => {
     const onOpenFind = () => {
-      setFindOpen(true)
+      studioFindOpen.value = true
       requestAnimationFrame(() => {
         findInputRef.current?.focus()
         findInputRef.current?.select()
@@ -468,7 +487,7 @@ export function PdfView({
   }, [])
 
   useEffect(() => {
-    setFindOpen(false)
+    studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
   }, [attachment?.key])
@@ -517,7 +536,7 @@ export function PdfView({
   }
 
   function closeFind() {
-    setFindOpen(false)
+    studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
     if (nativeAvailable) {
@@ -534,7 +553,7 @@ export function PdfView({
     if (!nativeAvailable) return
     function syncLayout() {
       const slot = stageSlotRef.current
-      if (phase !== "ready" || modalOpen || !slot) {
+      if (phase !== "ready" || occluded || !slot) {
         void callBridge("pdf.layout", { visible: false }).catch(() => undefined)
         return
       }
@@ -564,22 +583,13 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, modalOpen, sidebarOpen, outlineOpen, findOpen, focused, attachment?.key, nativeAvailable])
+  }, [phase, occluded, outlineOpen, findOpen, companion, attachment?.key, nativeAvailable])
 
   function goToPage(target: number) {
-    if (!nativeAvailable || pageCount === 0) return
-    const page = Math.min(pageCount, Math.max(1, target))
+    const total = studioPdfState.value.pageCount
+    if (!nativeAvailable || total === 0) return
+    const page = Math.min(total, Math.max(1, target))
     void callBridge("pdf.goToPage", { page }).catch(() => undefined)
-  }
-
-  function jump(annotation: PdfAnnotation) {
-    if (!nativeAvailable) return
-    void callBridge("pdf.focusAnnotation", { key: annotation.key }).catch(() => undefined)
-  }
-
-  function setZoom(params: Record<string, unknown>) {
-    if (!nativeAvailable || phase !== "ready") return
-    void callBridge("pdf.zoom", params).catch(() => undefined)
   }
 
   if (!attachment) {
@@ -639,126 +649,9 @@ export function PdfView({
     )
   }
 
-  const showRightDrawer = phase === "ready" || (phase === "error" && inspectorTab === "info")
-
   return (
     <div className="pdf-view">
-      <div className="pdf-tools">
-        <button
-          type="button"
-          className={outlineOpen ? "icon-btn active" : "icon-btn"}
-          aria-pressed={outlineOpen}
-          aria-label={t("outline")}
-          disabled={phase !== "ready"}
-          title={outlineOpen ? t("hideOutline") : t("showOutline")}
-          onClick={() => (outlineSidebarOpen.value = !outlineOpen)}
-        >
-          <OutlineIcon size={15} />
-        </button>
-        <div className="pdf-tool-group" aria-label={t("paginationAria")}>
-          <button
-            type="button"
-            className="pdf-tool-btn"
-            aria-label={t("prevPage")}
-            title={t("prevPage")}
-            disabled={pageCount === 0 || current <= 1}
-            onClick={() => goToPage(current - 1)}
-          >
-            <ChevronLeftIcon size={13} />
-          </button>
-          <span className="pdf-page-pill">{pageCount === 0 ? "—" : `${current} / ${pageCount}`}</span>
-          <button
-            type="button"
-            className="pdf-tool-btn"
-            aria-label={t("nextPage")}
-            title={t("nextPage")}
-            disabled={pageCount === 0 || current >= pageCount}
-            onClick={() => goToPage(current + 1)}
-          >
-            <ChevronRightIcon size={13} />
-          </button>
-        </div>
-        <div className="pdf-tool-group" aria-label={t("zoomAria")}>
-          <button
-            type="button"
-            className="pdf-tool-btn"
-            aria-label={t("zoomOut")}
-            title={t("zoomOut")}
-            disabled={phase !== "ready"}
-            onClick={() => setZoom({ action: "out" })}
-          >
-            <MinusIcon size={13} />
-          </button>
-          <button
-            type="button"
-            className="pdf-tool-btn pdf-zoom-pill"
-            aria-label={t("resetZoom100")}
-            title={t("resetZoom100Title")}
-            disabled={phase !== "ready"}
-            onClick={() => setZoom({ mode: "actual" })}
-          >
-            {Math.round(scale * 100)}%
-          </button>
-          <button
-            type="button"
-            className="pdf-tool-btn"
-            aria-label={t("zoomIn")}
-            title={t("zoomIn")}
-            disabled={phase !== "ready"}
-            onClick={() => setZoom({ action: "in" })}
-          >
-            <PlusIcon size={13} />
-          </button>
-        </div>
-        <div className="pdf-fit-group" role="group" aria-label={t("pageFitAria")}>
-          <button
-            type="button"
-            className={zoomMode === "fit-width" ? "pdf-tool-btn active" : "pdf-tool-btn"}
-            aria-pressed={zoomMode === "fit-width"}
-            aria-label={t("fitWidth")}
-            title={t("fitWidth")}
-            disabled={phase !== "ready"}
-            onClick={() => setZoom({ mode: "fit-width" })}
-          >
-            <FitWidthIcon size={14} />
-          </button>
-          <button
-            type="button"
-            className={zoomMode === "fit-page" ? "pdf-tool-btn active" : "pdf-tool-btn"}
-            aria-pressed={zoomMode === "fit-page"}
-            aria-label={t("fitPage")}
-            title={t("fitPage")}
-            disabled={phase !== "ready"}
-            onClick={() => setZoom({ mode: "fit-page" })}
-          >
-            <FitPageIcon size={14} />
-          </button>
-        </div>
-        {notice ? <span className="pdf-tool-notice">{notice}</span> : null}
-        <span className="pdf-tools-spacer" />
-        <button
-          type="button"
-          className={findOpen ? "icon-btn active" : "icon-btn"}
-          aria-pressed={findOpen}
-          aria-label={t("findInPdf")}
-          title={t("findInPdf")}
-          disabled={phase !== "ready"}
-          onClick={() => {
-            if (findOpen) {
-              closeFind()
-            } else {
-              setFindOpen(true)
-              requestAnimationFrame(() => {
-                findInputRef.current?.focus()
-                findInputRef.current?.select()
-              })
-            }
-          }}
-        >
-          <SearchIcon size={14} />
-        </button>
-        <AnnotationTools />
-      </div>
+      {notice ? <div className="pdf-inline-notice">{notice}</div> : null}
       {findOpen ? (
         <div className="pdf-find-bar" role="search">
           <SearchIcon size={13} />
@@ -835,7 +728,6 @@ export function PdfView({
         ) : (
           <div className="pdf-native-stage" ref={stageSlotRef} />
         )}
-        {showRightDrawer ? <AnnotationSidebar item={item} attachmentKey={attachment.key} onJump={jump} /> : null}
       </div>
     </div>
   )

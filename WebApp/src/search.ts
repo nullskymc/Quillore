@@ -1,14 +1,13 @@
 import { bridgeAvailable, callBridge } from "./bridge"
-import { query, searchError, searchHits, searchLoading, searchMode, searchWarning, selectedCollectionKey, selectedTags } from "./state"
-import type { SearchHit, SearchMode, SearchQueryResult } from "./types"
-
-const virtual = new Set(["all", "recent", "unfiled"])
+import { isVirtualCollection } from "./library"
+import type { SearchHit, SearchHitSource, SearchMode, SearchPassage, SearchQueryResult } from "./types"
 
 export async function queryLibrarySearch(options: {
   text: string
   mode: SearchMode
   collectionKey?: string
   tag?: string
+  yearSpec?: string
   top?: number
 }): Promise<SearchQueryResult> {
   const params: Record<string, unknown> = {
@@ -16,8 +15,11 @@ export async function queryLibrarySearch(options: {
     mode: options.mode,
     top: options.top ?? 20,
   }
-  if (options.collectionKey) params.collectionKey = options.collectionKey
+  if (options.collectionKey && !isVirtualCollection(options.collectionKey)) {
+    params.collectionKey = options.collectionKey
+  }
   if (options.tag) params.tag = options.tag
+  if (options.yearSpec) params.yearSpec = options.yearSpec
   const raw = bridgeAvailable()
     ? await callBridge("search.query", params, 30_000)
     : await devSearch(options.text, options.mode, options.collectionKey, options.tag, options.top ?? 20)
@@ -25,49 +27,6 @@ export async function queryLibrarySearch(options: {
     return { results: [], mode: options.mode, elapsedMs: 0, warning: null }
   }
   return parseSearch(raw)
-}
-
-export async function runLibrarySearch(): Promise<void> {
-  const text = query.value.trim()
-  const mode = searchMode.value
-  const tagsSnapshot = selectedTags.value
-  const tagKey = tagsSnapshot.join("\u0000")
-  if (!text) {
-    searchHits.value = null
-    searchWarning.value = null
-    searchError.value = null
-    searchLoading.value = false
-    return
-  }
-  const collection = selectedCollectionKey.value
-  const collectionKey = virtual.has(collection) ? undefined : collection
-  const firstTag = tagsSnapshot.length > 0 ? tagsSnapshot[0] : undefined
-  searchLoading.value = true
-  searchError.value = null
-  try {
-    const parsed = await queryLibrarySearch({
-      text,
-      mode,
-      collectionKey,
-      tag: firstTag,
-      top: 20,
-    })
-    if (query.value.trim() !== text || searchMode.value !== mode || selectedTags.value.join("\u0000") !== tagKey) {
-      return
-    }
-    searchHits.value = parsed.results
-    searchWarning.value = parsed.warning?.trim() || null
-    searchError.value = null
-  } catch (error) {
-    if (query.value.trim() !== text || searchMode.value !== mode) return
-    searchHits.value = null
-    searchWarning.value = null
-    searchError.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    if (query.value.trim() === text && searchMode.value === mode) {
-      searchLoading.value = false
-    }
-  }
 }
 
 async function devSearch(
@@ -98,12 +57,32 @@ function parseSearch(value: unknown): SearchQueryResult {
   }
 }
 
+function parsePassage(value: unknown): SearchPassage[] {
+  if (!value || typeof value !== "object") return []
+  const row = value as Record<string, unknown>
+  const text = typeof row.text === "string" ? row.text : ""
+  if (!text) return []
+  const page = row.page
+  return [
+    {
+      page: typeof page === "number" && Number.isFinite(page) ? page : null,
+      text,
+      score: typeof row.score === "number" ? row.score : 0,
+    },
+  ]
+}
+
+function parseSource(value: unknown): SearchHitSource | undefined {
+  return value === "pdf" || value === "note" || value === "annotation" || value === "meta" ? value : undefined
+}
+
 function parseHit(value: unknown): SearchHit[] {
   if (!value || typeof value !== "object") return []
   const row = value as Record<string, unknown>
   const itemKey = typeof row.itemKey === "string" ? row.itemKey : ""
   if (!itemKey) return []
   const page = row.page
+  const passages = Array.isArray(row.passages) ? row.passages.flatMap(parsePassage) : undefined
   return [
     {
       itemKey,
@@ -111,6 +90,8 @@ function parseHit(value: unknown): SearchHit[] {
       page: typeof page === "number" && Number.isFinite(page) ? page : null,
       snippet: typeof row.snippet === "string" ? row.snippet : "",
       attachmentKey: typeof row.attachmentKey === "string" ? row.attachmentKey : null,
+      passages,
+      source: parseSource(row.source),
     },
   ]
 }

@@ -135,13 +135,81 @@ public struct LibraryIndex: Sendable {
         notifier: (any VaultChangeNotifying)? = nil,
         log: (@Sendable (String) -> Void)? = nil
     ) async throws -> IndexReport {
+        try await runInternal(
+            itemKeys: itemKeys,
+            attachmentKeys: attachmentKeys,
+            localAttachmentKeys: localAttachmentKeys,
+            rebuild: rebuild,
+            localOnly: localOnly,
+            embedderID: embedder.embedderID,
+            lazyEmbedder: LazyEmbedder(embedder: embedder),
+            releaseEmbedderOnExit: false,
+            chunker: chunker,
+            blobStore: blobStore,
+            remoteSkipReason: remoteSkipReason,
+            materializer: materializer,
+            notifier: notifier,
+            log: log
+        )
+    }
+
+    /// Runs incremental indexing while deferring `embedderFactory` until an attachment actually needs embedding.
+    /// Any `CoreMLEmbedder` produced by `embedderFactory` is released before returning.
+    public func run(
+        itemKeys: [String]? = nil,
+        attachmentKeys: [String]? = nil,
+        localAttachmentKeys: [String]? = nil,
+        rebuild: Bool = false,
+        localOnly: Bool = false,
+        embedderID: String = EmbeddingContract.embedderID,
+        embedderFactory: @escaping @Sendable () async throws -> any TextEmbedder,
+        chunker: Chunker = Chunker(),
+        blobStore: (any BlobStore)? = nil,
+        remoteSkipReason: String? = nil,
+        materializer: AttachmentMaterializer? = nil,
+        notifier: (any VaultChangeNotifying)? = nil,
+        log: (@Sendable (String) -> Void)? = nil
+    ) async throws -> IndexReport {
+        try await runInternal(
+            itemKeys: itemKeys,
+            attachmentKeys: attachmentKeys,
+            localAttachmentKeys: localAttachmentKeys,
+            rebuild: rebuild,
+            localOnly: localOnly,
+            embedderID: embedderID,
+            lazyEmbedder: LazyEmbedder(loader: embedderFactory),
+            releaseEmbedderOnExit: true,
+            chunker: chunker,
+            blobStore: blobStore,
+            remoteSkipReason: remoteSkipReason,
+            materializer: materializer,
+            notifier: notifier,
+            log: log
+        )
+    }
+
+    private func runInternal(
+        itemKeys: [String]?,
+        attachmentKeys: [String]?,
+        localAttachmentKeys: [String]?,
+        rebuild: Bool,
+        localOnly: Bool,
+        embedderID: String,
+        lazyEmbedder: LazyEmbedder,
+        releaseEmbedderOnExit: Bool,
+        chunker: Chunker,
+        blobStore: (any BlobStore)?,
+        remoteSkipReason: String?,
+        materializer: AttachmentMaterializer?,
+        notifier: (any VaultChangeNotifying)?,
+        log: (@Sendable (String) -> Void)?
+    ) async throws -> IndexReport {
         try VaultWriteGuard.refuse(store.vaultRoot)
         let selected = try resolveItemKeys(itemKeys)
         cleanIndexFetchDirectory()
         defer { cleanIndexFetchDirectory() }
         try deleteOrphans()
 
-        let embedderID = embedder.embedderID
         var localIndexed = 0
         var localSkipped = 0
         var localFailed = 0
@@ -150,111 +218,165 @@ public struct LibraryIndex: Sendable {
         var failed: [IndexFailure] = []
         var ownedLocal: Set<String> = []
 
-        let localKeys = localAttachmentKeys ?? attachmentKeys
-        for attachment in try attachments(itemKeys: selected, attachmentKeys: localKeys, remote: false) {
-            try Task.checkCancellation()
-            guard let fileURL = existingFile(attachment.relativePath) else {
-                skippedMissing += 1
-                log?("missing \(attachment.key)")
-                continue
+        do {
+            let localKeys = localAttachmentKeys ?? attachmentKeys
+            for attachment in try attachments(itemKeys: selected, attachmentKeys: localKeys, remote: false) {
+                try Task.checkCancellation()
+                guard let fileURL = existingFile(attachment.relativePath) else {
+                    skippedMissing += 1
+                    log?("missing \(attachment.key)")
+                    continue
+                }
+                ownedLocal.insert(attachment.key)
+                do {
+                    let outcome = try await indexFile(
+                        attachment,
+                        fileURL: fileURL,
+                        rebuild: rebuild,
+                        embedder: lazyEmbedder,
+                        embedderID: embedderID,
+                        chunker: chunker
+                    )
+                    switch outcome {
+                    case .indexed(let written):
+                        localIndexed += 1
+                        chunksWritten += written
+                        log?("indexed \(attachment.key) (\(written) chunks)")
+                    case .skipped:
+                        localSkipped += 1
+                        log?("unchanged \(attachment.key)")
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as EmbedderError {
+                    throw error
+                } catch {
+                    localFailed += 1
+                    failed.append(IndexFailure(attachmentKey: attachment.key, error: describe(error), phase: "local"))
+                    log?("failed \(attachment.key): \(describe(error))")
+                }
             }
-            ownedLocal.insert(attachment.key)
-            do {
-                let outcome = try indexFile(
-                    attachment,
-                    fileURL: fileURL,
+
+            var remoteIndexed = 0
+            var remoteSkipped = 0
+            var remoteFailed = 0
+            let skipReason: String?
+            if localOnly {
+                skipReason = remoteSkipReason ?? "local-only"
+                log?("remote skipped: \(skipReason ?? "local-only")")
+            } else if let blobStore {
+                skipReason = nil
+                let remoteRows = try attachments(itemKeys: selected, attachmentKeys: attachmentKeys, remote: true)
+                    .filter { !ownedLocal.contains($0.key) && existingFile($0.relativePath) == nil }
+                let outcomes = try await indexRemote(
+                    remoteRows,
                     rebuild: rebuild,
-                    embedder: embedder,
+                    embedder: lazyEmbedder,
                     embedderID: embedderID,
-                    chunker: chunker
+                    chunker: chunker,
+                    blobStore: blobStore,
+                    materializer: materializer
                 )
-                switch outcome {
-                case .indexed(let written):
-                    localIndexed += 1
-                    chunksWritten += written
-                    log?("indexed \(attachment.key) (\(written) chunks)")
-                case .skipped:
-                    localSkipped += 1
-                    log?("unchanged \(attachment.key)")
+                for outcome in outcomes {
+                    switch outcome.kind {
+                    case .indexed(let written):
+                        remoteIndexed += 1
+                        chunksWritten += written
+                        log?("indexed remote \(outcome.key) (\(written) chunks)")
+                    case .skipped:
+                        remoteSkipped += 1
+                        log?("unchanged remote \(outcome.key)")
+                    case .adopted(let written):
+                        localIndexed += 1
+                        chunksWritten += written
+                        log?("indexed \(outcome.key) (\(written) chunks)")
+                    case .adoptedSkip:
+                        localSkipped += 1
+                        log?("unchanged \(outcome.key)")
+                    case .failed(let message):
+                        remoteFailed += 1
+                        failed.append(IndexFailure(attachmentKey: outcome.key, error: message, phase: "remote"))
+                        log?("failed \(outcome.key): \(message)")
+                    case .ignored:
+                        break
+                    }
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                localFailed += 1
-                failed.append(IndexFailure(attachmentKey: attachment.key, error: describe(error), phase: "local"))
-                log?("failed \(attachment.key): \(describe(error))")
+            } else {
+                skipReason = remoteSkipReason ?? "未配置 BlobStore"
+                log?("remote skipped: \(skipReason ?? "未配置 BlobStore")")
             }
-        }
 
-        var remoteIndexed = 0
-        var remoteSkipped = 0
-        var remoteFailed = 0
-        let skipReason: String?
-        if localOnly {
-            skipReason = remoteSkipReason ?? "local-only"
-            log?("remote skipped: \(skipReason ?? "local-only")")
-        } else if let blobStore {
-            skipReason = nil
-            let remoteRows = try attachments(itemKeys: selected, attachmentKeys: attachmentKeys, remote: true)
-                .filter { !ownedLocal.contains($0.key) && existingFile($0.relativePath) == nil }
-            let outcomes = try await indexRemote(
-                remoteRows,
-                rebuild: rebuild,
-                embedder: embedder,
-                embedderID: embedderID,
-                chunker: chunker,
-                blobStore: blobStore,
-                materializer: materializer
+            if rebuild && selected == nil && attachmentKeys == nil {
+                try rebuildFTSIndices()
+            }
+
+            if releaseEmbedderOnExit {
+                await lazyEmbedder.releaseIfLoaded()
+            }
+
+            let report = IndexReport(
+                indexedAttachments: localIndexed + remoteIndexed,
+                skippedUnchanged: localSkipped + remoteSkipped,
+                skippedMissing: skippedMissing,
+                chunksWritten: chunksWritten,
+                failed: failed,
+                localIndexed: localIndexed,
+                localSkipped: localSkipped,
+                localFailed: localFailed,
+                remoteIndexed: remoteIndexed,
+                remoteSkipped: remoteSkipped,
+                remoteFailed: remoteFailed,
+                remoteSkipReason: skipReason
             )
-            for outcome in outcomes {
-                switch outcome.kind {
-                case .indexed(let written):
-                    remoteIndexed += 1
-                    chunksWritten += written
-                    log?("indexed remote \(outcome.key) (\(written) chunks)")
-                case .skipped:
-                    remoteSkipped += 1
-                    log?("unchanged remote \(outcome.key)")
-                case .adopted(let written):
-                    localIndexed += 1
-                    chunksWritten += written
-                    log?("indexed \(outcome.key) (\(written) chunks)")
-                case .adoptedSkip:
-                    localSkipped += 1
-                    log?("unchanged \(outcome.key)")
-                case .failed(let message):
-                    remoteFailed += 1
-                    failed.append(IndexFailure(attachmentKey: outcome.key, error: message, phase: "remote"))
-                    log?("failed \(outcome.key): \(message)")
-                case .ignored:
-                    break
-                }
+            notifier?.vaultDidChange()
+            return report
+        } catch {
+            if releaseEmbedderOnExit {
+                await lazyEmbedder.releaseIfLoaded()
             }
-        } else {
-            skipReason = remoteSkipReason ?? "未配置 BlobStore"
-            log?("remote skipped: \(skipReason ?? "未配置 BlobStore")")
+            throw error
+        }
+    }
+
+    private actor LazyEmbedder {
+        private var cached: (any TextEmbedder)?
+        private var loading: Task<any TextEmbedder, Error>?
+        private let loader: @Sendable () async throws -> any TextEmbedder
+
+        init(embedder: any TextEmbedder) {
+            self.cached = embedder
+            self.loader = { embedder }
         }
 
-        if rebuild && selected == nil && attachmentKeys == nil {
-            try rebuildFTSIndices()
+        init(loader: @escaping @Sendable () async throws -> any TextEmbedder) {
+            self.cached = nil
+            self.loader = loader
         }
 
-        let report = IndexReport(
-            indexedAttachments: localIndexed + remoteIndexed,
-            skippedUnchanged: localSkipped + remoteSkipped,
-            skippedMissing: skippedMissing,
-            chunksWritten: chunksWritten,
-            failed: failed,
-            localIndexed: localIndexed,
-            localSkipped: localSkipped,
-            localFailed: localFailed,
-            remoteIndexed: remoteIndexed,
-            remoteSkipped: remoteSkipped,
-            remoteFailed: remoteFailed,
-            remoteSkipReason: skipReason
-        )
-        notifier?.vaultDidChange()
-        return report
+        func get() async throws -> any TextEmbedder {
+            if let cached { return cached }
+            if let loading { return try await loading.value }
+            let task = Task { [loader] in
+                try await loader()
+            }
+            loading = task
+            do {
+                let loaded = try await task.value
+                cached = loaded
+                loading = nil
+                return loaded
+            } catch {
+                loading = nil
+                throw error
+            }
+        }
+
+        func releaseIfLoaded() {
+            loading?.cancel()
+            loading = nil
+            (cached as? CoreMLEmbedder)?.release()
+            cached = nil
+        }
     }
 
     private struct AttachmentRow: Sendable {
@@ -363,20 +485,21 @@ public struct LibraryIndex: Sendable {
         _ attachment: AttachmentRow,
         fileURL: URL,
         rebuild: Bool,
-        embedder: any TextEmbedder,
+        embedder: LazyEmbedder,
         embedderID: String,
         chunker: Chunker
-    ) throws -> FileOutcome {
+    ) async throws -> FileOutcome {
         let digest = try comparisonDigest(column: attachment.sha256, file: fileURL)
         if !rebuild, try isUnchanged(attachmentKey: attachment.key, digest: digest, embedderID: embedderID) {
             return .skipped
         }
+        let activeEmbedder = try await embedder.get()
         let written = try indexAttachment(
             attachment,
             fileURL: fileURL,
             digest: digest,
-            embedder: embedder,
-            embedderID: embedderID,
+            embedder: activeEmbedder,
+            embedderID: activeEmbedder.embedderID,
             chunker: chunker
         )
         return .indexed(written)
@@ -385,7 +508,7 @@ public struct LibraryIndex: Sendable {
     private func indexRemote(
         _ rows: [AttachmentRow],
         rebuild: Bool,
-        embedder: any TextEmbedder,
+        embedder: LazyEmbedder,
         embedderID: String,
         chunker: Chunker,
         blobStore: any BlobStore,
@@ -433,7 +556,7 @@ public struct LibraryIndex: Sendable {
     private func processRemote(
         _ row: AttachmentRow,
         rebuild: Bool,
-        embedder: any TextEmbedder,
+        embedder: LazyEmbedder,
         embedderID: String,
         chunker: Chunker,
         blobStore: any BlobStore,
@@ -442,7 +565,7 @@ public struct LibraryIndex: Sendable {
         try Task.checkCancellation()
         if let local = await adoptedLocalFile(row, materializer: materializer) {
             do {
-                let outcome = try indexFile(
+                let outcome = try await indexFile(
                     row,
                     fileURL: local,
                     rebuild: rebuild,
@@ -458,6 +581,8 @@ public struct LibraryIndex: Sendable {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as EmbedderError {
+                throw error
             } catch {
                 return RemoteOutcome(key: row.key, kind: .failed(describe(error)))
             }
@@ -490,7 +615,7 @@ public struct LibraryIndex: Sendable {
         do {
             try Task.checkCancellation()
             if let local = await adoptedLocalFile(row, materializer: materializer) {
-                let outcome = try indexFile(
+                let outcome = try await indexFile(
                     row,
                     fileURL: local,
                     rebuild: rebuild,
@@ -505,6 +630,7 @@ public struct LibraryIndex: Sendable {
                     return RemoteOutcome(key: row.key, kind: .adoptedSkip)
                 }
             }
+            let activeEmbedder = try await embedder.get()
             let expected = known ?? metaSHA
             let downloaded = try await AttachmentBytes.download(
                 blobStore: blobStore,
@@ -527,13 +653,15 @@ public struct LibraryIndex: Sendable {
                 row,
                 fileURL: temp,
                 digest: digest,
-                embedder: embedder,
-                embedderID: embedderID,
+                embedder: activeEmbedder,
+                embedderID: activeEmbedder.embedderID,
                 chunker: chunker
             )
             return RemoteOutcome(key: row.key, kind: .indexed(written))
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as EmbedderError {
+            throw error
         } catch {
             return RemoteOutcome(key: row.key, kind: .failed(describe(error)))
         }

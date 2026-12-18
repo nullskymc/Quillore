@@ -1,45 +1,30 @@
 import { computed, signal } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
-import { closeContextMenu, contextMenuOpen } from "./components/ContextMenu"
+import { closeContextMenu } from "./components/ContextMenu"
 import { intlLocale, t } from "./i18n"
+import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { refreshLibrary } from "./load-library"
-import { focusedChildKey, selectCollection, selectItem, selectedCollectionKey, selectedItemKey } from "./state"
-import type { Collection, LibraryItem, Note } from "./types"
-
-export { contextMenuOpen }
+import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
+import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
 export const itemDragType = "application/x-quillore-item"
 
-const virtualCollections = new Set(["all", "recent", "unfiled"])
-
-export type NoteDraft = {
-  itemKey: string
-  noteKey: string | null
-  original: string
-  draft: string
-}
-
-export const noteDraft = signal<NoteDraft | null>(null)
-export const noteSaving = signal(false)
-export const savedNoteKeys = signal<Record<string, true>>({})
-export const deletePromptKey = signal<string | null>(null)
-
-export type EditToastState = {
+type EditToastState = {
   message: string
   undo?: () => void
 }
 
 export const editToast = signal<EditToastState | null>(null)
 
-export type CollectionDrop = {
+type CollectionDrop = {
   key: string
   move: boolean
 }
 
 export const collectionDrop = signal<CollectionDrop | null>(null)
 
-export type CollectionModalState =
+type CollectionModalState =
   | { mode: "create"; parentKey: string | null }
   | { mode: "rename"; collection: Collection }
   | null
@@ -48,10 +33,15 @@ export const addItemModalOpen = signal(false)
 export const addItemDefaultCollection = signal<string | null>(null)
 export const editItemTarget = signal<LibraryItem | null>(null)
 export const collectionModalState = signal<CollectionModalState>(null)
+export const tagModalState = signal<{ mode: "rename" | "merge"; tag: string } | null>(null)
 export const lastEditError = signal<string | null>(null)
 
 export const editModalOpen = computed(
-  () => addItemModalOpen.value || editItemTarget.value !== null || collectionModalState.value !== null,
+  () =>
+    addItemModalOpen.value ||
+    editItemTarget.value !== null ||
+    collectionModalState.value !== null ||
+    tagModalState.value !== null,
 )
 
 export function anyEditModalOpen(): boolean {
@@ -59,7 +49,7 @@ export function anyEditModalOpen(): boolean {
 }
 
 function realCollectionOrNull(key?: string | null): string | null {
-  if (!key || virtualCollections.has(key)) return null
+  if (!key || isVirtualCollection(key)) return null
   return collectionsSignal.value.some((collection) => collection.key === key) ? key : null
 }
 
@@ -104,6 +94,17 @@ export function closeCollectionModal(): void {
   lastEditError.value = null
 }
 
+export function openTagModal(mode: "rename" | "merge", tag: string): void {
+  closeContextMenu()
+  lastEditError.value = null
+  tagModalState.value = { mode, tag }
+}
+
+export function closeTagModal(): void {
+  tagModalState.value = null
+  lastEditError.value = null
+}
+
 type OrganizePatch = {
   addCollections?: string[]
   removeCollections?: string[]
@@ -111,27 +112,56 @@ type OrganizePatch = {
   removeTags?: string[]
 }
 
-export function noteDraftDirty(): boolean {
-  const current = noteDraft.value
-  return current !== null && current.draft !== current.original
-}
+/**
+ * Appends a PDF excerpt or figure snippet to a note. `targetNoteKey` names the
+ * note; null creates a new one. `baseMarkdown` is the editor's current text for
+ * that target, so keystrokes that have not been auto-saved yet are kept.
+ */
+export async function appendExcerptToNote(
+  itemKey: string,
+  targetNoteKey: string | null,
+  snippet: string,
+  baseMarkdown?: string,
+): Promise<Note | null> {
+  const clean = snippet.trim()
+  if (!clean) return null
+  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!item) return null
 
-export function discardNoteDraft(): void {
-  noteDraft.value = null
-  deletePromptKey.value = null
-}
+  const existing = targetNoteKey ? item.notes.find((note) => note.key === targetNoteKey) ?? null : null
+  const baseBody = baseMarkdown ?? existing?.markdown ?? ""
+  const nextMarkdown = baseBody.trimEnd() ? `${baseBody.trimEnd()}\n\n${clean}` : `${clean}\n`
 
-/** Closes a clean draft. A dirty draft asks before it is discarded. */
-export function approveNoteLeave(): boolean {
-  if (!noteDraft.value) return true
-  if (!noteDraftDirty()) {
-    discardNoteDraft()
-    return true
+  if (!bridgeAvailable()) {
+    const nextNote: Note = {
+      key: existing?.key ?? localNoteKey(),
+      title: noteTitle(nextMarkdown),
+      markdown: nextMarkdown,
+      updatedAt: today(),
+    }
+    writeNote(item, existing?.key ?? null, nextNote)
+    return nextNote
   }
-  const ok = window.confirm(t("unsavedNoteConfirm"))
-  if (!ok) return false
-  discardNoteDraft()
-  return true
+
+  try {
+    const params: Record<string, unknown> = { itemKey, markdown: nextMarkdown }
+    if (existing?.key) params.noteKey = existing.key
+    const result = (await callBridge("notes.save", params, 20000)) as { noteKey?: unknown; updatedAt?: unknown }
+    const key = typeof result.noteKey === "string" && result.noteKey ? result.noteKey : existing?.key
+    if (!key) throw new BridgeCallError(t("noteMissingKey"))
+    const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
+    const nextNote: Note = {
+      key,
+      title: noteTitle(nextMarkdown),
+      markdown: nextMarkdown,
+      updatedAt: typeof result.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
+    }
+    writeNote(fresh, existing?.key ?? null, nextNote)
+    return nextNote
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+    return null
+  }
 }
 
 let toastTimer = 0
@@ -158,80 +188,12 @@ export function knownTags(): string[] {
 }
 
 export function canDropOnCollection(key: string): boolean {
-  return !virtualCollections.has(key) && collectionsSignal.value.some((collection) => collection.key === key)
+  return !isVirtualCollection(key) && collectionsSignal.value.some((collection) => collection.key === key)
 }
 
 export function dragCarriesItem(transfer: DataTransfer | null): boolean {
   if (!transfer) return false
   return Array.from(transfer.types).includes(itemDragType)
-}
-
-export function beginNoteEdit(itemKey: string, note: Note | null): void {
-  const nextKey = note?.key ?? null
-  const current = noteDraft.value
-  if (current && (current.itemKey !== itemKey || current.noteKey !== nextKey)) {
-    if (!approveNoteLeave()) return
-  }
-  noteDraft.value = {
-    itemKey,
-    noteKey: nextKey,
-    original: note?.markdown ?? "",
-    draft: note?.markdown ?? "",
-  }
-  deletePromptKey.value = null
-}
-
-export function updateNoteDraft(text: string): void {
-  const current = noteDraft.value
-  if (!current || noteSaving.value) return
-  noteDraft.value = { ...current, draft: text }
-}
-
-export async function saveNoteDraft(): Promise<void> {
-  const current = noteDraft.value
-  if (!current || noteSaving.value) return
-  const markdown = current.draft
-  const item = itemsSignal.value.find((entry) => entry.key === current.itemKey)
-  if (!item) return
-  noteSaving.value = true
-  try {
-    if (!bridgeAvailable()) {
-      const key = current.noteKey ?? localNoteKey()
-      writeNote(item, current.noteKey, {
-        key,
-        title: noteTitle(markdown),
-        markdown,
-        updatedAt: today(),
-      })
-      savedNoteKeys.value = { ...savedNoteKeys.value, [key]: true }
-      noteDraft.value = null
-      return
-    }
-    const params: Record<string, unknown> = { itemKey: current.itemKey, markdown }
-    if (current.noteKey) params.noteKey = current.noteKey
-    const result = (await callBridge("notes.save", params, 20000)) as { noteKey?: unknown; updatedAt?: unknown }
-    const key = typeof result.noteKey === "string" && result.noteKey ? result.noteKey : current.noteKey
-    if (!key) throw new BridgeCallError(t("noteMissingKey"))
-    const fresh = itemsSignal.value.find((entry) => entry.key === current.itemKey) ?? item
-    writeNote(fresh, current.noteKey, {
-      key,
-      title: noteTitle(markdown),
-      markdown,
-      updatedAt: typeof result.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
-    })
-    savedNoteKeys.value = { ...savedNoteKeys.value, [key]: true }
-    if (noteDraft.value?.itemKey === current.itemKey && noteDraft.value.noteKey === current.noteKey) {
-      noteDraft.value = null
-    }
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  } finally {
-    noteSaving.value = false
-  }
-}
-
-export function askDeleteNote(noteKey: string): void {
-  deletePromptKey.value = deletePromptKey.value === noteKey ? null : noteKey
 }
 
 export async function deleteNote(itemKey: string, noteKey: string): Promise<void> {
@@ -240,11 +202,6 @@ export async function deleteNote(itemKey: string, noteKey: string): Promise<void
   const removed = item.notes.find((note) => note.key === noteKey)
   if (!removed) return
   replaceItem(itemKey, { ...item, notes: item.notes.filter((note) => note.key !== noteKey) })
-  if (noteDraft.value?.itemKey === itemKey && noteDraft.value.noteKey === noteKey) noteDraft.value = null
-  deletePromptKey.value = null
-  const saved = { ...savedNoteKeys.value }
-  delete saved[noteKey]
-  savedNoteKeys.value = saved
   if (!bridgeAvailable()) return
   try {
     await callBridge("notes.delete", { noteKey }, 20000)
@@ -339,7 +296,7 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
       updatedAt: now,
     }
     itemsSignal.value = [created, ...itemsSignal.value]
-    selectItem(key)
+    deskActiveKey.value = key
     showEditToast(t("itemAdded"))
     return key
   }
@@ -353,7 +310,7 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
           : null
     if (!itemKey) throw new BridgeCallError(t("itemMissingKey"))
     await refreshLibrary()
-    selectItem(itemKey)
+    deskActiveKey.value = itemKey
     showEditToast(t("itemAdded"))
     return itemKey
   } catch (error) {
@@ -416,27 +373,189 @@ export async function updateItem(itemKey: string, payload: Record<string, unknow
   }
 }
 
-export async function deleteItem(itemKey: string): Promise<void> {
-  const target = itemsSignal.value.find((entry) => entry.key === itemKey)
-  const title = target?.title?.trim() || t("thisPaper")
-  if (!window.confirm(t("confirmDeleteItem", title))) return
+export async function updateItemState(
+  itemKey: string,
+  patch: {
+    starred?: boolean
+    readStatus?: ReadStatus | null
+    coverAnnotationKey?: string | null
+  },
+): Promise<boolean> {
+  const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!existing) return false
+
+  const nextStarred = patch.starred !== undefined ? patch.starred : (existing.starred ?? false)
+  const nextReadStatus = patch.readStatus !== undefined ? patch.readStatus : (existing.readStatus ?? null)
+  const nextCover =
+    patch.coverAnnotationKey !== undefined ? patch.coverAnnotationKey : (existing.coverAnnotationKey ?? null)
+
+  replaceItem(itemKey, {
+    ...existing,
+    starred: nextStarred,
+    readStatus: nextReadStatus,
+    effectiveReadStatus: nextReadStatus ?? existing.effectiveReadStatus,
+    coverAnnotationKey: nextCover,
+  })
+
+  if (!bridgeAvailable()) return true
+  try {
+    const params: Record<string, unknown> = { itemKey }
+    if (patch.starred !== undefined) params.starred = patch.starred
+    if (patch.readStatus !== undefined) params.readStatus = patch.readStatus
+    if (patch.coverAnnotationKey !== undefined) params.coverAnnotationKey = patch.coverAnnotationKey
+    await callBridge("items.updateState", params, 20000)
+    await refreshLibrary()
+    return true
+  } catch (error) {
+    replaceItem(itemKey, existing)
+    showEditToast(errorText(error), undefined, 3600)
+    return false
+  }
+}
+
+export async function trashItems(itemKeys: string[]): Promise<void> {
+  const keys = [...new Set(itemKeys.filter(Boolean))]
+  if (keys.length === 0) return
+  const now = Date.now()
   if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.filter((entry) => entry.key !== itemKey)
-    if (selectedItemKey.value === itemKey) {
-      selectedItemKey.value = null
-      focusedChildKey.value = null
-    }
-    showEditToast(t("itemDeleted"))
+    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
+    clearDeskSelection()
+    showEditToast(t("movedToTrashCount", keys.length))
     return
   }
   try {
-    await callBridge("items.delete", { itemKey }, 20000)
-    if (selectedItemKey.value === itemKey) {
-      selectedItemKey.value = null
-      focusedChildKey.value = null
-    }
+    await callBridge("items.trash", { itemKeys: keys }, 20000)
+    clearDeskSelection()
     await refreshLibrary()
-    showEditToast(t("itemDeleted"))
+    showEditToast(t("movedToTrashCount", keys.length), () => {
+      void restoreItems(keys)
+    })
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function restoreItems(itemKeys: string[]): Promise<void> {
+  const keys = [...new Set(itemKeys.filter(Boolean))]
+  if (keys.length === 0) return
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: null } : item))
+    clearDeskSelection()
+    showEditToast(t("restoredCount", keys.length))
+    return
+  }
+  try {
+    await callBridge("items.restore", { itemKeys: keys }, 20000)
+    clearDeskSelection()
+    await refreshLibrary()
+    showEditToast(t("restoredCount", keys.length))
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function purgeItems(itemKeys: string[], skipConfirm = false): Promise<void> {
+  const keys = [...new Set(itemKeys.filter(Boolean))]
+  if (keys.length === 0) return
+  if (!skipConfirm && !window.confirm(t("confirmPurgeItems", keys.length))) return
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.filter((entry) => !keys.includes(entry.key))
+    clearDeskSelection()
+    showEditToast(t("purgedCount", keys.length))
+    return
+  }
+  try {
+    await callBridge("items.purge", { itemKeys: keys }, 30000)
+    clearDeskSelection()
+    await refreshLibrary()
+    showEditToast(t("purgedCount", keys.length))
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function batchOrganizeItems(
+  itemKeys: string[],
+  patch: OrganizePatch,
+  successMessage?: string,
+): Promise<void> {
+  const keys = [...new Set(itemKeys.filter(Boolean))]
+  if (keys.length === 0) return
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? applyMembership(item, patch) : item))
+    if (successMessage) showEditToast(successMessage)
+    return
+  }
+  try {
+    await callBridge(
+      "items.batchOrganize",
+      {
+        itemKeys: keys,
+        addCollections: patch.addCollections ?? [],
+        removeCollections: patch.removeCollections ?? [],
+        addTags: patch.addTags ?? [],
+        removeTags: patch.removeTags ?? [],
+      },
+      30000,
+    )
+    await refreshLibrary()
+    if (successMessage) showEditToast(successMessage)
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function renameTagGlobal(fromTag: string, toTag: string): Promise<boolean> {
+  const from = fromTag.trim()
+  const to = toTag.trim()
+  if (!from || !to) return false
+  if (from === to) return true
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.map((item) =>
+      item.tags.includes(from)
+        ? {
+            ...item,
+            tags: [...new Set(item.tags.map((entry) => (entry === from ? to : entry)))].sort((a, b) =>
+              a.localeCompare(b, intlLocale()),
+            ),
+          }
+        : item,
+    )
+    selectedTags.value = selectedTags.value.map((entry) => (entry === from ? to : entry))
+    showEditToast(t("tagRenamed"))
+    return true
+  }
+  try {
+    await callBridge("tags.rename", { from, to }, 20000)
+    selectedTags.value = [...new Set(selectedTags.value.map((entry) => (entry === from ? to : entry)))]
+    await refreshLibrary()
+    showEditToast(t("tagRenamed"))
+    return true
+  } catch (error) {
+    const message = errorText(error)
+    lastEditError.value = message
+    showEditToast(message, undefined, 3600)
+    return false
+  }
+}
+
+export async function deleteTagGlobal(tag: string): Promise<void> {
+  const trimmed = tag.trim()
+  if (!trimmed) return
+  if (!window.confirm(t("confirmDeleteTag", trimmed))) return
+  if (!bridgeAvailable()) {
+    itemsSignal.value = itemsSignal.value.map((item) =>
+      item.tags.includes(trimmed) ? { ...item, tags: item.tags.filter((entry) => entry !== trimmed) } : item,
+    )
+    selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
+    showEditToast(t("tagDeleted"))
+    return
+  }
+  try {
+    await callBridge("tags.delete", { tag: trimmed }, 20000)
+    selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
+    await refreshLibrary()
+    showEditToast(t("tagDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }
@@ -472,7 +591,7 @@ export async function ingestItem(
     const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : t("paperFallback")
     const duplicate = result?.duplicate === true
     await refreshLibrary()
-    selectItem(itemKey)
+    deskActiveKey.value = itemKey
     showEditToast(duplicate ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
     return { itemKey, title, duplicate }
   } catch (error) {
@@ -502,7 +621,7 @@ export async function importLocalPdf(collectionKeys: string[] = [], tags: string
     const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
     if (!itemKey) throw new BridgeCallError(t("ingestMissingKey"))
     await refreshLibrary()
-    selectItem(itemKey)
+    deskActiveKey.value = itemKey
     const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "PDF"
     showEditToast(result?.duplicate === true ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
     return itemKey
@@ -526,60 +645,10 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
     }
     if (result?.cancelled === true) return
     await refreshLibrary()
-    if (typeof result?.attachmentKey === "string" && result.attachmentKey && selectedItemKey.value === itemKey) {
-      focusedChildKey.value = result.attachmentKey
+    if (typeof result?.attachmentKey === "string" && result.attachmentKey && studioItemKey.value === itemKey) {
+      focusChild(result.attachmentKey)
     }
     showEditToast(t("attachedPdf"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
-}
-
-export async function deleteAttachment(itemKey: string, attachmentKey: string): Promise<void> {
-  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
-  const attachment = item?.attachments.find((entry) => entry.key === attachmentKey)
-  const label = attachment?.filename || attachment?.title || t("thisAttachment")
-  if (!window.confirm(t("confirmDeleteAttachment", label))) return
-  if (!bridgeAvailable()) {
-    if (item) {
-      replaceItem(itemKey, {
-        ...item,
-        attachments: item.attachments.filter((entry) => entry.key !== attachmentKey),
-      })
-    }
-    if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
-    showEditToast(t("attachmentDeleted"))
-    return
-  }
-  try {
-    await callBridge("attachments.delete", { attachmentKey }, 20000)
-    if (focusedChildKey.value === attachmentKey) focusedChildKey.value = null
-    await refreshLibrary()
-    showEditToast(t("attachmentDeleted"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
-}
-
-export async function revealAttachment(attachmentKey: string): Promise<void> {
-  if (!bridgeAvailable()) {
-    showEditToast(t("revealNeedsApp"), undefined, 3200)
-    return
-  }
-  try {
-    await callBridge("attachments.reveal", { attachmentKey }, 10000)
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
-}
-
-export async function revealItemFolder(itemKey: string): Promise<void> {
-  if (!bridgeAvailable()) {
-    showEditToast(t("revealNeedsApp"), undefined, 3200)
-    return
-  }
-  try {
-    await callBridge("items.reveal", { itemKey }, 10000)
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
   }

@@ -1,30 +1,29 @@
 import type { TargetedEvent } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
-import { beginNoteEdit, openAddItemModal, showEditToast } from "../edit-state"
+import { openAddItemModal, showEditToast } from "../edit-state"
 import { t, type MessageKey } from "../i18n"
-import { authorShort, findItem, itemsFor, primaryPdf } from "../library"
+import { authorShort, escapeRegExp, findItem, isVirtualCollection, itemsFor, primaryPdf } from "../library"
 import { queryLibrarySearch } from "../search"
 import {
   commandPaletteOpen,
+  enterStudio,
   focusMode,
   openItemInNewWindow,
-  openItemPdf,
   openSearchHit,
   openSettings,
   searchMode,
   selectedCollectionKey,
-  selectedItem,
   standaloneMode,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
-import { DocIcon, ExternalIcon, GearIcon, NoteIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
 
 type QuickAction = {
   id: string
   label: string
   shortcut?: string
-  icon: "plus" | "note" | "sync" | "focus" | "settings"
+  icon: "plus" | "sync" | "focus" | "settings"
   run: () => void
 }
 
@@ -37,10 +36,6 @@ const modes: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "semantic", labelKey: "modeSemantic" },
   { id: "lexical", labelKey: "modeLexical" },
 ]
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-}
 
 function renderSnippet(snippet: string, queryText: string) {
   const tokens = [...new Set(queryText.trim().split(/\s+/).filter((token) => token.length >= 2 || /[^\x00-\x7f]/.test(token)))]
@@ -57,8 +52,6 @@ function ActionGlyph({ kind }: { kind: QuickAction["icon"] }) {
   switch (kind) {
     case "plus":
       return <PlusIcon size={14} />
-    case "note":
-      return <NoteIcon size={14} />
     case "sync":
       return <SyncIcon size={14} />
     case "focus":
@@ -66,6 +59,23 @@ function ActionGlyph({ kind }: { kind: QuickAction["icon"] }) {
     case "settings":
       return <GearIcon size={14} />
   }
+}
+
+function parsePaletteDirectives(raw: string): {
+  queryText: string
+  yearSpec?: string
+} {
+  let yearSpec: string | undefined
+  const remaining: string[] = []
+  for (const token of raw.split(/\s+/)) {
+    const yearMatch = /^year:(\d{4}(?:-\d{4})?)$/i.exec(token)
+    if (yearMatch) {
+      yearSpec = yearMatch[1]
+      continue
+    }
+    if (token) remaining.push(token)
+  }
+  return { queryText: remaining.join(" "), yearSpec }
 }
 
 export function CommandPalette() {
@@ -98,9 +108,10 @@ export function CommandPalette() {
   const trimmed = input.trim()
   const isCommandOnly = trimmed.startsWith(">")
   const commandFilter = isCommandOnly ? trimmed.slice(1).trim().toLowerCase() : ""
+  const parsedQuery = useMemo(() => parsePaletteDirectives(trimmed), [trimmed])
 
   useEffect(() => {
-    if (!open || isCommandOnly || !trimmed) {
+    if (!open || isCommandOnly || !parsedQuery.queryText) {
       setHits(null)
       setLoading(false)
       setError(null)
@@ -110,7 +121,12 @@ export function CommandPalette() {
     setLoading(true)
     setError(null)
     const timer = window.setTimeout(() => {
-      void queryLibrarySearch({ text: trimmed, mode, top: 12 })
+      void queryLibrarySearch({
+        text: parsedQuery.queryText,
+        mode,
+        yearSpec: parsedQuery.yearSpec,
+        top: 12,
+      })
         .then((res) => {
           if (requestSeq.current !== seq) return
           setHits(res.results)
@@ -126,16 +142,10 @@ export function CommandPalette() {
         })
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [open, trimmed, mode, isCommandOnly])
+  }, [open, parsedQuery.queryText, parsedQuery.yearSpec, mode, isCommandOnly])
 
   const quickActions = useMemo<QuickAction[]>(() => {
-    const currentItem = selectedItem.value
-    const realCol =
-      selectedCollectionKey.value === "all" ||
-      selectedCollectionKey.value === "recent" ||
-      selectedCollectionKey.value === "unfiled"
-        ? null
-        : selectedCollectionKey.value
+    const realCol = isVirtualCollection(selectedCollectionKey.value) ? null : selectedCollectionKey.value
     const actions: QuickAction[] = []
     if (!isStandalone) {
       actions.push({
@@ -144,14 +154,6 @@ export function CommandPalette() {
         shortcut: "⌘N",
         icon: "plus",
         run: () => openAddItemModal(realCol),
-      })
-    }
-    if (currentItem) {
-      actions.push({
-        id: "new-note",
-        label: t("commandPaletteActionNewNote"),
-        icon: "note",
-        run: () => beginNoteEdit(currentItem.key, null),
       })
     }
     actions.push({
@@ -185,7 +187,7 @@ export function CommandPalette() {
       })
     }
     return actions
-  }, [isStandalone, selectedItem.value?.key, selectedCollectionKey.value])
+  }, [isStandalone, selectedCollectionKey.value])
 
   const entries = useMemo<PaletteEntry[]>(() => {
     if (isCommandOnly) {
@@ -204,22 +206,32 @@ export function CommandPalette() {
     }
     const result: PaletteEntry[] = []
     const seen = new Set<string>()
+    const passesFilters = (item: LibraryItem) => {
+      if (item.trashedAt != null) return false
+      if (parsedQuery.yearSpec && !parsedQuery.queryText) {
+        const [a, b] = parsedQuery.yearSpec.split("-").map((s) => Number.parseInt(s, 10))
+        const end = Number.isFinite(b) ? b : a
+        if (Number.isFinite(a) && (item.year < a || item.year > end)) return false
+      }
+      return true
+    }
     if (hits && hits.length > 0) {
       for (const hit of hits) {
         const item = findItem(hit.itemKey)
-        if (!item || seen.has(item.key)) continue
+        if (!item || seen.has(item.key) || !passesFilters(item)) continue
         seen.add(item.key)
         result.push({ kind: "paper", item, hit })
       }
     } else {
-      for (const item of itemsFor("all", trimmed).slice(0, 10)) {
-        if (seen.has(item.key)) continue
+      for (const item of itemsFor("all", parsedQuery.queryText)) {
+        if (seen.has(item.key) || !passesFilters(item)) continue
         seen.add(item.key)
         result.push({ kind: "paper", item })
+        if (result.length >= 12) break
       }
     }
     return result
-  }, [isCommandOnly, commandFilter, trimmed, hits, quickActions])
+  }, [isCommandOnly, commandFilter, trimmed, parsedQuery, hits, quickActions])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -254,9 +266,9 @@ export function CommandPalette() {
       return
     }
     if (hit) {
-      openSearchHit(hit, trimmed)
+      openSearchHit(hit)
     } else {
-      openItemPdf(item.key)
+      enterStudio(item.key)
     }
   }
 
@@ -389,25 +401,36 @@ export function CommandPalette() {
                     <span className="palette-row-body">
                       <span className="palette-row-head">
                         <span className="palette-row-title">{item.title}</span>
-                        {hit?.page ? <span className="row-page">p.{hit.page}</span> : null}
+                        {hit?.passages && hit.passages.length > 0 ? (
+                          <span className="palette-passages">
+                            {hit.passages
+                              .filter((p) => p.page !== null)
+                              .slice(0, 4)
+                              .map((passage, pIdx) => (
+                                <button
+                                  key={`${passage.page}-${pIdx}`}
+                                  type="button"
+                                  className="palette-page-pill"
+                                  title={passage.text}
+                                  onClick={(event) => {
+                                    event.stopPropagation()
+                                    close()
+                                    openSearchHit(hit, passage.page)
+                                  }}
+                                >
+                                  p.{passage.page}
+                                </button>
+                              ))}
+                          </span>
+                        ) : hit?.page ? (
+                          <span className="row-page">p.{hit.page}</span>
+                        ) : null}
                       </span>
                       {meta ? <span className="palette-row-meta">{meta}</span> : null}
                       {hasSnippet && hit?.snippet ? (
-                        <span className="palette-row-snippet">{renderSnippet(hit.snippet, trimmed)}</span>
+                        <span className="palette-row-snippet">{renderSnippet(hit.snippet, parsedQuery.queryText || trimmed)}</span>
                       ) : null}
                     </span>
-                    <button
-                      type="button"
-                      className="icon-btn palette-newwin-btn"
-                      title={t("openInNewWindow")}
-                      aria-label={t("openInNewWindow")}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        executeEntry(entry, true)
-                      }}
-                    >
-                      <ExternalIcon size={12} />
-                    </button>
                   </div>
                 </div>
               )
@@ -418,9 +441,6 @@ export function CommandPalette() {
         <footer className="palette-footer">
           <span className="palette-hint">
             <kbd>↩</kbd> {t("commandPaletteHintOpen")}
-          </span>
-          <span className="palette-hint">
-            <kbd>⌘↩</kbd> {t("commandPaletteHintNewWindow")}
           </span>
           <span className="palette-hint">
             <kbd>Esc</kbd> {t("commandPaletteHintClose")}

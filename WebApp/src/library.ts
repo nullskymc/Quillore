@@ -2,10 +2,41 @@ import { signal } from "@preact/signals"
 import { intlLocale, t, type MessageKey } from "./i18n"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
+import { abbreviateVenue as abbreviateVenueBase, splitPaperTitle, visibleCardTags } from "./venue-tags"
+
+export { splitPaperTitle, visibleCardTags }
+
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+export function primaryExternalEntry(item: LibraryItem): { label: string; href: string } | null {
+  if (item.arxiv) {
+    return { label: `arXiv:${item.arxiv}`, href: `https://arxiv.org/abs/${item.arxiv}` }
+  }
+  if (item.doi) {
+    return { label: `DOI:${item.doi}`, href: `https://doi.org/${item.doi}` }
+  }
+  const trimmed = item.url?.trim()
+  const url = trimmed && /^https?:\/\//i.test(trimmed) ? trimmed : null
+  if (url) {
+    const arxivMatch = /arxiv\.org\/(?:abs|pdf)\/([0-9]+\.[0-9]+(?:v\d+)?)/i.exec(url)
+    if (arxivMatch) {
+      return { label: `arXiv:${arxivMatch[1]}`, href: url }
+    }
+    return { label: t("openLink"), href: url }
+  }
+  return null
+}
+
+export function abbreviateVenue(
+  item: Pick<LibraryItem, "venue" | "kind" | "year" | "arxiv" | "doi" | "url">,
+): string {
+  return abbreviateVenueBase(item, t("kindPreprint"))
+}
 
 export type SortBy = "added" | "year" | "title" | "author"
 export type SortDir = "asc" | "desc"
-export type ListDensity = "card" | "compact"
 
 const SUBCOLLECTIONS_STORAGE_KEY = "quillore.includeSubcollections"
 
@@ -32,17 +63,32 @@ export function toggleIncludeSubcollections(): void {
   }
 }
 
-export const virtualCollections: { key: string; labelKey: MessageKey }[] = [
+const VIRTUAL_COLLECTION_KEYS = ["all", "starred", "unfiled", "trash", "recent"] as const
+
+const virtualSet = new Set<string>(VIRTUAL_COLLECTION_KEYS)
+
+export function isVirtualCollection(key: string): boolean {
+  return virtualSet.has(key)
+}
+
+const virtualCollections: { key: string; labelKey: MessageKey }[] = [
   { key: "all", labelKey: "allPapers" },
   { key: "recent", labelKey: "recentReads" },
+  { key: "starred", labelKey: "queueStarred" },
   { key: "unfiled", labelKey: "unfiled" },
+  { key: "trash", labelKey: "queueTrash" },
 ]
+
+export function trashedCount(): number {
+  return itemsSignal.value.filter((item) => item.trashedAt != null).length
+}
 
 export function childCollections(parentKey: string | null): Collection[] {
   return collectionsSignal.value.filter((collection) => collection.parentKey === parentKey)
 }
 
 export function collectionName(key: string): string {
+  if (key === "recent") return t("recentReads")
   const virtual = virtualCollections.find((collection) => collection.key === key)
   if (virtual) return t(virtual.labelKey)
   return collectionsSignal.value.find((collection) => collection.key === key)?.name ?? t("paperFallback")
@@ -64,22 +110,35 @@ function descendantKeys(key: string): Set<string> {
 }
 
 function scope(collectionKey: string): LibraryItem[] {
-  const libraryItems = itemsSignal.value
-  if (collectionKey === "all") return libraryItems
-  if (collectionKey === "recent") {
-    return libraryItems
-      .filter((item) => item.recent)
-      .sort((left, right) => (right.lastOpenedAt ?? 0) - (left.lastOpenedAt ?? 0) || left.key.localeCompare(right.key))
+  const allItems = itemsSignal.value
+  if (collectionKey === "trash") {
+    return allItems
+      .filter((item) => item.trashedAt != null)
+      .sort((left, right) => (right.trashedAt ?? 0) - (left.trashedAt ?? 0) || left.key.localeCompare(right.key))
   }
-  if (collectionKey === "unfiled") return libraryItems.filter((item) => item.collectionKeys.length === 0)
+  const activeItems = allItems.filter((item) => item.trashedAt == null)
+  if (collectionKey === "all") return activeItems
+  if (collectionKey === "starred") {
+    return activeItems.filter((item) => item.starred === true)
+  }
+  if (collectionKey === "recent") {
+    return activeItems
+      .filter((item) => item.recent || item.attachments.some((att) => (att.lastReadPage ?? 0) > 0))
+      .sort(
+        (left, right) =>
+          (right.lastOpenedAt ?? right.updatedAt ?? 0) - (left.lastOpenedAt ?? left.updatedAt ?? 0) ||
+          left.key.localeCompare(right.key),
+      )
+  }
+  if (collectionKey === "unfiled") return activeItems.filter((item) => item.collectionKeys.length === 0)
   if (!includeSubcollections.value) {
-    return libraryItems.filter((item) => item.collectionKeys.includes(collectionKey))
+    return activeItems.filter((item) => item.collectionKeys.includes(collectionKey))
   }
   const keys = descendantKeys(collectionKey)
-  return libraryItems.filter((item) => item.collectionKeys.some((key) => keys.has(key)))
+  return activeItems.filter((item) => item.collectionKeys.some((key) => keys.has(key)))
 }
 
-export type ScopedTag = {
+type ScopedTag = {
   tag: string
   count: number
 }
@@ -153,7 +212,9 @@ export function findItem(key: string): LibraryItem | null {
 }
 
 function haystack(item: LibraryItem): string {
+  const parts = splitPaperTitle(item.title)
   return [
+    parts.shortName ?? "",
     item.title,
     item.authors.join(" "),
     item.venue,
@@ -166,7 +227,7 @@ function haystack(item: LibraryItem): string {
     .toLowerCase()
 }
 
-export type AttachmentKind = "pdf" | "snapshot" | "epub" | "link" | "file"
+type AttachmentKind = "pdf" | "snapshot" | "epub" | "link" | "file"
 
 export function attachmentKind(attachment: Attachment): AttachmentKind {
   if (attachment.linkMode === "linked_url") return "link"
@@ -177,22 +238,7 @@ export function attachmentKind(attachment: Attachment): AttachmentKind {
   return "file"
 }
 
-export function attachmentKindLabel(kind: AttachmentKind): string {
-  switch (kind) {
-    case "pdf":
-      return t("attKindPdf")
-    case "snapshot":
-      return t("attKindSnapshot")
-    case "epub":
-      return t("attKindEpub")
-    case "link":
-      return t("attKindLink")
-    case "file":
-      return t("attKindFile")
-  }
-}
-
-export type Availability = "local" | "cloud" | "downloading" | "missing" | "link"
+type Availability = "local" | "cloud" | "downloading" | "missing" | "link"
 
 /** Where the bytes are: on this Mac, fetchable from the blob store, or gone. */
 export function availability(attachment: Attachment): Availability {
@@ -220,30 +266,6 @@ export function availabilityLabel(state: Availability): string {
 /** First PDF, which is the reader's default and the list row's status. */
 export function primaryPdf(item: LibraryItem): Attachment | null {
   return item.attachments.find((attachment) => attachmentKind(attachment) === "pdf") ?? null
-}
-
-/** "2 PDF · 1 网页快照 · 1 链接", in a fixed kind order. */
-export function attachmentSummary(item: LibraryItem): string[] {
-  const counts = new Map<AttachmentKind, number>()
-  for (const attachment of item.attachments) {
-    const kind = attachmentKind(attachment)
-    counts.set(kind, (counts.get(kind) ?? 0) + 1)
-  }
-  const order: AttachmentKind[] = ["pdf", "snapshot", "epub", "file", "link"]
-  return order
-    .filter((kind) => counts.has(kind))
-    .map((kind) => {
-      const count = counts.get(kind) ?? 0
-      const label = attachmentKindLabel(kind)
-      return count > 1 ? t("countWithLabel", count, label) : label
-    })
-}
-
-export function formatBytes(bytes: number | null): string | null {
-  if (bytes === null || !Number.isFinite(bytes)) return null
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 export function kindLabel(kind: ItemKind): string {

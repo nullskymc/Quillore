@@ -14,6 +14,7 @@ struct SearchQueryRequest: Sendable {
     var collectionKey: String?
     var tag: String?
     var year: Int?
+    var yearSpec: String?
 
     init(_ params: [String: Any]) {
         query = params["query"] as? String ?? ""
@@ -22,6 +23,8 @@ struct SearchQueryRequest: Sendable {
         collectionKey = params["collectionKey"] as? String
         tag = params["tag"] as? String
         year = Self.int(params["year"])
+        let rawSpec = (params["yearSpec"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        yearSpec = rawSpec.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     private static func int(_ value: Any?) -> Int? {
@@ -46,7 +49,8 @@ enum SearchBridge {
                 top: request.top ?? 8,
                 collectionKey: request.collectionKey,
                 tag: request.tag,
-                year: request.year
+                year: request.year,
+                yearSpec: request.yearSpec
             )
             return .success(response)
         } catch {
@@ -319,30 +323,6 @@ final class GoogleDriveLoginSession {
         )
         return try await authenticator.login()
     }
-}
-
-enum FinderBridge {
-    static func reveal(_ path: String) -> SettingsReply {
-        guard let vault = QuilloreVaultRoot.currentPath() else {
-            return .failure(AppSearchError.noVault)
-        }
-        let file = URL(fileURLWithPath: path).standardizedFileURL
-        let root = URL(fileURLWithPath: vault, isDirectory: true).standardizedFileURL
-        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        let name = file.lastPathComponent
-        guard file.path.hasPrefix(prefix), name.hasPrefix("notes.conflict-"), file.pathExtension == "md" else {
-            return .failure(LocalizedBridgeError(message: "只能显示文献库里的笔记冲突文件", category: "unexpected"))
-        }
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            return .failure(LocalizedBridgeError(message: "找不到冲突笔记文件", category: "notFound"))
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([file])
-        return .success(RevealedFile(revealed: true))
-    }
-}
-
-private struct RevealedFile: Encodable {
-    var revealed: Bool
 }
 
 private final class ModelProgressRelay: @unchecked Sendable {

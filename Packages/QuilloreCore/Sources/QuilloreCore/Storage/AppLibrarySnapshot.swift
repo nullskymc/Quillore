@@ -34,6 +34,30 @@ extension LibraryStore {
         }
     }
 
+    /// Returns the parent `items.zotero_key` for an attachment. Read-only.
+    public static func parentItemKey(vaultRoot: URL, attachmentKey: String) -> String? {
+        guard ZoteroKey.isValid(attachmentKey) else { return nil }
+        let root = URL(fileURLWithPath: normalizedRoot(vaultRoot), isDirectory: true)
+        let databaseURL = root
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else { return nil }
+        var configuration = Configuration()
+        configuration.readonly = true
+        configuration.foreignKeysEnabled = true
+        configuration.busyMode = .timeout(5)
+        guard let queue = try? DatabaseQueue(path: databaseURL.storagePath, configuration: configuration) else {
+            return nil
+        }
+        return try? queue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?",
+                arguments: [attachmentKey]
+            )
+        }
+    }
+
     /// Opens `.quillore/library.sqlite` read-only. Does not create the file or apply schema.
     public static func appSnapshot(vaultRoot: URL) throws -> AppLibrarySnapshot {
         let root = URL(fileURLWithPath: normalizedRoot(vaultRoot), isDirectory: true)
@@ -59,11 +83,22 @@ extension LibraryStore {
 
     static func makeAppSnapshot(_ db: Database, vaultRoot: String) throws -> AppLibrarySnapshot {
         let attachmentColumns = Set(try db.columns(in: "attachments").map(\.name))
+        let itemColumns = Set(try db.columns(in: "items").map(\.name))
         let readSQL = attachmentColumns.contains("last_accessed_at")
             ? "(SELECT MAX(ax.last_accessed_at) FROM attachments ax WHERE ax.parent_item_key = i.zotero_key)"
             : "NULL"
         let titleSQL = attachmentColumns.contains("title") ? "a.title" : "NULL"
         let urlSQL = attachmentColumns.contains("url") ? "a.url" : "NULL"
+        let lastReadPageSQL = attachmentColumns.contains("last_read_page") ? "a.last_read_page" : "NULL"
+        let lastReadScaleSQL = attachmentColumns.contains("last_read_scale") ? "a.last_read_scale" : "NULL"
+        let lastReadZoomSQL = attachmentColumns.contains("last_read_zoom_mode") ? "a.last_read_zoom_mode" : "NULL"
+        let lastReadDestYSQL = attachmentColumns.contains("last_read_dest_y") ? "a.last_read_dest_y" : "NULL"
+        let autoCropSQL = attachmentColumns.contains("auto_crop") ? "a.auto_crop" : "NULL"
+
+        let starredSQL = itemColumns.contains("starred") ? "i.starred" : "0"
+        let readStatusSQL = itemColumns.contains("read_status") ? "i.read_status" : "NULL"
+        let trashedAtSQL = itemColumns.contains("trashed_at") ? "i.trashed_at" : "NULL"
+        let coverAnnSQL = itemColumns.contains("cover_annotation_key") ? "i.cover_annotation_key" : "NULL"
 
         let collections = try Row.fetchAll(
             db,
@@ -96,6 +131,9 @@ extension LibraryStore {
         SELECT a.parent_item_key, a.zotero_key, a.filename, a.content_type, a.local_state,
                a.size_bytes, a.page_count, a.zotero_link_mode, a.remote_backend,
                \(titleSQL) AS title, \(urlSQL) AS url,
+               \(lastReadPageSQL) AS last_read_page, \(lastReadScaleSQL) AS last_read_scale,
+               \(lastReadZoomSQL) AS last_read_zoom_mode, \(lastReadDestYSQL) AS last_read_dest_y,
+               \(autoCropSQL) AS auto_crop,
                (SELECT COUNT(*) FROM annotations an WHERE an.attachment_key = a.zotero_key) AS annotation_count
         FROM attachments a
         ORDER BY a.parent_item_key, a.zotero_key
@@ -108,6 +146,11 @@ extension LibraryStore {
             let pages: Int? = row["page_count"]
             let remote: String? = row["remote_backend"]
             let url: String? = row["url"]
+            let lastReadPage: Int? = row["last_read_page"]
+            let lastReadScale: Double? = row["last_read_scale"]
+            let lastReadZoomMode: String? = row["last_read_zoom_mode"]
+            let lastReadDestY: Double? = row["last_read_dest_y"]
+            let autoCropInt: Int? = row["auto_crop"]
             let annotations: Int64 = row["annotation_count"]
             let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
             let linkMode: String = row["zotero_link_mode"]
@@ -122,7 +165,12 @@ extension LibraryStore {
                 url: linkMode == "imported_url" || linkMode == "linked_url" ? nonEmpty(url) : nil,
                 sizeBytes: size,
                 pageCount: pages,
-                annotationCount: Int(annotations)
+                annotationCount: Int(annotations),
+                lastReadPage: lastReadPage,
+                lastReadScale: lastReadScale,
+                lastReadZoomMode: nonEmpty(lastReadZoomMode),
+                lastReadDestY: lastReadDestY,
+                autoCrop: autoCropInt.map { $0 != 0 }
             ))
         }
 
@@ -150,6 +198,8 @@ extension LibraryStore {
         let itemSQL = """
         SELECT i.zotero_key, i.item_type, i.title, i.creators_json, i.year, i.date_raw, i.venue,
                i.doi, i.arxiv_id, i.url, i.abstract, i.raw_zotero_json, i.created_at, i.updated_at,
+               \(starredSQL) AS starred, \(readStatusSQL) AS read_status,
+               \(trashedAtSQL) AS trashed_at, \(coverAnnSQL) AS cover_annotation_key,
                \(readSQL) AS last_read_at
         FROM items i
         ORDER BY CASE WHEN i.year IS NULL THEN 1 ELSE 0 END, i.year DESC, i.title ASC, i.zotero_key ASC
@@ -170,6 +220,16 @@ extension LibraryStore {
             let updated: Int64? = row["updated_at"]
             let creators: String = row["creators_json"]
             let opened: Int64? = row["last_read_at"]
+            let starredValue: Int = (row["starred"] as Int?) ?? 0
+            let explicitReadStatus = nonEmpty(row["read_status"] as String?)
+            let trashedAtSec: Int64? = row["trashed_at"]
+            let coverAnnotationKey = nonEmpty(row["cover_annotation_key"] as String?)
+            let itemAttachments = attachments[key] ?? []
+            let itemNotes = notes[key] ?? []
+            let effectiveStatus = inferEffectiveReadStatus(
+                explicit: explicitReadStatus,
+                attachments: itemAttachments
+            )
             let rawFields = rawZoteroFields(rawJSON)
             let resolvedVenue = HTMLEntities.nonEmptyDecoded(venue) ?? ZoteroVenue.extract(from: rawFields) ?? ""
             return AppLibraryItem(
@@ -184,8 +244,8 @@ extension LibraryStore {
                 abstract: abstract.map(HTMLEntities.decode) ?? "",
                 tags: tags[key] ?? [],
                 collectionKeys: collectionKeys[key] ?? [],
-                attachments: attachments[key] ?? [],
-                notes: notes[key] ?? [],
+                attachments: itemAttachments,
+                notes: itemNotes,
                 recent: opened.map { $0 >= recentAfter } ?? false,
                 lastOpenedAt: opened.map { $0 * 1000 },
                 url: nonEmpty(itemURL) ?? nonEmpty(rawFields["url"] as? String),
@@ -198,11 +258,28 @@ extension LibraryStore {
                 conferenceName: rawField(rawFields, "conferenceName"),
                 place: rawField(rawFields, "place"),
                 createdAt: created.flatMap { $0 > 0 ? $0 * 1000 : nil },
-                updatedAt: updated.flatMap { $0 > 0 ? $0 * 1000 : nil }
+                updatedAt: updated.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                starred: starredValue != 0,
+                readStatus: explicitReadStatus,
+                effectiveReadStatus: effectiveStatus,
+                trashedAt: trashedAtSec.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                coverAnnotationKey: coverAnnotationKey
             )
         }
 
         return AppLibrarySnapshot(vaultRoot: vaultRoot, collections: collections, items: items)
+    }
+
+    private static func inferEffectiveReadStatus(
+        explicit: String?,
+        attachments: [AppAttachment]
+    ) -> String {
+        if let explicit, explicit == "inbox" || explicit == "reading" || explicit == "read" {
+            return explicit
+        }
+        let hasReadProgress = attachments.contains { ($0.lastReadPage ?? 0) >= 2 }
+        let hasAnnotations = attachments.contains { $0.annotationCount > 0 }
+        return (hasReadProgress || hasAnnotations) ? "reading" : "inbox"
     }
 
     private static func rawZoteroFields(_ rawJSON: String) -> [String: Any] {
@@ -277,6 +354,121 @@ public enum AttachmentAccessRecorder {
             try db.execute(
                 sql: "UPDATE attachments SET last_accessed_at = ? WHERE zotero_key = ?",
                 arguments: [seconds, attachmentKey]
+            )
+        }
+    }
+}
+
+public struct StoredReadingProgress: Sendable, Equatable {
+    public var page: Int?
+    public var scale: Double?
+    public var zoomMode: String?
+    public var destY: Double?
+    public var autoCrop: Bool?
+
+    public init(page: Int?, scale: Double?, zoomMode: String?, destY: Double?, autoCrop: Bool?) {
+        self.page = page
+        self.scale = scale
+        self.zoomMode = zoomMode
+        self.destY = destY
+        self.autoCrop = autoCrop
+    }
+}
+
+/// Records reading progress (page, scale, zoom mode, vertical dest Y, auto-crop) locally on every turn
+/// and debounces sync dirtying (`markDirty == true`) until dwell >= 10s, close, or page delta >= 3.
+public enum ReadingProgressRecorder {
+    public static func load(vaultRoot: URL, attachmentKey: String) throws -> StoredReadingProgress? {
+        guard ZoteroKey.isValid(attachmentKey) else { return nil }
+        let root = URL(fileURLWithPath: LibraryStorePath.normalized(vaultRoot), isDirectory: true)
+        let databaseURL = root
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else { return nil }
+        let store = try DatabaseStore(path: databaseURL)
+        return try store.read { db in
+            let cols = Set(try db.columns(in: "attachments").map(\.name))
+            guard cols.contains("last_read_page") else { return nil }
+            let scaleCol = cols.contains("last_read_scale") ? "last_read_scale" : "NULL"
+            let zoomCol = cols.contains("last_read_zoom_mode") ? "last_read_zoom_mode" : "NULL"
+            let destCol = cols.contains("last_read_dest_y") ? "last_read_dest_y" : "NULL"
+            let cropCol = cols.contains("auto_crop") ? "auto_crop" : "NULL"
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT last_read_page, \(scaleCol) AS last_read_scale, \(zoomCol) AS last_read_zoom_mode, \(destCol) AS last_read_dest_y, \(cropCol) AS auto_crop FROM attachments WHERE zotero_key = ?",
+                arguments: [attachmentKey]
+            ) else {
+                return nil
+            }
+            let cropInt: Int? = row["auto_crop"]
+            return StoredReadingProgress(
+                page: row["last_read_page"],
+                scale: row["last_read_scale"],
+                zoomMode: row["last_read_zoom_mode"],
+                destY: row["last_read_dest_y"],
+                autoCrop: cropInt.map { $0 != 0 }
+            )
+        }
+    }
+
+    public static func record(
+        vaultRoot: URL,
+        attachmentKey: String,
+        page: Int? = nil,
+        scale: Double? = nil,
+        zoomMode: String? = nil,
+        destY: Double? = nil,
+        autoCrop: Bool? = nil,
+        markDirty: Bool,
+        now: Date = Date()
+    ) throws {
+        guard ZoteroKey.isValid(attachmentKey) else { return }
+        if VaultGuard.isProductionVault(url: vaultRoot) { return }
+        let root = URL(fileURLWithPath: LibraryStorePath.normalized(vaultRoot), isDirectory: true)
+        let databaseURL = root
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else { return }
+        let seconds = Int64(now.timeIntervalSince1970)
+        let store = try DatabaseStore(path: databaseURL)
+        try store.write { db in
+            let cols = Set(try db.columns(in: "attachments").map(\.name))
+            var assignments: [String] = []
+            var args: [any DatabaseValueConvertible] = []
+            if let page, page >= 1, cols.contains("last_read_page") {
+                assignments.append("last_read_page = ?")
+                args.append(page)
+            }
+            if let scale, cols.contains("last_read_scale") {
+                assignments.append("last_read_scale = ?")
+                args.append(scale)
+            }
+            if let zoomMode, cols.contains("last_read_zoom_mode") {
+                assignments.append("last_read_zoom_mode = ?")
+                args.append(zoomMode)
+            }
+            if let destY, cols.contains("last_read_dest_y") {
+                assignments.append("last_read_dest_y = ?")
+                args.append(destY)
+            }
+            if let autoCrop, cols.contains("auto_crop") {
+                assignments.append("auto_crop = ?")
+                args.append(autoCrop ? 1 : 0)
+            }
+            if cols.contains("last_accessed_at") {
+                assignments.append("last_accessed_at = ?")
+                args.append(seconds)
+            }
+            if markDirty {
+                assignments.append("sync_state = 'dirty'")
+                assignments.append("updated_at = ?")
+                args.append(seconds)
+            }
+            guard !assignments.isEmpty else { return }
+            args.append(attachmentKey)
+            try db.execute(
+                sql: "UPDATE attachments SET \(assignments.joined(separator: ", ")) WHERE zotero_key = ?",
+                arguments: StatementArguments(args)
             )
         }
     }

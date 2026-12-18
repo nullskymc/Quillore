@@ -2,6 +2,13 @@ import Foundation
 import GRDB
 import PDFKit
 
+/// Three-state patch field for nullable metadata columns: omit, clear to NULL, or set.
+public enum PatchField<Value: Sendable>: Sendable {
+    case unchanged
+    case clear
+    case set(Value)
+}
+
 /// Input for creating a new bibliographic item in the vault and queuing a Zotero upsert.
 public struct CreateItemInput: Codable, Equatable, Sendable {
     public var itemType: String
@@ -592,8 +599,463 @@ extension LibraryStore {
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
-    /// Deletes an item and all its child records, trashes its vault folder, reprojects collections, and updates sync_outbox.
+    /// Permanently deletes an item and all its child records (alias of `purgeItem(key:)`).
     public func deleteItem(key: String) throws {
+        try purgeItem(key: key)
+    }
+
+    /// Updates quick reading state fields (`starred`, `read_status`, `cover_annotation_key`) and queues HLC sync.
+    public func updateItemState(
+        key: String,
+        starred: Bool? = nil,
+        readStatus: PatchField<String> = .unchanged,
+        coverAnnotationKey: PatchField<String> = .unchanged
+    ) throws {
+        try guardProductionVault()
+        let now = Int64(Date().timeIntervalSince1970)
+        let updated = try database.write { db -> (itemKey: String, folderRelPath: String)? in
+            guard let itemKey = try Self.resolveItemKey(key, db: db) else {
+                throw LibraryError.itemNotFound(key)
+            }
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT starred, read_status, cover_annotation_key, folder_rel_path, raw_zotero_json FROM items WHERE zotero_key = ?",
+                arguments: [itemKey]
+            ) else {
+                throw LibraryError.itemNotFound(key)
+            }
+            let currentStarred = ((row["starred"] as Int?) ?? 0) != 0
+            let currentReadStatus: String? = row["read_status"]
+            let currentCover: String? = row["cover_annotation_key"]
+            let folderRelPath: String = row["folder_rel_path"]
+            let rawJSON: String = row["raw_zotero_json"]
+
+            let nextStarred = starred ?? currentStarred
+            let nextReadStatus: String?
+            switch readStatus {
+            case .unchanged:
+                nextReadStatus = currentReadStatus
+            case .clear:
+                nextReadStatus = nil
+            case .set(let raw):
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    nextReadStatus = nil
+                } else {
+                    guard trimmed == "inbox" || trimmed == "reading" || trimmed == "read" else {
+                        throw LibraryError.invalidArgument("无效的阅读状态: \(raw)")
+                    }
+                    nextReadStatus = trimmed
+                }
+            }
+
+            let nextCover: String?
+            switch coverAnnotationKey {
+            case .unchanged:
+                nextCover = currentCover
+            case .clear:
+                nextCover = nil
+            case .set(let raw):
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    nextCover = nil
+                } else {
+                    guard ZoteroKey.isValid(trimmed) else {
+                        throw LibraryError.invalidArgument("无效的封面批注 Key: \(raw)")
+                    }
+                    nextCover = trimmed
+                }
+            }
+
+            guard nextStarred != currentStarred || nextReadStatus != currentReadStatus || nextCover != currentCover else {
+                return nil
+            }
+            try db.execute(
+                sql: "UPDATE items SET starred = ?, read_status = ?, cover_annotation_key = ? WHERE zotero_key = ?",
+                arguments: [nextStarred ? 1 : 0, nextReadStatus, nextCover, itemKey]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.item.rawValue,
+                entityKey: itemKey,
+                table: "items",
+                payload: rawJSON,
+                now: now
+            )
+            return (itemKey, folderRelPath)
+        }
+        if let updated {
+            if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: updated.folderRelPath),
+               FileManager.default.fileExists(atPath: folderURL.storagePath) {
+                try? writeMeta(itemKey: updated.itemKey)
+            }
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Moves an item to the soft-delete trash (`trashed_at = now`), preserving notes/annotations and syncing without a delete tombstone.
+    public func trashItem(key: String) throws {
+        try trashItems(keys: [key])
+    }
+
+    public func trashItems(keys: [String]) throws {
+        try guardProductionVault()
+        let cleanedKeys = CRUDHelpers.uniqueTrimmedStrings(keys)
+        guard !cleanedKeys.isEmpty else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+        let changed = try database.write { db -> Bool in
+            var anyChanged = false
+            for key in cleanedKeys {
+                guard let itemKey = try Self.resolveItemKey(key, db: db) else {
+                    throw LibraryError.itemNotFound(key)
+                }
+                guard let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT trashed_at, raw_zotero_json FROM items WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                ) else { continue }
+                let existingTrashed: Int64? = row["trashed_at"]
+                if existingTrashed != nil { continue }
+                let rawJSON: String = row["raw_zotero_json"]
+                try db.execute(
+                    sql: "UPDATE items SET trashed_at = ? WHERE zotero_key = ?",
+                    arguments: [now, itemKey]
+                )
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.item.rawValue,
+                    entityKey: itemKey,
+                    table: "items",
+                    payload: rawJSON,
+                    now: now
+                )
+                anyChanged = true
+            }
+            return anyChanged
+        }
+        if changed {
+            try reproject()
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Restores a soft-deleted item from the trash (`trashed_at = NULL`).
+    public func restoreItem(key: String) throws {
+        try restoreItems(keys: [key])
+    }
+
+    public func restoreItems(keys: [String]) throws {
+        try guardProductionVault()
+        let cleanedKeys = CRUDHelpers.uniqueTrimmedStrings(keys)
+        guard !cleanedKeys.isEmpty else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+        let changed = try database.write { db -> Bool in
+            var anyChanged = false
+            for key in cleanedKeys {
+                guard let itemKey = try Self.resolveItemKey(key, db: db) else {
+                    throw LibraryError.itemNotFound(key)
+                }
+                guard let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT trashed_at, raw_zotero_json FROM items WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                ) else { continue }
+                let existingTrashed: Int64? = row["trashed_at"]
+                if existingTrashed == nil { continue }
+                let rawJSON: String = row["raw_zotero_json"]
+                try db.execute(
+                    sql: "UPDATE items SET trashed_at = NULL WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                )
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.item.rawValue,
+                    entityKey: itemKey,
+                    table: "items",
+                    payload: rawJSON,
+                    now: now
+                )
+                anyChanged = true
+            }
+            return anyChanged
+        }
+        if changed {
+            try reproject()
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Permanently deletes multiple items from SQLite, moves their folders to `.quillore/trash`, and queues delete tombstones.
+    public func purgeItems(keys: [String]) throws {
+        for key in CRUDHelpers.uniqueTrimmedStrings(keys) {
+            try purgeItem(key: key)
+        }
+    }
+
+    /// Purges items that have remained in soft-delete trash for more than `olderThanDays`.
+    @discardableResult
+    public func purgeExpiredTrash(olderThanDays: Int = 30, now: Date = Date()) throws -> Int {
+        try guardProductionVault()
+        let cutoff = Int64(now.timeIntervalSince1970) - Int64(max(1, olderThanDays)) * 86_400
+        let expiredKeys = try database.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM items WHERE trashed_at IS NOT NULL AND trashed_at <= ?",
+                arguments: [cutoff]
+            )
+        }
+        for key in expiredKeys {
+            try purgeItem(key: key)
+        }
+        return expiredKeys.count
+    }
+
+    /// Batch updates collections and tags for multiple items in a single transaction.
+    public func batchOrganize(
+        itemKeys: [String],
+        addCollections: [String] = [],
+        removeCollections: [String] = [],
+        addTags: [String] = [],
+        removeTags: [String] = []
+    ) throws {
+        try guardProductionVault()
+        let targetKeys = CRUDHelpers.uniqueTrimmedStrings(itemKeys)
+        guard !targetKeys.isEmpty else { return }
+        let addCols = CRUDHelpers.uniqueTrimmedStrings(addCollections)
+        let rmCols = CRUDHelpers.uniqueTrimmedStrings(removeCollections)
+        let addTagNames = CRUDHelpers.uniqueTrimmedStrings(addTags)
+        let rmTagNames = CRUDHelpers.uniqueTrimmedStrings(removeTags)
+        guard !addCols.isEmpty || !rmCols.isEmpty || !addTagNames.isEmpty || !rmTagNames.isEmpty else { return }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let affected = try database.write { db -> [(itemKey: String, folderRelPath: String)] in
+            let resolvedAddCols = try addCols.map { try Self.resolveCollectionKey($0, db: db) }
+            let resolvedRmCols = try rmCols.map { try Self.resolveCollectionKey($0, db: db) }
+            var changedItems: [(String, String)] = []
+
+            for rawKey in targetKeys {
+                guard let itemKey = try Self.resolveItemKey(rawKey, db: db) else {
+                    throw LibraryError.itemNotFound(rawKey)
+                }
+                guard let folderRelPath = try String.fetchOne(
+                    db,
+                    sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                ) else { continue }
+                var changed = false
+
+                for colKey in resolvedAddCols {
+                    let count = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(*) FROM collection_items WHERE collection_key = ? AND item_key = ?",
+                        arguments: [colKey, itemKey]
+                    ) ?? 0
+                    if count == 0 {
+                        try db.execute(
+                            sql: "INSERT INTO collection_items (collection_key, item_key) VALUES (?, ?)",
+                            arguments: [colKey, itemKey]
+                        )
+                        changed = true
+                    }
+                }
+                for colKey in resolvedRmCols {
+                    try db.execute(
+                        sql: "DELETE FROM collection_items WHERE collection_key = ? AND item_key = ?",
+                        arguments: [colKey, itemKey]
+                    )
+                    if db.changesCount > 0 { changed = true }
+                }
+                for tag in addTagNames {
+                    try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag])
+                    let count = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(*) FROM item_tags WHERE item_key = ? AND tag_name = ?",
+                        arguments: [itemKey, tag]
+                    ) ?? 0
+                    if count == 0 {
+                        try db.execute(
+                            sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, 0)",
+                            arguments: [itemKey, tag]
+                        )
+                        changed = true
+                    }
+                }
+                for tag in rmTagNames {
+                    try db.execute(
+                        sql: "DELETE FROM item_tags WHERE item_key = ? AND tag_name = ?",
+                        arguments: [itemKey, tag]
+                    )
+                    if db.changesCount > 0 { changed = true }
+                }
+                if changed {
+                    try Self.syncItemSnapshot(db, itemKey: itemKey)
+                    try Self.refreshSearchIndex(db, itemKey: itemKey)
+                    let payload = try String.fetchOne(
+                        db,
+                        sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                        arguments: [itemKey]
+                    ) ?? "{}"
+                    try Self.markDirty(
+                        db,
+                        entityType: OutboxEntityType.item.rawValue,
+                        entityKey: itemKey,
+                        table: "items",
+                        payload: payload,
+                        now: now
+                    )
+                    changedItems.append((itemKey, folderRelPath))
+                }
+            }
+            if !rmTagNames.isEmpty {
+                try db.execute(sql: "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_name = tags.name)")
+            }
+            return changedItems
+        }
+
+        if !affected.isEmpty {
+            for (itemKey, folderRelPath) in affected {
+                if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: folderRelPath),
+                   FileManager.default.fileExists(atPath: folderURL.storagePath) {
+                    try? writeMeta(itemKey: itemKey)
+                }
+            }
+            try reproject()
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Renames a tag across the entire library, merging cleanly into `to` if it already exists.
+    public func renameTag(from oldTag: String, to newTag: String) throws {
+        try guardProductionVault()
+        let source = oldTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty, !target.isEmpty else {
+            throw LibraryError.invalidArgument("标签名称不能为空")
+        }
+        guard source != target else { return }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let affected = try database.write { db -> [(itemKey: String, folderRelPath: String)] in
+            let itemRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT it.item_key, it.tag_type, i.folder_rel_path
+                FROM item_tags it
+                JOIN items i ON i.zotero_key = it.item_key
+                WHERE it.tag_name = ?
+                """,
+                arguments: [source]
+            )
+            guard !itemRows.isEmpty else {
+                try db.execute(sql: "DELETE FROM tags WHERE name = ?", arguments: [source])
+                return []
+            }
+            try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [target])
+            var updated: [(String, String)] = []
+            for row in itemRows {
+                let itemKey: String = row["item_key"]
+                let tagType: Int = row["tag_type"]
+                let folderRelPath: String = row["folder_rel_path"]
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, ?)",
+                    arguments: [itemKey, target, tagType]
+                )
+                try db.execute(
+                    sql: "DELETE FROM item_tags WHERE item_key = ? AND tag_name = ?",
+                    arguments: [itemKey, source]
+                )
+                try Self.syncItemSnapshot(db, itemKey: itemKey)
+                try Self.refreshSearchIndex(db, itemKey: itemKey)
+                let payload = try String.fetchOne(
+                    db,
+                    sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                ) ?? "{}"
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.item.rawValue,
+                    entityKey: itemKey,
+                    table: "items",
+                    payload: payload,
+                    now: now
+                )
+                updated.append((itemKey, folderRelPath))
+            }
+            try db.execute(sql: "DELETE FROM tags WHERE name = ? AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_name = tags.name)", arguments: [source])
+            return updated
+        }
+
+        if !affected.isEmpty {
+            for (itemKey, folderRelPath) in affected {
+                if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: folderRelPath),
+                   FileManager.default.fileExists(atPath: folderURL.storagePath) {
+                    try? writeMeta(itemKey: itemKey)
+                }
+            }
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Removes a tag from all items in the library and deletes the tag record.
+    public func deleteTag(_ tag: String) throws {
+        try guardProductionVault()
+        let cleaned = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            throw LibraryError.invalidArgument("标签名称不能为空")
+        }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let affected = try database.write { db -> [(itemKey: String, folderRelPath: String)] in
+            let itemRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT it.item_key, i.folder_rel_path
+                FROM item_tags it
+                JOIN items i ON i.zotero_key = it.item_key
+                WHERE it.tag_name = ?
+                """,
+                arguments: [cleaned]
+            )
+            try db.execute(sql: "DELETE FROM item_tags WHERE tag_name = ?", arguments: [cleaned])
+            try db.execute(sql: "DELETE FROM tags WHERE name = ?", arguments: [cleaned])
+
+            var updated: [(String, String)] = []
+            for row in itemRows {
+                let itemKey: String = row["item_key"]
+                let folderRelPath: String = row["folder_rel_path"]
+                try Self.syncItemSnapshot(db, itemKey: itemKey)
+                try Self.refreshSearchIndex(db, itemKey: itemKey)
+                let payload = try String.fetchOne(
+                    db,
+                    sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                    arguments: [itemKey]
+                ) ?? "{}"
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.item.rawValue,
+                    entityKey: itemKey,
+                    table: "items",
+                    payload: payload,
+                    now: now
+                )
+                updated.append((itemKey, folderRelPath))
+            }
+            return updated
+        }
+
+        if !affected.isEmpty {
+            for (itemKey, folderRelPath) in affected {
+                if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: folderRelPath),
+                   FileManager.default.fileExists(atPath: folderURL.storagePath) {
+                    try? writeMeta(itemKey: itemKey)
+                }
+            }
+            VaultChangeNotifier.shared.vaultDidChange()
+        }
+    }
+
+    /// Permanently deletes an item and all its child records, trashes its vault folder, reprojects collections, and updates sync_outbox.
+    public func purgeItem(key: String) throws {
         try guardProductionVault()
         let now = Int64(Date().timeIntervalSince1970)
 

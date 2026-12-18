@@ -13,6 +13,7 @@ public enum QuilloreDeepLinkTab: String, Codable, Hashable, Sendable, CaseIterab
 /// Supported routes:
 /// - `quillore://open?item=<KEY>[&page=<N>][&tab=<read|overview|notes|cite>][&note=<NOTE_KEY>][&annotation=<ANN_KEY>][&window=new]`
 /// - `quillore://search?q=<QUERY>[&mode=<hybrid|semantic|lexical>][&collection=<KEY>][&tag=<TAG>]`
+/// - `quillore://ingest?source=<URL|DOI|arXiv>[&col=<COL>][&tags=a,b]`
 public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
     case open(
         itemKey: String,
@@ -27,6 +28,11 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
         mode: SearchMode? = nil,
         collection: String? = nil,
         tag: String? = nil
+    )
+    case ingest(
+        source: String,
+        collection: String? = nil,
+        tags: [String] = []
     )
 
     public static let scheme = "quillore"
@@ -82,6 +88,17 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
             let tag = value("tag")
             self = .search(query: query, mode: mode, collection: collection, tag: tag)
 
+        case "ingest":
+            guard let source = value("source") ?? value("url") else {
+                return nil
+            }
+            let collection = value("col") ?? value("collection")
+            let tags = value("tags")?
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty } ?? []
+            self = .ingest(source: source, collection: collection, tags: tags)
+
         default:
             return nil
         }
@@ -129,6 +146,20 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
                 items.append(URLQueryItem(name: "tag", value: tag))
             }
             components.queryItems = items
+
+        case let .ingest(source, collection, tags):
+            components.host = "ingest"
+            var items: [URLQueryItem] = [URLQueryItem(name: "source", value: source)]
+            if let collection, !collection.isEmpty {
+                items.append(URLQueryItem(name: "col", value: collection))
+            }
+            let cleanedTags = tags
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleanedTags.isEmpty {
+                items.append(URLQueryItem(name: "tags", value: cleanedTags.joined(separator: ",")))
+            }
+            components.queryItems = items
         }
         return components.url!
     }
@@ -159,6 +190,15 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
             if let mode { payload["mode"] = mode.rawValue }
             if let collection { payload["collection"] = collection }
             if let tag { payload["tag"] = tag }
+            return payload
+
+        case let .ingest(source, collection, tags):
+            var payload: [String: Any] = [
+                "action": "ingest",
+                "source": source,
+                "tags": tags,
+            ]
+            if let collection { payload["collection"] = collection }
             return payload
         }
     }

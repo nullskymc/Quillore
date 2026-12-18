@@ -1,19 +1,43 @@
 import Foundation
 import GRDB
 
+public struct AppSearchPassage: Codable, Equatable, Sendable {
+    public var page: Int?
+    public var text: String
+    public var score: Double
+
+    public init(page: Int?, text: String, score: Double) {
+        self.page = page
+        self.text = text
+        self.score = score
+    }
+}
+
 public struct AppSearchHit: Codable, Equatable, Sendable {
     public var itemKey: String
     public var score: Double
     public var page: Int?
     public var snippet: String
     public var attachmentKey: String?
+    public var passages: [AppSearchPassage]
+    public var source: String
 
-    public init(itemKey: String, score: Double, page: Int?, snippet: String, attachmentKey: String?) {
+    public init(
+        itemKey: String,
+        score: Double,
+        page: Int?,
+        snippet: String,
+        attachmentKey: String?,
+        passages: [AppSearchPassage] = [],
+        source: String = "meta"
+    ) {
         self.itemKey = itemKey
         self.score = score
         self.page = page
         self.snippet = snippet
         self.attachmentKey = attachmentKey
+        self.passages = passages
+        self.source = source
     }
 }
 
@@ -314,18 +338,24 @@ public actor QuilloreSearchService {
         top: Int = 8,
         collectionKey: String? = nil,
         tag: String? = nil,
-        year: Int? = nil
+        year: Int? = nil,
+        yearSpec: String? = nil
     ) async throws -> AppSearchResponse {
         let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw AppSearchError.emptyQuery }
         let started = Date()
 
         let limit = min(50, max(1, top))
+        let virtualCollections: Set<String> = ["all", "recent", "unfiled", "reading", "inbox", "starred", "trash"]
         let collection = collectionKey.flatMap { value -> String? in
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed == "all" || trimmed == "recent" || trimmed == "unfiled" { return nil }
+            if trimmed.isEmpty || virtualCollections.contains(trimmed) { return nil }
             return trimmed
         }
+        let resolvedYear = yearSpec.flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? year.map(String.init)
 
         let result: SearchServiceResult
         do {
@@ -336,7 +366,7 @@ public actor QuilloreSearchService {
                 top: limit,
                 collection: collection,
                 tag: tag,
-                year: year.map(String.init),
+                year: resolvedYear,
                 fallbackToLocalLexicalOnEmbedderError: true
             )
         } catch let error as AppSearchError {
@@ -358,19 +388,33 @@ public actor QuilloreSearchService {
 
         let normalizedRoot = vaultRoot.standardizedFileURL
         let attachments: [String: String]
+        let matchedSources: [String: String]
         if let store = try? borrowStore(vaultRoot: normalizedRoot) {
-            attachments = (try? pdfKeys(store: store, itemKeys: result.response.results.map(\.itemKey))) ?? [:]
+            let keys = result.response.results.map(\.itemKey)
+            attachments = (try? pdfKeys(store: store, itemKeys: keys)) ?? [:]
+            matchedSources = (try? inferHitSources(store: store, hits: result.response.results, query: cleaned)) ?? [:]
         } else {
             attachments = [:]
+            matchedSources = [:]
         }
 
         let hits = result.response.results.map { hit in
-            AppSearchHit(
+            let passages = hit.passages.map { passage in
+                AppSearchPassage(
+                    page: passage.pageNum,
+                    text: Self.clip(passage.text),
+                    score: passage.score
+                )
+            }
+            let source = matchedSources[hit.itemKey] ?? (hit.pageNum != nil || !passages.isEmpty ? "pdf" : "meta")
+            return AppSearchHit(
                 itemKey: hit.itemKey,
                 score: hit.score,
                 page: hit.pageNum,
                 snippet: Self.clip(hit.text),
-                attachmentKey: attachments[hit.itemKey]
+                attachmentKey: attachments[hit.itemKey],
+                passages: passages,
+                source: source
             )
         }
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
@@ -563,6 +607,51 @@ public actor QuilloreSearchService {
                 }
             }
             return found
+        }
+    }
+
+    private func inferHitSources(store: LibraryStore, hits: [SearchHit], query: String) throws -> [String: String] {
+        guard !hits.isEmpty else { return [:] }
+        let keywords = SearchTextTokenizer.queryKeywords(from: query).map { $0.lowercased() }
+        return try store.database.read { database in
+            var sources: [String: String] = [:]
+            for hit in hits {
+                if hit.pageNum != nil || !hit.passages.isEmpty {
+                    sources[hit.itemKey] = "pdf"
+                    continue
+                }
+                if !keywords.isEmpty {
+                    let annRows = try Row.fetchAll(
+                        database,
+                        sql: "SELECT text, comment FROM annotations WHERE parent_item_key = ?",
+                        arguments: [hit.itemKey]
+                    )
+                    let annMatched = annRows.contains { row in
+                        let combined = ((row["text"] as String?) ?? "") + " " + ((row["comment"] as String?) ?? "")
+                        let lower = combined.lowercased()
+                        return keywords.contains { lower.contains($0) }
+                    }
+                    if annMatched {
+                        sources[hit.itemKey] = "annotation"
+                        continue
+                    }
+                    let noteTexts = try String.fetchAll(
+                        database,
+                        sql: "SELECT markdown FROM notes WHERE parent_item_key = ?",
+                        arguments: [hit.itemKey]
+                    )
+                    let noteMatched = noteTexts.contains { text in
+                        let lower = text.lowercased()
+                        return keywords.contains { lower.contains($0) }
+                    }
+                    if noteMatched {
+                        sources[hit.itemKey] = "note"
+                        continue
+                    }
+                }
+                sources[hit.itemKey] = "meta"
+            }
+            return sources
         }
     }
 

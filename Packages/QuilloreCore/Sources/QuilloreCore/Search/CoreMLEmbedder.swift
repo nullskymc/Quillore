@@ -21,6 +21,9 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: modelURL.path) else {
             throw EmbedderError.modelNotFound(modelURL.path)
         }
+        guard EmbeddingContract.isOnLocalVolume(modelURL) else {
+            throw EmbedderError.modelLoadFailed("模型位于网络卷而非本地文件系统，已拒绝加载以避免 mmap SIGBUS：\(modelURL.path)")
+        }
         guard FileManager.default.fileExists(atPath: tokenizerURL.path) else {
             throw EmbedderError.tokenizerNotFound(tokenizerURL.path)
         }

@@ -31,7 +31,7 @@ import { presentError } from "./settings/SettingsPrimitives"
 import { StorageSection } from "./settings/StorageSection"
 import "./settings/settings.css"
 
-export type SettingsSectionId = "general" | "library" | "storage" | "search" | "cli" | "about"
+type SettingsSectionId = "general" | "library" | "storage" | "search" | "cli" | "about"
 
 type SectionMeta = {
   id: SettingsSectionId

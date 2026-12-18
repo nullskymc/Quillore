@@ -79,10 +79,20 @@ public enum EmbeddingContract {
         return fileManager.fileExists(atPath: model.path) && fileManager.fileExists(atPath: tokenizer.path)
     }
 
+    /// Returns `true` when `url` lives on a local filesystem (e.g. APFS/HFS+/local USB)
+    /// and `false` for network mounts (SMB/NFS/AFP/WebDAV) where CoreML `mmap` can fail
+    /// with `SIGBUS` across sleep/DarkWake or transient disconnects.
+    public static func isOnLocalVolume(_ url: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath()
+        let values = try? resolved.resourceValues(forKeys: [.volumeIsLocalKey])
+        return values?.volumeIsLocal ?? false
+    }
+
     public static func resolvedModelDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        isLocalVolume: (URL) -> Bool = isOnLocalVolume
     ) -> URL {
         if let rawOverride = environment["QUILLORE_MODEL_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawOverride.isEmpty {
@@ -99,7 +109,7 @@ public enum EmbeddingContract {
                 .appendingPathComponent("qwen3_ane", isDirectory: true),
             legacyModelDirectory,
         ]
-        for candidate in candidates where isModelDirectoryReady(candidate, fileManager: fileManager) {
+        for candidate in candidates where isModelDirectoryReady(candidate, fileManager: fileManager) && isLocalVolume(candidate) {
             return candidate
         }
         return defaultInstallDirectory(home: home)

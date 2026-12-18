@@ -1,27 +1,6 @@
 import Foundation
 import QuilloreCore
 
-/// Forwards onboarding progress onto the main actor without capturing the bridge in a sendable closure.
-final class OnboardingProgressRelay: @unchecked Sendable {
-    nonisolated(unsafe) weak var bridge: QuilloreBridge?
-
-    func send(phase: String, completed: Int, total: Int) {
-        let target = bridge
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                target?.emit(
-                    name: "onboarding.progress",
-                    payload: [
-                        "phase": phase,
-                        "completed": completed,
-                        "total": total,
-                    ]
-                )
-            }
-        }
-    }
-}
-
 struct OnboardingInspection: Encodable {
     var defaultPath: String
     var locationEmpty: Bool

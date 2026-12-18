@@ -146,6 +146,10 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
     public var createdAt: Int64
     public var updatedAt: Int64
     public var hlc: String
+    public var starred: Bool?
+    public var readStatus: String?
+    public var trashedAt: Int64?
+    public var coverAnnotationKey: String?
 
     public init(
         key: String,
@@ -167,7 +171,11 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
         tags: [SyncTagRecord],
         createdAt: Int64,
         updatedAt: Int64,
-        hlc: String
+        hlc: String,
+        starred: Bool? = nil,
+        readStatus: String? = nil,
+        trashedAt: Int64? = nil,
+        coverAnnotationKey: String? = nil
     ) {
         self.key = key
         self.itemType = itemType
@@ -189,6 +197,10 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.hlc = hlc
+        self.starred = starred
+        self.readStatus = readStatus
+        self.trashedAt = trashedAt
+        self.coverAnnotationKey = coverAnnotationKey
     }
 }
 
@@ -210,6 +222,9 @@ public struct SyncAttachmentRecord: Codable, Equatable, Sendable {
     public var url: String?
     public var updatedAt: Int64
     public var hlc: String
+    public var lastReadPage: Int?
+    public var lastReadZoomMode: String?
+    public var lastReadDestY: Double?
 
     public init(
         key: String,
@@ -228,7 +243,10 @@ public struct SyncAttachmentRecord: Codable, Equatable, Sendable {
         title: String?,
         url: String?,
         updatedAt: Int64,
-        hlc: String
+        hlc: String,
+        lastReadPage: Int? = nil,
+        lastReadZoomMode: String? = nil,
+        lastReadDestY: Double? = nil
     ) {
         self.key = key
         self.parentItemKey = parentItemKey
@@ -247,6 +265,9 @@ public struct SyncAttachmentRecord: Codable, Equatable, Sendable {
         self.url = url
         self.updatedAt = updatedAt
         self.hlc = hlc
+        self.lastReadPage = lastReadPage
+        self.lastReadZoomMode = lastReadZoomMode
+        self.lastReadDestY = lastReadDestY
     }
 }
 
@@ -1345,13 +1366,15 @@ public enum BlobMetadataSync {
 
     private static func applyItemUpsert(_ db: Database, record: SyncItemRecord) throws {
         let creatorsJSON = try LibraryCreator.jsonText(record.creators.map(\.libraryCreator))
+        let starredValue = (record.starred == true) ? 1 : 0
         try db.execute(
             sql: """
             INSERT INTO items (
                 zotero_key, item_type, title, creators_json, year, date_raw, venue,
                 doi, arxiv_id, url, abstract, cite_key, folder_rel_path, extra,
-                raw_zotero_json, version, sync_state, last_synced_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', NULL, ?, ?)
+                raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key,
+                version, sync_state, last_synced_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', NULL, ?, ?)
             ON CONFLICT(zotero_key) DO UPDATE SET
                 item_type = excluded.item_type,
                 title = excluded.title,
@@ -1367,6 +1390,10 @@ public enum BlobMetadataSync {
                 folder_rel_path = excluded.folder_rel_path,
                 extra = excluded.extra,
                 raw_zotero_json = excluded.raw_zotero_json,
+                starred = excluded.starred,
+                read_status = excluded.read_status,
+                trashed_at = excluded.trashed_at,
+                cover_annotation_key = excluded.cover_annotation_key,
                 version = CASE WHEN items.version < 1 THEN 1 ELSE items.version + 1 END,
                 sync_state = 'synced',
                 updated_at = excluded.updated_at
@@ -1374,7 +1401,8 @@ public enum BlobMetadataSync {
             arguments: [
                 record.key, record.itemType, record.title, creatorsJSON, record.year, record.dateRaw, record.venue,
                 record.doi, record.arxivID, record.url, record.abstract, record.citeKey, record.folderRelPath, record.extra,
-                record.rawZoteroJSON, record.createdAt, record.updatedAt,
+                record.rawZoteroJSON, starredValue, record.readStatus, record.trashedAt, record.coverAnnotationKey,
+                record.createdAt, record.updatedAt,
             ]
         )
 
@@ -1447,6 +1475,9 @@ public enum BlobMetadataSync {
                     zotero_link_mode = ?,
                     title = ?,
                     url = ?,
+                    last_read_page = COALESCE(?, last_read_page),
+                    last_read_zoom_mode = COALESCE(?, last_read_zoom_mode),
+                    last_read_dest_y = COALESCE(?, last_read_dest_y),
                     version = CASE WHEN version < 1 THEN 1 ELSE version + 1 END,
                     sync_state = 'synced',
                     updated_at = ?
@@ -1456,7 +1487,9 @@ public enum BlobMetadataSync {
                     record.parentItemKey, record.filename, record.contentType, record.relPath,
                     nextSHA, record.sizeBytes, record.pageCount, nextLocalState,
                     nextBackend, nextObjKey, nextProvID, nextETag,
-                    record.linkMode, record.title, record.url, record.updatedAt, record.key,
+                    record.linkMode, record.title, record.url,
+                    record.lastReadPage, record.lastReadZoomMode, record.lastReadDestY,
+                    record.updatedAt, record.key,
                 ]
             )
         } else {
@@ -1467,14 +1500,16 @@ public enum BlobMetadataSync {
                     zotero_key, parent_item_key, filename, content_type, rel_path,
                     sha256, size_bytes, page_count, local_state,
                     remote_backend, remote_object_key, remote_provider_id, remote_etag,
-                    zotero_link_mode, version, sync_state, updated_at, title, url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', ?, ?, ?)
+                    zotero_link_mode, version, sync_state, updated_at, title, url,
+                    last_read_page, last_read_zoom_mode, last_read_dest_y
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     record.key, record.parentItemKey, record.filename, record.contentType, record.relPath,
                     record.sha256, record.sizeBytes, record.pageCount, initialLocalState,
                     record.remoteBackend, record.remoteObjectKey, record.remoteProviderID, record.remoteETag,
                     record.linkMode, record.updatedAt, record.title, record.url,
+                    record.lastReadPage, record.lastReadZoomMode, record.lastReadDestY,
                 ]
             )
         }
@@ -1632,6 +1667,7 @@ public enum BlobMetadataSync {
             arguments: [key]
         )
         let tags = tagRows.map { SyncTagRecord(name: $0["tag_name"], type: $0["tag_type"]) }
+        let starredValue: Int = (row["starred"] as Int?) ?? 0
         return SyncItemRecord(
             key: key,
             itemType: row["item_type"],
@@ -1652,7 +1688,11 @@ public enum BlobMetadataSync {
             tags: tags,
             createdAt: row["created_at"],
             updatedAt: row["updated_at"],
-            hlc: hlc
+            hlc: hlc,
+            starred: starredValue != 0,
+            readStatus: row["read_status"],
+            trashedAt: row["trashed_at"],
+            coverAnnotationKey: row["cover_annotation_key"]
         )
     }
 
@@ -1674,7 +1714,10 @@ public enum BlobMetadataSync {
             title: row["title"],
             url: row["url"],
             updatedAt: row["updated_at"],
-            hlc: hlc
+            hlc: hlc,
+            lastReadPage: row["last_read_page"],
+            lastReadZoomMode: row["last_read_zoom_mode"],
+            lastReadDestY: row["last_read_dest_y"]
         )
     }
 

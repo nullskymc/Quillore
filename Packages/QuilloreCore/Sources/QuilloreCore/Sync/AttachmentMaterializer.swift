@@ -1,7 +1,7 @@
 import Foundation
 
 /// Downloads one attachment into the vault. Concurrent callers for the same key share one transfer.
-public actor AttachmentMaterializer: PDFMissingFileResolver {
+public actor AttachmentMaterializer {
     private let vaultRoot: URL
     private let store: (any BlobStore)?
     private var inflight: [String: InflightDownload] = [:]

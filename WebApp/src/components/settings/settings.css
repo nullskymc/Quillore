@@ -247,15 +247,6 @@
   gap: 18px;
 }
 
-.settings-stack .settings-card {
-  border-radius: 11px;
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.04);
-}
-
-.settings-stack > div > .settings-card:first-child {
-  margin-top: 0;
-}
-
 /* ---------- Group & Card Primitives ---------- */
 
 .s-group {
@@ -311,20 +302,6 @@
   align-items: center;
   gap: 9px;
   min-width: 0;
-}
-
-.s-card-head-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.s-card-head-sub {
-  font-size: 12px;
-  color: var(--text-3);
 }
 
 .s-card-body {
@@ -481,32 +458,6 @@
   background: color-mix(in srgb, #c4362c 12%, var(--raised));
   color: color-mix(in srgb, #c4362c 86%, var(--text));
   box-shadow: inset 0 0 0 0.5px color-mix(in srgb, #c4362c 30%, transparent);
-}
-
-.s-perms {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.s-perm {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  background: var(--well);
-  color: var(--text-3);
-  box-shadow: inset 0 0 0 0.5px var(--hairline);
-}
-
-.s-perm.ok {
-  background: color-mix(in srgb, var(--ok) 12%, var(--raised));
-  color: var(--ok);
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--ok) 26%, transparent);
-  font-weight: 550;
 }
 
 /* ---------- Toggle Switch ---------- */
@@ -733,8 +684,7 @@
   min-width: 0;
 }
 
-.s-input,
-.s-select {
+.s-input {
   width: 100%;
   height: 31px;
   padding: 0 10px;
@@ -756,8 +706,7 @@
   color: var(--text-3);
 }
 
-.s-input:focus,
-.s-select:focus {
+.s-input:focus {
   outline: none;
   background: var(--raised);
   box-shadow:
@@ -765,8 +714,7 @@
     inset 0 0 0 1px var(--accent-ring);
 }
 
-.s-input:disabled,
-.s-select:disabled {
+.s-input:disabled {
   opacity: 0.48;
 }
 
@@ -1186,8 +1134,7 @@
     background: rgba(0, 0, 0, 0.54);
   }
   .s-card,
-  .s-disclosure,
-  .settings-stack .settings-card {
+  .s-disclosure {
     box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 3px rgba(0, 0, 0, 0.28);
   }
   .settings-window .s-card .tool-btn,

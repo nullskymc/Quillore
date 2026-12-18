@@ -27,15 +27,38 @@ const codeBlockHTML = (label: string, text: string) =>
 const FRONT_MATTER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/
 const YAML_KEY = /^[ \t]*[^\s#:][^:\n]*:(?:[ \t]|$)/m
 
-export function splitFrontMatter(text: string): { raw: string; yaml: string; body: string } | null {
+function splitFrontMatter(text: string): { raw: string; yaml: string; body: string } | null {
   const m = FRONT_MATTER.exec(text)
   if (!m || !YAML_KEY.test(m[1])) return null
   return { raw: m[0], yaml: m[1], body: text.slice(m[0].length) }
 }
 
+const wikiLinkExtension = {
+  name: "wikiLink",
+  level: "inline" as const,
+  start(src: string) {
+    return src.indexOf("[[")
+  },
+  tokenizer(src: string) {
+    const match = /^\[\[([^\]\n]+)\]\]/.exec(src)
+    if (!match) return undefined
+    const key = match[1].trim()
+    if (!key) return undefined
+    return {
+      type: "wikiLink",
+      raw: match[0],
+      key,
+    }
+  },
+  renderer(token: { key?: string }) {
+    const key = token.key ?? ""
+    return `<a class="wiki-link" href="quillore://cite/${encodeURIComponent(key)}" data-cite-key="${escapeHTML(key)}">[[${escapeHTML(key)}]]</a>`
+  },
+}
+
 const marked = new Marked({ gfm: true, breaks: false, async: false })
 marked.use({
-  extensions: [...mathExtensions],
+  extensions: [...mathExtensions, wikiLinkExtension],
   renderer: {
     code(token: Tokens.Code) {
       const { text } = token
@@ -51,16 +74,24 @@ marked.use({
   },
 })
 
+const QUILLORE_ALLOWED_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|quillore):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+
 const purify = (html: string) =>
-  DOMPurify.sanitize(html, { ADD_ATTR: ["target", "type"], FORBID_TAGS: ["style", "form", "input"] })
+  DOMPurify.sanitize(html, {
+    ADD_ATTR: ["target", "type", "data-cite-key"],
+    FORBID_TAGS: ["style", "form", "input"],
+    ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
+  })
 
 // Documents keep GFM checkboxes. They are forced disabled so a note cannot
 // embed a working form control.
 const purifyDocument = (html: string) =>
   DOMPurify.sanitize(html, {
     ADD_TAGS: ["input"],
-    ADD_ATTR: ["target", "type", "checked", "disabled"],
+    ADD_ATTR: ["target", "type", "checked", "disabled", "data-cite-key"],
     FORBID_TAGS: ["style", "form"],
+    ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
   })
 
 function lockInputs(root: HTMLElement) {
@@ -192,20 +223,4 @@ function highlightBlock(block: HTMLElement): Promise<void> {
       }
     })
     .catch((e) => console.warn("highlight failed", e))
-}
-
-/** Strip Markdown syntax into a clean single-line excerpt for overview cards. */
-export function markdownPreview(markdown: string): string {
-  const body = splitFrontMatter(markdown)?.body ?? markdown
-  return body
-    .replace(/^[ \t]*(?:```|~~~)[^\n]*$/gm, "")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
-    .replace(/^[ \t]*>[ \t]?/gm, "")
-    .replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+(?:\[[ xX]\][ \t]+)?/gm, "")
-    .replace(/(\*\*|__|~~|`|\$\$|\$)/g, "")
-    .replace(/\*([^*\n]+)\*/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim()
 }

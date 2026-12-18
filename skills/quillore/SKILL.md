@@ -20,12 +20,14 @@ Use the `quillore` CLI for all local library operations. Never edit `.quillore/l
    ```bash
    quillore search "<query>" --top 8 --json
    ```
+   Result-count flag is `--top`; there is no `--limit`.
    Optional filters: `--col "<col>"`, `--tag "<tag>"`, `--year 2023-2026`, `--mode hybrid|semantic|lexical`.
    Each JSON hit includes `item_key`, `cite_key`, `title`, `year`, `score`, `dense_score`, `lexical_score`, `folder_path`, `page_num`, `text`, `deep_link`, and `passages` (up to 3 ranked evidence passages with `page_num`, `score`, `text`, covering all pages including tables and appendices).
 
 2. **Deep Links & Opening in Quillore.app**:
    - `search --json`, `show --json`, and `read --json` all emit a `deep_link` field (`quillore://open?item=<KEY>&page=<N>&tab=read`).
    - In literature reviews, Q&A answers, and reading summaries, include clickable markdown deep links such as `[Paper Title (p.12)](quillore://open?item=KEY&page=12)` so the user can jump straight to the exact page or note in Quillore.app.
+   - Hermes desktop chat silently drops custom-scheme links (its main-process `externalUrlTarget` only passes http/https/mailto/file), so a `quillore://` link may render but never launch the app. When the user wants a paper opened, don't just post the link — run `quillore open <id>` (no `--url`) so Quillore.app actually launches; keep the markdown link for copy/paste or other machines.
    - To proactively open a paper or specific page in Quillore.app (or generate a link without launching via `--url` / `--json`):
      ```bash
      quillore open <id> --page 12                  # jump to page 12 in main window

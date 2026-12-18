@@ -14,7 +14,7 @@ import {
   type PillTone,
 } from "./SettingsPrimitives"
 
-export type SettingsNavigateSection = "general" | "library" | "storage" | "search" | "cli" | "about"
+type SettingsNavigateSection = "general" | "library" | "storage" | "search" | "cli" | "about"
 
 function formatStorageSummary(blob: BlobSettings, vault: VaultStatus): { title: string; detail?: string } {
   const rawBackend = blob.activeBlobBackend || vault.activeBlobBackend || "none"

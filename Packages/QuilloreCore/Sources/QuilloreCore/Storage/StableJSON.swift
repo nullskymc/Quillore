@@ -38,6 +38,16 @@ public enum StableJSON {
         if let number { return number }
         return NSNull()
     }
+
+    static func value(_ number: Double?) -> Any {
+        if let number { return number }
+        return NSNull()
+    }
+
+    static func value(_ flag: Bool?) -> Any {
+        if let flag { return flag }
+        return NSNull()
+    }
 }
 
 enum WriteToken {

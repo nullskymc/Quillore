@@ -433,13 +433,6 @@ public enum AttachmentFileSync {
         return AttachmentCatalog.sameHash(stored, digest)
     }
 
-    private static func md5Token(_ etag: String?) -> String? {
-        guard let etag else { return nil }
-        let trimmed = etag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard trimmed.count == 32, trimmed.allSatisfy(\.isHexDigit) else { return nil }
-        return trimmed
-    }
-
     private static func failure(_ key: String, _ operation: String, _ error: Error) -> AttachmentFileFailure {
         AttachmentFileFailure(attachmentKey: key, operation: operation, message: publicMessage(error))
     }
@@ -603,23 +596,6 @@ enum AttachmentCatalog {
                     now,
                     key,
                 ]
-            )
-        }
-    }
-
-    static func markPresent(_ library: LibraryStore, key: String, sha256: String, size: Int64, now: Int64) throws {
-        try library.database.write { db in
-            try db.execute(
-                sql: """
-                UPDATE attachments SET
-                    local_state = 'present',
-                    sha256 = ?,
-                    size_bytes = ?,
-                    last_accessed_at = ?,
-                    updated_at = ?
-                WHERE zotero_key = ?
-                """,
-                arguments: [sha256.lowercased(), size, now, now, key]
             )
         }
     }

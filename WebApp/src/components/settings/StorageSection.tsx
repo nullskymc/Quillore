@@ -19,7 +19,7 @@ async function openTrusted(url: string): Promise<void> {
   await callBridge("system.openExternal", { url })
 }
 
-export function normalizeBlobSettings(settings: BlobSettings) {
+function normalizeBlobSettings(settings: BlobSettings) {
   const backend = settings.activeBlobBackend || "none"
   const policy = settings.cachePolicy === "onDemand" ? "on_demand" : settings.cachePolicy || "full"
   return {

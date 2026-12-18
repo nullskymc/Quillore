@@ -641,10 +641,11 @@ public struct VaultSearch: Sendable {
         var sql = """
         SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, '') AS arxiv_id, folder_rel_path, IFNULL(abstract, '') AS abstract
         FROM items
+        WHERE trashed_at IS NULL
         """
         var arguments = StatementArguments()
         if let year {
-            sql += " WHERE year >= ? AND year <= ?"
+            sql += " AND year >= ? AND year <= ?"
             arguments = [year.range.lowerBound, year.range.upperBound]
         }
         sql += " ORDER BY zotero_key"

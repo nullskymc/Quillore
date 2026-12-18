@@ -4,13 +4,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import "./menus-modals.css"
 
-export type ContextMenuItem =
+type ContextMenuItem =
   | {
       type: "item"
       label: string
       shortcut?: string
       danger?: boolean
       disabled?: boolean
+      checked?: boolean
       onSelect?: () => void
       children?: ContextMenuItem[]
     }
@@ -57,6 +58,7 @@ type SerializedMenuItem =
       shortcut?: string
       danger?: boolean
       disabled?: boolean
+      checked?: boolean
       children?: SerializedMenuItem[]
     }
 
@@ -80,14 +82,13 @@ function serializeMenuItems(
       shortcut: item.shortcut,
       danger: item.danger,
       disabled,
+      checked: item.checked === true,
       children: hasChildren ? serializeMenuItems(item.children!, callbacks, id) : undefined,
     }
   })
 }
 
-export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): void {
-  event.preventDefault()
-  event.stopPropagation()
+export function openContextMenuAt(x: number, y: number, items: ContextMenuItem[]): void {
   const normalized = normalizeItems(items)
   if (normalized.length === 0) {
     menuState.value = null
@@ -97,8 +98,6 @@ export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): vo
     menuState.value = null
     const callbacks = new Map<string, () => void>()
     const serialized = serializeMenuItems(normalized, callbacks)
-    const x = event.clientX
-    const y = event.clientY
     void callBridge("system.showContextMenu", { x, y, items: serialized }, 0)
       .then((result) => {
         const selectedId =
@@ -115,10 +114,16 @@ export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): vo
     return
   }
   menuState.value = {
-    x: event.clientX,
-    y: event.clientY,
+    x,
+    y,
     items: normalized,
   }
+}
+
+export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): void {
+  event.preventDefault()
+  event.stopPropagation()
+  openContextMenuAt(event.clientX, event.clientY, items)
 }
 
 export function closeContextMenu(): void {

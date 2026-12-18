@@ -160,12 +160,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         detachedHosts[itemKey] = WeakHost(host)
     }
 
-    func unregisterDetachedHost(_ host: QuilloreHostView, itemKey: String) {
-        if detachedHosts[itemKey]?.value === host {
-            detachedHosts.removeValue(forKey: itemKey)
-        }
-    }
-
     func flushPendingReaderWindow() {
         guard let request = pendingReaderWindow, openReaderWindowHandler != nil else { return }
         pendingReaderWindow = nil
@@ -193,6 +187,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func handleDeepLink(_ deepLink: QuilloreDeepLink) {
+        if case let .ingest(source, collection, tags) = deepLink {
+            IngestQueueManager.shared.enqueueSources(
+                [source],
+                collectionKeys: collection.map { [$0] } ?? [],
+                tags: tags
+            )
+            return
+        }
         if case let .open(itemKey, page, tab, noteKey, annotationKey, newWindow) = deepLink, newWindow {
             openReaderWindow(
                 ReaderWindowRequest(

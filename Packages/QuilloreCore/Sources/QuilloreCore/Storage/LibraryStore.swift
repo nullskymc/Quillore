@@ -1,80 +1,6 @@
 import Foundation
 import GRDB
 
-struct ImportedCollection: Sendable {
-    var key: String
-    var parentKey: String?
-    var name: String
-    var version: Int
-    var lastSyncedJSON: String
-    var updatedAt: Int64
-}
-
-struct ImportedItem: Sendable {
-    var key: String
-    var itemType: String
-    var title: String
-    var creators: [LibraryCreator]
-    var year: Int?
-    var dateRaw: String?
-    var venue: String?
-    var doi: String?
-    var arxivID: String?
-    var url: String?
-    var abstract: String?
-    var citeKey: String?
-    var folderRelPath: String
-    var extra: String?
-    var rawZoteroJSON: String
-    var version: Int
-    var createdAt: Int64
-    var updatedAt: Int64
-}
-
-struct ImportedAttachment: Sendable {
-    var key: String
-    var parentItemKey: String
-    var filename: String
-    var contentType: String
-    var relPath: String
-    var sha256: String?
-    var sizeBytes: Int64?
-    var pageCount: Int?
-    var localState: String
-    var linkMode: String
-    var version: Int
-    var updatedAt: Int64
-    var title: String?
-    var url: String?
-}
-
-struct ImportedNote: Sendable {
-    var key: String
-    var parentItemKey: String
-    var title: String?
-    var markdown: String
-    var htmlRaw: String?
-    var version: Int
-    var lastSyncedJSON: String
-    var updatedAt: Int64
-}
-
-struct ImportedTag: Sendable {
-    var itemKey: String
-    var name: String
-    var type: Int
-}
-
-struct LibraryImport: Sendable {
-    var syncState: [(key: String, value: String, updatedAt: Int64)]
-    var collections: [ImportedCollection]
-    var items: [ImportedItem]
-    var memberships: [(collectionKey: String, itemKey: String)]
-    var tags: [ImportedTag]
-    var attachments: [ImportedAttachment]
-    var notes: [ImportedNote]
-}
-
 struct StoredCollection: Sendable {
     var key: String
     var parentKey: String?
@@ -108,129 +34,6 @@ public final class LibraryStore: Sendable {
         try database.applySchema()
     }
 
-    func importLibrary(_ batch: LibraryImport) throws {
-        try database.write { db in
-            for entry in batch.syncState {
-                try db.execute(
-                    sql: "INSERT INTO sync_state (key, value, updated_at) VALUES (?, ?, ?)",
-                    arguments: [entry.key, entry.value, entry.updatedAt]
-                )
-            }
-            for collection in Self.ordered(batch.collections) {
-                try db.execute(
-                    sql: """
-                    INSERT INTO collections (
-                        zotero_key, parent_key, name, version, sync_state, last_synced_json, updated_at
-                    ) VALUES (?, ?, ?, ?, 'synced', ?, ?)
-                    """,
-                    arguments: [
-                        collection.key,
-                        collection.parentKey,
-                        collection.name,
-                        collection.version,
-                        collection.lastSyncedJSON,
-                        collection.updatedAt,
-                    ]
-                )
-            }
-            for item in batch.items {
-                let creators = try LibraryCreator.jsonText(item.creators)
-                try db.execute(
-                    sql: """
-                    INSERT INTO items (
-                        zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
-                        abstract, cite_key, folder_rel_path, extra, raw_zotero_json, version, sync_state,
-                        last_synced_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?, ?)
-                    """,
-                    arguments: [
-                        item.key,
-                        item.itemType,
-                        item.title,
-                        creators,
-                        item.year,
-                        item.dateRaw,
-                        item.venue,
-                        item.doi,
-                        item.arxivID,
-                        item.url,
-                        item.abstract,
-                        item.citeKey,
-                        item.folderRelPath,
-                        item.extra,
-                        item.rawZoteroJSON,
-                        item.version,
-                        item.rawZoteroJSON,
-                        item.createdAt,
-                        item.updatedAt,
-                    ]
-                )
-            }
-            for membership in batch.memberships {
-                try db.execute(
-                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES (?, ?)",
-                    arguments: [membership.collectionKey, membership.itemKey]
-                )
-            }
-            for tag in batch.tags {
-                try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag.name])
-                try db.execute(
-                    sql: "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, ?)",
-                    arguments: [tag.itemKey, tag.name, tag.type]
-                )
-            }
-            for attachment in batch.attachments {
-                try db.execute(
-                    sql: """
-                    INSERT INTO attachments (
-                        zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
-                        page_count, local_state, zotero_link_mode, version, sync_state, updated_at, title, url
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?, ?)
-                    """,
-                    arguments: [
-                        attachment.key,
-                        attachment.parentItemKey,
-                        attachment.filename,
-                        attachment.contentType,
-                        attachment.relPath,
-                        attachment.sha256,
-                        attachment.sizeBytes,
-                        attachment.pageCount,
-                        attachment.localState,
-                        attachment.linkMode,
-                        attachment.version,
-                        attachment.updatedAt,
-                        attachment.title,
-                        attachment.url,
-                    ]
-                )
-            }
-            for note in batch.notes {
-                try db.execute(
-                    sql: """
-                    INSERT INTO notes (
-                        zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
-                        last_synced_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'synced', ?, ?)
-                    """,
-                    arguments: [
-                        note.key,
-                        note.parentItemKey,
-                        note.title,
-                        note.markdown,
-                        note.htmlRaw,
-                        note.version,
-                        note.lastSyncedJSON,
-                        note.updatedAt,
-                    ]
-                )
-            }
-            for item in batch.items {
-                try Self.refreshSearchIndex(db, itemKey: item.key)
-            }
-        }
-    }
-
     public func reproject() throws {
         let links = try projectionLinks()
         try VaultLayout(root: vaultRoot).reprojectCollections(links)
@@ -239,17 +42,6 @@ public final class LibraryStore: Sendable {
     func projectionLinks() throws -> [CollectionProjectionLink] {
         try database.read { db in
             try Self.projectionLinks(db)
-        }
-    }
-
-    func writeMigrationSidecars() throws {
-        let keys = try database.read { db in
-            try String.fetchAll(db, sql: "SELECT zotero_key FROM items ORDER BY zotero_key")
-        }
-        for key in keys {
-            try writeMeta(itemKey: key)
-            try writeNotesFile(itemKey: key)
-            try writeAnnotationsFile(itemKey: key, replacingExisting: true)
         }
     }
 
@@ -293,26 +85,6 @@ public final class LibraryStore: Sendable {
         }
     }
 
-    private static func ordered(_ collections: [ImportedCollection]) -> [ImportedCollection] {
-        let keys = Set(collections.map(\.key))
-        var remaining = collections
-        var ordered: [ImportedCollection] = []
-        var seen = Set<String>()
-        while !remaining.isEmpty {
-            let ready = remaining.filter { collection in
-                guard let parent = collection.parentKey, keys.contains(parent) else { return true }
-                return seen.contains(parent)
-            }.sorted { $0.key < $1.key }
-            if ready.isEmpty {
-                return ordered + remaining.sorted { $0.key < $1.key }
-            }
-            ordered.append(contentsOf: ready)
-            seen.formUnion(ready.map(\.key))
-            remaining.removeAll { seen.contains($0.key) }
-        }
-        return ordered
-    }
-
     static func refreshSearchIndex(_ db: Database, itemKey: String) throws {
         try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [itemKey])
         guard let row = try Row.fetchOne(
@@ -326,11 +98,26 @@ public final class LibraryStore: Sendable {
         let creatorsJSON: String = row["creators_json"]
         let rawAbstract: String = (row["abstract"] as String?) ?? ""
         let rawCreators = LibraryCreator.parse(creatorsJSON).map(\.displayName).joined(separator: " ")
-        let rawNotes = try String.fetchAll(
+        let rawNoteTexts = try String.fetchAll(
             db,
             sql: "SELECT markdown FROM notes WHERE parent_item_key = ? ORDER BY updated_at, zotero_key",
             arguments: [itemKey]
-        ).joined(separator: "\n")
+        )
+        let annotationRows = try Row.fetchAll(
+            db,
+            sql: "SELECT text, comment FROM annotations WHERE parent_item_key = ? ORDER BY page_index, zotero_key",
+            arguments: [itemKey]
+        )
+        var noteParts = rawNoteTexts
+        for ann in annotationRows {
+            if let annText = ann["text"] as String?, !annText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                noteParts.append(annText)
+            }
+            if let annComment = ann["comment"] as String?, !annComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                noteParts.append(annComment)
+            }
+        }
+        let rawNotes = noteParts.joined(separator: "\n")
         let rawTags = try String.fetchAll(
             db,
             sql: "SELECT tag_name FROM item_tags WHERE item_key = ? ORDER BY tag_name",
@@ -377,7 +164,7 @@ public final class LibraryStore: Sendable {
     static func projectionLinks(_ db: Database) throws -> [CollectionProjectionLink] {
         let collections = try fetchCollections(db)
         let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
-        let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items ORDER BY zotero_key")
+        let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")
         var links: [CollectionProjectionLink] = []
         for item in items {
             let itemKey: String = item["zotero_key"]

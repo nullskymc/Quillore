@@ -4,12 +4,34 @@ import { Fragment } from "preact"
 import type { JSX } from "preact"
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
-import { canDropOnCollection, collectionDrop, deleteCollection, dragCarriesItem, dropItemOnCollection, itemDragType, openAddItemModal, openCreateCollectionModal, openRenameCollectionModal } from "../edit-state"
+import {
+  canDropOnCollection,
+  collectionDrop,
+  deleteCollection,
+  deleteTagGlobal,
+  dragCarriesItem,
+  dropItemOnCollection,
+  itemDragType,
+  openAddItemModal,
+  openCreateCollectionModal,
+  openRenameCollectionModal,
+  openTagModal,
+  showEditToast,
+} from "../edit-state"
 import { formatItemCount, t, type MessageKey } from "../i18n"
-import { childCollections, collectionCount, includeSubcollections, tagHue, tagsInScope, toggleIncludeSubcollections } from "../library"
+import {
+  childCollections,
+  collectionCount,
+  includeSubcollections,
+  tagHue,
+  tagsInScope,
+  toggleIncludeSubcollections,
+  trashedCount,
+} from "../library"
 import { itemsSignal, libraryPhase, vaultName } from "../library-data"
 import {
   clearTagFilters,
+  conflictsModalOpen,
   focusMode,
   openSettings,
   selectCollection,
@@ -20,9 +42,51 @@ import {
 } from "../state"
 import type { Collection, SyncStatus } from "../types"
 import { openContextMenu } from "./ContextMenu"
-import { BooksIcon, ChevronIcon, ClockIcon, CloseIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SubcollectionsIcon, SyncIcon, TrayIcon } from "./Icons"
+import {
+  BookOpenIcon,
+  BooksIcon,
+  ChevronIcon,
+  CloseIcon,
+  FolderIcon,
+  GearIcon,
+  PlusIcon,
+  SearchIcon,
+  SidebarIcon,
+  StarIcon,
+  SubcollectionsIcon,
+  SyncIcon,
+  TrashIcon,
+  TrayIcon,
+} from "./Icons"
 
 const openCollections = signal<Record<string, boolean>>({})
+
+type AutoExportBibRule = {
+  collectionKey: string
+  outputPath: string
+  enabled: boolean
+}
+
+const autoExportBibRules = signal<AutoExportBibRule[]>([])
+
+async function toggleAutoExportBib(collectionKey: string, currentlyBound: boolean): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"))
+    return
+  }
+  try {
+    const res = (await callBridge("collections.setAutoExportBib", {
+      collectionKey,
+      chooseFile: !currentlyBound,
+      enabled: !currentlyBound,
+    })) as { cancelled?: boolean; rules?: AutoExportBibRule[] }
+    if (res?.cancelled) return
+    if (Array.isArray(res?.rules)) autoExportBibRules.value = res.rules
+    showEditToast(currentlyBound ? t("autoExportBibUnbound") : t("autoExportBibBound"))
+  } catch (error) {
+    showEditToast(error instanceof Error ? error.message : t("operationFailed"))
+  }
+}
 
 function toggleCollection(key: string): void {
   const open = openCollections.value[key] !== false
@@ -31,8 +95,10 @@ function toggleCollection(key: string): void {
 
 const libraryRows: { key: string; labelKey: MessageKey; icon: () => JSX.Element }[] = [
   { key: "all", labelKey: "allPapers", icon: () => <BooksIcon /> },
-  { key: "recent", labelKey: "recentReads", icon: () => <ClockIcon /> },
+  { key: "recent", labelKey: "recentReads", icon: () => <BookOpenIcon /> },
+  { key: "starred", labelKey: "queueStarred", icon: () => <StarIcon /> },
   { key: "unfiled", labelKey: "unfiled", icon: () => <TrayIcon /> },
+  { key: "trash", labelKey: "queueTrash", icon: () => <TrashIcon /> },
 ]
 
 function syncedLabel(at: number | null | undefined): string {
@@ -55,11 +121,13 @@ function SyncStatusBlock({
   const dot =
     status.state === "syncing"
       ? "sync-dot syncing"
-      : status.state === "error"
-        ? "sync-dot bad"
-        : status.state === "idle"
-          ? "sync-dot live"
-          : "sync-dot"
+      : status.conflicts > 0
+        ? "sync-dot conflict"
+        : status.state === "error"
+          ? "sync-dot bad"
+          : status.state === "idle"
+            ? "sync-dot live"
+            : "sync-dot"
   const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
   const librarySub =
     phase === "ready"
@@ -87,6 +155,17 @@ function SyncStatusBlock({
         <span className="sync-title">{title}</span>
         <span className="sync-sub">{librarySub}</span>
         <span className="sync-sub">{pending ? `${when} · ${pending}` : when}</span>
+        {status.conflicts > 0 ? (
+          <button
+            type="button"
+            className="sync-link"
+            onClick={() => {
+              conflictsModalOpen.value = true
+            }}
+          >
+            {t("conflictCount", status.conflicts)}
+          </button>
+        ) : null}
       </span>
       <button
         type="button"
@@ -125,6 +204,7 @@ function NavRow({
   const open = openCollections.value[id] !== false
   const drop = collectionDrop.value
   const targeted = drop?.key === id
+  const bibRule = autoExportBibRules.value.find((r) => r.collectionKey === id && r.enabled) ?? null
   return (
     <div
       className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
@@ -135,11 +215,26 @@ function NavRow({
               openContextMenu(event, [
                 { type: "item", label: t("newSubcollectionDots"), onSelect: () => openCreateCollectionModal(collection.key) },
                 { type: "item", label: t("renameDots"), onSelect: () => openRenameCollectionModal(collection) },
+                {
+                  type: "item",
+                  label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+                  onSelect: () => void toggleAutoExportBib(collection.key, Boolean(bibRule)),
+                },
                 { type: "separator" },
                 { type: "item", label: t("deleteCollectionDots"), danger: true, onSelect: () => void deleteCollection(collection.key) },
               ])
             }
-          : undefined
+          : id === "all"
+            ? (event) => {
+                openContextMenu(event, [
+                  {
+                    type: "item",
+                    label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+                    onSelect: () => void toggleAutoExportBib("all", Boolean(bibRule)),
+                  },
+                ])
+              }
+            : undefined
       }
       onDragOver={(event) => {
         if (!canDropOnCollection(id) || !dragCarriesItem(event.dataTransfer)) return
@@ -175,12 +270,18 @@ function NavRow({
         className={selected ? "nav-row selected" : "nav-row"}
         aria-current={selected ? "true" : undefined}
         data-collection={id}
+        title={name}
         onClick={() => selectCollection(id)}
       >
         <span className="nav-icon">{icon}</span>
         <span className="nav-name">{name}</span>
+        {bibRule ? <span className="bib-bound-dot" title={bibRule.outputPath} aria-label={bibRule.outputPath} /> : null}
         {targeted ? <span className="drop-hint">{drop?.move ? t("dropMove") : t("dropAdd")}</span> : null}
-        <span className="nav-count">{collectionCount(id)}</span>
+        {id === "trash" ? (
+          trashedCount() > 0 ? <span className="nav-count warn">{trashedCount()}</span> : null
+        ) : (
+          <span className="nav-count">{collectionCount(id)}</span>
+        )}
       </button>
     </div>
   )
@@ -297,6 +398,14 @@ function SidebarTagPanel() {
                     aria-pressed={active}
                     title={`${tag} (${formatItemCount(count)})`}
                     onClick={() => toggleTagFilter(tag)}
+                    onContextMenu={(event) => {
+                      openContextMenu(event, [
+                        { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
+                        { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
+                        { type: "separator" },
+                        { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
+                      ])
+                    }}
                   >
                     <span className="tag-filter-name">{tag}</span>
                     <span className="tag-filter-count">{count}</span>
@@ -312,13 +421,24 @@ function SidebarTagPanel() {
 }
 
 export function Collections() {
-  void vaultRevision.value
+  const revision = vaultRevision.value
   void openCollections.value
   void selectedCollectionKey.value
   const recursive = includeSubcollections.value
   const version = shellVersion.value
   const phase = libraryPhase.value
-  const count = itemsSignal.value.length
+  const count = itemsSignal.value.filter((item) => item.trashedAt == null).length
+
+  useEffect(() => {
+    if (!bridgeAvailable()) return
+    void callBridge("settings.get")
+      .then((res) => {
+        if (res && typeof res === "object" && Array.isArray((res as { autoExportBib?: unknown }).autoExportBib)) {
+          autoExportBibRules.value = (res as { autoExportBib: AutoExportBibRule[] }).autoExportBib
+        }
+      })
+      .catch(() => undefined)
+  }, [revision])
 
   useEffect(() => {
     if (!bridgeAvailable()) return

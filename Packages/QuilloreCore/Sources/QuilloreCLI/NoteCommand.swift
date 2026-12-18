@@ -25,7 +25,7 @@ struct NoteCommand: ParsableCommand {
     @Argument(help: "Note key for delete (or optional target note key for set).")
     var targetKey: String?
 
-    @Flag(name: .customLong("stdin"), help: "Read note markdown from stdin (for set or create).")
+    @Flag(name: .customLong("stdin"), help: "Read note markdown from stdin (for set, append, or create).")
     var stdin: Bool = false
 
     @Option(name: .customLong("text"), help: "Markdown text (for append, create, or set).")
@@ -73,10 +73,11 @@ struct NoteCommand: ParsableCommand {
                     }
                 }
             case .append:
-                guard let text, !text.isEmpty else {
-                    throw LibraryError.invalidArgument("--text must not be empty")
+                let markdown = try readMarkdown(requireFlagForSet: false)
+                guard !markdown.isEmpty else {
+                    throw LibraryError.invalidArgument("--text or --stdin must not be empty")
                 }
-                let document = try store.appendNote(id: id, text: text)
+                let document = try store.appendNote(id: id, text: markdown)
                 VaultWriteNotice.finish(.noteAppend, notifier: VaultChangeNotifier.shared)
                 if library.json {
                     try LibraryCLI.writeJSONObject(document.jsonObject())

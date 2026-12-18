@@ -1,19 +1,24 @@
-import { batch, computed, effect, signal } from "@preact/signals"
-import { bridgeAvailable, callBridge, setSyncStatusListener, vaultRevision } from "./bridge"
-import { attachmentKind, findItem, includeSubcollections, itemsFor, sortLibraryItems, toggleIncludeSubcollections } from "./library"
-import type { ListDensity, SortBy, SortDir } from "./library"
-import { itemsSignal, libraryPhase } from "./library-data"
-import type { DeepLinkPayload, LibraryItem, SearchHit, SearchMode, SyncStatus } from "./types"
+import { batch, computed, signal } from "@preact/signals"
+import { bridgeAvailable, callBridge, setSyncStatusListener } from "./bridge"
+import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollections } from "./library"
+import type { SortBy, SortDir } from "./library"
+import { libraryPhase } from "./library-data"
+import type { DeepLinkPayload, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
 
 export { includeSubcollections, toggleIncludeSubcollections }
-export type { ListDensity, SortBy, SortDir }
+export type { SortBy }
 
-export const SIDEBAR_WIDTH_DEFAULT = 232
-export const SIDEBAR_WIDTH_MIN = 180
-export const SIDEBAR_WIDTH_MAX = 360
-export const LIST_WIDTH_DEFAULT = 340
-export const LIST_WIDTH_MIN = 260
-export const LIST_WIDTH_MAX = 520
+// Window model: one main browse window plus one detached reader window per paper.
+// `standaloneMode` is set from `?standalone=1` before the app renders, so every
+// signal below is scoped to a single window. A reader window shows exactly one
+// paper (`studioItemKey`); the main window never opens a reader in place.
+
+export const SIDEBAR_WIDTH_DEFAULT = 256
+export const SIDEBAR_WIDTH_MIN = 200
+export const SIDEBAR_WIDTH_MAX = 380
+export const COMPANION_WIDTH_DEFAULT = 480
+export const COMPANION_WIDTH_MIN = 340
+export const COMPANION_WIDTH_MAX = 960
 
 function readClampedInt(key: string, min: number, max: number): number | null {
   try {
@@ -46,19 +51,99 @@ function writeStorage(key: string, value: string | null): void {
   }
 }
 
+function readBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === "true") return true
+    if (raw === "false") return false
+  } catch {
+    // Ignore storage access failures.
+  }
+  return fallback
+}
+
+function readClampedFloat(key: string, min: number, max: number): number | null {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = Number.parseFloat(raw)
+    if (!Number.isFinite(parsed)) return null
+    return Math.min(max, Math.max(min, parsed))
+  } catch {
+    return null
+  }
+}
+
+export type NoteEditorMode = "read" | "split" | "write"
+
 export const sidebarWidth = signal<number | null>(readClampedInt("quillore.sidebarWidth", SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX))
-export const listWidth = signal<number | null>(readClampedInt("quillore.listWidth", LIST_WIDTH_MIN, LIST_WIDTH_MAX))
+export const companionWidth = signal<number>(
+  readClampedInt("quillore.companionWidth", COMPANION_WIDTH_MIN, COMPANION_WIDTH_MAX) ?? COMPANION_WIDTH_DEFAULT,
+)
+export const noteEditorMode = signal<NoteEditorMode>(
+  readEnum("quillore.noteEditorMode", ["read", "split", "write"], "read"),
+)
+export const companionOpen = signal<boolean>(readBool("quillore.companionOpen", true))
+export const outlineSidebarOpen = signal<boolean>(readBool("quillore.outlineSidebarOpen", false))
+export const studioFindOpen = signal(false)
+export const externalDragActive = signal<{ count: number; extensions: string[] } | null>(null)
+export const ingestJobs = signal<IngestJob[]>([])
+
+type StudioPdfState = PdfStateEvent & {
+  phase: "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable" | "none"
+}
+
+export const DEFAULT_STUDIO_PDF_STATE: StudioPdfState = {
+  currentPage: 1,
+  pageCount: 0,
+  scale: 1,
+  fitMode: true,
+  zoomMode: "fit-width",
+  canGoBack: false,
+  canGoForward: false,
+  autoCrop: false,
+  paperTone: "warmMatte",
+  displayMode: "single",
+  areaSelectMode: false,
+  rotation: 0,
+  phase: "none",
+}
+
+export const studioPdfState = signal<StudioPdfState>(DEFAULT_STUDIO_PDF_STATE)
+
+export function setCompanionOpen(next: boolean): void {
+  companionOpen.value = next
+  writeStorage("quillore.companionOpen", next ? "true" : "false")
+}
+
+export function toggleCompanionPane(): void {
+  setCompanionOpen(!companionOpen.value)
+}
+
+export function setCompanionWidth(width: number): void {
+  const next = Math.min(COMPANION_WIDTH_MAX, Math.max(COMPANION_WIDTH_MIN, Math.round(width)))
+  companionWidth.value = next
+  writeStorage("quillore.companionWidth", String(next))
+}
+
+export function resetCompanionWidth(): void {
+  setCompanionWidth(COMPANION_WIDTH_DEFAULT)
+}
+
+export function setNoteEditorMode(mode: NoteEditorMode): void {
+  noteEditorMode.value = mode
+  writeStorage("quillore.noteEditorMode", mode)
+}
+
+export function setOutlineSidebarOpen(next: boolean): void {
+  outlineSidebarOpen.value = next
+  writeStorage("quillore.outlineSidebarOpen", next ? "true" : "false")
+}
 
 export function setSidebarWidth(width: number | null): void {
   const next = width === null ? null : Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)))
   sidebarWidth.value = next
   writeStorage("quillore.sidebarWidth", next === null ? null : String(next))
-}
-
-export function setListWidth(width: number | null): void {
-  const next = width === null ? null : Math.min(LIST_WIDTH_MAX, Math.max(LIST_WIDTH_MIN, Math.round(width)))
-  listWidth.value = next
-  writeStorage("quillore.listWidth", next === null ? null : String(next))
 }
 
 export const selectedTags = signal<string[]>([])
@@ -74,7 +159,6 @@ export function clearTagFilters(): void {
 
 export const sortBy = signal<SortBy>(readEnum("quillore.sortBy", ["added", "year", "title", "author"], "added"))
 export const sortDir = signal<SortDir>(readEnum("quillore.sortDir", ["asc", "desc"], "desc"))
-export const listDensity = signal<ListDensity>(readEnum("quillore.listDensity", ["compact", "card"], "compact"))
 
 export function setSortBy(next: SortBy): void {
   sortBy.value = next
@@ -90,31 +174,114 @@ export function toggleSortDir(): void {
   writeStorage("quillore.sortDir", next)
 }
 
-export function setListDensity(next: ListDensity): void {
-  listDensity.value = next
-  writeStorage("quillore.listDensity", next)
+const DESK_INSPECTOR_RATIO_DEFAULT = 0.5
+const DESK_INSPECTOR_RATIO_MIN = 0.28
+const DESK_INSPECTOR_RATIO_MAX = 0.68
+
+type DeskView = "list" | "cards"
+export type GroupByMode = "none" | "year" | "tag"
+type CompanionTab = "notes" | "overview"
+type DeskInspectorTab = "abstract" | "notes"
+/** Surface a reader window should land on. Mirrors `quillore://open?tab=`. */
+type StudioTab = "read" | "overview" | "notes" | "cite"
+
+export const deskView = signal<DeskView>(readEnum("quillore.deskView", ["list", "cards"], "list"))
+export const groupBy = signal<GroupByMode>(readEnum("quillore.groupBy", ["none", "year", "tag"], "none"))
+export const companionTab = signal<CompanionTab>("notes")
+export const deskInspectorOpen = signal<boolean>(readBool("quillore.deskInspectorOpen", true))
+export const deskInspectorRatio = signal<number>(
+  readClampedFloat("quillore.deskInspectorRatio", DESK_INSPECTOR_RATIO_MIN, DESK_INSPECTOR_RATIO_MAX) ??
+    DESK_INSPECTOR_RATIO_DEFAULT,
+)
+export const deskActiveKey = signal<string | null>(null)
+export const deskOrderedKeys = signal<string[]>([])
+export const deskInspectorTab = signal<DeskInspectorTab>(
+  readEnum("quillore.deskInspectorTab", ["abstract", "notes"], "abstract"),
+)
+export const browseScrollTop = signal(0)
+export const deskFilterText = signal("")
+export const deskYearFilter = signal<number | null>(null)
+export const selectedItemKeys = signal<string[]>([])
+const lastClickedItemKey = signal<string | null>(null)
+
+function setDeskInspectorOpen(next: boolean): void {
+  deskInspectorOpen.value = next
+  writeStorage("quillore.deskInspectorOpen", next ? "true" : "false")
 }
 
-export const expandedItemKeys = signal<Record<string, boolean>>({})
-
-export function toggleItemExpanded(key: string): void {
-  const next = !expandedItemKeys.value[key]
-  expandedItemKeys.value = { ...expandedItemKeys.value, [key]: next }
+export function toggleDeskInspector(): void {
+  setDeskInspectorOpen(!deskInspectorOpen.value)
 }
 
-export type ReaderTab = "read" | "overview" | "notes" | "cite"
+export function setDeskInspectorRatio(ratio: number): void {
+  const clamped = Math.min(DESK_INSPECTOR_RATIO_MAX, Math.max(DESK_INSPECTOR_RATIO_MIN, ratio))
+  const rounded = Math.round(clamped * 1000) / 1000
+  deskInspectorRatio.value = rounded
+  writeStorage("quillore.deskInspectorRatio", String(rounded))
+}
+
+export function resetDeskInspectorRatio(): void {
+  setDeskInspectorRatio(DESK_INSPECTOR_RATIO_DEFAULT)
+}
+
+export function setDeskInspectorTab(tab: DeskInspectorTab): void {
+  deskInspectorTab.value = tab
+  writeStorage("quillore.deskInspectorTab", tab)
+}
+
+export function openCompanionTab(tab: CompanionTab): void {
+  companionTab.value = tab
+  setCompanionOpen(true)
+}
+
+export function setDeskView(next: DeskView): void {
+  deskView.value = next
+  writeStorage("quillore.deskView", next)
+}
+
+export function setGroupBy(next: GroupByMode): void {
+  groupBy.value = next
+  writeStorage("quillore.groupBy", next)
+}
+
+export function clearDeskSelection(): void {
+  if (selectedItemKeys.value.length > 0) selectedItemKeys.value = []
+}
+
+export function setSingleDeskSelection(itemKey: string): void {
+  selectedItemKeys.value = [itemKey]
+  lastClickedItemKey.value = itemKey
+}
+
+export function toggleDeskSelection(itemKey: string): void {
+  const current = selectedItemKeys.value
+  selectedItemKeys.value = current.includes(itemKey) ? current.filter((k) => k !== itemKey) : [...current, itemKey]
+  lastClickedItemKey.value = itemKey
+}
+
+export function rangeSelectDesk(itemKey: string, orderedKeys: string[]): void {
+  const anchor = lastClickedItemKey.value
+  if (!anchor) {
+    setSingleDeskSelection(itemKey)
+    return
+  }
+  const a = orderedKeys.indexOf(anchor)
+  const b = orderedKeys.indexOf(itemKey)
+  if (a < 0 || b < 0) {
+    setSingleDeskSelection(itemKey)
+    return
+  }
+  const [start, end] = a <= b ? [a, b] : [b, a]
+  const slice = orderedKeys.slice(start, end + 1)
+  const merged = new Set([...selectedItemKeys.value, ...slice])
+  selectedItemKeys.value = orderedKeys.filter((k) => merged.has(k))
+}
 
 export const selectedCollectionKey = signal("all")
-export const selectedItemKey = signal<string | null>(null)
-export const query = signal("")
 export const searchMode = signal<SearchMode>("hybrid")
-export const searchHits = signal<SearchHit[] | null>(null)
-export const searchLoading = signal(false)
-export const searchError = signal<string | null>(null)
-export const searchWarning = signal<string | null>(null)
+/** One-shot page jump for the reader window. Cleared when the shown attachment changes. */
 export const readerPage = signal<number | null>(null)
 export const pendingAnnotationKey = signal<string | null>(null)
-export const pendingPdfFindQuery = signal<string | null>(null)
 export const commandPaletteOpen = signal(false)
 export const standaloneMode = signal(false)
 
@@ -146,11 +313,15 @@ function parseSyncStatus(payload: unknown): SyncStatus | null {
     message: typeof row.message === "string" ? row.message : null,
     conflicts: typeof row.conflicts === "number" ? row.conflicts : 0,
     pending: typeof row.pending === "number" ? row.pending : 0,
+    phase: typeof row.phase === "string" ? row.phase : null,
+    completed: typeof row.completed === "number" ? row.completed : null,
+    total: typeof row.total === "number" ? row.total : null,
   }
 }
-export const readerTab = signal<ReaderTab>("overview")
+
 export const focusMode = signal(false)
 export const settingsOpen = signal(false)
+export const conflictsModalOpen = signal(false)
 
 export function openSettings(): void {
   settingsOpen.value = true
@@ -160,73 +331,22 @@ export function closeSettings(): void {
   settingsOpen.value = false
 }
 
-export const visibleItems = computed((): LibraryItem[] => {
-  void vaultRevision.value
-  const hits = searchHits.value
-  const activeTags = selectedTags.value
-  const collectionKey = selectedCollectionKey.value
-  let items: LibraryItem[]
-  if (hits) {
-    const ordered: LibraryItem[] = []
-    for (const hit of hits) {
-      const item = findItem(hit.itemKey)
-      if (item) ordered.push(item)
-    }
-    items = ordered
-  } else {
-    items = itemsFor(collectionKey, query.value)
-  }
-  if (activeTags.length > 0) {
-    items = items.filter((item) => activeTags.every((tag) => item.tags.includes(tag)))
-  }
-  if (!hits) {
-    items = sortLibraryItems(items, sortBy.value, sortDir.value, collectionKey)
-  }
-  return items
-})
+/** The paper this reader window shows. Always null in the main browse window. */
+export const studioItemKey = signal<string | null>(null)
+/** Attachment (or note) the reader window should focus instead of the primary PDF. */
+export const focusedChildKey = signal<string | null>(null)
 
-export const selectedItem = computed((): LibraryItem | null => {
-  void vaultRevision.value
-  const key = selectedItemKey.value
-  if (!key) return null
-  return findItem(key)
+export const studioItem = computed<LibraryItem | null>(() => {
+  const key = studioItemKey.value
+  return key ? findItem(key) : null
 })
 
 export function selectCollection(key: string): void {
-  selectedCollectionKey.value = key
-}
-
-/** Child attachment or note the reader should scroll to and highlight. */
-export const focusedChildKey = signal<string | null>(null)
-
-export type DocumentTab = {
-  id: string
-  itemKey: string
-  pinned: boolean
-  view: ReaderTab
-  childKey: string | null
-  page: number | null
-}
-
-export type OpenItemTabOptions = {
-  view?: ReaderTab
-  pinned?: boolean
-  childKey?: string | null
-  page?: number | null
-  background?: boolean
-}
-
-export const openTabs = signal<DocumentTab[]>([])
-export const activeTabId = signal<string | null>(null)
-
-let beforeLeaveGuard: (() => boolean) | null = null
-
-export function setBeforeLeaveGuard(guard: (() => boolean) | null): void {
-  beforeLeaveGuard = guard
-}
-
-function canLeaveActiveNote(): boolean {
-  return beforeLeaveGuard ? beforeLeaveGuard() : true
+  batch(() => {
+    selectedCollectionKey.value = key
+    clearDeskSelection()
+    deskYearFilter.value = null
+  })
 }
 
 function itemHasPdf(key: string): boolean {
@@ -234,259 +354,15 @@ function itemHasPdf(key: string): boolean {
   return item ? item.attachments.some((attachment) => attachmentKind(attachment) === "pdf") : false
 }
 
-function previewViewFor(key: string): ReaderTab {
-  if (activeTabId.value === null) return "overview"
-  const current = readerTab.value
-  if (current === "read") return itemHasPdf(key) ? "read" : "overview"
-  if (current === "cite") return "cite"
-  return "overview"
+type OpenItemOptions = {
+  tab?: StudioTab
+  page?: number | null
+  noteKey?: string | null
+  annotationKey?: string | null
 }
 
-function syncSignalsFromTab(tab: DocumentTab | null): void {
-  if (!tab) {
-    activeTabId.value = null
-    selectedItemKey.value = null
-    focusedChildKey.value = null
-    readerPage.value = null
-    return
-  }
-  activeTabId.value = tab.id
-  selectedItemKey.value = tab.itemKey
-  readerTab.value = tab.view
-  focusedChildKey.value = tab.childKey
-  readerPage.value = tab.page
-}
-
-/** Clear one-shot search page jump on the outgoing tab so returning restores saved PDF scroll state. */
-function withClearedPage(tabs: DocumentTab[], id: string | null): DocumentTab[] {
-  if (!id) return tabs
-  let changed = false
-  const next = tabs.map((tab) => {
-    if (tab.id !== id || tab.page === null) return tab
-    changed = true
-    return { ...tab, page: null }
-  })
-  return changed ? next : tabs
-}
-
-export function setReaderTab(next: ReaderTab): void {
-  if (readerTab.value === next) return
-  if (!canLeaveActiveNote()) return
-  const currentId = activeTabId.value
-  batch(() => {
-    readerTab.value = next
-    if (!currentId) return
-    const shouldPin = next === "read" || next === "notes"
-    openTabs.value = openTabs.value.map((tab) =>
-      tab.id === currentId
-        ? {
-            ...tab,
-            view: next,
-            pinned: tab.pinned || shouldPin,
-            page: next === "read" ? tab.page : null,
-          }
-        : tab,
-    )
-    if (next !== "read") readerPage.value = null
-  })
-}
-
-export function pinTab(id: string): void {
-  const tabs = openTabs.value
-  const target = tabs.find((tab) => tab.id === id)
-  if (!target || target.pinned) return
-  openTabs.value = tabs.map((tab) => (tab.id === id ? { ...tab, pinned: true } : tab))
-}
-
-export function activateTab(id: string): void {
-  const tabs = openTabs.value
-  const target = tabs.find((tab) => tab.id === id)
-  if (!target || activeTabId.value === id) return
-  if (!canLeaveActiveNote()) return
-  const nextTabs = withClearedPage(tabs, activeTabId.value)
-  const resolved = nextTabs.find((tab) => tab.id === id) ?? target
-  batch(() => {
-    if (nextTabs !== tabs) openTabs.value = nextTabs
-    syncSignalsFromTab(resolved)
-  })
-}
-
-export function closeTab(id: string): void {
-  const tabs = openTabs.value
-  const index = tabs.findIndex((tab) => tab.id === id)
-  if (index === -1) return
-  const isActive = activeTabId.value === id
-  if (isActive && !canLeaveActiveNote()) return
-  const nextTabs = tabs.filter((tab) => tab.id !== id)
-  batch(() => {
-    openTabs.value = nextTabs
-    if (!isActive) return
-    if (nextTabs.length === 0) {
-      syncSignalsFromTab(null)
-      return
-    }
-    const adjacent = nextTabs[index] ?? nextTabs[index - 1] ?? null
-    syncSignalsFromTab(adjacent)
-  })
-}
-
-export function closeOtherTabs(id: string): void {
-  const tabs = openTabs.value
-  const target = tabs.find((tab) => tab.id === id)
-  if (!target || tabs.length <= 1) return
-  const switchingActive = activeTabId.value !== id
-  if (switchingActive && !canLeaveActiveNote()) return
-  const kept = switchingActive && target.page !== null ? { ...target, page: null } : target
-  batch(() => {
-    openTabs.value = [kept]
-    if (switchingActive) syncSignalsFromTab(kept)
-  })
-}
-
-export function closeTabsToRight(id: string): void {
-  const tabs = openTabs.value
-  const index = tabs.findIndex((tab) => tab.id === id)
-  if (index === -1 || index >= tabs.length - 1) return
-  const kept = tabs.slice(0, index + 1)
-  const activeClosed = activeTabId.value !== null && !kept.some((tab) => tab.id === activeTabId.value)
-  if (activeClosed && !canLeaveActiveNote()) return
-  batch(() => {
-    openTabs.value = kept
-    if (activeClosed) {
-      syncSignalsFromTab(kept[kept.length - 1] ?? null)
-    }
-  })
-}
-
-export function switchTabRelative(delta: -1 | 1): void {
-  const tabs = openTabs.value
-  if (tabs.length <= 1) return
-  const index = tabs.findIndex((tab) => tab.id === activeTabId.value)
-  if (index === -1) {
-    const fallback = delta > 0 ? tabs[0] : tabs[tabs.length - 1]
-    if (fallback) activateTab(fallback.id)
-    return
-  }
-  const nextIndex = (index + delta + tabs.length) % tabs.length
-  const next = tabs[nextIndex]
-  if (next && next.id !== activeTabId.value) activateTab(next.id)
-}
-
-export function openItemTab(key: string, options?: OpenItemTabOptions): void {
-  const pinned = options?.pinned ?? true
-  const background = options?.background ?? false
-  const tabs = openTabs.value
-  const existing = tabs.find((tab) => tab.itemKey === key)
-
-  const willActivate = !background || activeTabId.value === null
-  const willSwitchActive = willActivate && activeTabId.value !== key
-  const willChangeCurrentView =
-    willActivate &&
-    activeTabId.value === key &&
-    options?.view !== undefined &&
-    options.view !== readerTab.value
-
-  if ((willSwitchActive || willChangeCurrentView) && !canLeaveActiveNote()) return
-
-  const baseTabs = willSwitchActive ? withClearedPage(tabs, activeTabId.value) : tabs
-
-  if (existing) {
-    const updated: DocumentTab = {
-      id: existing.id,
-      itemKey: existing.itemKey,
-      pinned: existing.pinned || pinned,
-      view: options?.view ?? existing.view,
-      childKey: options?.childKey !== undefined ? options.childKey : existing.childKey,
-      page: options?.page !== undefined ? options.page : existing.page,
-    }
-    const nextTabs = baseTabs.map((tab) => (tab.id === existing.id ? updated : tab))
-    batch(() => {
-      openTabs.value = nextTabs
-      if (willActivate) syncSignalsFromTab(updated)
-    })
-    return
-  }
-
-  const nextTab: DocumentTab = {
-    id: key,
-    itemKey: key,
-    pinned,
-    view: options?.view ?? previewViewFor(key),
-    childKey: options?.childKey ?? null,
-    page: options?.page ?? null,
-  }
-
-  let nextTabs: DocumentTab[]
-  if (!pinned) {
-    const previewIndex = baseTabs.findIndex((tab) => !tab.pinned)
-    nextTabs =
-      previewIndex >= 0
-        ? baseTabs.map((tab, idx) => (idx === previewIndex ? nextTab : tab))
-        : [...baseTabs, nextTab]
-  } else {
-    nextTabs = [...baseTabs, nextTab]
-  }
-
-  batch(() => {
-    openTabs.value = nextTabs
-    if (willActivate) syncSignalsFromTab(nextTab)
-  })
-}
-
-export function selectItem(key: string): void {
-  const tabs = openTabs.value
-  const existing = tabs.find((tab) => tab.itemKey === key)
-  if (existing) {
-    if (activeTabId.value === existing.id) return
-    activateTab(existing.id)
-    return
-  }
-  if (!canLeaveActiveNote()) return
-  const baseTabs = withClearedPage(tabs, activeTabId.value)
-  const nextTab: DocumentTab = {
-    id: key,
-    itemKey: key,
-    pinned: false,
-    view: previewViewFor(key),
-    childKey: null,
-    page: null,
-  }
-  const previewIndex = baseTabs.findIndex((tab) => !tab.pinned)
-  const nextTabs =
-    previewIndex >= 0
-      ? baseTabs.map((tab, idx) => (idx === previewIndex ? nextTab : tab))
-      : [...baseTabs, nextTab]
-  batch(() => {
-    openTabs.value = nextTabs
-    syncSignalsFromTab(nextTab)
-  })
-}
-
-export function openItemPdf(key: string): void {
-  const view: ReaderTab = itemHasPdf(key) ? "read" : "overview"
-  openItemTab(key, { pinned: true, view })
-}
-
-export function openSearchHit(hit: SearchHit, highlightQuery?: string): void {
-  const trimmed = (highlightQuery ?? query.value).trim()
-  pendingPdfFindQuery.value = trimmed.length >= 2 ? trimmed : null
-  openItemTab(hit.itemKey, {
-    pinned: true,
-    view: "read",
-    childKey: hit.attachmentKey || null,
-    page: hit.page,
-  })
-}
-
-export function openItemInNewWindow(
-  itemKey: string,
-  options?: {
-    tab?: ReaderTab
-    page?: number | null
-    noteKey?: string | null
-    annotationKey?: string | null
-  },
-): void {
+/** Open a paper in its own reader window. The shell reuses a window already showing it. */
+export function openItemInNewWindow(itemKey: string, options?: OpenItemOptions): void {
   const params: Record<string, unknown> = { itemKey }
   if (options?.tab) params.tab = options.tab
   if (options?.page && options.page >= 1) params.page = options.page
@@ -502,6 +378,34 @@ export function openItemInNewWindow(
   if (options?.noteKey) search.set("note", options.noteKey)
   if (options?.annotationKey) search.set("annotation", options.annotationKey)
   window.open(`${window.location.pathname}?${search.toString()}`, "_blank", "noopener,noreferrer")
+}
+
+export function enterStudio(key: string, options?: OpenItemOptions): void {
+  if (!standaloneMode.value) {
+    deskActiveKey.value = key
+  }
+  openItemInNewWindow(key, {
+    tab: options?.tab ?? (itemHasPdf(key) ? "read" : "notes"),
+    page: options?.page ?? null,
+    noteKey: options?.noteKey ?? null,
+    annotationKey: options?.annotationKey ?? null,
+  })
+}
+
+export function openSearchHit(hit: SearchHit, pageOverride?: number | null): void {
+  enterStudio(hit.itemKey, {
+    tab: "read",
+    page: pageOverride !== undefined ? pageOverride : hit.page,
+  })
+}
+
+/** Switch the attachment shown inside the current reader window. */
+export function focusChild(childKey: string | null): void {
+  batch(() => {
+    focusedChildKey.value = childKey
+    readerPage.value = null
+    pendingAnnotationKey.value = null
+  })
 }
 
 let queuedDeepLink: DeepLinkPayload | null = null
@@ -534,6 +438,14 @@ export function parseDeepLinkPayload(raw: unknown): DeepLinkPayload | null {
       tag: typeof row.tag === "string" && row.tag.trim() ? row.tag.trim() : undefined,
     }
   }
+  if (row.action === "ingest" && typeof row.source === "string" && row.source.trim()) {
+    return {
+      action: "ingest",
+      source: row.source.trim(),
+      collection: typeof row.collection === "string" && row.collection.trim() ? row.collection.trim() : undefined,
+      tags: Array.isArray(row.tags) ? row.tags.filter((x): x is string => typeof x === "string") : undefined,
+    }
+  }
   return null
 }
 
@@ -543,6 +455,35 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
     return
   }
   queuedDeepLink = null
+  if (payload.action === "ingest") {
+    return
+  }
+  if (standaloneMode.value) {
+    // The shell routes open links here only for the paper this window already
+    // shows. Search links belong to the main window, and any other paper gets
+    // its own window, so a reader window never swaps the paper it displays.
+    // A window that has not adopted its paper yet (startup) takes this one.
+    if (payload.action === "search") return
+    if (studioItemKey.value !== null && payload.itemKey !== studioItemKey.value) {
+      openItemInNewWindow(payload.itemKey, {
+        tab: payload.tab,
+        page: payload.page ?? null,
+        noteKey: payload.noteKey ?? null,
+        annotationKey: payload.annotationKey ?? null,
+      })
+      return
+    }
+    batch(() => {
+      commandPaletteOpen.value = false
+      studioItemKey.value = payload.itemKey
+      readerPage.value = payload.page ?? null
+      focusedChildKey.value = payload.noteKey ?? null
+      pendingAnnotationKey.value = payload.annotationKey ?? null
+      if (payload.tab === "notes") openCompanionTab("notes")
+      else if (payload.tab === "overview") openCompanionTab("overview")
+    })
+    return
+  }
   if (payload.action === "search") {
     batch(() => {
       commandPaletteOpen.value = false
@@ -550,32 +491,19 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
       if (payload.collection) selectedCollectionKey.value = payload.collection
       if (payload.tag) selectedTags.value = [payload.tag]
       if (payload.mode) searchMode.value = payload.mode
-      searchHits.value = null
-      query.value = payload.query
+      deskFilterText.value = payload.query
     })
     return
   }
   const item = findItem(payload.itemKey)
   if (!item) return
-  let view: ReaderTab
-  if (payload.tab) {
-    view = payload.tab
-  } else if (payload.noteKey) {
-    view = "notes"
-  } else if (payload.page || payload.annotationKey || itemHasPdf(item.key)) {
-    view = "read"
-  } else {
-    view = "overview"
-  }
-  batch(() => {
-    commandPaletteOpen.value = false
-    if (payload.annotationKey) pendingAnnotationKey.value = payload.annotationKey
-    openItemTab(item.key, {
-      pinned: true,
-      view,
-      childKey: payload.noteKey ?? null,
-      page: payload.page ?? null,
-    })
+  commandPaletteOpen.value = false
+  deskActiveKey.value = item.key
+  openItemInNewWindow(item.key, {
+    tab: payload.tab,
+    page: payload.page ?? null,
+    noteKey: payload.noteKey ?? null,
+    annotationKey: payload.annotationKey ?? null,
   })
 }
 
@@ -585,124 +513,3 @@ export function flushPendingDeepLink(): void {
   queuedDeepLink = null
   applyDeepLink(next)
 }
-
-export function openChild(itemKey: string, childKey: string, kind: "attachment" | "note"): void {
-  let view: ReaderTab
-  if (kind === "note") {
-    view = "notes"
-  } else {
-    const attachment = findItem(itemKey)?.attachments.find((item) => item.key === childKey)
-    view = attachment && attachmentKind(attachment) === "pdf" ? "read" : "overview"
-  }
-  openItemTab(itemKey, {
-    pinned: true,
-    view,
-    childKey,
-    page: null,
-  })
-}
-
-export function moveSelection(delta: number): void {
-  const items = visibleItems.value
-  if (items.length === 0) return
-  const index = items.findIndex((item) => item.key === selectedItemKey.value)
-  const next = index < 0 ? (delta > 0 ? 0 : items.length - 1) : Math.min(items.length - 1, Math.max(0, index + delta))
-  const target = items[next]
-  if (target) selectItem(target.key)
-}
-
-export function pruneTabsForItems(
-  items: { key: string; attachments: { key: string }[]; notes: { key: string }[] }[],
-): void {
-  const byKey = new Map(items.map((item) => [item.key, item]))
-  const currentTabs = openTabs.value
-  if (currentTabs.length === 0) {
-    if (selectedItemKey.value && !byKey.has(selectedItemKey.value)) {
-      batch(() => {
-        selectedItemKey.value = null
-        focusedChildKey.value = null
-        readerPage.value = null
-      })
-    }
-    return
-  }
-
-  const oldActiveId = activeTabId.value
-  const oldActiveIndex = oldActiveId ? currentTabs.findIndex((tab) => tab.id === oldActiveId) : -1
-  const nextTabs: DocumentTab[] = []
-  let changed = false
-
-  for (const tab of currentTabs) {
-    const item = byKey.get(tab.itemKey)
-    if (!item) {
-      changed = true
-      continue
-    }
-    let childKey = tab.childKey
-    if (childKey) {
-      const stillThere =
-        item.attachments.some((attachment) => attachment.key === childKey) ||
-        item.notes.some((note) => note.key === childKey)
-      if (!stillThere) {
-        childKey = null
-        changed = true
-      }
-    }
-    nextTabs.push(childKey === tab.childKey ? tab : { ...tab, childKey })
-  }
-
-  batch(() => {
-    if (changed) openTabs.value = nextTabs
-    if (nextTabs.length === 0) {
-      syncSignalsFromTab(null)
-      return
-    }
-    const survivingActive = oldActiveId ? nextTabs.find((tab) => tab.id === oldActiveId) : undefined
-    if (survivingActive) {
-      if (selectedItemKey.value !== survivingActive.itemKey) selectedItemKey.value = survivingActive.itemKey
-      if (focusedChildKey.value !== survivingActive.childKey) focusedChildKey.value = survivingActive.childKey
-      return
-    }
-    const fallback = nextTabs[oldActiveIndex] ?? nextTabs[oldActiveIndex - 1] ?? nextTabs[0] ?? null
-    syncSignalsFromTab(fallback)
-  })
-}
-
-export function clearAllTabs(): void {
-  batch(() => {
-    openTabs.value = []
-    syncSignalsFromTab(null)
-  })
-}
-
-// Keep active tab synced when external code (e.g., edit-state) updates focusedChildKey, readerTab, or sample items.
-effect(() => {
-  const id = activeTabId.value
-  const child = focusedChildKey.value
-  if (!id) return
-  const tabs = openTabs.value
-  const active = tabs.find((tab) => tab.id === id)
-  if (!active || active.childKey === child) return
-  openTabs.value = tabs.map((tab) => (tab.id === id ? { ...tab, childKey: child } : tab))
-})
-
-effect(() => {
-  const id = activeTabId.value
-  const view = readerTab.value
-  if (!id) return
-  const tabs = openTabs.value
-  const active = tabs.find((tab) => tab.id === id)
-  if (!active || active.view === view) return
-  const shouldPin = view === "read" || view === "notes"
-  openTabs.value = tabs.map((tab) =>
-    tab.id === id
-      ? { ...tab, view, pinned: tab.pinned || shouldPin, page: view === "read" ? tab.page : null }
-      : tab,
-  )
-})
-
-effect(() => {
-  const phase = libraryPhase.value
-  const items = itemsSignal.value
-  if (phase === "sample") pruneTabsForItems(items)
-})

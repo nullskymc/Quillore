@@ -2,7 +2,7 @@ import { signal } from "@preact/signals"
 import { bridgeAvailable } from "./bridge"
 import { collections as sampleCollections, libraryItems as sampleItems } from "./fixtures"
 import { t } from "./i18n"
-import type { Attachment, Collection, LibraryItem, LibrarySnapshot, LinkMode, LocalState, Note } from "./types"
+import type { Attachment, Collection, LibraryItem, LibrarySnapshot, LinkMode, LocalState, Note, PdfZoomMode, ReadStatus } from "./types"
 
 const liveAtStart = bridgeAvailable() || __QUILLORE_DEV_PDF__
 
@@ -12,7 +12,7 @@ export const collectionsSignal = signal<Collection[]>(liveAtStart ? [] : sampleC
 /** Top-level items, including every attachment and note. */
 export const itemsSignal = signal<LibraryItem[]>(liveAtStart ? [] : sampleItems)
 
-export type LibraryPhase = "sample" | "loading" | "ready" | "unconfigured"
+type LibraryPhase = "sample" | "loading" | "ready" | "unconfigured"
 
 export const libraryPhase = signal<LibraryPhase>(liveAtStart ? "loading" : "sample")
 
@@ -32,7 +32,7 @@ const namedEntities: Record<string, string> = {
 }
 
 /** Decode common HTML entities and numeric character references in Zotero metadata strings. */
-export function decodeHtmlEntities(input: string): string {
+function decodeHtmlEntities(input: string): string {
   if (!input.includes("&")) return input
   return input.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (full, entity: string) => {
     if (entity.startsWith("#x") || entity.startsWith("#X")) {
@@ -86,6 +86,14 @@ function localState(value: unknown): LocalState {
   return typeof value === "string" && localStates.has(value as LocalState) ? (value as LocalState) : "missing"
 }
 
+function zoomModeOrNull(value: unknown): PdfZoomMode | null {
+  return value === "fit-width" || value === "fit-page" || value === "manual" ? value : null
+}
+
+function readStatusOrNull(value: unknown): ReadStatus | null {
+  return value === "inbox" || value === "reading" || value === "read" ? value : null
+}
+
 function parseAttachment(value: unknown): Attachment | null {
   if (!value || typeof value !== "object") return null
   const row = value as Record<string, unknown>
@@ -103,6 +111,11 @@ function parseAttachment(value: unknown): Attachment | null {
     sizeBytes: numberOrNull(row.sizeBytes),
     pageCount: numberOrNull(row.pageCount),
     annotationCount: numberOrNull(row.annotationCount) ?? 0,
+    lastReadPage: numberOrNull(row.lastReadPage),
+    lastReadScale: numberOrNull(row.lastReadScale),
+    lastReadZoomMode: zoomModeOrNull(row.lastReadZoomMode),
+    lastReadDestY: numberOrNull(row.lastReadDestY),
+    autoCrop: typeof row.autoCrop === "boolean" ? row.autoCrop : null,
   }
 }
 
@@ -160,6 +173,11 @@ function parseItem(value: unknown): LibraryItem | null {
     place: nullableText(row.place),
     createdAt: numberOrNull(row.createdAt),
     updatedAt: numberOrNull(row.updatedAt),
+    starred: row.starred === true,
+    readStatus: readStatusOrNull(row.readStatus),
+    effectiveReadStatus: readStatusOrNull(row.effectiveReadStatus) ?? undefined,
+    trashedAt: numberOrNull(row.trashedAt),
+    coverAnnotationKey: nullableText(row.coverAnnotationKey),
   }
 }
 

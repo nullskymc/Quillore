@@ -88,11 +88,6 @@ public struct VaultProjector: Sendable {
         return report
     }
 
-    /// Vault-relative symlink path → relative target. This is the map `project` writes.
-    public func plannedCollectionLinks(store: LibraryStore) throws -> [String: String] {
-        try desiredSymlinks(store)
-    }
-
     private var layout: VaultLayout { VaultLayout(root: vaultRoot) }
 
     private func allItemKeys(_ store: LibraryStore) throws -> Set<String> {
@@ -317,7 +312,7 @@ public struct VaultProjector: Sendable {
     func collectionLinks(_ db: Database) throws -> [String: String] {
             let collections = try LibraryStore.fetchCollections(db)
             let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
-            let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items ORDER BY zotero_key")
+            let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")
             let attachmentRows = try Row.fetchAll(
                 db,
                 sql: """

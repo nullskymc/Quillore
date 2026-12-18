@@ -61,6 +61,32 @@ struct ModelInstallerTests {
         #expect(pickedEnv.standardizedFileURL.path == custom.standardizedFileURL.path)
     }
 
+    @Test("Model directory resolution skips non-local network volumes")
+    func resolutionSkipsNetworkVolumes() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-model-netvol-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let appSupport = EmbeddingContract.defaultInstallDirectory(home: home)
+        let xdg = home
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("share", isDirectory: true)
+            .appendingPathComponent("quillore", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("qwen3_ane", isDirectory: true)
+
+        try createDummyModel(at: xdg)
+        #expect(EmbeddingContract.isOnLocalVolume(xdg))
+
+        let pickedWhenRemote = EmbeddingContract.resolvedModelDirectory(
+            environment: [:],
+            home: home,
+            isLocalVolume: { _ in false }
+        )
+        #expect(pickedWhenRemote.standardizedFileURL.path == appSupport.standardizedFileURL.path)
+    }
+
     @Test("Install verifies SHA-256, extracts atomically, and uninstall leaves external dirs alone")
     func installVerifyAndUninstall() async throws {
         let root = FileManager.default.temporaryDirectory

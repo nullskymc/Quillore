@@ -43,6 +43,15 @@ public final class DatabaseStore: Sendable {
         ("attachments", "title", "TEXT"),
         ("attachments", "url", "TEXT"),
         ("attachments", "linked_path", "TEXT"),
+        ("items", "starred", "INTEGER NOT NULL DEFAULT 0"),
+        ("items", "read_status", "TEXT"),
+        ("items", "trashed_at", "INTEGER"),
+        ("items", "cover_annotation_key", "TEXT"),
+        ("attachments", "last_read_page", "INTEGER"),
+        ("attachments", "last_read_scale", "REAL"),
+        ("attachments", "last_read_zoom_mode", "TEXT"),
+        ("attachments", "last_read_dest_y", "REAL"),
+        ("attachments", "auto_crop", "INTEGER"),
     ]
 
     /// Runs `body` inside a read transaction on `library.sqlite`.
@@ -50,9 +59,30 @@ public final class DatabaseStore: Sendable {
         try databaseQueue.read(body)
     }
 
-    /// Runs `body` inside a single write transaction on `library.sqlite`.
+    /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.
     public func write<T>(_ body: (Database) throws -> T) throws -> T {
-        try databaseQueue.write(body)
+        try Self.withBusyRetry {
+            try databaseQueue.write(body)
+        }
+    }
+
+    static func withBusyRetry<T>(
+        maxRetries: Int = 5,
+        initialDelaySeconds: TimeInterval = 0.05,
+        _ operation: () throws -> T
+    ) throws -> T {
+        var attempt = 0
+        var delay = initialDelaySeconds
+        while true {
+            do {
+                return try operation()
+            } catch let dbError as DatabaseError
+                where (dbError.resultCode == .SQLITE_BUSY || dbError.resultCode == .SQLITE_LOCKED) && attempt < maxRetries {
+                attempt += 1
+                Thread.sleep(forTimeInterval: delay)
+                delay *= 2
+            }
+        }
     }
 
     /// DDL from `docs/storage-and-vault.md` section 2, made idempotent with `IF NOT EXISTS`.

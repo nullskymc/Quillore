@@ -1,20 +1,13 @@
 import { languagePref, setLanguagePref, t, type MessageKey } from "../../i18n"
 import {
   includeSubcollections,
-  LIST_WIDTH_DEFAULT,
-  listDensity,
-  listWidth,
-  setListDensity,
-  setListWidth,
   setSidebarWidth,
   setSortBy,
-  SIDEBAR_WIDTH_DEFAULT,
   sidebarWidth,
   sortBy,
   sortDir,
   toggleIncludeSubcollections,
   toggleSortDir,
-  type ListDensity,
   type SortBy,
 } from "../../state"
 import type { LanguagePref } from "../../types"
@@ -27,11 +20,6 @@ const languageChoices: { id: LanguagePref; labelKey: MessageKey }[] = [
   { id: "en", labelKey: "languageEn" },
 ]
 
-const densityChoices: { id: ListDensity; labelKey: MessageKey }[] = [
-  { id: "compact", labelKey: "densityCompact" },
-  { id: "card", labelKey: "densityCard" },
-]
-
 const sortChoices: { id: SortBy; labelKey: MessageKey }[] = [
   { id: "added", labelKey: "sortAdded" },
   { id: "year", labelKey: "sortYear" },
@@ -41,13 +29,10 @@ const sortChoices: { id: SortBy; labelKey: MessageKey }[] = [
 
 export function GeneralSection() {
   const currentLang = languagePref.value
-  const currentDensity = listDensity.value
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
   const includeSubs = includeSubcollections.value
   const customSidebarW = sidebarWidth.value
-  const customListW = listWidth.value
-  const hasCustomWidths = customSidebarW !== null || customListW !== null
 
   return (
     <div className="settings-stack">
@@ -74,23 +59,6 @@ export function GeneralSection() {
 
       <SettingsGroup title={t("settingsListPrefs")}>
         <div className="s-card">
-          <SettingRow title={t("listDensityAria")} description={t("settingsListDensityDesc")}>
-            <div className="segmented" role="radiogroup" aria-label={t("listDensityAria")}>
-              {densityChoices.map((choice) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={currentDensity === choice.id}
-                  className={currentDensity === choice.id ? "segment active" : "segment"}
-                  onClick={() => setListDensity(choice.id)}
-                >
-                  {t(choice.labelKey)}
-                </button>
-              ))}
-            </div>
-          </SettingRow>
-
           <SettingRow title={t("settingsDefaultSort")} description={t("settingsDefaultSortDesc")}>
             <div className="segmented" role="radiogroup" aria-label={t("sortByAria")}>
               {sortChoices.map((choice) => (
@@ -132,23 +100,16 @@ export function GeneralSection() {
           <SettingRow
             title={t("settingsPaneWidths")}
             description={
-              hasCustomWidths
-                ? t(
-                    "settingsPaneWidthsCustom",
-                    customSidebarW ?? SIDEBAR_WIDTH_DEFAULT,
-                    customListW ?? LIST_WIDTH_DEFAULT,
-                  )
+              customSidebarW !== null
+                ? t("settingsPaneWidthsCustom", customSidebarW)
                 : t("settingsPaneWidthsDefault")
             }
           >
             <button
               type="button"
               className="tool-btn"
-              disabled={!hasCustomWidths}
-              onClick={() => {
-                setSidebarWidth(null)
-                setListWidth(null)
-              }}
+              disabled={customSidebarW === null}
+              onClick={() => setSidebarWidth(null)}
             >
               {t("settingsResetWidths")}
             </button>

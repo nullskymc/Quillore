@@ -19,7 +19,7 @@
 }
 .nav-line.drop-move .drop-hint { color: var(--warn); }
 
-.chip-edit, .tag-edit { gap: 0; padding-right: 2px; }
+.chip-edit, .tag-edit { gap: 4px; padding-right: 4px; }
 .chip-x, .tag-x, .chip-add {
   display: inline-flex;
   align-items: center;
@@ -41,7 +41,7 @@
 .chip-x:hover, .tag-x:hover, .chip-add:hover { background: var(--hover); color: var(--text); }
 .chip-add {
   width: 22px;
-  height: 20px;
+  height: 22px;
   margin-left: 0;
   padding: 0;
   color: var(--text-2);
@@ -96,67 +96,6 @@
 .edit-tree button[disabled]:hover { background: none; }
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
-.note-edit-title { display: inline-flex; align-items: center; gap: 6px; }
-.note-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  white-space: nowrap;
-}
-.note-saved {
-  color: var(--ok);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.note-delete { color: var(--warn); }
-.note-delete:hover { background: color-mix(in srgb, var(--warn) 14%, transparent); }
-.note-confirm {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-2);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.note-editor {
-  width: 100%;
-  min-height: 140px;
-  margin: 0;
-  padding: 12px 14px;
-  resize: none;
-  overflow: hidden;
-  border: 0;
-  border-radius: 8px;
-  background: var(--well);
-  box-shadow: inset 0 0 0 0.5px var(--hairline);
-  color: var(--text);
-  font-family: var(--sans);
-  font-size: 15px;
-  line-height: 1.7;
-  user-select: text;
-  cursor: text;
-}
-.note-editor:focus { outline: none; box-shadow: 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent-ring); }
-.note-editor:disabled { opacity: 0.7; }
-.note-edit-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-.note-edit-bar .tool-btn { background: var(--well); }
-.note-edit-bar .tool-btn:hover { background: var(--hover); }
-.note-save {
-  background: var(--accent);
-  color: #fff;
-}
-.note-save:hover { background: var(--accent); filter: brightness(1.06); }
-.note-edit-hint { margin-right: auto; color: var(--text-3); font-size: 12px; white-space: nowrap; }
-.note-new { margin-top: 18px; }
-
 .edit-toast {
   position: absolute;
   z-index: 8;
@@ -179,6 +118,5 @@
 
 @media (prefers-color-scheme: dark) {
   .edit-pop { box-shadow: var(--shadow-raised), 0 12px 28px rgba(0, 0, 0, 0.45); }
-  .note-save { color: #1b1b1d; }
   .edit-toast { box-shadow: var(--shadow-raised), 0 10px 28px rgba(0, 0, 0, 0.45); }
 }

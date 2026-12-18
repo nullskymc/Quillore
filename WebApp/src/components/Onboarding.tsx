@@ -6,7 +6,6 @@ import type {
   OnboardingLocationChoice,
   VaultChoiceResult,
 } from "../types"
-import "./onboarding.css"
 
 type Step = "welcome" | "location" | "drive"
 

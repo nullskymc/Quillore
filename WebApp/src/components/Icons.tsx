@@ -1,6 +1,6 @@
 import type { JSX } from "preact"
 
-export type IconProps = { size?: number; className?: string }
+type IconProps = { size?: number; className?: string }
 
 const SVG_ATTRS = 'viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"'
 
@@ -44,15 +44,6 @@ export function BooksIcon(props: IconProps) {
         <rect x="11.15" y="3.1" width="3.3" height="11.7" rx="0.8" />
         <path d="M11.15 5.4 H14.45" />
       </g>
-    </Svg>
-  )
-}
-
-export function ClockIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <circle cx="9" cy="9" r="6.5" />
-      <path d="M9 5.2 V9 L11.5 10.6" />
     </Svg>
   )
 }
@@ -175,15 +166,6 @@ export function CheckIcon(props: IconProps) {
   )
 }
 
-export function CheckCircleIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <circle cx="9" cy="9" r="6.5" />
-      <path d="M6.25 9.25 L8.15 11.15 L12 7" />
-    </Svg>
-  )
-}
-
 export function CopyIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -229,16 +211,6 @@ export function GlobeIcon(props: IconProps) {
       <circle cx="9" cy="9" r="6.5" />
       <path d="M2.5 9 H15.5" />
       <ellipse cx="9" cy="9" rx="2.9" ry="6.5" />
-    </Svg>
-  )
-}
-
-export function LinkIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M7.6 10.4 L10.4 7.6" />
-      <path d="M8.5 5.2 L9.75 3.95 C11.1 2.6 13.3 2.6 14.65 3.95 C16 5.3 16 7.5 14.65 8.85 L13.4 10.1" />
-      <path d="M9.5 12.8 L8.25 14.05 C6.9 15.4 4.7 15.4 3.35 14.05 C2 12.7 2 10.5 3.35 9.15 L4.6 7.9" />
     </Svg>
   )
 }
@@ -301,14 +273,6 @@ export function PlusIcon(props: IconProps) {
   )
 }
 
-export function MinusIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M3.75 9 H14.25" />
-    </Svg>
-  )
-}
-
 export function CloseIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -327,37 +291,6 @@ export function ListCompactIcon(props: IconProps) {
       <path d="M6.5 9 H14.75" />
       <circle cx="3.75" cy="13" r="0.7" fill="currentColor" stroke="none" />
       <path d="M6.5 13 H14.75" />
-    </Svg>
-  )
-}
-
-export function ListCardIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <rect x="2.75" y="3" width="12.5" height="5" rx="1.4" />
-      <rect x="2.75" y="10" width="12.5" height="5" rx="1.4" />
-    </Svg>
-  )
-}
-
-export function FitWidthIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <rect x="2.5" y="3.5" width="13" height="11" rx="2" />
-      <path d="M5.75 9 H12.25" />
-      <path d="M7.25 7.25 L5.5 9 L7.25 10.75" />
-      <path d="M10.75 7.25 L12.5 9 L10.75 10.75" />
-    </Svg>
-  )
-}
-
-export function FitPageIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <rect x="3.5" y="2.5" width="11" height="13" rx="2" />
-      <path d="M9 5.5 V12.5" />
-      <path d="M7.25 6.75 L9 5 L10.75 6.75" />
-      <path d="M7.25 11.25 L9 13 L10.75 11.25" />
     </Svg>
   )
 }
@@ -442,16 +375,6 @@ export function SlidersIcon(props: IconProps) {
   )
 }
 
-export function PersonCircleIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <circle cx="9" cy="9" r="6.5" />
-      <circle cx="9" cy="7.2" r="2.05" />
-      <path d="M5.1 13.9 C5.9 12.1 7.35 11.2 9 11.2 C10.65 11.2 12.1 12.1 12.9 13.9" />
-    </Svg>
-  )
-}
-
 export function StorageIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -500,6 +423,73 @@ export function CpuIcon(props: IconProps) {
       <rect x="7" y="7" width="4" height="4" rx="0.6" />
       <path d="M7 2.5 V4.75 M11 2.5 V4.75 M7 13.25 V15.5 M11 13.25 V15.5" />
       <path d="M2.5 7 H4.75 M2.5 11 H4.75 M13.25 7 H15.5 M13.25 11 H15.5" />
+    </Svg>
+  )
+}
+
+export function StarIcon({ filled = false, ...props }: IconProps & { filled?: boolean }) {
+  return (
+    <Svg {...props}>
+      <path
+        d="M9 2.6 L10.95 6.55 L15.3 7.18 L12.15 10.25 L12.9 14.58 L9 12.52 L5.1 14.58 L5.85 10.25 L2.7 7.18 L7.05 6.55 Z"
+        fill={filled ? "currentColor" : "none"}
+      />
+    </Svg>
+  )
+}
+
+export function BookOpenIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.75 4.25 C2.75 3.7 3.2 3.25 3.75 3.25 H6.5 C7.88 3.25 9 4.37 9 5.75 V14.75 C9 13.9 8.15 13.25 7.1 13.25 H3.75 C3.2 13.25 2.75 12.8 2.75 12.25 Z" />
+      <path d="M15.25 4.25 C15.25 3.7 14.8 3.25 14.25 3.25 H11.5 C10.12 3.25 9 4.37 9 5.75 V14.75 C9 13.9 9.85 13.25 10.9 13.25 H14.25 C14.8 13.25 15.25 12.8 15.25 12.25 Z" />
+    </Svg>
+  )
+}
+
+export function GridIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.75" y="2.75" width="5.25" height="5.25" rx="1.2" />
+      <rect x="10" y="2.75" width="5.25" height="5.25" rx="1.2" />
+      <rect x="2.75" y="10" width="5.25" height="5.25" rx="1.2" />
+      <rect x="10" y="10" width="5.25" height="5.25" rx="1.2" />
+    </Svg>
+  )
+}
+
+export function CropIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M5.5 2.5 V12.5 H15.5" />
+      <path d="M2.5 5.5 H12.5 V15.5" />
+    </Svg>
+  )
+}
+
+export function RefreshIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M14.5 8.5 A5.5 5.5 0 1 1 12.9 4.7" />
+      <path d="M14.5 2.75 V5.75 H11.5" />
+    </Svg>
+  )
+}
+
+export function RestoreIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 9 A5.5 5.5 0 1 0 5.1 5.1" />
+      <path d="M3.25 3.25 V6.25 H6.25" />
+    </Svg>
+  )
+}
+
+export function PanelRightIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="3.25" width="13" height="11.5" rx="2" />
+      <path d="M11 3.25 V14.75" />
     </Svg>
   )
 }

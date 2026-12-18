@@ -1,41 +1,53 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import { bridgeAvailable, callBridge, setDeepLinkListener, setPdfShortcutListener, vaultRevision } from "./bridge"
+import {
+  bridgeAvailable,
+  callBridge,
+  setDeepLinkListener,
+  setExternalFileDragListener,
+  setIngestProgressListener,
+  setPdfShortcutListener,
+  vaultRevision,
+} from "./bridge"
 import { Collections } from "./components/Collections"
 import { CommandPalette } from "./components/CommandPalette"
+import { ConflictsModal } from "./components/ConflictsModal"
 import { GlobalContextMenu } from "./components/ContextMenu"
-import { ItemList, searchInput } from "./components/ItemList"
-import { AddItemModal, CollectionModal, EditItemModal } from "./components/ItemModals"
+import { FolderIcon } from "./components/Icons"
+import { IngestQueuePill } from "./components/IngestQueuePill"
+import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
 import { Reader } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
-import { anyEditModalOpen, approveNoteLeave, contextMenuOpen, openAddItemModal } from "./edit-state"
+import { TopicDesk } from "./components/TopicDesk"
+import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
+import { findItem, isVirtualCollection } from "./library"
 import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
-  activeTabId,
   applyDeepLink,
-  closeTab,
+  clearDeskSelection,
   commandPaletteOpen,
+  companionOpen,
+  companionTab,
+  conflictsModalOpen,
+  deskActiveKey,
+  deskOrderedKeys,
+  enterStudio,
+  externalDragActive,
   flushPendingDeepLink,
   focusMode,
-  LIST_WIDTH_DEFAULT,
-  LIST_WIDTH_MAX,
-  LIST_WIDTH_MIN,
-  listWidth,
-  moveSelection,
+  ingestJobs,
+  openCompanionTab,
   openItemInNewWindow,
   openSettings,
-  openTabs,
+  outlineSidebarOpen,
   parseDeepLinkPayload,
-  query,
-  readerPage,
-  readerTab,
   selectedCollectionKey,
-  selectedItemKey,
-  setBeforeLeaveGuard,
-  setListWidth,
-  setReaderTab,
+  selectedItemKeys,
+  setCompanionOpen,
+  setDeskView,
+  setOutlineSidebarOpen,
   setSidebarWidth,
   settingsOpen,
   SIDEBAR_WIDTH_DEFAULT,
@@ -43,14 +55,12 @@ import {
   SIDEBAR_WIDTH_MIN,
   sidebarWidth,
   standaloneMode,
-  switchTabRelative,
+  studioItemKey,
+  studioPdfState,
+  toggleCompanionPane,
+  toggleDeskInspector,
 } from "./state"
-import type { ReaderTab } from "./state"
-import type { DeepLinkPayload } from "./types"
-
-setBeforeLeaveGuard(approveNoteLeave)
-
-const tabKeys: Record<string, ReaderTab> = { "1": "read", "2": "overview", "3": "notes", "4": "cite" }
+import type { DeepLinkPayload, IngestJobStatus } from "./types"
 
 function typingIn(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "INPUT")
@@ -58,7 +68,7 @@ function typingIn(target: EventTarget | null): boolean {
 
 function activeRealCollectionKey(): string | null {
   const key = selectedCollectionKey.value
-  return key === "all" || key === "recent" || key === "unfiled" ? null : key
+  return isVirtualCollection(key) ? null : key
 }
 
 function parseStandaloneStartup(): { standalone: boolean; initialLink: DeepLinkPayload | null } {
@@ -100,21 +110,43 @@ function triggerShortcutKey(key: string): boolean {
     return true
   }
   if (commandPaletteOpen.value) return false
-  if (key === "f") {
-    if (readerTab.value === "read" && selectedItemKey.value) {
+  if (standaloneMode.value) {
+    if (key === "f" && studioItemKey.value) {
       window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
       return true
     }
-    return false
-  }
-  if (standaloneMode.value) {
+    if (key === "outline") {
+      setOutlineSidebarOpen(!outlineSidebarOpen.value)
+      return true
+    }
+    if (key === "\\") {
+      toggleCompanionPane()
+      return true
+    }
+    if (key === "i") {
+      if (companionOpen.value && companionTab.value === "overview") {
+        setCompanionOpen(false)
+      } else {
+        openCompanionTab("overview")
+      }
+      return true
+    }
     if (key === "w") {
       if (bridgeAvailable()) void callBridge("window.close").catch(() => {})
       else window.close()
       return true
     }
-    if (tabKeys[key]) {
-      setReaderTab(tabKeys[key] as ReaderTab)
+    // A reader window always shows the PDF; the digits pick what sits beside it.
+    if (key === "1") {
+      setCompanionOpen(false)
+      return true
+    }
+    if (key === "2") {
+      openCompanionTab("overview")
+      return true
+    }
+    if (key === "3") {
+      openCompanionTab("notes")
       return true
     }
     return false
@@ -127,22 +159,16 @@ function triggerShortcutKey(key: string): boolean {
     focusMode.value = !focusMode.value
     return true
   }
-  if (key === "w") {
-    const activeId = activeTabId.value
-    if (openTabs.value.length === 0 || !activeId) return false
-    closeTab(activeId)
+  if (key === "i") {
+    toggleDeskInspector()
     return true
   }
-  if (key === "prev-tab") {
-    switchTabRelative(-1)
+  if (key === "1") {
+    setDeskView("list")
     return true
   }
-  if (key === "next-tab") {
-    switchTabRelative(1)
-    return true
-  }
-  if (tabKeys[key]) {
-    setReaderTab(tabKeys[key] as ReaderTab)
+  if (key === "2") {
+    setDeskView("cards")
     return true
   }
   return false
@@ -157,44 +183,86 @@ function onKeyDown(event: KeyboardEvent): void {
   }
   if (settingsOpen.value || anyEditModalOpen()) return
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
-    const key = selectedItemKey.value
+    const key = deskActiveKey.value ?? selectedItemKeys.value[0]
     if (key && !standaloneMode.value) {
       event.preventDefault()
-      openItemInNewWindow(key, { tab: readerTab.value, page: readerPage.value })
+      openItemInNewWindow(key)
     }
     return
   }
-  if (!standaloneMode.value && event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
-    event.preventDefault()
-    switchTabRelative(event.shiftKey ? -1 : 1)
-    return
-  }
-  if (!standaloneMode.value && event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey) {
-    if (event.key === "[" || event.key === "{" || event.code === "BracketLeft") {
+  if (!standaloneMode.value && !typingIn(event.target)) {
+    if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
       event.preventDefault()
-      switchTabRelative(-1)
+      selectedItemKeys.value = [...deskOrderedKeys.value]
       return
     }
-    if (event.key === "]" || event.key === "}" || event.code === "BracketRight") {
+    if ((event.key === "Backspace" || event.key === "Delete") && !mod && selectedItemKeys.value.length > 0) {
       event.preventDefault()
-      switchTabRelative(1)
+      void trashItems(selectedItemKeys.value)
+      return
+    }
+    if (event.key === "Escape" && selectedItemKeys.value.length > 0) {
+      event.preventDefault()
+      clearDeskSelection()
+      return
+    }
+    if (!mod && !event.shiftKey && !event.altKey && !commandPaletteOpen.value && !conflictsModalOpen.value) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const keys = deskOrderedKeys.value
+        if (keys.length === 0) return
+        event.preventDefault()
+        const currentIdx = deskActiveKey.value ? keys.indexOf(deskActiveKey.value) : -1
+        let nextIdx: number
+        if (currentIdx < 0) {
+          nextIdx = event.key === "ArrowDown" ? 0 : keys.length - 1
+        } else {
+          nextIdx = event.key === "ArrowDown"
+            ? Math.min(keys.length - 1, currentIdx + 1)
+            : Math.max(0, currentIdx - 1)
+        }
+        const nextKey = keys[nextIdx]
+        if (nextKey) {
+          deskActiveKey.value = nextKey
+          document.querySelector(`[data-paper-key="${nextKey}"]`)?.scrollIntoView({ block: "nearest" })
+        }
+        return
+      }
+      if (event.key === "Enter") {
+        const keys = deskOrderedKeys.value
+        if (keys.length === 0) return
+        const targetKey = deskActiveKey.value && keys.includes(deskActiveKey.value) ? deskActiveKey.value : keys[0]
+        const targetItem = targetKey ? findItem(targetKey) : null
+        if (targetItem && targetItem.trashedAt == null) {
+          event.preventDefault()
+          enterStudio(targetItem.key)
+          return
+        }
+      }
+    }
+  }
+  if (standaloneMode.value && mod && !event.altKey) {
+    const k = event.key.toLowerCase()
+    if (event.shiftKey && k === "a") {
+      event.preventDefault()
+      if (bridgeAvailable()) {
+        void callBridge("pdf.setViewOptions", { areaSelectMode: !studioPdfState.value.areaSelectMode }).catch(() => {})
+      }
+      return
+    }
+    if (!event.shiftKey && (k === "[" || event.code === "BracketLeft")) {
+      event.preventDefault()
+      if (bridgeAvailable()) void callBridge("pdf.goBack").catch(() => {})
+      return
+    }
+    if (!event.shiftKey && (k === "]" || event.code === "BracketRight")) {
+      event.preventDefault()
+      if (bridgeAvailable()) void callBridge("pdf.goForward").catch(() => {})
       return
     }
   }
   if (mod && !event.altKey && !event.shiftKey && triggerShortcutKey(event.key.toLowerCase())) {
     event.preventDefault()
     return
-  }
-  if (commandPaletteOpen.value || contextMenuOpen.value || standaloneMode.value) return
-  const inSearch = event.target === searchInput.current
-  if (event.key === "Escape" && inSearch) {
-    if (query.value) query.value = ""
-    else searchInput.current?.blur()
-    return
-  }
-  if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (inSearch || !typingIn(event.target))) {
-    event.preventDefault()
-    moveSelection(event.key === "ArrowDown" ? 1 : -1)
   }
 }
 
@@ -215,6 +283,46 @@ export function App() {
       const parsed = parseDeepLinkPayload(payload)
       if (parsed) applyDeepLink(parsed)
     })
+    setIngestProgressListener((payload) => {
+      if (!payload || typeof payload !== "object") return
+      const row = payload as Record<string, unknown>
+      const jobId = typeof row.jobId === "string" ? row.jobId : ""
+      if (!jobId) return
+      const status: IngestJobStatus =
+        row.status === "queued" || row.status === "running" || row.status === "done" || row.status === "failed"
+          ? row.status
+          : "queued"
+      const nextJob = {
+        jobId,
+        source: typeof row.source === "string" ? row.source : "",
+        title: typeof row.title === "string" ? row.title : "",
+        status,
+        itemKey: typeof row.itemKey === "string" ? row.itemKey : null,
+        duplicate: row.duplicate === true,
+        error: typeof row.error === "string" ? row.error : null,
+      }
+      const existing = ingestJobs.value
+      const idx = existing.findIndex((j) => j.jobId === jobId)
+      ingestJobs.value =
+        idx >= 0 ? existing.map((j, i) => (i === idx ? nextJob : j)) : [...existing, nextJob]
+    })
+    setExternalFileDragListener((payload) => {
+      if (!payload || typeof payload !== "object") {
+        externalDragActive.value = null
+        return
+      }
+      const row = payload as { active?: unknown; count?: unknown; extensions?: unknown }
+      if (row.active === true) {
+        externalDragActive.value = {
+          count: typeof row.count === "number" ? row.count : 1,
+          extensions: Array.isArray(row.extensions)
+            ? row.extensions.filter((x): x is string => typeof x === "string")
+            : [],
+        }
+      } else {
+        externalDragActive.value = null
+      }
+    })
     if (startupInfo.initialLink) {
       applyDeepLink(startupInfo.initialLink)
     }
@@ -222,6 +330,8 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown)
       setPdfShortcutListener(() => {})
       setDeepLinkListener(() => {})
+      setIngestProgressListener(() => {})
+      setExternalFileDragListener(() => {})
     }
   }, [])
 
@@ -254,7 +364,7 @@ export function App() {
   }, [phase, gate, preview])
 
   const appRef = useRef<HTMLDivElement>(null)
-  const [resizingPane, setResizingPane] = useState<"sidebar" | "list" | null>(null)
+  const [resizingPane, setResizingPane] = useState<"sidebar" | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
@@ -285,30 +395,22 @@ export function App() {
     )
   }
 
-  function beginResize(which: "sidebar" | "list", event: PointerEvent): void {
+  function beginResize(event: PointerEvent): void {
     if (event.button !== 0 || focusMode.value) return
     event.preventDefault()
     dragCleanupRef.current?.()
     const root = appRef.current
     const startX = event.clientX
     const sidebarEl = root?.querySelector(".sidebar") as HTMLElement | null
-    const listEl = root?.querySelector(".list") as HTMLElement | null
     const startSidebar = sidebarWidth.value ?? (sidebarEl ? Math.round(sidebarEl.getBoundingClientRect().width) : SIDEBAR_WIDTH_DEFAULT)
-    const startList = listWidth.value ?? (listEl ? Math.round(listEl.getBoundingClientRect().width) : LIST_WIDTH_DEFAULT)
-    setResizingPane(which)
+    setResizingPane("sidebar")
     document.body.style.cursor = "col-resize"
 
     const onMove = (moveEvent: PointerEvent) => {
       const delta = moveEvent.clientX - startX
       const viewportW = window.innerWidth
-      if (which === "sidebar") {
-        const maxAllowed = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, viewportW - startList - 240))
-        setSidebarWidth(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
-      } else {
-        const currentSidebar = sidebarWidth.value ?? startSidebar
-        const maxAllowed = Math.max(LIST_WIDTH_MIN, Math.min(LIST_WIDTH_MAX, viewportW - currentSidebar - 240))
-        setListWidth(Math.min(maxAllowed, Math.max(LIST_WIDTH_MIN, startList + delta)))
-      }
+      const maxAllowed = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, viewportW - 480))
+      setSidebarWidth(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
     }
 
     const cleanup = () => {
@@ -328,6 +430,7 @@ export function App() {
 
   const appClass = [
     "app",
+    "browse",
     focusMode.value ? "focus" : "",
     resizingPane ? "resizing" : "",
   ]
@@ -336,39 +439,40 @@ export function App() {
 
   const appStyle: Record<string, string> = {}
   if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
-  if (listWidth.value !== null) appStyle["--list-w"] = `${listWidth.value}px`
 
   return (
     <>
       <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
         <Collections />
-        <ItemList />
-        <Reader />
+        <TopicDesk />
         <div
           className={resizingPane === "sidebar" ? "pane-resizer resizer-sidebar active" : "pane-resizer resizer-sidebar"}
           role="separator"
           aria-orientation="vertical"
           aria-label={t("resizeSidebar")}
           title={t("resizeTitle")}
-          onPointerDown={(event) => beginResize("sidebar", event)}
+          onPointerDown={beginResize}
           onDblClick={() => setSidebarWidth(null)}
-        />
-        <div
-          className={resizingPane === "list" ? "pane-resizer resizer-list active" : "pane-resizer resizer-list"}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t("resizeList")}
-          title={t("resizeTitle")}
-          onPointerDown={(event) => beginResize("list", event)}
-          onDblClick={() => setListWidth(null)}
         />
       </div>
       {settingsVisible ? <SettingsPanel /> : null}
       <AddItemModal />
       <EditItemModal />
       <CollectionModal />
+      <TagModal />
+      <ConflictsModal />
       <CommandPalette />
       <GlobalContextMenu />
+      <IngestQueuePill />
+      {externalDragActive.value ? (
+        <div className="external-drop-overlay" aria-hidden="true">
+          <div className="external-drop-card">
+            <FolderIcon size={28} />
+            <strong>{t("dropFilesHint")}</strong>
+            <span>{t("dropFilesSub")}</span>
+          </div>
+        </div>
+      ) : null}
     </>
   )
 }

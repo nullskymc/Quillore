@@ -136,6 +136,9 @@ struct IngestCommand: AsyncParsableCommand {
     }
 
     private func indexNewPDF(store: LibraryStore, attachmentKey: String) async -> (chunks: Int, warnings: [String]) {
+        if RemoteSearchConfiguration.load()?.isEnabled == true {
+            return (0, [])
+        }
         let embedder: CoreMLEmbedder
         do {
             embedder = try await CoreMLEmbedder.load()

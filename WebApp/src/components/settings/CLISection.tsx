@@ -15,8 +15,10 @@ import {
 } from "./SettingsPrimitives"
 
 const PATH_HINT = 'export PATH="$HOME/.local/bin:$PATH"'
+const BOOKMARKLET_URL =
+  "javascript:(function(){location.href='quillore://ingest?source='+encodeURIComponent(location.href);})();"
 
-export const previewCLI: CLIStatus = {
+const previewCLI: CLIStatus = {
   bundled: false,
   bundledPath: "",
   linkPath: "~/.local/bin/quillore",
@@ -200,6 +202,20 @@ export function CLISection({
               <CopyIconButton value={item.cmd} onError={setError} />
             </div>
           ))}
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup title={t("bookmarkletTitle")}>
+        <div className="s-card">
+          <div className="s-card-body">
+            <p className="settings-copy">{t("bookmarkletDesc")}</p>
+            <p className="settings-copy" style={{ marginTop: "6px", color: "var(--text-3)" }}>
+              {t("bookmarkletHint")}
+            </p>
+            <div style={{ marginTop: "8px" }}>
+              <CopyField value={BOOKMARKLET_URL} onError={setError} />
+            </div>
+          </div>
         </div>
       </SettingsGroup>
     </div>

@@ -66,5 +66,15 @@ struct QuilloreDeepLinkTests {
         #expect(searchPayload["action"] as? String == "search")
         #expect(searchPayload["query"] as? String == "test")
         #expect(searchPayload["mode"] as? String == "semantic")
+
+        let ingestLink = QuilloreDeepLink(string: "quillore://ingest?source=2501.02497&col=COL01&tags=ai,agent")
+        #expect(ingestLink == .ingest(source: "2501.02497", collection: "COL01", tags: ["ai", "agent"]))
+        let ingestRoundTrip = QuilloreDeepLink(url: ingestLink!.url)
+        #expect(ingestRoundTrip == ingestLink)
+        let ingestPayload = ingestLink!.bridgePayload()
+        #expect(ingestPayload["action"] as? String == "ingest")
+        #expect(ingestPayload["source"] as? String == "2501.02497")
+        #expect(ingestPayload["collection"] as? String == "COL01")
+        #expect(ingestPayload["tags"] as? [String] == ["ai", "agent"])
     }
 }

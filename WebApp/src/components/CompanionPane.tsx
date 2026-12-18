@@ -1,0 +1,259 @@
+import { useEffect, useState } from "preact/hooks"
+import type { PdfAnnotation } from "../annotations-state"
+import { bridgeAvailable, callBridge } from "../bridge"
+import { attachPdfToItem, openEditItemModal, showEditToast, updateItemState } from "../edit-state"
+import { t } from "../i18n"
+import { authorFull, primaryExternalEntry, primaryPdf } from "../library"
+import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
+import type { LibraryItem } from "../types"
+import { copyToClipboard } from "./Annotations"
+import {
+  ExternalIcon,
+  InfoIcon,
+  NoteIcon,
+  PaperclipIcon,
+  PenIcon,
+  RefreshIcon,
+  StarIcon,
+} from "./Icons"
+import { CollectionEditor, TagEditor } from "./MetaEditors"
+import { compactNoteLabel, NotionNoteEditor } from "./NotionNoteEditor"
+
+export { compactNoteLabel }
+
+type MetadataDiff = {
+  field: string
+  oldValue?: string | null
+  newValue?: string | null
+}
+
+type RefreshPreview = {
+  source: string
+  changes: MetadataDiff[]
+}
+
+export function CompanionPane({
+  item,
+  attachmentKey,
+  currentPage = null,
+  width = COMPANION_WIDTH_DEFAULT,
+  onJumpPage,
+  onFocusAnnotation,
+}: {
+  item: LibraryItem
+  attachmentKey: string | null
+  currentPage?: number | null
+  width?: number
+  onJumpPage: (page: number) => void
+  onFocusAnnotation: (ann: PdfAnnotation) => void
+}) {
+  if (!companionOpen.value) return null
+
+  const activeTab = companionTab.value
+  const [wikiTooltip, setWikiTooltip] = useState<{
+    key: string
+    title: string
+    excerpt: string
+    x: number
+    y: number
+  } | null>(null)
+
+  const [refreshing, setRefreshing] = useState(false)
+  const [applying, setApplying] = useState(false)
+  const [refreshPreview, setRefreshPreview] = useState<RefreshPreview | null>(null)
+  const [refreshNote, setRefreshNote] = useState<string | null>(null)
+
+  useEffect(() => {
+    setRefreshPreview(null)
+    setRefreshNote(null)
+  }, [item.key])
+
+  async function checkPublishedMetadata() {
+    if (!bridgeAvailable()) {
+      showEditToast(t("runInApp"))
+      return
+    }
+    setRefreshing(true)
+    setRefreshNote(null)
+    setRefreshPreview(null)
+    try {
+      const result = (await callBridge("items.refreshMetadata", { itemKey: item.key, apply: false }, 25000)) as {
+        changes?: MetadataDiff[]
+        source?: string
+      }
+      const changes = Array.isArray(result?.changes) ? result.changes : []
+      if (changes.length === 0) {
+        setRefreshNote(t("refreshMetaNoChanges"))
+      } else {
+        setRefreshPreview({ source: result?.source ?? "Crossref / arXiv", changes })
+      }
+    } catch (error) {
+      setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  async function applyPublishedMetadata() {
+    if (!bridgeAvailable()) return
+    setApplying(true)
+    try {
+      await callBridge("items.refreshMetadata", { itemKey: item.key, apply: true }, 25000)
+      setRefreshPreview(null)
+      setRefreshNote(t("refreshMetaApplied"))
+      showEditToast(t("refreshMetaApplied"))
+    } catch (error) {
+      setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  const starred = Boolean(item.starred)
+  const extEntry = primaryExternalEntry(item)
+
+  return (
+    <aside className="companion-pane" style={{ width: `${width}px` }} aria-label={t("companionToggle")}>
+      <div className="companion-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "notes"}
+          className={activeTab === "notes" ? "companion-tab active" : "companion-tab"}
+          onClick={() => (companionTab.value = "notes")}
+        >
+          <NoteIcon size={13} />
+          <span>{t("notes")}</span>
+          {item.notes.length > 0 ? <span className="companion-count">{item.notes.length}</span> : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "overview"}
+          className={activeTab === "overview" ? "companion-tab active" : "companion-tab"}
+          onClick={() => (companionTab.value = "overview")}
+        >
+          <InfoIcon size={13} />
+          <span>{t("companionTabOverview")}</span>
+        </button>
+      </div>
+
+      {activeTab === "notes" ? (
+        <NotionNoteEditor
+          item={item}
+          attachmentKey={attachmentKey}
+          currentPage={currentPage}
+          paneWidth={width}
+          onJumpPage={onJumpPage}
+          onFocusAnnotation={onFocusAnnotation}
+          onWikiTooltip={setWikiTooltip}
+        />
+      ) : (
+        <div className="overview-pane scroll">
+          <div className="overview-header">
+            <div className="overview-title-row">
+              <h2
+                className="overview-title"
+                title={t("copy")}
+                onClick={() => {
+                  void copyToClipboard(item.title)
+                  showEditToast(t("copied"))
+                }}
+              >
+                {item.title}
+              </h2>
+              <button
+                type="button"
+                className={starred ? "icp-star active" : "icp-star"}
+                aria-pressed={starred}
+                title={starred ? t("unstarPaper") : t("starPaper")}
+                onClick={() => void updateItemState(item.key, { starred: !starred })}
+              >
+                <StarIcon filled={starred} size={15} />
+              </button>
+            </div>
+            {item.authors.length > 0 ? <p className="overview-authors">{authorFull(item.authors)}</p> : null}
+            <div className="overview-source-row">
+              {item.venue || item.year > 0 ? (
+                <span className="overview-venue">
+                  {[item.venue, item.year > 0 ? String(item.year) : ""].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
+              {extEntry ? (
+                <a className="overview-ext-pill" href={extEntry.href} target="_blank" rel="noopener noreferrer">
+                  <span>{extEntry.label}</span>
+                  <ExternalIcon size={10} />
+                </a>
+              ) : null}
+            </div>
+          </div>
+
+          <dl className="facts facts-compact overview-facts">
+            <CollectionEditor item={item} />
+            <TagEditor item={item} />
+          </dl>
+
+          <section className="overview-abstract-section">
+            <h3 className="overview-section-label">{t("abstract")}</h3>
+            {item.abstract.trim() ? (
+              <p className="overview-abstract">{item.abstract}</p>
+            ) : (
+              <p className="overview-abstract muted">{t("noAbstract")}</p>
+            )}
+          </section>
+
+          {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
+          {refreshPreview ? (
+            <div className="icp-refresh-preview">
+              <div className="icp-refresh-head">
+                <span>{refreshPreview.source}</span>
+                <button
+                  type="button"
+                  className="tool-btn primary"
+                  disabled={applying}
+                  onClick={() => void applyPublishedMetadata()}
+                >
+                  {t("refreshMetaApply")}
+                </button>
+              </div>
+              <ul>
+                {refreshPreview.changes.map((diff) => (
+                  <li key={diff.field}>
+                    <strong>{diff.field}:</strong> <span className="diff-old">{diff.oldValue || "—"}</span> →{" "}
+                    <span className="diff-new">{diff.newValue || "—"}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <div className="overview-actions">
+            {!standaloneMode.value ? (
+              <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)}>
+                <PenIcon size={12} />
+                <span>{t("editItemInfoDots")}</span>
+              </button>
+            ) : null}
+            <button type="button" className="tool-btn" disabled={refreshing} onClick={() => void checkPublishedMetadata()}>
+              <RefreshIcon size={12} />
+              <span>{refreshing ? t("refreshMetaChecking") : t("refreshPublishedMeta")}</span>
+            </button>
+            {!primaryPdf(item) ? (
+              <button type="button" className="tool-btn primary" onClick={() => void attachPdfToItem(item.key)}>
+                <PaperclipIcon size={12} />
+                <span>{t("attachPdf")}</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {wikiTooltip ? (
+        <div className="wiki-hover-card" style={{ left: `${wikiTooltip.x}px`, top: `${wikiTooltip.y}px` }} role="tooltip">
+          <div className="wiki-hover-title">{wikiTooltip.title}</div>
+          {wikiTooltip.excerpt ? <div className="wiki-hover-insight">{wikiTooltip.excerpt}</div> : null}
+        </div>
+      ) : null}
+    </aside>
+  )
+}

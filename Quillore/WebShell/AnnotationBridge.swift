@@ -125,43 +125,11 @@ private struct AnnotationListDTO: Encodable {
     var annotations: [AnnotationDTO]
 }
 
-private struct AnnotationDeleteDTO: Encodable {
-    var key: String
-    var deleted: Bool
-}
-
 enum AnnotationBridge {
     static func list(attachmentKey: String) -> SettingsReply {
         do {
             let records = try listRecords(attachmentKey: attachmentKey)
             return .success(AnnotationListDTO(annotations: records.map(AnnotationDTO.init)))
-        } catch {
-            return failure(error)
-        }
-    }
-
-    static func create(_ request: AnnotationCreateRequest) -> SettingsReply {
-        do {
-            let record = try createRecord(request)
-            return .success(AnnotationDTO(record))
-        } catch {
-            return failure(error)
-        }
-    }
-
-    static func update(_ request: AnnotationUpdateRequest) -> SettingsReply {
-        do {
-            let record = try updateRecord(request)
-            return .success(AnnotationDTO(record))
-        } catch {
-            return failure(error)
-        }
-    }
-
-    static func delete(key: String) -> SettingsReply {
-        do {
-            try deleteRecord(key: key)
-            return .success(AnnotationDeleteDTO(key: key, deleted: true))
         } catch {
             return failure(error)
         }

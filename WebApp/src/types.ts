@@ -13,6 +13,9 @@ export type LinkMode = "imported_file" | "imported_url" | "linked_file" | "linke
 /** `attachments.local_state`. */
 export type LocalState = "present" | "missing" | "downloading" | "dirty"
 
+export type ReadStatus = "inbox" | "reading" | "read"
+export type PaperTone = "pureWhite" | "warmMatte" | "smartDark"
+
 /** One Zotero child attachment. A parent item can have any number of them. */
 export type Attachment = {
   key: string
@@ -27,6 +30,11 @@ export type Attachment = {
   sizeBytes: number | null
   pageCount: number | null
   annotationCount: number
+  lastReadPage?: number | null
+  lastReadScale?: number | null
+  lastReadZoomMode?: PdfZoomMode | null
+  lastReadDestY?: number | null
+  autoCrop?: boolean | null
 }
 
 /** One Zotero child note. */
@@ -65,6 +73,11 @@ export type LibraryItem = {
   place?: string | null
   createdAt?: number | null
   updatedAt?: number | null
+  starred?: boolean
+  readStatus?: ReadStatus | null
+  effectiveReadStatus?: ReadStatus
+  trashedAt?: number | null
+  coverAnnotationKey?: string | null
 }
 
 export type BridgeMethod =
@@ -75,7 +88,6 @@ export type BridgeMethod =
   | "settings.setLanguage"
   | "settings.chooseVault"
   | "system.openExternal"
-  | "system.revealInFinder"
   | "system.showContextMenu"
   | "window.openReader"
   | "window.setTitle"
@@ -96,18 +108,26 @@ export type BridgeMethod =
   | "items.organize"
   | "items.create"
   | "items.update"
-  | "items.delete"
+  | "items.updateState"
+  | "items.trash"
+  | "items.restore"
+  | "items.purge"
+  | "items.batchOrganize"
+  | "items.refreshMetadata"
   | "items.reveal"
   | "items.ingest"
   | "items.importPDF"
+  | "tags.rename"
+  | "tags.delete"
   | "attachments.attachPDF"
-  | "attachments.delete"
-  | "attachments.reveal"
   | "collections.create"
   | "collections.rename"
   | "collections.delete"
+  | "collections.setAutoExportBib"
   | "notes.save"
   | "notes.delete"
+  | "sync.listConflicts"
+  | "sync.resolveConflict"
   | "attachments.materialize"
   | "cli.status"
   | "cli.install"
@@ -124,9 +144,6 @@ export type BridgeMethod =
   | "remoteSearch.rotateToken"
   | "remoteSearch.copyToken"
   | "annotations.list"
-  | "annotations.create"
-  | "annotations.update"
-  | "annotations.delete"
   | "onboarding.inspect"
   | "onboarding.chooseLocation"
   | "onboarding.createEmpty"
@@ -144,8 +161,12 @@ export type BridgeMethod =
   | "pdf.findNext"
   | "pdf.findPrevious"
   | "pdf.clearFind"
+  | "pdf.goBack"
+  | "pdf.goForward"
+  | "pdf.setViewOptions"
 
 export type PdfZoomMode = "fit-width" | "fit-page" | "manual"
+export type PdfDisplayMode = "single" | "twoUp"
 
 export type PdfOutlineNode = {
   title: string
@@ -163,6 +184,25 @@ export type PdfOpenResult = {
   scale?: number
   fitMode?: boolean
   zoomMode?: PdfZoomMode
+  canGoBack?: boolean
+  canGoForward?: boolean
+  autoCrop?: boolean
+  paperTone?: PaperTone
+  displayMode?: PdfDisplayMode
+  areaSelectMode?: boolean
+  rotation?: number
+}
+
+export type IngestJobStatus = "queued" | "running" | "done" | "failed"
+
+export type IngestJob = {
+  jobId: string
+  source: string
+  title: string
+  status: IngestJobStatus
+  itemKey?: string | null
+  duplicate?: boolean
+  error?: string | null
 }
 
 export type PdfStateEvent = {
@@ -171,6 +211,13 @@ export type PdfStateEvent = {
   scale: number
   fitMode: boolean
   zoomMode?: PdfZoomMode
+  canGoBack?: boolean
+  canGoForward?: boolean
+  autoCrop?: boolean
+  paperTone?: PaperTone
+  displayMode?: PdfDisplayMode
+  areaSelectMode?: boolean
+  rotation?: number
 }
 
 /** `library.snapshot` result. Field names match `LibraryItem`. */
@@ -186,7 +233,7 @@ export type BridgeRequest = {
   params?: Record<string, unknown>
 }
 
-export type BridgeErrorBody = {
+type BridgeErrorBody = {
   message?: string
   category?: string
 }
@@ -196,23 +243,6 @@ export type BridgeResponse = {
   ok: boolean
   result?: unknown
   error?: string | BridgeErrorBody | null
-}
-
-export type ZoteroPermissions = {
-  library: boolean
-  files: boolean
-  notes: boolean
-  write: boolean
-}
-
-export type ZoteroAccountStatus = {
-  connected: boolean
-  userID?: string | null
-  username?: string | null
-  displayName?: string | null
-  maskedKey?: string | null
-  permissions?: ZoteroPermissions | null
-  warnings?: string[] | null
 }
 
 export type VaultStatus = {
@@ -237,11 +267,15 @@ export type VaultChoiceResult = {
   activeBlobBackend?: string | null
 }
 
-export type OpenExternalResult = {
-  opened: boolean
+export type SearchMode = "hybrid" | "semantic" | "lexical"
+
+export type SearchPassage = {
+  page: number | null
+  text: string
+  score: number
 }
 
-export type SearchMode = "hybrid" | "semantic" | "lexical"
+export type SearchHitSource = "pdf" | "note" | "annotation" | "meta"
 
 export type SearchHit = {
   itemKey: string
@@ -249,6 +283,8 @@ export type SearchHit = {
   page: number | null
   snippet: string
   attachmentKey?: string | null
+  passages?: SearchPassage[]
+  source?: SearchHitSource
 }
 
 export type SearchQueryResult = {
@@ -258,7 +294,7 @@ export type SearchQueryResult = {
   warning?: string | null
 }
 
-export type SyncState = "idle" | "syncing" | "error" | "offline" | "unconfigured"
+type SyncState = "idle" | "syncing" | "error" | "offline" | "unconfigured"
 
 export type SyncStatus = {
   state: SyncState
@@ -271,33 +307,9 @@ export type SyncStatus = {
   total?: number | null
 }
 
-export type SyncConflictField = {
-  field: string
-  localValue: string
-  remoteValue: string
-}
+type GoogleDriveState = "unconfigured" | "signedOut" | "signedIn"
 
-export type SyncConflict = {
-  id: number
-  entityType: string
-  entityKey: string
-  title: string
-  fields: SyncConflictField[]
-}
-
-export type SyncNoteFile = {
-  name: string
-  path: string
-}
-
-export type SyncConflictList = {
-  conflicts: SyncConflict[]
-  noteFiles: SyncNoteFile[]
-}
-
-export type GoogleDriveState = "unconfigured" | "signedOut" | "signedIn"
-
-export type GoogleDriveClientMode = "builtIn" | "custom"
+type GoogleDriveClientMode = "builtIn" | "custom"
 
 export type GoogleDriveStatus = {
   state: GoogleDriveState
@@ -317,7 +329,7 @@ export type BlobSettings = {
   localBlobPath?: string | null
 }
 
-export type AttachmentDownloadState = "downloading" | "done" | "failed"
+type AttachmentDownloadState = "downloading" | "done" | "failed"
 
 export type AttachmentDownloadEvent = {
   attachmentKey: string
@@ -327,7 +339,7 @@ export type AttachmentDownloadEvent = {
   message?: string | null
 }
 
-export type CLIInstallState = "none" | "linked" | "otherLink" | "file"
+type CLIInstallState = "none" | "linked" | "otherLink" | "file"
 
 export type CLIStatus = {
   bundled: boolean
@@ -357,7 +369,7 @@ export type ModelDownloadProgress = {
   totalBytes: number
 }
 
-export type RemoteSearchHealthz = {
+type RemoteSearchHealthz = {
   status: string
   version: string
   model_loaded: boolean
@@ -365,7 +377,7 @@ export type RemoteSearchHealthz = {
   idle_seconds: number
 }
 
-export type RemoteSearchClientSettings = {
+type RemoteSearchClientSettings = {
   policy: "off" | "remote" | string
   url: string
   timeoutSeconds: number
@@ -373,7 +385,7 @@ export type RemoteSearchClientSettings = {
   maskedToken?: string | null
 }
 
-export type RemoteSearchHostStatus = {
+type RemoteSearchHostStatus = {
   installed: boolean
   running: boolean
   plistPath: string
@@ -418,43 +430,8 @@ export type OnboardingLocationChoice = {
   freeBytes?: number | null
 }
 
-export type LinkedAttachmentBacklog = {
-  missing: number
-  /** Stored files that were synced through WebDAV and come back as `KEY.zip`. */
-  stored?: number
-  suggestedFolder?: string | null
-  sampleNames: string[]
-}
-
-export type LinkedAttachmentImportReport = {
-  cancelled?: boolean
-  copied: number
-  remaining: number
-  unmatchedNames: string[]
-}
-
-export type OnboardingProgress = {
-  phase: "reading" | "copying" | "catalog" | "done" | string
-  completed?: number | null
-  total?: number | null
-}
-
 export type LanguagePref = "system" | "zh-Hans" | "en"
 export type AppLocale = "zh" | "en"
-
-export type PdfAnnotationRecord = {
-  key: string
-  type: string
-  color: string
-  pageIndex: number
-  rects: number[][]
-  text?: string | null
-  comment?: string | null
-  pageLabel: string
-  syncState: string
-  updatedAt: number
-  sortIndex?: string
-}
 
 export type DeepLinkPayload =
   | {
@@ -472,6 +449,12 @@ export type DeepLinkPayload =
       mode?: SearchMode
       collection?: string
       tag?: string
+    }
+  | {
+      action: "ingest"
+      source: string
+      collection?: string
+      tags?: string[]
     }
 
 export type PdfFindResult = {
