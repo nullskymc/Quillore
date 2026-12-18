@@ -398,9 +398,6 @@ public enum DocumentReader {
     }
 
     private static func cleanRawFallback(_ raw: String) -> String {
-        guard raw.unicodeScalars.contains(where: { $0.value < 0x20 && $0.value != 0x09 && $0.value != 0x0A && $0.value != 0x0D || $0.value == 0x7F || $0.value == 0xFFFD }) else {
-            return raw
-        }
         return raw
             .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .compactMap { line -> String? in
@@ -408,7 +405,7 @@ public enum DocumentReader {
                 if EmbeddingContract.isGarbledControlText(s) {
                     return nil
                 }
-                return EmbeddingContract.stripControlCharacters(s)
+                return EmbeddingContract.stripPDFNoise(s)
             }
             .joined(separator: "\n")
     }
@@ -452,7 +449,7 @@ public enum DocumentReader {
             if EmbeddingContract.isGarbledControlText(rawText) {
                 continue
             }
-            let cleaned = EmbeddingContract.stripControlCharacters(rawText)
+            let cleaned = EmbeddingContract.stripPDFNoise(rawText)
                 .replacingOccurrences(of: "\r\n", with: " ")
                 .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " ")

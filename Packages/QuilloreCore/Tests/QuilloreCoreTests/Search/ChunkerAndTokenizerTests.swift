@@ -252,4 +252,21 @@ final class ChunkerAndTokenizerTests: XCTestCase {
             XCTAssertEqual(emptyHits, [])
         }
     }
+
+    func testStripPDFNoiseRemovesLatexitTagsAndBase64Blobs() {
+        let noisy = """
+        Tent minimizes entropy <latexit sha1_base64="AbCdEf1234567890+/=">AAAB7XicbVBNS8NAEJ3Ur1q/qh69LBbBU0lE1GPRi8cK9gOaUDbbSbt2s7u7E6GE/ggvHhTx6u/x5r9x2+agrQ8GHu/NMDMvSKQw6LrfTmltfaNza3u3vLe/c3BYOTpu6jhTDJoslrFqB9RwwSWaKFA46CSFUigQnATju7nfekSlRSzv4TTBvkRDEoWcUjTS/cPD99vVitNz5yCrxMtJBXJodCtfvcEMM4USmKJadT03Qb+gCgXjnJX7mWKK8jEdYtdQSSXofjG/ekbPjDIgYayMkpTm6u+JgkqtJzIwncP6kV705uJ/XjfD8LpfcJlkCCVdfhRmkkJM5v+RAVeYoZoYQlSJcFdCR1RQhiazsokh+r+/vEraF3Xvsn7/+KrWvsnjKKFTckbOiUeuSJ3ckwZpEkoeyTN5JW/Ok/PivDsfy9aSk88ckz9wPn8AZuWRUA==
+        </latexit> during adaptation.
+        Truncated <latexit sha1_base64="xyz">tag without close and normal text https://arxiv.org/abs/2006.10726v3 remains intact.
+        """
+        let cleaned = EmbeddingContract.stripPDFNoise(noisy)
+        XCTAssertFalse(cleaned.contains("<latexit"))
+        XCTAssertFalse(cleaned.contains("</latexit"))
+        XCTAssertFalse(cleaned.contains("AAAB7Xicb"))
+        XCTAssertTrue(cleaned.contains("Tent minimizes entropy"))
+        XCTAssertTrue(cleaned.contains("during adaptation."))
+        XCTAssertTrue(cleaned.contains("https://arxiv.org/abs/2006.10726v3"))
+        XCTAssertTrue(EmbeddingContract.containsPDFNoise(noisy))
+        XCTAssertFalse(EmbeddingContract.containsPDFNoise(cleaned))
+    }
 }

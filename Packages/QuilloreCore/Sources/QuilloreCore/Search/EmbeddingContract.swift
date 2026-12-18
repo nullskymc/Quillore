@@ -120,10 +120,96 @@ public enum EmbeddingContract {
         (defaultModelURL, defaultTokenizerURL)
     }
 
-    /// Strips non-whitespace control characters (such as NUL bytes from broken PDF font CMaps)
+    /// Strips PDF noise (such as `<latexit>` tags and base64 payloads), control characters,
     /// and collapses whitespace the way the indexer sanitizes passage text.
     public static func sanitizePassage(_ text: String) -> String {
-        stripControlCharacters(text).split { $0.isWhitespace }.joined(separator: " ")
+        stripPDFNoise(text).split { $0.isWhitespace }.joined(separator: " ")
+    }
+
+    private static let latexitFullRegex = try! NSRegularExpression(
+        pattern: #"<latexit\b[^>]*>[\s\S]*?</latexit>"#,
+        options: [.caseInsensitive]
+    )
+    private static let latexitTagRegex = try! NSRegularExpression(
+        pattern: #"</?latexit\b[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let base64BlobRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9+/=:/._-])([A-Za-z0-9+/]{40,}={0,2})(?![A-Za-z0-9+/=])"#
+    )
+    private static let horizontalSpaceRegex = try! NSRegularExpression(
+        pattern: #"[ \t]{2,}"#
+    )
+
+    /// Removes control characters, `<latexit>` metadata tags/payloads, and long stray base64 blobs
+    /// embedded in PDF text layers while preserving line structure.
+    public static func stripPDFNoise(_ text: String) -> String {
+        var cleaned = stripControlCharacters(text)
+        guard !cleaned.isEmpty else { return cleaned }
+
+        let lower = cleaned.lowercased()
+        if lower.contains("<latexit") || lower.contains("</latexit") {
+            let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = latexitFullRegex.stringByReplacingMatches(in: cleaned, range: fullRange, withTemplate: " ")
+            let tagRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = latexitTagRegex.stringByReplacingMatches(in: cleaned, range: tagRange, withTemplate: " ")
+        }
+
+        if cleaned.count >= 40 {
+            let ns = cleaned as NSString
+            let matches = base64BlobRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var result = cleaned
+                for match in matches.reversed() {
+                    guard let range = Range(match.range(at: 1), in: result) else { continue }
+                    let token = String(result[range])
+                    if isLikelyBase64Noise(token) {
+                        result.replaceSubrange(range, with: " ")
+                    }
+                }
+                cleaned = result
+            }
+        }
+
+        let spaceRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+        cleaned = horizontalSpaceRegex.stringByReplacingMatches(in: cleaned, range: spaceRange, withTemplate: " ")
+        return cleaned
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " ")) }
+            .joined(separator: "\n")
+    }
+
+    /// Returns `true` when `text` contains `<latexit>` tags or long base64 payloads.
+    public static func containsPDFNoise(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("<latexit") || lower.contains("</latexit") || lower.contains("sha1_base64") {
+            return true
+        }
+        guard text.count >= 40 else { return false }
+        let ns = text as NSString
+        let matches = base64BlobRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            if let range = Range(match.range(at: 1), in: text), isLikelyBase64Noise(String(text[range])) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isLikelyBase64Noise(_ token: String) -> Bool {
+        guard token.count >= 40 else { return false }
+        var hasUpper = false
+        var hasLower = false
+        var hasDigit = false
+        var hasBase64Punct = false
+        for scalar in token.unicodeScalars {
+            let v = scalar.value
+            if v >= 65 && v <= 90 { hasUpper = true }
+            else if v >= 97 && v <= 122 { hasLower = true }
+            else if v >= 48 && v <= 57 { hasDigit = true }
+            else if v == 43 || v == 47 || v == 61 { hasBase64Punct = true }
+        }
+        return hasUpper && hasLower && (hasDigit || hasBase64Punct)
     }
 
     /// Removes ASCII/Unicode control characters (keeping `\t`, `\n`, `\r`) and replacement chars (`U+FFFD`).

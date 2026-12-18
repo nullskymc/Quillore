@@ -2,7 +2,7 @@ import { signal } from "@preact/signals"
 import type { TargetedEvent } from "preact"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import {
   canDropOnCollection,
@@ -41,6 +41,7 @@ import {
   toggleTagFilter,
 } from "../state"
 import type { Collection, SyncStatus } from "../types"
+import { isIdentifierTag } from "../venue-tags"
 import { openContextMenu } from "./ContextMenu"
 import {
   BookOpenIcon,
@@ -305,17 +306,15 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
   )
 }
 
-function readTagPanelOpen(): boolean {
-  try {
-    return window.localStorage.getItem("quillore.tagPanelOpen") !== "false"
-  } catch {
-    return true
-  }
-}
-
 function SidebarTagPanel() {
-  const [open, setOpen] = useState(readTagPanelOpen)
+  const [open, setOpen] = useState(false)
   const [tagQuery, setTagQuery] = useState("")
+  const [showIdTags, setShowIdTags] = useState(false)
+  const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null)
+  const panelRef = useRef<HTMLElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
   const activeTags = selectedTags.value
   const scoped = tagsInScope(selectedCollectionKey.value)
   const scopedSet = new Set(scoped.map((entry) => entry.tag))
@@ -323,33 +322,73 @@ function SidebarTagPanel() {
     ...activeTags.filter((tag) => !scopedSet.has(tag)).map((tag) => ({ tag, count: 0 })),
     ...scoped,
   ]
+  const idTags = combined.filter((entry) => isIdentifierTag(entry.tag))
+  const normalTags = combined.filter((entry) => !isIdentifierTag(entry.tag) || activeTags.includes(entry.tag))
   const needle = tagQuery.trim().toLowerCase()
-  const filtered = needle ? combined.filter((entry) => entry.tag.toLowerCase().includes(needle)) : combined
+  const baseList = needle || showIdTags ? combined : normalTags
+  const filtered = needle ? baseList.filter((entry) => entry.tag.toLowerCase().includes(needle)) : baseList
+  const hiddenIdCount = idTags.filter((entry) => !activeTags.includes(entry.tag)).length
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverPos(null)
+      return
+    }
+    const updatePosition = () => {
+      const rect = panelRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const width = 300
+      const canPlaceRight = rect.right + 8 + width <= window.innerWidth - 12
+      const left = canPlaceRight ? rect.right + 8 : Math.max(10, rect.left)
+      const bottom = canPlaceRight
+        ? Math.max(12, window.innerHeight - rect.bottom)
+        : Math.max(12, window.innerHeight - rect.top + 6)
+      setPopoverPos({ left, bottom })
+    }
+    updatePosition()
+    requestAnimationFrame(() => searchInputRef.current?.focus())
+    window.addEventListener("resize", updatePosition)
+    return () => window.removeEventListener("resize", updatePosition)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (!target) return
+      if (panelRef.current?.contains(target) || popoverRef.current?.contains(target)) return
+      if (target.closest(".ctx-menu")) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        setOpen(false)
+      }
+    }
+    window.addEventListener("pointerdown", onPointerDown, true)
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true)
+      window.removeEventListener("keydown", onKeyDown, true)
+    }
+  }, [open])
 
   if (combined.length === 0) return null
 
-  function toggleOpen(): void {
-    const next = !open
-    setOpen(next)
-    try {
-      window.localStorage.setItem("quillore.tagPanelOpen", String(next))
-    } catch {
-      // Ignore storage access failures.
-    }
-  }
-
   return (
-    <section className="tag-panel" aria-label={t("tagFilterLabel")}>
+    <section ref={panelRef} className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
           type="button"
-          className="tag-panel-toggle"
+          className={open ? "tag-panel-toggle active" : "tag-panel-toggle"}
           aria-expanded={open}
-          onClick={toggleOpen}
+          onClick={() => setOpen((prev) => !prev)}
         >
           <ChevronIcon open={open} size={11} />
           <span>{t("tags")}</span>
-          <span className="tag-panel-count">{combined.length}</span>
+          <span className="tag-panel-count">{normalTags.length}</span>
         </button>
         {activeTags.length > 0 ? (
           <button
@@ -364,11 +403,37 @@ function SidebarTagPanel() {
           </button>
         ) : null}
       </div>
+
+      {activeTags.length > 0 ? (
+        <div className="tag-panel-active-row">
+          {activeTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className="tag-filter active"
+              style={{ "--tag-hue": tagHue(tag) }}
+              onClick={() => toggleTagFilter(tag)}
+              title={tag}
+            >
+              <span className="tag-filter-name">{tag}</span>
+              <CloseIcon size={9} />
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {open ? (
-        <>
+        <div
+          ref={popoverRef}
+          className="tag-popover"
+          role="dialog"
+          aria-label={t("tagFilterLabel")}
+          style={popoverPos ? { left: `${popoverPos.left}px`, bottom: `${popoverPos.bottom}px` } : { visibility: "hidden" }}
+        >
           <label className="tag-search">
             <SearchIcon size={12} />
             <input
+              ref={searchInputRef}
               type="search"
               placeholder={t("filterTags")}
               aria-label={t("filterTags")}
@@ -376,14 +441,15 @@ function SidebarTagPanel() {
               spellcheck={false}
               onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
               onKeyDown={(event) => {
-                if (event.key === "Escape" && tagQuery) {
+                if (event.key === "Escape") {
                   event.stopPropagation()
-                  setTagQuery("")
+                  if (tagQuery) setTagQuery("")
+                  else setOpen(false)
                 }
               }}
             />
           </label>
-          <div className="tag-cloud">
+          <div className="tag-cloud scroll">
             {filtered.length === 0 ? (
               <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
             ) : (
@@ -414,7 +480,18 @@ function SidebarTagPanel() {
               })
             )}
           </div>
-        </>
+          {!needle && hiddenIdCount > 0 ? (
+            <div className="tag-popover-foot">
+              <button
+                type="button"
+                className="tag-id-toggle"
+                onClick={() => setShowIdTags((prev) => !prev)}
+              >
+                {showIdTags ? t("hideIdTags") : t("showIdTagsCount", hiddenIdCount)}
+              </button>
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </section>
   )
@@ -458,7 +535,7 @@ export function Collections() {
   return (
     <nav className="pane sidebar" aria-label={t("collections")}>
       <header className="pane-bar sidebar-bar">
-        <button type="button" className="icon-btn" title={t("focusModeShortcut")} aria-label={t("hideSidebar")} onClick={() => (focusMode.value = true)}>
+        <button type="button" className="icon-btn" title={t("hideSidebarShortcut")} aria-label={t("hideSidebar")} onClick={() => (focusMode.value = true)}>
           <SidebarIcon size={15} />
         </button>
       </header>

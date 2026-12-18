@@ -83,22 +83,24 @@ export function CommandPalette() {
   const isStandalone = standaloneMode.value
   const [input, setInput] = useState("")
   const [mode, setMode] = useState<SearchMode>(searchMode.value)
-  const [hits, setHits] = useState<SearchHit[] | null>(null)
+  const [hitsState, setHitsState] = useState<{ key: string; results: SearchHit[] } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const requestSeq = useRef(0)
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
 
   useEffect(() => {
     if (!open) return
     setInput("")
     setMode(searchMode.value)
-    setHits(null)
+    setHitsState(null)
     setLoading(false)
     setError(null)
     setActiveIndex(0)
+    lastPointerRef.current = null
     requestAnimationFrame(() => {
       inputRef.current?.focus()
       inputRef.current?.select()
@@ -109,15 +111,19 @@ export function CommandPalette() {
   const isCommandOnly = trimmed.startsWith(">")
   const commandFilter = isCommandOnly ? trimmed.slice(1).trim().toLowerCase() : ""
   const parsedQuery = useMemo(() => parsePaletteDirectives(trimmed), [trimmed])
+  const queryKey = `${parsedQuery.queryText}\u0000${mode}\u0000${parsedQuery.yearSpec ?? ""}`
+  const activeHits = hitsState && hitsState.key === queryKey ? hitsState.results : null
 
   useEffect(() => {
     if (!open || isCommandOnly || !parsedQuery.queryText) {
-      setHits(null)
+      requestSeq.current += 1
+      setHitsState(null)
       setLoading(false)
       setError(null)
       return
     }
     const seq = ++requestSeq.current
+    const targetKey = queryKey
     setLoading(true)
     setError(null)
     const timer = window.setTimeout(() => {
@@ -129,12 +135,12 @@ export function CommandPalette() {
       })
         .then((res) => {
           if (requestSeq.current !== seq) return
-          setHits(res.results)
+          setHitsState({ key: targetKey, results: res.results })
           setError(null)
         })
         .catch((err) => {
           if (requestSeq.current !== seq) return
-          setHits(null)
+          setHitsState(null)
           setError(err instanceof Error ? err.message : String(err))
         })
         .finally(() => {
@@ -142,7 +148,7 @@ export function CommandPalette() {
         })
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [open, parsedQuery.queryText, parsedQuery.yearSpec, mode, isCommandOnly])
+  }, [open, queryKey, parsedQuery.queryText, parsedQuery.yearSpec, mode, isCommandOnly])
 
   const quickActions = useMemo<QuickAction[]>(() => {
     const realCol = isVirtualCollection(selectedCollectionKey.value) ? null : selectedCollectionKey.value
@@ -215,8 +221,8 @@ export function CommandPalette() {
       }
       return true
     }
-    if (hits && hits.length > 0) {
-      for (const hit of hits) {
+    if (activeHits && activeHits.length > 0) {
+      for (const hit of activeHits) {
         const item = findItem(hit.itemKey)
         if (!item || seen.has(item.key) || !passesFilters(item)) continue
         seen.add(item.key)
@@ -231,18 +237,20 @@ export function CommandPalette() {
       }
     }
     return result
-  }, [isCommandOnly, commandFilter, trimmed, parsedQuery, hits, quickActions])
+  }, [isCommandOnly, commandFilter, trimmed, parsedQuery, activeHits, quickActions])
+
+  const safeActiveIndex = Math.min(activeIndex, Math.max(0, entries.length - 1))
 
   useEffect(() => {
     setActiveIndex(0)
-  }, [trimmed, mode, hits?.length])
+  }, [trimmed, mode, activeHits])
 
   useEffect(() => {
-    const row = listRef.current?.querySelector(`[data-palette-index="${activeIndex}"]`)
+    const row = listRef.current?.querySelector(`[data-palette-index="${safeActiveIndex}"]`)
     if (row instanceof HTMLElement) {
       row.scrollIntoView({ block: "nearest" })
     }
-  }, [activeIndex])
+  }, [safeActiveIndex])
 
   if (!open) return null
 
@@ -272,6 +280,13 @@ export function CommandPalette() {
     }
   }
 
+  function handleRowPointerMove(event: MouseEvent, index: number): void {
+    const prev = lastPointerRef.current
+    if (prev && prev.x === event.clientX && prev.y === event.clientY) return
+    lastPointerRef.current = { x: event.clientX, y: event.clientY }
+    setActiveIndex(index)
+  }
+
   function handleKeyDown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       event.preventDefault()
@@ -281,18 +296,21 @@ export function CommandPalette() {
     }
     if (event.key === "ArrowDown") {
       event.preventDefault()
+      event.stopPropagation()
       if (entries.length > 0) setActiveIndex((prev) => (prev + 1) % entries.length)
       return
     }
     if (event.key === "ArrowUp") {
       event.preventDefault()
+      event.stopPropagation()
       if (entries.length > 0) setActiveIndex((prev) => (prev - 1 + entries.length) % entries.length)
       return
     }
     if (event.key === "Enter") {
-      const target = entries[activeIndex]
+      const target = entries[safeActiveIndex]
       if (!target) return
       event.preventDefault()
+      event.stopPropagation()
       executeEntry(target, event.metaKey || event.ctrlKey)
     }
   }
@@ -332,7 +350,10 @@ export function CommandPalette() {
                   role="radio"
                   aria-checked={mode === entry.id}
                   className={mode === entry.id ? "segment active" : "segment"}
-                  onClick={() => setMode(entry.id)}
+                  onClick={() => {
+                    setMode(entry.id)
+                    inputRef.current?.focus()
+                  }}
                 >
                   {t(entry.labelKey)}
                 </button>
@@ -350,7 +371,7 @@ export function CommandPalette() {
             <div className="palette-empty">{t("commandPaletteNoResults")}</div>
           ) : (
             entries.map((entry, index) => {
-              const isActive = index === activeIndex
+              const isActive = index === safeActiveIndex
               const prevKind = index > 0 ? entries[index - 1]?.kind : null
               const showSection =
                 !trimmed && entry.kind !== prevKind
@@ -367,7 +388,7 @@ export function CommandPalette() {
                       type="button"
                       data-palette-index={index}
                       className={isActive ? "palette-row active" : "palette-row"}
-                      onMouseEnter={() => setActiveIndex(index)}
+                      onMouseMove={(event) => handleRowPointerMove(event, index)}
                       onClick={() => executeEntry(entry, false)}
                     >
                       <span className="palette-row-icon">
@@ -392,7 +413,7 @@ export function CommandPalette() {
                   <div
                     data-palette-index={index}
                     className={isActive ? "palette-row active" : "palette-row"}
-                    onMouseEnter={() => setActiveIndex(index)}
+                    onMouseMove={(event) => handleRowPointerMove(event, index)}
                     onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
                   >
                     <span className="palette-row-icon">

@@ -255,6 +255,9 @@ export type VaultStatus = {
 
 export type SettingsSnapshot = {
   appVersion: string
+  appBuild?: string
+  gitCommit?: string
+  buildDate?: string
   vault: VaultStatus
 }
 

@@ -62,6 +62,8 @@ public struct RRFConfig: Equatable, Sendable {
     public var bodyCandidateLimit: Int
     public var metaCandidateLimit: Int
     public var maxPassagesPerPaper: Int
+    public var minDenseCosine: Double
+    public var relativeDenseFloorRatio: Double
 
     public init(
         k: Double = 4,
@@ -71,7 +73,9 @@ public struct RRFConfig: Equatable, Sendable {
         denseCandidateLimit: Int = 200,
         bodyCandidateLimit: Int = 200,
         metaCandidateLimit: Int = 50,
-        maxPassagesPerPaper: Int = 3
+        maxPassagesPerPaper: Int = 3,
+        minDenseCosine: Double = 0.42,
+        relativeDenseFloorRatio: Double = 0.72
     ) {
         self.k = k
         self.denseWeight = denseWeight
@@ -81,6 +85,8 @@ public struct RRFConfig: Equatable, Sendable {
         self.bodyCandidateLimit = bodyCandidateLimit
         self.metaCandidateLimit = metaCandidateLimit
         self.maxPassagesPerPaper = maxPassagesPerPaper
+        self.minDenseCosine = minDenseCosine
+        self.relativeDenseFloorRatio = relativeDenseFloorRatio
     }
 }
 
@@ -412,14 +418,33 @@ public struct VaultSearch: Sendable {
                 candidateKeys.formUnion(metaPaperRank.keys)
             }
 
+            let topDense = bestDenseScore.values.max().map(Double.init) ?? 0
+            let denseThreshold: Double
+            if topDense > 0 && (config.minDenseCosine > 0 || config.relativeDenseFloorRatio > 0) {
+                denseThreshold = topDense >= config.minDenseCosine
+                    ? max(config.minDenseCosine, topDense * config.relativeDenseFloorRatio)
+                    : topDense * config.relativeDenseFloorRatio
+            } else {
+                denseThreshold = 0
+            }
+
             var ranked: [RankedPaper] = []
             ranked.reserveCapacity(candidateKeys.count)
             for key in candidateKeys {
                 guard let item = itemByKey[key] else { continue }
+                let denseCosine = bestDenseScore[key].map(Double.init) ?? 0
+                let hasMetaMatch = metaPaperRank[key] != nil
+
+                if mode == .semantic && denseThreshold > 0 && denseCosine < denseThreshold {
+                    continue
+                }
+                if mode == .hybrid && topDense > 0 && denseThreshold > 0 && !hasMetaMatch && denseCosine < denseThreshold {
+                    continue
+                }
+
                 let denseContrib = densePaperRank[key].map { config.denseWeight / (config.k + Double($0)) } ?? 0
                 let bodyContrib = bodyPaperRank[key].map { config.bodyBM25Weight / (config.k + Double($0)) } ?? 0
                 let metaContrib = metaPaperRank[key].map { config.metaBM25Weight / (config.k + Double($0)) } ?? 0
-                let denseCosine = bestDenseScore[key].map(Double.init) ?? 0
                 let lexicalTotal = bodyContrib + metaContrib
 
                 let finalScore: Double
@@ -517,20 +542,20 @@ public struct VaultSearch: Sendable {
                     for item in reranked.prefix(cap) {
                         passages.append(SearchPassage(
                             pageNum: item.chunk.pageNumber,
-                            text: EmbeddingContract.stripControlCharacters(item.chunk.text),
+                            text: EmbeddingContract.sanitizePassage(item.chunk.text),
                             score: Self.round4(item.baseScore)
                         ))
                     }
                 } else if let fallback = fallbackChunks[key] {
                     passages.append(SearchPassage(
                         pageNum: fallback.pageNumber,
-                        text: EmbeddingContract.stripControlCharacters(fallback.text),
+                        text: EmbeddingContract.sanitizePassage(fallback.text),
                         score: Self.round4(paper.score)
                     ))
                 }
 
                 let topPage = passages.first?.pageNum
-                let topText = passages.first?.text ?? metadataText(paper.item)
+                let topText = passages.first?.text ?? EmbeddingContract.sanitizePassage(metadataText(paper.item))
 
                 return SearchHit(
                     itemKey: paper.item.key,
@@ -963,7 +988,7 @@ public struct VaultSearch: Sendable {
     }
 
     static func passageQualityMultiplier(text: String, pageNumber: Int) -> Double {
-        if EmbeddingContract.isGarbledControlText(text) || text.contains("\u{0000}") {
+        if EmbeddingContract.isGarbledControlText(text) || text.contains("\u{0000}") || EmbeddingContract.containsPDFNoise(text) {
             return 0.05
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

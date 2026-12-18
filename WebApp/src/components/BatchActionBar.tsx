@@ -1,6 +1,6 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
-import { openContextMenuAt } from "./ContextMenu"
+import { buildCollectionMenuItems, openContextMenuAt } from "./ContextMenu"
 import { batchOrganizeItems, purgeItems, restoreItems, showEditToast, trashItems } from "../edit-state"
 import { t } from "../i18n"
 import { bibtex, citeKey } from "../library"
@@ -20,24 +20,26 @@ export function BatchActionBar(): JSX.Element | null {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
     const cols = collectionsSignal.value
     if (cols.length === 0) return
+    const addMenu = buildCollectionMenuItems(
+      null,
+      (col) => void batchOrganizeItems(keys, { addCollections: [col.key] }, t("addedToCollection", col.name)),
+      (col) => t("addDirectlyToCollection", col.name),
+    )
+    const removeMenu = buildCollectionMenuItems(
+      null,
+      (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("collectionFallback")),
+      (col) => t("removeDirectlyFromCollection", col.name),
+    )
     openContextMenuAt(rect.left, rect.top - 8, [
       {
         type: "item",
         label: t("batchAddToCollection"),
-        children: cols.map((col) => ({
-          type: "item",
-          label: col.name,
-          onSelect: () => void batchOrganizeItems(keys, { addCollections: [col.key] }, t("addedToCollection", col.name)),
-        })),
+        children: addMenu,
       },
       {
         type: "item",
         label: t("batchRemoveFromCollection"),
-        children: cols.map((col) => ({
-          type: "item",
-          label: col.name,
-          onSelect: () => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("collectionFallback")),
-        })),
+        children: removeMenu,
       },
     ])
   }

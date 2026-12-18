@@ -394,11 +394,56 @@ button.disclosure:hover { color: var(--text); }
   letter-spacing: 0.02em;
   text-align: left;
 }
-.tag-panel-toggle:hover { background: var(--hover); color: var(--text-2); }
+.tag-panel-toggle:hover,
+.tag-panel-toggle.active { background: var(--hover); color: var(--text-2); }
 .tag-panel-count {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
   font-weight: 500;
+}
+.tag-panel-active-row {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tag-popover {
+  position: fixed;
+  z-index: 40;
+  width: 300px;
+  max-height: min(440px, calc(100vh - 28px));
+  display: flex;
+  flex-direction: column;
+  padding: 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--raised-strong) 92%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5);
+  backdrop-filter: blur(24px) saturate(1.5);
+  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 14px 34px rgba(0, 0, 0, 0.2);
+}
+.tag-popover .tag-search {
+  margin-top: 0;
+}
+.tag-popover .tag-cloud {
+  margin-top: 8px;
+  max-height: min(320px, 46vh);
+}
+.tag-popover-foot {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--hairline);
+  display: flex;
+  justify-content: flex-start;
+}
+.tag-id-toggle {
+  font-size: 11px;
+  color: var(--text-3);
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.tag-id-toggle:hover {
+  background: var(--hover);
+  color: var(--text-2);
 }
 .tag-clear-btn {
   flex: none;
@@ -1345,6 +1390,34 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .desk-search-status.error {
   color: var(--warn);
 }
+.desk-search-scope {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.desk-scope-badge {
+  font-size: 11px;
+  color: var(--text-3);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desk-scope-btn {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  white-space: nowrap;
+}
+.desk-scope-btn:hover {
+  filter: brightness(0.96);
+}
 
 .desk-active-tags {
   display: flex;
@@ -1412,6 +1485,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   padding: 14px 12px 48px;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
+}
+.desk-body.has-batch-bar {
+  padding-bottom: 92px;
 }
 .desk-body-inner {
   width: 100%;

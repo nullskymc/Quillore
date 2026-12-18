@@ -175,9 +175,21 @@ final class QuilloreHostView: NSView {
         }
     }
 
-    @objc private nonisolated func handleWindowStateNotification() {
+    @objc private nonisolated func handleWindowStateNotification(_ notification: Notification) {
+        let name = notification.name
         Task { @MainActor [weak self] in
-            self?.emitWindowState()
+            guard let self else { return }
+            self.emitWindowState()
+            if name == NSWindow.didBecomeKeyNotification,
+               self.detachedRequest == nil,
+               let window = self.window,
+               window.isKeyWindow {
+                let responderView = window.firstResponder as? NSView
+                let alreadyInWebView = responderView == self.webView || (responderView?.isDescendant(of: self.webView) ?? false)
+                if !alreadyInWebView {
+                    window.makeFirstResponder(self.webView)
+                }
+            }
         }
     }
 
@@ -235,7 +247,7 @@ final class QuilloreHostView: NSView {
         window.tabbingMode = .disallowed
 
         for name in names {
-            center.addObserver(self, selector: #selector(handleWindowStateNotification), name: name, object: window)
+            center.addObserver(self, selector: #selector(handleWindowStateNotification(_:)), name: name, object: window)
         }
         emitWindowState()
 

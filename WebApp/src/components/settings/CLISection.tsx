@@ -77,6 +77,7 @@ export function CLISection({
 
   const view = status ?? previewCLI
   const alreadyLinked = view.installed === "linked"
+  const isOtherLink = view.installed === "otherLink"
   const stateMeta = cliStateMeta(view)
 
   async function install(force: boolean) {
@@ -134,7 +135,9 @@ export function CLISection({
                     : t("installing")
                   : alreadyLinked
                     ? t("relink")
-                    : t("installCli")}
+                    : isOtherLink
+                      ? t("relinkToThisApp")
+                      : t("installCli")}
               </button>
               <button
                 type="button"
@@ -164,6 +167,14 @@ export function CLISection({
                 value={view.target}
                 mono
                 action={<CopyIconButton value={view.target} onError={setError} />}
+              />
+            ) : null}
+            {isOtherLink && view.bundledPath ? (
+              <FactRow
+                label={t("bundledAppLabel")}
+                value={view.bundledPath}
+                mono
+                action={<CopyIconButton value={view.bundledPath} onError={setError} />}
               />
             ) : null}
           </dl>

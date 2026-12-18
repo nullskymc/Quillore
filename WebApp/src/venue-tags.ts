@@ -99,7 +99,11 @@ export function abbreviateVenue(
 }
 
 const NOISE_CARD_TAGS = new Set(["ai-read", "unread", "read", "inbox", "to-read"])
-const ID_TAG_RE = /^(?:arxiv|doi)[:/]\S+$/i
+const ID_TAG_RE = /^(?:(?:arxiv|doi)[:/]\S+|\d{4}\.\d{4,5}(?:v\d+)?)$/i
+
+export function isIdentifierTag(tag: string): boolean {
+  return ID_TAG_RE.test(tag.trim())
+}
 
 export function visibleCardTags(tags: string[], venueBadge: string): string[] {
   const venueHead = venueBadge.split(/\s+'/)[0]?.toLowerCase() ?? ""
@@ -108,7 +112,7 @@ export function visibleCardTags(tags: string[], venueBadge: string): string[] {
     if (!clean) return false
     const lower = clean.toLowerCase()
     if (NOISE_CARD_TAGS.has(lower)) return false
-    if (ID_TAG_RE.test(clean)) return false
+    if (isIdentifierTag(clean)) return false
     // 若标签就是 "ACL 2026" / "ICLR-2023" 且卡片顶栏已展示对应会议胶囊，避免上下重复
     if (venueHead && lower.replace(/[-_\s]?(19|20)\d{2}$/, "") === venueHead) return false
     return true

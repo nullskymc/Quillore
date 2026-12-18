@@ -20,6 +20,7 @@ import {
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
+  selectedItemKeys,
   selectedTags,
   setDeskInspectorRatio,
   setDeskView,
@@ -158,9 +159,21 @@ export function TopicDesk(): JSX.Element {
   const [searchBusy, setSearchBusy] = useState(false)
   const [searchWarn, setSearchWarn] = useState<string | null>(null)
   const [searchErr, setSearchErr] = useState<string | null>(null)
+  const [searchAllScope, setSearchAllScope] = useState(false)
 
-  const collectionItems = itemsFor(collectionKey, "")
-  const baseItems = useMemo(() => collectionItems, [collectionKey, collectionItems.length])
+  useEffect(() => {
+    setSearchAllScope(false)
+  }, [collectionKey])
+
+  useEffect(() => {
+    if (!trimmedSearch && searchAllScope) {
+      setSearchAllScope(false)
+    }
+  }, [trimmedSearch, searchAllScope])
+
+  const effectiveCollectionKey = searchAllScope && trimmedSearch && !isTrash ? "all" : collectionKey
+  const collectionItems = itemsFor(effectiveCollectionKey, "")
+  const baseItems = useMemo(() => itemsFor(collectionKey, ""), [collectionKey, itemsFor(collectionKey, "").length])
   const availableYears = useMemo(
     () =>
       [...new Set(baseItems.map((item) => item.year).filter((y) => y > 0))].sort((a, b) => b - a),
@@ -183,7 +196,7 @@ export function TopicDesk(): JSX.Element {
       void queryLibrarySearch({
         text: trimmedSearch,
         mode: currentSearchMode,
-        collectionKey: isVirtualCollection(collectionKey) ? undefined : collectionKey,
+        collectionKey: isVirtualCollection(effectiveCollectionKey) ? undefined : effectiveCollectionKey,
         tag: activeTags.length > 0 ? activeTags[0] : undefined,
         yearSpec: yearFilter !== null ? String(yearFilter) : undefined,
         top: 50,
@@ -211,7 +224,7 @@ export function TopicDesk(): JSX.Element {
         })
     }, 220)
     return () => window.clearTimeout(timer)
-  }, [trimmedSearch, currentSearchMode, collectionKey, activeTagsKey, yearFilter, isTrash])
+  }, [trimmedSearch, currentSearchMode, effectiveCollectionKey, activeTagsKey, yearFilter, isTrash])
 
   const hitByKey = useMemo(() => {
     if (!backendHits || backendHits.length === 0) return undefined
@@ -240,14 +253,14 @@ export function TopicDesk(): JSX.Element {
       return ordered
     }
     const filtered = filterDeskItems(collectionItems)
-    if (collectionKey === "recent" || collectionKey === "trash") {
+    if (effectiveCollectionKey === "recent" || effectiveCollectionKey === "trash") {
       return filtered
     }
-    return sortLibraryItems(filtered, currentSortBy, currentSortDir, collectionKey)
+    return sortLibraryItems(filtered, currentSortBy, currentSortDir, effectiveCollectionKey)
   }, [
     usingBackendHits,
     backendHits,
-    collectionKey,
+    effectiveCollectionKey,
     activeTagsKey,
     yearFilter,
     rawSearchText,
@@ -423,6 +436,11 @@ export function TopicDesk(): JSX.Element {
   }
 
   const sidebarCollapsed = focusMode.value
+  const hasBatchBar = selectedItemKeys.value.length > 0
+  const searchPlaceholder =
+    collectionKey === "all"
+      ? t("deskFilterAllPlaceholder")
+      : t("deskFilterInScopePlaceholder", collectionName(collectionKey))
 
   return (
     <main className="pane desk" aria-label={collectionName(collectionKey)}>
@@ -453,7 +471,7 @@ export function TopicDesk(): JSX.Element {
                     deskFilterInput.current = el
                   }}
                   type="search"
-                  placeholder={t("deskFilterPlaceholder")}
+                  placeholder={searchPlaceholder}
                   value={rawSearchText}
                   spellcheck={false}
                   onInput={(event) => {
@@ -563,6 +581,20 @@ export function TopicDesk(): JSX.Element {
                         ? t("sortByRelevance")
                         : null}
               </span>
+              {collectionKey !== "all" ? (
+                <div className="desk-search-scope">
+                  <span className="desk-scope-badge">
+                    {t("searchScopeBadge", searchAllScope ? t("allPapers") : collectionName(collectionKey))}
+                  </span>
+                  <button
+                    type="button"
+                    className="desk-scope-btn"
+                    onClick={() => setSearchAllScope((prev) => !prev)}
+                  >
+                    {searchAllScope ? t("searchScopeBackAction", collectionName(collectionKey)) : t("searchScopeAllAction")}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -632,7 +664,7 @@ export function TopicDesk(): JSX.Element {
 
           <div
             ref={scrollRef}
-            className="desk-body scroll"
+            className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
             onScroll={(event) => {
               browseScrollTop.value = event.currentTarget.scrollTop
             }}

@@ -754,6 +754,89 @@ struct HybridSearchV2Tests {
         }
     }
 
+    @Test func relevanceThresholdFiltersWeakDenseHitsAndKeepsMetaMatches() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        let strongVec = VectorMath.l2Normalize([0.85, 0.52678, 0, 0])
+        let weakVec = VectorMath.l2Normalize([0.25, 0.96824, 0, 0])
+
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "STRONG", title: "Test-Time Entropy Adaptation", cite: "Strong2024", abstract: "adaptation")
+            try insertItem(db, key: "WEAK", title: "Unrelated Memory Architecture", cite: "Weak2024", abstract: "unrelated survey")
+            try insertItem(db, key: "METAONLY", title: "Test-Time Adaptation Meta Paper", cite: "Meta2024", abstract: "test-time adaptation")
+            try insertAttachment(db, key: "AS", item: "STRONG")
+            try insertAttachment(db, key: "AW", item: "WEAK")
+            try insertAttachment(db, key: "AM", item: "METAONLY")
+
+            try insertChunk(
+                db,
+                id: "s1",
+                item: "STRONG",
+                attachment: "AS",
+                page: 1,
+                index: 0,
+                text: "Clean adaptation snippet <latexit sha1_base64=\"abc\">AAAB7XicbVBNS8NAEJ3Ur1q/qh69LBbBU0lE1GPRi8cK9gOa</latexit> for entropy.",
+                vector: strongVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "w1",
+                item: "WEAK",
+                attachment: "AW",
+                page: 1,
+                index: 0,
+                text: "adaptation mentioned once in passing",
+                vector: weakVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "m1",
+                item: "METAONLY",
+                attachment: "AM",
+                page: 1,
+                index: 0,
+                text: "orthogonal body passage",
+                vector: weakVec,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "STRONG", title: "Test-Time Entropy Adaptation", abstract: "adaptation")
+            try insertFTSItem(db, itemKey: "WEAK", title: "Unrelated Memory Architecture", abstract: "unrelated survey")
+            try insertFTSItem(db, itemKey: "METAONLY", title: "Test-Time Adaptation Meta Paper", abstract: "test-time adaptation")
+        }
+
+        let hybrid = try VaultSearch(store: fixture.store).search(
+            query: "test-time adaptation",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .hybrid,
+            top: 10,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        let hybridKeys = Set(hybrid.results.map(\.itemKey))
+        #expect(hybridKeys.contains("STRONG"))
+        #expect(hybridKeys.contains("METAONLY"))
+        #expect(!hybridKeys.contains("WEAK"))
+
+        let strongHit = try #require(hybrid.results.first { $0.itemKey == "STRONG" })
+        #expect(!strongHit.text.contains("<latexit"))
+
+        let semantic = try VaultSearch(store: fixture.store).search(
+            query: "test-time adaptation",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .semantic,
+            top: 10,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(semantic.results.map(\.itemKey) == ["STRONG"])
+    }
+
     // MARK: - Test Helpers
 
     private struct VaultFixture {

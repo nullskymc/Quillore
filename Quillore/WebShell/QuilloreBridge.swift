@@ -39,7 +39,18 @@ final class QuilloreBridge: NSObject {
         let params = body["params"] as? [String: Any] ?? [:]
         switch method {
         case "version":
-            deliver(id: id, ok: true, result: ["version": QuilloreVersion.current], error: nil)
+            let info = AppBuildInfo.current
+            deliver(
+                id: id,
+                ok: true,
+                result: [
+                    "version": info.version,
+                    "build": info.build,
+                    "commit": info.commit,
+                    "buildDate": info.buildDate,
+                ],
+                error: nil
+            )
         case "ping":
             deliver(id: id, ok: true, result: ["pong": true], error: nil)
         case "settings.get":
@@ -1129,8 +1140,64 @@ private struct OpenedExternalURL: Encodable {
     var opened: Bool
 }
 
+private struct AppBuildInfo: Sendable {
+    var version: String
+    var build: String
+    var commit: String
+    var buildDate: String
+
+    private struct EmbeddedBuildInfo: Decodable {
+        var commit: String?
+        var buildDate: String?
+    }
+
+    static var current: AppBuildInfo {
+        let dict = Bundle.main.infoDictionary ?? [:]
+        let version = (dict["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty ?? QuilloreVersion.current
+        let build = (dict["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty ?? ""
+
+        let embedded: EmbeddedBuildInfo? = {
+            guard let url = Bundle.main.url(forResource: "BuildInfo", withExtension: "json"),
+                  let data = try? Data(contentsOf: url) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(EmbeddedBuildInfo.self, from: data)
+        }()
+
+        let commit = embedded?.commit?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? (dict["QuilloreGitCommit"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? ""
+        var buildDate = embedded?.buildDate?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? (dict["QuilloreBuildDate"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? ""
+        if buildDate.isEmpty,
+           let exeURL = Bundle.main.executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: exeURL.path),
+           let modDate = attrs[.modificationDate] as? Date {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd HH:mm"
+            buildDate = fmt.string(from: modDate)
+        }
+        return AppBuildInfo(version: version, build: build, commit: commit, buildDate: buildDate)
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        isEmpty ? nil : self
+    }
+}
+
 private struct ExtendedSettingsSnapshot: Encodable {
     var appVersion: String
+    var appBuild: String
+    var gitCommit: String
+    var buildDate: String
     var vault: VaultSnapshot
     var autoExportBib: [AutoExportBibRule]
 }
@@ -1141,8 +1208,12 @@ private enum SettingsBridge {
         do {
             let store = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
             let rules = (try? store.autoExportBibRules()) ?? []
+            let info = AppBuildInfo.current
             let snapshot = ExtendedSettingsSnapshot(
-                appVersion: QuilloreVersion.current,
+                appVersion: info.version,
+                appBuild: info.build,
+                gitCommit: info.commit,
+                buildDate: info.buildDate,
                 vault: VaultInspector.inspect(try store.vaultRoot()),
                 autoExportBib: rules
             )

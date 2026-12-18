@@ -1,7 +1,7 @@
 import type { JSX } from "preact"
 import { useState } from "preact/hooks"
 import { copyToClipboard } from "./Annotations"
-import { openContextMenu } from "./ContextMenu"
+import { buildCollectionMenuItems, openContextMenu } from "./ContextMenu"
 import {
   addItemCollection,
   openEditItemModal,
@@ -89,8 +89,22 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
   const isTrashed = item.trashedAt != null
   const pdf = primaryPdf(item)
   const cols = collectionsSignal.value
-  const addCols = cols.filter((col) => !item.collectionKeys.includes(col.key))
-  const removeCols = cols.filter((col) => item.collectionKeys.includes(col.key))
+  const addSet = new Set(cols.filter((col) => !item.collectionKeys.includes(col.key)).map((col) => col.key))
+  const removeSet = new Set(cols.filter((col) => item.collectionKeys.includes(col.key)).map((col) => col.key))
+  const addMenu = addSet.size > 0
+    ? buildCollectionMenuItems(
+        addSet,
+        (col) => addItemCollection(item.key, col.key),
+        (col) => t("addDirectlyToCollection", col.name),
+      )
+    : []
+  const removeMenu = removeSet.size > 0
+    ? buildCollectionMenuItems(
+        removeSet,
+        (col) => removeItemCollection(item.key, col.key),
+        (col) => t("removeDirectlyFromCollection", col.name),
+      )
+    : []
 
   if (isTrashed) {
     openContextMenu(event, [
@@ -110,29 +124,21 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
     },
     { type: "separator" },
     { type: "item", label: t("editItemInfoDots"), onSelect: () => openEditItemModal(item) },
-    ...(addCols.length > 0
+    ...(addMenu.length > 0
       ? [
           {
             type: "item" as const,
             label: t("addToCollection"),
-            children: addCols.map((col) => ({
-              type: "item" as const,
-              label: col.name,
-              onSelect: () => addItemCollection(item.key, col.key),
-            })),
+            children: addMenu,
           },
         ]
       : []),
-    ...(removeCols.length > 0
+    ...(removeMenu.length > 0
       ? [
           {
             type: "item" as const,
             label: t("batchRemoveFromCollection"),
-            children: removeCols.map((col) => ({
-              type: "item" as const,
-              label: col.name,
-              onSelect: () => removeItemCollection(item.key, col.key),
-            })),
+            children: removeMenu,
           },
         ]
       : []),
@@ -300,8 +306,12 @@ function PaperRow({
           aria-pressed={selected}
           onClick={(event) => {
             event.stopPropagation()
-            if (event.shiftKey) rangeSelectDesk(item.key, orderedKeys)
-            else toggleDeskSelection(item.key)
+            if (event.shiftKey) {
+              rangeSelectDesk(item.key, orderedKeys)
+            } else {
+              if (!selected) deskActiveKey.value = item.key
+              toggleDeskSelection(item.key)
+            }
           }}
         >
           {selected ? <CheckIcon size={11} /> : null}
@@ -529,8 +539,12 @@ function MinimalCard({
         aria-pressed={selected}
         onClick={(event) => {
           event.stopPropagation()
-          if (event.shiftKey) rangeSelectDesk(item.key, orderedKeys)
-          else toggleDeskSelection(item.key)
+          if (event.shiftKey) {
+            rangeSelectDesk(item.key, orderedKeys)
+          } else {
+            if (!selected) deskActiveKey.value = item.key
+            toggleDeskSelection(item.key)
+          }
         }}
       >
         {selected ? <CheckIcon size={11} /> : null}

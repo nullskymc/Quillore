@@ -175,6 +175,7 @@ function triggerShortcutKey(key: string): boolean {
 }
 
 function onKeyDown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
   const mod = event.metaKey || event.ctrlKey
   if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
     event.preventDefault()
@@ -211,7 +212,18 @@ function onKeyDown(event: KeyboardEvent): void {
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
         event.preventDefault()
-        const currentIdx = deskActiveKey.value ? keys.indexOf(deskActiveKey.value) : -1
+        const selected = selectedItemKeys.value
+        let anchorKey = deskActiveKey.value
+        if ((!anchorKey || !keys.includes(anchorKey)) && selected.length > 0) {
+          for (let i = selected.length - 1; i >= 0; i -= 1) {
+            const candidate = selected[i]
+            if (candidate && keys.includes(candidate)) {
+              anchorKey = candidate
+              break
+            }
+          }
+        }
+        const currentIdx = anchorKey ? keys.indexOf(anchorKey) : -1
         let nextIdx: number
         if (currentIdx < 0) {
           nextIdx = event.key === "ArrowDown" ? 0 : keys.length - 1
@@ -222,6 +234,7 @@ function onKeyDown(event: KeyboardEvent): void {
         }
         const nextKey = keys[nextIdx]
         if (nextKey) {
+          if (selected.length > 0) clearDeskSelection()
           deskActiveKey.value = nextKey
           document.querySelector(`[data-paper-key="${nextKey}"]`)?.scrollIntoView({ block: "nearest" })
         }

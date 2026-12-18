@@ -16,8 +16,22 @@ const readerShortcuts: { keys: string[]; labelKey: MessageKey }[] = [
   { keys: ["⌘", "⇧", "[ ]"], labelKey: "shortcutSwitchTabs" },
 ]
 
-export function AboutSection({ version, inApp }: { version: string | null; inApp: boolean }) {
+export function AboutSection({
+  version,
+  build,
+  commit,
+  buildDate,
+  inApp,
+}: {
+  version: string | null
+  build?: string | null
+  commit?: string | null
+  buildDate?: string | null
+  inApp: boolean
+}) {
   const versionText = inApp ? displayText(version) : "dev"
+  const badgeText = inApp && version ? (build ? `v${version} (${build})` : `v${version}`) : versionText
+  const buildCommitValue = [build ? `build ${build}` : "", commit ?? ""].filter(Boolean).join(" · ")
 
   return (
     <div className="settings-stack">
@@ -29,12 +43,37 @@ export function AboutSection({ version, inApp }: { version: string | null; inApp
           <div className="s-about-title-row">
             <h3 className="s-about-title">Quillore</h3>
             <StatusPill tone="accent" dot={false}>
-              <span className="mono">{inApp && version ? `v${version}` : versionText}</span>
+              <span className="mono">{badgeText}</span>
             </StatusPill>
           </div>
           <p className="s-about-tagline">{t("aboutTagline")}</p>
         </div>
       </div>
+
+      {inApp && (buildCommitValue || buildDate) ? (
+        <SettingsGroup title={t("version")}>
+          <div className="s-card">
+            <dl className="s-facts">
+              {buildCommitValue ? (
+                <FactRow
+                  label={t("aboutBuildLabel")}
+                  value={buildCommitValue}
+                  mono
+                  action={<CopyIconButton value={buildCommitValue} />}
+                />
+              ) : null}
+              {buildDate ? (
+                <FactRow
+                  label={t("aboutBuildDateLabel")}
+                  value={buildDate}
+                  mono
+                  action={<CopyIconButton value={buildDate} />}
+                />
+              ) : null}
+            </dl>
+          </div>
+        </SettingsGroup>
+      ) : null}
 
       <SettingsGroup title={t("aboutConfigPathsTitle")}>
         <div className="s-card">

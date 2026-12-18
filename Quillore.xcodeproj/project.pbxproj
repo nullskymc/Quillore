@@ -130,6 +130,7 @@
 				QS1000000000000000000003 /* Resources */,
 				QS1000000000000000000004 /* Copy Web Dist */,
 				QS1000000000000000000005 /* Embed CLI */,
+				QS1000000000000000000006 /* Embed Build Info */,
 			);
 			buildRules = (
 			);
@@ -225,6 +226,22 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "/bin/sh \"${SRCROOT}/Quillore/Scripts/embed-cli.sh\"\n";
+		};
+		QS1000000000000000000006 /* Embed Build Info */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Build Info";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BuildInfo.json",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"${SRCROOT}/Quillore/Scripts/embed-build-info.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

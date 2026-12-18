@@ -89,6 +89,9 @@ export function SettingsPanel() {
   const dialog = useRef<HTMLDivElement>(null)
   const [section, setSection] = useState<SettingsSectionId>("general")
   const [appVersion, setAppVersion] = useState<string | null>(null)
+  const [appBuild, setAppBuild] = useState<string | null>(null)
+  const [gitCommit, setGitCommit] = useState<string | null>(null)
+  const [buildDate, setBuildDate] = useState<string | null>(null)
   const [vault, setVault] = useState<VaultStatus>(emptyVault)
   const [loaded, setLoaded] = useState(!inApp)
   const [busy, setBusy] = useState<"vault" | null>(null)
@@ -130,6 +133,9 @@ export function SettingsPanel() {
         if (cancelled) return
         const snapshot = result as SettingsSnapshot
         setAppVersion(snapshot.appVersion)
+        setAppBuild(snapshot.appBuild?.trim() || null)
+        setGitCommit(snapshot.gitCommit?.trim() || null)
+        setBuildDate(snapshot.buildDate?.trim() || null)
         setVault(snapshot.vault)
         setLoaded(true)
       })
@@ -351,7 +357,15 @@ export function SettingsPanel() {
               />
             ) : null}
 
-            {section === "about" ? <AboutSection version={appVersion} inApp={inApp} /> : null}
+            {section === "about" ? (
+              <AboutSection
+                version={appVersion}
+                build={appBuild}
+                commit={gitCommit}
+                buildDate={buildDate}
+                inApp={inApp}
+              />
+            ) : null}
           </div>
         </section>
       </div>

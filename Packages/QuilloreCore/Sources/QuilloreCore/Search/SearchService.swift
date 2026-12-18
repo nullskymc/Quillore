@@ -656,7 +656,7 @@ public actor QuilloreSearchService {
     }
 
     private static func clip(_ text: String) -> String {
-        let collapsed = text.split { $0.isNewline }.joined(separator: " ")
+        let collapsed = EmbeddingContract.sanitizePassage(text)
         if collapsed.count <= 280 { return collapsed }
         return String(collapsed.prefix(280)) + "…"
     }

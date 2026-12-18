@@ -356,9 +356,12 @@ export function NotionNoteEditor({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
+  const readerColRef = useRef<HTMLDivElement>(null)
   const previewContainerRef = useRef<HTMLDivElement | null>(null)
   const outlineWrapRef = useRef<HTMLDivElement>(null)
   const saveTimerRef = useRef<number>(0)
+  const scrollSyncLockRef = useRef<"editor" | "preview" | null>(null)
+  const scrollLockRafRef = useRef<number>(0)
   const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
   const activeTargetRef = useRef<{ itemKey: string; noteKey: string | null }>({
     itemKey: item.key,
@@ -420,7 +423,43 @@ export function NotionNoteEditor({
     return () => window.removeEventListener("mousedown", onDown)
   }, [outlineOpen])
 
-  useEffect(() => () => window.clearTimeout(saveTimerRef.current), [])
+  useEffect(() => () => {
+    window.clearTimeout(saveTimerRef.current)
+    window.cancelAnimationFrame(scrollLockRafRef.current)
+  }, [])
+
+  function syncScrollRatio(source: "editor" | "preview") {
+    if (mode !== "split") return
+    const editor = textareaRef.current
+    const preview = readerColRef.current
+    if (!editor || !preview) return
+    if (scrollSyncLockRef.current && scrollSyncLockRef.current !== source) return
+
+    scrollSyncLockRef.current = source
+    window.cancelAnimationFrame(scrollLockRafRef.current)
+    scrollLockRafRef.current = window.requestAnimationFrame(() => {
+      scrollSyncLockRef.current = null
+    })
+
+    const from = source === "editor" ? editor : preview
+    const to = source === "editor" ? preview : editor
+    const fromMax = from.scrollHeight - from.clientHeight
+    const toMax = to.scrollHeight - to.clientHeight
+    if (fromMax <= 0 || toMax <= 0) {
+      to.scrollTop = 0
+      return
+    }
+    const ratio = Math.min(1, Math.max(0, from.scrollTop / fromMax))
+    to.scrollTop = Math.round(ratio * toMax)
+  }
+
+  useEffect(() => {
+    if (mode !== "split") return
+    const raf = window.requestAnimationFrame(() => {
+      syncScrollRatio("editor")
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [mode, activeNote?.key])
 
   // Preserve PDF excerpt / figure insertion into active note
   useEffect(() => {
@@ -1278,6 +1317,7 @@ export function NotionNoteEditor({
               : "Write notes… Type / for blocks (headings, math, tables, code), or [[ to cite a paper…"
           }
           value={docBody}
+          onScroll={() => syncScrollRatio("editor")}
           onInput={(e) => handleBodyInput(e.currentTarget.value, e.currentTarget.selectionStart)}
           onKeyDown={handleBodyKeyDown}
           onBlur={() => {
@@ -1363,7 +1403,9 @@ export function NotionNoteEditor({
 
   const readerSurface = (
     <div
+      ref={readerColRef}
       className="notion-reader-col scroll"
+      onScroll={() => syncScrollRatio("preview")}
       onDblClick={(event) => {
         if (mode !== "read") return
         const target = event.target as HTMLElement | null
