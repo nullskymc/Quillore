@@ -2198,6 +2198,11 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
                     await self?.createAnnotation(from: draft, type: "highlight", comment: nil, openCardAfter: false, excerptToNote: true)
                 }
             },
+            onFormulaToNote: { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.createAnnotation(from: draft, type: "highlight", comment: nil, openCardAfter: false, excerptToNote: true, asFormula: true)
+                }
+            },
             onCopy: { [weak self] in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(draft.text, forType: .string)
@@ -2323,7 +2328,8 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         color: String? = nil,
         comment: String?,
         openCardAfter: Bool,
-        excerptToNote: Bool = false
+        excerptToNote: Bool = false,
+        asFormula: Bool = false
     ) async {
         guard let attachmentKey = currentAttachmentKey else { return }
         dismissPopover()
@@ -2356,6 +2362,7 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
                     "pageLabel": created.pageLabel,
                     "type": created.type,
                     "text": created.text ?? draft.text,
+                    "asFormula": asFormula,
                 ])
             }
             if openCardAfter {
@@ -2541,6 +2548,7 @@ private struct PDFSelectionMenuView: View {
     let onUnderline: () -> Void
     let onComment: () -> Void
     let onExcerptToNote: () -> Void
+    let onFormulaToNote: () -> Void
     let onCopy: () -> Void
 
     var body: some View {
@@ -2581,6 +2589,16 @@ private struct PDFSelectionMenuView: View {
                 .buttonStyle(.borderless)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
+
+            Button {
+                onFormulaToNote()
+            } label: {
+                Label(L10n.tr("pdfFormulaToNote"), systemImage: "function")
+                    .labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
 
             Button {
                 onCopy()

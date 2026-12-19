@@ -38,6 +38,7 @@ public enum L10n {
         "pdfUnderline": ("下划线", "Underline"),
         "pdfComment": ("评论", "Comment"),
         "pdfExcerptToNote": ("摘录到手记", "Excerpt to Note"),
+        "pdfFormulaToNote": ("引入公式", "To Formula"),
         "pdfCopy": ("复制", "Copy"),
         "pdfCopyScreenshot": ("复制截图", "Copy Image"),
         "pdfPinAsCover": ("设为卡片封面", "Pin as Cover"),

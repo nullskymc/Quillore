@@ -263,9 +263,16 @@ export function availabilityLabel(state: Availability): string {
   }
 }
 
-/** First PDF, which is the reader's default and the list row's status. */
+/** Primary PDF: explicit `primaryAttachmentKey` (if still a PDF), else `paper.pdf`, else first PDF. */
 export function primaryPdf(item: LibraryItem): Attachment | null {
-  return item.attachments.find((attachment) => attachmentKind(attachment) === "pdf") ?? null
+  const pdfs = item.attachments.filter((attachment) => attachmentKind(attachment) === "pdf")
+  if (pdfs.length === 0) return null
+  if (item.primaryAttachmentKey) {
+    const explicit = pdfs.find((attachment) => attachment.key === item.primaryAttachmentKey)
+    if (explicit) return explicit
+  }
+  const namedPaper = pdfs.find((attachment) => attachment.filename === "paper.pdf")
+  return namedPaper ?? pdfs[0] ?? null
 }
 
 export function kindLabel(kind: ItemKind): string {

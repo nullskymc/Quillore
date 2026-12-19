@@ -359,6 +359,9 @@ struct AttachCommand: ParsableCommand {
         abstract: "Attach a local PDF to an item or delete an attachment.",
         subcommands: [
             AttachAddCommand.self,
+            AttachAddLinkCommand.self,
+            AttachRenameCommand.self,
+            AttachSetPrimaryCommand.self,
             AttachDeleteCommand.self,
         ]
     )
@@ -367,28 +370,117 @@ struct AttachCommand: ParsableCommand {
 struct AttachAddCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "add",
-        abstract: "Copy a local PDF into an item's folder and attach it."
+        abstract: "Copy a local file (PDF, slides, images, etc.) into an item's folder and attach it."
     )
 
     @Argument(help: "Zotero key, citation key, or arXiv id.")
     var id: String
 
-    @Argument(help: "Local path to the PDF file.")
-    var pdfPath: String
+    @Argument(help: "Local path to the file.")
+    var filePath: String
+
+    @Option(name: .long, help: "Optional display title for the attachment.")
+    var title: String?
 
     @OptionGroup var library: LibraryGlobalOptions
 
     func run() throws {
         try LibraryCLI.run(json: library.json) {
             let store = try LibraryCLI.open(library.vault)
-            let expanded = (pdfPath as NSString).expandingTildeInPath
+            let expanded = (filePath as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded)
-            let key = try store.attachLocalPDF(itemKey: id, sourceURL: url)
+            let key = try store.attachLocalFile(itemKey: id, sourceURL: url, title: title)
             let detail = try store.show(id: id)
             if library.json {
                 try LibraryCLI.writeJSONObject(["attachment_key": key, "item_key": detail.itemKey])
             } else if !library.quiet {
                 print(key)
+            }
+        }
+    }
+}
+
+struct AttachAddLinkCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "add-link",
+        abstract: "Attach an external web URL (linked_url) to an item."
+    )
+
+    @Argument(help: "Zotero key, citation key, or arXiv id.")
+    var id: String
+
+    @Argument(help: "HTTP or HTTPS URL.")
+    var url: String
+
+    @Option(name: .long, help: "Optional display title for the link.")
+    var title: String?
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() throws {
+        try LibraryCLI.run(json: library.json) {
+            let store = try LibraryCLI.open(library.vault)
+            let key = try store.addLinkAttachment(itemKey: id, url: url, title: title)
+            let detail = try store.show(id: id)
+            if library.json {
+                try LibraryCLI.writeJSONObject(["attachment_key": key, "item_key": detail.itemKey])
+            } else if !library.quiet {
+                print(key)
+            }
+        }
+    }
+}
+
+struct AttachRenameCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "rename",
+        abstract: "Rename an attachment's display title."
+    )
+
+    @Argument(help: "Attachment Zotero key.")
+    var attachmentKey: String
+
+    @Option(name: .long, help: "New display title.")
+    var title: String
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() throws {
+        try LibraryCLI.run(json: library.json) {
+            let store = try LibraryCLI.open(library.vault)
+            try store.renameAttachment(attachmentKey: attachmentKey, title: title)
+            if library.json {
+                try LibraryCLI.writeJSONObject(["attachment_key": attachmentKey, "title": title])
+            } else if !library.quiet {
+                print("renamed \(attachmentKey)")
+            }
+        }
+    }
+}
+
+struct AttachSetPrimaryCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "set-primary",
+        abstract: "Set a PDF attachment as the item's primary PDF."
+    )
+
+    @Argument(help: "Zotero key, citation key, or arXiv id.")
+    var id: String
+
+    @Argument(help: "PDF attachment Zotero key.")
+    var attachmentKey: String
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() throws {
+        try LibraryCLI.run(json: library.json) {
+            let store = try LibraryCLI.open(library.vault)
+            try store.setPrimaryAttachment(itemKey: id, attachmentKey: attachmentKey)
+            let detail = try store.show(id: id)
+            if library.json {
+                try LibraryCLI.writeJSONObject(["item_key": detail.itemKey, "primary_attachment_key": attachmentKey])
+            } else if !library.quiet {
+                print("primary \(attachmentKey)")
             }
         }
     }

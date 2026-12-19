@@ -1,0 +1,236 @@
+import { WidgetType, type EditorView } from "@codemirror/view"
+import katex from "katex"
+
+export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
+export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
+
+export class MathWidget extends WidgetType {
+  constructor(
+    readonly tex: string,
+    readonly displayMode: boolean,
+    readonly pos: number,
+    readonly livePreview = false,
+  ) {
+    super()
+  }
+
+  eq(other: MathWidget): boolean {
+    return (
+      other.tex === this.tex &&
+      other.displayMode === this.displayMode &&
+      other.livePreview === this.livePreview &&
+      other.pos === this.pos
+    )
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement(this.displayMode ? "div" : "span")
+    el.className = this.livePreview
+      ? "cm-math-preview-live"
+      : this.displayMode
+        ? "cm-math-block"
+        : "cm-math-inline"
+    try {
+      katex.render(this.tex.trim() || "\\text{…}", el, {
+        displayMode: this.displayMode,
+        throwOnError: false,
+        strict: "ignore",
+      })
+    } catch {
+      el.textContent = this.tex
+    }
+    if (!this.livePreview) {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault()
+        view.focus()
+        view.dispatch({ selection: { anchor: this.pos } })
+      })
+    }
+    return el
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}
+
+export class CheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly bracketFrom: number,
+  ) {
+    super()
+  }
+
+  eq(other: CheckboxWidget): boolean {
+    return other.checked === this.checked && other.bracketFrom === this.bracketFrom
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const input = document.createElement("input")
+    input.type = "checkbox"
+    input.className = "cm-md-checkbox"
+    input.checked = this.checked
+    input.addEventListener("mousedown", (e) => {
+      e.preventDefault()
+      const next = this.checked ? "[ ]" : "[x]"
+      view.dispatch({
+        changes: { from: this.bracketFrom, to: this.bracketFrom + 3, insert: next },
+      })
+    })
+    return input
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}
+
+export class HrWidget extends WidgetType {
+  constructor(readonly pos: number) {
+    super()
+  }
+
+  eq(other: HrWidget): boolean {
+    return other.pos === this.pos
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement("div")
+    el.className = "cm-md-hr"
+    el.addEventListener("mousedown", (e) => {
+      e.preventDefault()
+      view.focus()
+      view.dispatch({ selection: { anchor: this.pos } })
+    })
+    return el
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}
+
+export class ImageWidget extends WidgetType {
+  constructor(
+    readonly src: string,
+    readonly alt: string,
+    readonly pos: number,
+  ) {
+    super()
+  }
+
+  eq(other: ImageWidget): boolean {
+    return other.src === this.src && other.alt === this.alt && other.pos === this.pos
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("div")
+    wrap.className = "cm-md-img-wrap"
+    const img = document.createElement("img")
+    img.className = "cm-md-img"
+    img.src = this.src
+    img.alt = this.alt
+    img.loading = "lazy"
+    wrap.appendChild(img)
+    wrap.addEventListener("mousedown", (e) => {
+      e.preventDefault()
+      view.focus()
+      view.dispatch({ selection: { anchor: this.pos } })
+    })
+    return wrap
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}
+
+export class LinkWidget extends WidgetType {
+  constructor(
+    readonly label: string,
+    readonly href: string,
+    readonly wikiKey: string | null,
+    readonly pos: number,
+    readonly onOpen: () => LinkHandler,
+    readonly onHover: () => WikiHoverHandler,
+  ) {
+    super()
+  }
+
+  eq(other: LinkWidget): boolean {
+    return (
+      other.label === this.label &&
+      other.href === this.href &&
+      other.wikiKey === this.wikiKey &&
+      other.pos === this.pos
+    )
+  }
+
+  toDOM(): HTMLElement {
+    const a = document.createElement("a")
+    a.className = this.wikiKey ? "cm-md-wiki wiki-link" : "cm-md-link"
+    a.textContent = this.label
+    a.href = this.href
+    if (this.wikiKey) {
+      a.setAttribute("data-cite-key", this.wikiKey)
+      a.addEventListener("mouseenter", () => {
+        this.onHover()(this.wikiKey, a)
+      })
+      a.addEventListener("mouseleave", () => {
+        this.onHover()(null, a)
+      })
+    }
+    a.addEventListener("click", (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      this.onOpen()(this.href, this.wikiKey, a, e)
+    })
+    return a
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}
+
+export class TableWidget extends WidgetType {
+  constructor(
+    readonly rows: string[][],
+    readonly pos: number,
+  ) {
+    super()
+  }
+
+  eq(other: TableWidget): boolean {
+    return other.pos === this.pos && JSON.stringify(other.rows) === JSON.stringify(this.rows)
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("div")
+    wrap.className = "cm-md-table-wrap"
+    const table = document.createElement("table")
+    table.className = "cm-md-table"
+    this.rows.forEach((cells, rIdx) => {
+      const tr = document.createElement("tr")
+      const tag = rIdx === 0 ? "th" : "td"
+      cells.forEach((cell) => {
+        const td = document.createElement(tag)
+        td.textContent = cell.trim()
+        tr.appendChild(td)
+      })
+      table.appendChild(tr)
+    })
+    wrap.appendChild(table)
+    wrap.addEventListener("mousedown", (e) => {
+      e.preventDefault()
+      view.focus()
+      view.dispatch({ selection: { anchor: this.pos } })
+    })
+    return wrap
+  }
+
+  ignoreEvent(): boolean {
+    return true
+  }
+}

@@ -1,3 +1,4 @@
+import { IconButton, TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   highlightColor,
@@ -654,11 +655,11 @@ export function PdfView({
       {notice ? <div className="pdf-inline-notice">{notice}</div> : null}
       {findOpen ? (
         <div className="pdf-find-bar" role="search">
-          <SearchIcon size={13} />
-          <input
+          <TextField.Root
             ref={findInputRef}
+            size="1"
             type="text"
-            className="pdf-find-input"
+            className="pdf-find-field"
             placeholder={t("findPlaceholder")}
             value={findText}
             spellcheck={false}
@@ -672,7 +673,11 @@ export function PdfView({
                 stepFind(event.shiftKey ? "prev" : "next")
               }
             }}
-          />
+          >
+            <TextField.Slot>
+              <SearchIcon size={13} />
+            </TextField.Slot>
+          </TextField.Root>
           <span className="pdf-find-count">
             {findText.trim()
               ? findResult.total > 0
@@ -680,35 +685,41 @@ export function PdfView({
                 : t("findNoMatches")
               : ""}
           </span>
-          <button
+          <IconButton
             type="button"
-            className="pdf-tool-btn"
+            size="1"
+            variant="ghost"
+            color="gray"
             aria-label={t("findPrev")}
             title={t("findPrev")}
             disabled={findResult.total === 0}
             onClick={() => stepFind("prev")}
           >
             <ChevronLeftIcon size={13} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             type="button"
-            className="pdf-tool-btn"
+            size="1"
+            variant="ghost"
+            color="gray"
             aria-label={t("findNext")}
             title={t("findNext")}
             disabled={findResult.total === 0}
             onClick={() => stepFind("next")}
           >
             <ChevronRightIcon size={13} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             type="button"
-            className="pdf-tool-btn"
+            size="1"
+            variant="ghost"
+            color="gray"
             aria-label={t("findClose")}
             title={t("findClose")}
             onClick={closeFind}
           >
             <CloseIcon size={12} />
-          </button>
+          </IconButton>
         </div>
       ) : null}
       <div className="pdf-body">

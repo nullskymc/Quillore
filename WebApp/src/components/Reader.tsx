@@ -1,3 +1,4 @@
+import { Button, IconButton, TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -57,10 +58,10 @@ function NoPdfStudioStage({ item }: { item: LibraryItem }) {
         <p className="authors">{authorFull(item.authors)}</p>
         {item.abstract.trim() ? <p className="prose">{item.abstract}</p> : <p className="muted">{t("noAbstract")}</p>}
         <div className="studio-no-pdf-actions">
-          <button type="button" className="tool-btn primary" onClick={() => void attachPdfToItem(item.key)}>
+          <Button type="button" size="2" variant="solid" onClick={() => void attachPdfToItem(item.key)}>
             <PaperclipIcon size={13} />
             {t("attachPdf")}
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -330,36 +331,40 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           ) : null}
 
           {pdfAttachments.length > 1 && activePdf ? (
-            <button type="button" className="studio-pdf-switch" onClick={openAttachmentPicker}>
+            <Button type="button" size="1" variant="soft" color="gray" onClick={openAttachmentPicker}>
               <DocIcon size={12} />
               <span>{activePdf.title || activePdf.filename || "PDF"}</span>
               <ChevronIcon open={false} size={10} />
-            </button>
+            </Button>
           ) : null}
         </div>
 
         <div className="studio-top-center">
           <div className="studio-history-group">
-            <button
+            <IconButton
               type="button"
-              className="studio-icon-btn"
+              size="1"
+              variant="ghost"
+              color="gray"
               title={t("jumpBack")}
               aria-label={t("jumpBack")}
               disabled={!pdfReady || !pdfState.canGoBack}
               onClick={() => void callBridge("pdf.goBack").catch(() => {})}
             >
               <ChevronLeftIcon size={13} />
-            </button>
-            <button
+            </IconButton>
+            <IconButton
               type="button"
-              className="studio-icon-btn"
+              size="1"
+              variant="ghost"
+              color="gray"
               title={t("jumpForward")}
               aria-label={t("jumpForward")}
               disabled={!pdfReady || !pdfState.canGoForward}
               onClick={() => void callBridge("pdf.goForward").catch(() => {})}
             >
               <ChevronRightIcon size={13} />
-            </button>
+            </IconButton>
           </div>
 
           {editingPage ? (
@@ -370,14 +375,15 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 commitPageEdit()
               }}
             >
-              <input
+              <TextField.Root
                 ref={pageInputRef}
+                size="1"
                 type="text"
                 inputMode="numeric"
-                className="pdf-page-input"
+                className="studio-page-input"
                 value={pageDraft}
                 title={t("pageInputHint")}
-                onInput={(e) => setPageDraft(e.currentTarget.value)}
+                onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
                 onBlur={commitPageEdit}
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
@@ -389,33 +395,40 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               <span className="studio-page-total">/ {pdfState.pageCount}</span>
             </form>
           ) : (
-            <button
+            <Button
               type="button"
-              className="studio-page-pill"
+              size="1"
+              variant="ghost"
+              color="gray"
+              className="studio-page-btn"
               disabled={!pdfReady || pdfState.pageCount === 0}
               title={t("pageInputHint")}
               onClick={beginPageEdit}
             >
               {pdfReady && pdfState.pageCount > 0 ? `${pdfState.currentPage} / ${pdfState.pageCount}` : "—"}
-            </button>
+            </Button>
           )}
 
-          <button
+          <Button
             type="button"
-            className="studio-zoom-menu-btn"
+            size="1"
+            variant="soft"
+            color="gray"
             disabled={!pdfReady}
             title={t("viewAndPaperMenu")}
             onClick={openViewAndPaperMenu}
           >
             <span>{pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"}</span>
             <ChevronIcon open={false} size={10} />
-          </button>
+          </Button>
         </div>
 
         <div className="studio-top-right">
-          <button
+          <IconButton
             type="button"
-            className={outlineOpen ? "studio-icon-btn active" : "studio-icon-btn"}
+            size="1"
+            variant={outlineOpen ? "soft" : "ghost"}
+            color={outlineOpen ? "indigo" : "gray"}
             aria-pressed={outlineOpen}
             title={outlineOpen ? t("hideOutline") : t("showOutline")}
             aria-label={t("outline")}
@@ -423,10 +436,12 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             onClick={() => setOutlineSidebarOpen(!outlineOpen)}
           >
             <OutlineIcon size={14} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             type="button"
-            className={findOpen ? "studio-icon-btn active" : "studio-icon-btn"}
+            size="1"
+            variant={findOpen ? "soft" : "ghost"}
+            color={findOpen ? "indigo" : "gray"}
             aria-pressed={findOpen}
             title={t("findInPdf")}
             aria-label={t("findInPdf")}
@@ -440,10 +455,12 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             }}
           >
             <SearchIcon size={14} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             type="button"
-            className={pdfState.areaSelectMode ? "studio-icon-btn active" : "studio-icon-btn"}
+            size="1"
+            variant={pdfState.areaSelectMode ? "soft" : "ghost"}
+            color={pdfState.areaSelectMode ? "indigo" : "gray"}
             aria-pressed={pdfState.areaSelectMode === true}
             title={t("areaSelectTool")}
             aria-label={t("areaSelectTool")}
@@ -453,24 +470,28 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             }
           >
             <CropIcon size={14} />
-          </button>
+          </IconButton>
 
           {item ? (
             <>
-              <button
+              <Button
                 type="button"
-                className="studio-cite-btn"
+                size="1"
+                variant="soft"
+                color="gray"
                 title={t("copyCitation")}
                 aria-label={t("quickCite")}
                 onClick={openCiteMenu}
               >
-                <CopyIcon size={13} />
+                <CopyIcon size={12} />
                 <span>{t("quickCite")}</span>
                 <ChevronIcon open={false} size={10} />
-              </button>
-              <button
+              </Button>
+              <IconButton
                 type="button"
-                className={companion && activeCompTab === "overview" ? "studio-icon-btn active" : "studio-icon-btn"}
+                size="1"
+                variant={companion && activeCompTab === "overview" ? "soft" : "ghost"}
+                color={companion && activeCompTab === "overview" ? "indigo" : "gray"}
                 aria-pressed={companion && activeCompTab === "overview"}
                 title={t("companionTabOverview")}
                 aria-label={t("companionTabOverview")}
@@ -483,20 +504,22 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 }}
               >
                 <InfoIcon size={14} />
-              </button>
+              </IconButton>
             </>
           ) : null}
 
-          <button
+          <IconButton
             type="button"
-            className={companion ? "studio-icon-btn active" : "studio-icon-btn"}
+            size="1"
+            variant="ghost"
+            color="gray"
             aria-pressed={companion}
             title={t("companionToggle")}
             aria-label={t("companionToggle")}
             onClick={toggleCompanionPane}
           >
-            <PanelRightIcon size={14} />
-          </button>
+            <PanelRightIcon size={15} />
+          </IconButton>
         </div>
       </header>
 

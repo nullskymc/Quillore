@@ -654,6 +654,124 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
   }
 }
 
+export async function attachFileToItem(itemKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return
+  }
+  try {
+    const result = (await callBridge("attachments.addFile", { itemKey }, 0)) as {
+      cancelled?: unknown
+      attachmentKey?: unknown
+      attachmentKeys?: unknown
+    }
+    if (result?.cancelled === true) return
+    await refreshLibrary()
+    const count = Array.isArray(result?.attachmentKeys) ? result.attachmentKeys.length : 1
+    showEditToast(t("attachedFilesCount", count))
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function addLinkAttachmentToItem(itemKey: string, url: string, title?: string): Promise<boolean> {
+  const trimmedUrl = url.trim()
+  if (!trimmedUrl) {
+    showEditToast(t("attachLinkInvalidUrl"), undefined, 3000)
+    return false
+  }
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return false
+  }
+  try {
+    await callBridge("attachments.addLink", {
+      itemKey,
+      url: trimmedUrl,
+      title: title?.trim() || undefined,
+    })
+    await refreshLibrary()
+    showEditToast(t("attachLinkAdded"))
+    return true
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+    return false
+  }
+}
+
+export async function renameAttachmentItem(attachmentKey: string, title: string): Promise<boolean> {
+  const trimmed = title.trim()
+  if (!trimmed) return false
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return false
+  }
+  try {
+    await callBridge("attachments.rename", { attachmentKey, title: trimmed })
+    await refreshLibrary()
+    showEditToast(t("attachRenamed"))
+    return true
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+    return false
+  }
+}
+
+export async function setPrimaryAttachmentItem(itemKey: string, attachmentKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("attachments.setPrimary", { itemKey, attachmentKey })
+    await refreshLibrary()
+    if (studioItemKey.value === itemKey) {
+      focusChild(attachmentKey)
+    }
+    showEditToast(t("attachPrimaryUpdated"))
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function deleteAttachmentItem(attachmentKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("attachments.delete", { attachmentKey })
+    await refreshLibrary()
+    showEditToast(t("attachDeleted"))
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function openAttachmentItem(attachmentKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("attachments.open", { attachmentKey }, 0)
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
+export async function revealAttachmentItem(attachmentKey: string): Promise<void> {
+  if (!bridgeAvailable()) {
+    showEditToast(t("runInApp"), undefined, 3200)
+    return
+  }
+  try {
+    await callBridge("attachments.reveal", { attachmentKey })
+  } catch (error) {
+    showEditToast(errorText(error), undefined, 3600)
+  }
+}
+
 export async function createCollection(name: string, parentKey: string | null): Promise<string | null> {
   lastEditError.value = null
   const trimmed = name.trim()

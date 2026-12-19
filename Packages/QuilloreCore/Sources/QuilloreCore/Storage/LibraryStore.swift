@@ -231,15 +231,18 @@ public final class LibraryStore: Sendable {
     }
 
     static func primaryPDF(_ db: Database, itemKey: String) throws -> PDFAttachment? {
+        let primaryKey: String? = (try db.columns(in: "items").contains(where: { $0.name == "primary_attachment_key" }))
+            ? try String.fetchOne(db, sql: "SELECT primary_attachment_key FROM items WHERE zotero_key = ?", arguments: [itemKey])
+            : nil
         let rows = try Row.fetchAll(
             db,
             sql: """
             SELECT zotero_key, filename, rel_path, content_type, local_state
             FROM attachments
             WHERE parent_item_key = ?
-            ORDER BY CASE filename WHEN 'paper.pdf' THEN 0 ELSE 1 END, zotero_key
+            ORDER BY CASE WHEN zotero_key = ? THEN 0 WHEN filename = 'paper.pdf' THEN 1 ELSE 2 END, zotero_key
             """,
-            arguments: [itemKey]
+            arguments: [itemKey, primaryKey ?? ""]
         )
         for row in rows {
             let state: String = row["local_state"]

@@ -1,9 +1,10 @@
+import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
 import { useEffect, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
-import { attachPdfToItem, openEditItemModal, showEditToast, updateItemState } from "../edit-state"
+import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
-import { authorFull, primaryExternalEntry, primaryPdf } from "../library"
+import { authorFull, primaryExternalEntry } from "../library"
 import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
@@ -11,12 +12,12 @@ import {
   ExternalIcon,
   InfoIcon,
   NoteIcon,
-  PaperclipIcon,
   PenIcon,
   RefreshIcon,
   StarIcon,
 } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
+import { AttachmentList } from "./AttachmentList"
 import { compactNoteLabel, NotionNoteEditor } from "./NotionNoteEditor"
 
 export { compactNoteLabel }
@@ -114,28 +115,27 @@ export function CompanionPane({
 
   return (
     <aside className="companion-pane" style={{ width: `${width}px` }} aria-label={t("companionToggle")}>
-      <div className="companion-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "notes"}
-          className={activeTab === "notes" ? "companion-tab active" : "companion-tab"}
-          onClick={() => (companionTab.value = "notes")}
+      <div className="companion-tabs">
+        <SegmentedControl.Root
+          size="1"
+          className="companion-seg"
+          value={activeTab}
+          onValueChange={(value) => (companionTab.value = value as "notes" | "overview")}
         >
-          <NoteIcon size={13} />
-          <span>{t("notes")}</span>
-          {item.notes.length > 0 ? <span className="companion-count">{item.notes.length}</span> : null}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "overview"}
-          className={activeTab === "overview" ? "companion-tab active" : "companion-tab"}
-          onClick={() => (companionTab.value = "overview")}
-        >
-          <InfoIcon size={13} />
-          <span>{t("companionTabOverview")}</span>
-        </button>
+          <SegmentedControl.Item value="notes">
+            <span className="companion-seg-label">
+              <NoteIcon size={13} />
+              <span>{t("notes")}</span>
+              {item.notes.length > 0 ? <span className="companion-count">{item.notes.length}</span> : null}
+            </span>
+          </SegmentedControl.Item>
+          <SegmentedControl.Item value="overview">
+            <span className="companion-seg-label">
+              <InfoIcon size={13} />
+              <span>{t("companionTabOverview")}</span>
+            </span>
+          </SegmentedControl.Item>
+        </SegmentedControl.Root>
       </div>
 
       {activeTab === "notes" ? (
@@ -162,15 +162,17 @@ export function CompanionPane({
               >
                 {item.title}
               </h2>
-              <button
+              <IconButton
                 type="button"
-                className={starred ? "icp-star active" : "icp-star"}
+                size="1"
+                variant={starred ? "soft" : "ghost"}
+                color={starred ? "amber" : "gray"}
                 aria-pressed={starred}
                 title={starred ? t("unstarPaper") : t("starPaper")}
                 onClick={() => void updateItemState(item.key, { starred: !starred })}
               >
                 <StarIcon filled={starred} size={15} />
-              </button>
+              </IconButton>
             </div>
             {item.authors.length > 0 ? <p className="overview-authors">{authorFull(item.authors)}</p> : null}
             <div className="overview-source-row">
@@ -202,19 +204,26 @@ export function CompanionPane({
             )}
           </section>
 
+          <Separator size="4" className="overview-sep" />
+
+          <section className="overview-attachments-section">
+            <AttachmentList item={item} mode="studio" activeAttachmentKey={attachmentKey} />
+          </section>
+
           {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
           {refreshPreview ? (
             <div className="icp-refresh-preview">
               <div className="icp-refresh-head">
                 <span>{refreshPreview.source}</span>
-                <button
+                <Button
                   type="button"
-                  className="tool-btn primary"
+                  size="1"
+                  variant="solid"
                   disabled={applying}
                   onClick={() => void applyPublishedMetadata()}
                 >
                   {t("refreshMetaApply")}
-                </button>
+                </Button>
               </div>
               <ul>
                 {refreshPreview.changes.map((diff) => (
@@ -229,21 +238,22 @@ export function CompanionPane({
 
           <div className="overview-actions">
             {!standaloneMode.value ? (
-              <button type="button" className="tool-btn" onClick={() => openEditItemModal(item)}>
+              <Button type="button" size="1" variant="soft" color="gray" onClick={() => openEditItemModal(item)}>
                 <PenIcon size={12} />
                 <span>{t("editItemInfoDots")}</span>
-              </button>
+              </Button>
             ) : null}
-            <button type="button" className="tool-btn" disabled={refreshing} onClick={() => void checkPublishedMetadata()}>
+            <Button
+              type="button"
+              size="1"
+              variant="soft"
+              color="gray"
+              disabled={refreshing}
+              onClick={() => void checkPublishedMetadata()}
+            >
               <RefreshIcon size={12} />
               <span>{refreshing ? t("refreshMetaChecking") : t("refreshPublishedMeta")}</span>
-            </button>
-            {!primaryPdf(item) ? (
-              <button type="button" className="tool-btn primary" onClick={() => void attachPdfToItem(item.key)}>
-                <PaperclipIcon size={12} />
-                <span>{t("attachPdf")}</span>
-              </button>
-            ) : null}
+            </Button>
           </div>
         </div>
       )}

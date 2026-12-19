@@ -178,6 +178,7 @@ function parseItem(value: unknown): LibraryItem | null {
     effectiveReadStatus: readStatusOrNull(row.effectiveReadStatus) ?? undefined,
     trashedAt: numberOrNull(row.trashedAt),
     coverAnnotationKey: nullableText(row.coverAnnotationKey),
+    primaryAttachmentKey: nullableText(row.primaryAttachmentKey),
   }
 }
 

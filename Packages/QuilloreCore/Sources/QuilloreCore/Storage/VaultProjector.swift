@@ -312,7 +312,9 @@ public struct VaultProjector: Sendable {
     func collectionLinks(_ db: Database) throws -> [String: String] {
             let collections = try LibraryStore.fetchCollections(db)
             let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
-            let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")
+            let itemColumns = Set(try db.columns(in: "items").map(\.name))
+            let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "primary_attachment_key" : "NULL"
+            let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path, \(primaryAttSQL) AS primary_attachment_key FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")
             let attachmentRows = try Row.fetchAll(
                 db,
                 sql: """
@@ -337,9 +339,13 @@ public struct VaultProjector: Sendable {
             for item in items {
                 let itemKey: String = item["zotero_key"]
                 let folder: String = item["folder_rel_path"]
+                let primaryKey: String? = item["primary_attachment_key"]
                 let folderName = (folder as NSString).lastPathComponent
                 var pdfs = pdfsByItem[itemKey] ?? []
                 pdfs.sort { lhs, rhs in
+                    let leftExplicit = primaryKey != nil && lhs.key == primaryKey
+                    let rightExplicit = primaryKey != nil && rhs.key == primaryKey
+                    if leftExplicit != rightExplicit { return leftExplicit }
                     let leftPrimary = lhs.filename == "paper.pdf"
                     let rightPrimary = rhs.filename == "paper.pdf"
                     if leftPrimary != rightPrimary { return leftPrimary }

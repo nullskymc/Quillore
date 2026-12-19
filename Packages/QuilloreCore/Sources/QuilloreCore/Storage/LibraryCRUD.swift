@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import PDFKit
+import UniformTypeIdentifiers
 
 /// Three-state patch field for nullable metadata columns: omit, clear to NULL, or set.
 public enum PatchField<Value: Sendable>: Sendable {
@@ -1160,19 +1161,38 @@ extension LibraryStore {
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
+    /// Maximum size accepted for imported local file attachments (200 MB).
+    public static let maxAttachmentFileBytes: Int64 = 200 * 1024 * 1024
+
     /// Copies a local PDF into the item's folder, records its attachment row, and queues a Zotero attachment upsert.
     public func attachLocalPDF(itemKey: String, sourceURL: URL) throws -> String {
+        try attachLocalFile(itemKey: itemKey, sourceURL: sourceURL, title: nil)
+    }
+
+    /// Copies any local file (PDF, slides, images, archives, etc.) into the item's folder,
+    /// records its attachment row, and queues an attachment upsert for cloud sync.
+    public func attachLocalFile(itemKey: String, sourceURL: URL, title: String? = nil) throws -> String {
         try guardProductionVault()
         guard sourceURL.isFileURL else {
-            throw LibraryError.invalidArgument("无效的本地 PDF 文件路径")
+            throw LibraryError.invalidArgument("无效的本地文件路径")
         }
         var isDirectory: ObjCBool = false
         let sourcePath = sourceURL.storagePath
         guard FileManager.default.fileExists(atPath: sourcePath, isDirectory: &isDirectory),
               !isDirectory.boolValue,
               FileManager.default.isReadableFile(atPath: sourcePath) else {
-            throw LibraryError.invalidArgument("找不到或无法读取指定的 PDF 文件")
+            throw LibraryError.invalidArgument("找不到或无法读取指定的本地文件")
         }
+
+        let sourceAttrs = try FileManager.default.attributesOfItem(atPath: sourcePath)
+        let sourceSize = (sourceAttrs[.size] as? NSNumber)?.int64Value ?? 0
+        if sourceSize > Self.maxAttachmentFileBytes {
+            let mb = sourceSize / (1024 * 1024)
+            throw LibraryError.invalidArgument("单个附件不能超过 200 MB（当前约 \(mb) MB）")
+        }
+
+        let contentType = CRUDHelpers.inferredContentType(for: sourceURL)
+        let isPDFFile = LibraryStore.isPDF(contentType: contentType, filename: sourceURL.lastPathComponent)
 
         let context = try database.read { db -> (itemKey: String, folderRelPath: String, existingFilenames: Set<String>, attachmentKey: String) in
             guard let resolvedItemKey = try Self.resolveItemKey(itemKey, db: db) else {
@@ -1197,12 +1217,19 @@ extension LibraryStore {
         let folderURL = try VaultLayout(root: vaultRoot).url(relativePath: context.folderRelPath)
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
-        let destinationFilename = CRUDHelpers.choosePDFFilename(
-            sourceURL: sourceURL,
-            attachmentKey: context.attachmentKey,
-            folderURL: folderURL,
-            existingLowercased: context.existingFilenames
-        )
+        let destinationFilename = isPDFFile
+            ? CRUDHelpers.choosePDFFilename(
+                sourceURL: sourceURL,
+                attachmentKey: context.attachmentKey,
+                folderURL: folderURL,
+                existingLowercased: context.existingFilenames
+            )
+            : CRUDHelpers.chooseAttachmentFilename(
+                sourceURL: sourceURL,
+                attachmentKey: context.attachmentKey,
+                folderURL: folderURL,
+                existingLowercased: context.existingFilenames
+            )
         let destinationURL = folderURL.appendingPathComponent(destinationFilename)
 
         if sourceURL.standardizedFileURL.storagePath != destinationURL.standardizedFileURL.storagePath {
@@ -1219,17 +1246,20 @@ extension LibraryStore {
         let sha256 = try ContentHash.sha256Hex(file: destinationURL)
         let attributes = try FileManager.default.attributesOfItem(atPath: destinationURL.storagePath)
         let sizeBytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        let rawPages = PDFDocument(url: destinationURL)?.pageCount
-        let pageCount: Int? = (rawPages ?? 0) > 0 ? rawPages : nil
+        let pageCount: Int? = isPDFFile ? {
+            let rawPages = PDFDocument(url: destinationURL)?.pageCount
+            return (rawPages ?? 0) > 0 ? rawPages : nil
+        }() : nil
 
-        let rawTitle = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachmentTitle = rawTitle.isEmpty ? destinationFilename : rawTitle
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawName = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentTitle = !trimmedTitle.isEmpty ? trimmedTitle : (rawName.isEmpty ? destinationFilename : rawName)
         let relPath = "\(context.folderRelPath)/\(destinationFilename)"
         let now = Int64(Date().timeIntervalSince1970)
 
         let payloadObject: [String: Any] = [
             "collections": [String](),
-            "contentType": "application/pdf",
+            "contentType": contentType,
             "filename": destinationFilename,
             "itemType": "attachment",
             "key": context.attachmentKey,
@@ -1249,12 +1279,13 @@ extension LibraryStore {
                     INSERT INTO attachments (
                         zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
                         page_count, local_state, zotero_link_mode, version, sync_state, updated_at, title, url
-                    ) VALUES (?, ?, ?, 'application/pdf', ?, ?, ?, ?, 'present', 'imported_file', 0, 'dirty', ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'present', 'imported_file', 0, 'dirty', ?, ?, NULL)
                     """,
                     arguments: [
                         context.attachmentKey,
                         context.itemKey,
                         destinationFilename,
+                        contentType,
                         relPath,
                         sha256,
                         sizeBytes,
@@ -1280,9 +1311,199 @@ extension LibraryStore {
         }
 
         try writeMeta(itemKey: context.itemKey)
-        try reproject()
+        if isPDFFile {
+            try reproject()
+        }
         VaultChangeNotifier.shared.vaultDidChange()
         return context.attachmentKey
+    }
+
+    /// Attaches an external web URL (`linked_url`) to an item and queues metadata sync.
+    public func addLinkAttachment(itemKey: String, url rawURL: String, title: String? = nil) throws -> String {
+        try guardProductionVault()
+        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = URL(string: trimmedURL),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host,
+              !host.isEmpty else {
+            throw LibraryError.invalidArgument("请输入有效的 http:// 或 https:// 链接")
+        }
+        let normalizedURL = parsed.absoluteString
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = !trimmedTitle.isEmpty ? trimmedTitle : host
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let created = try database.write { db -> (itemKey: String, attachmentKey: String) in
+            guard let resolvedItemKey = try Self.resolveItemKey(itemKey, db: db) else {
+                throw LibraryError.itemNotFound(itemKey)
+            }
+            let attachmentKey = try CRUDHelpers.allocateUniqueKey(db)
+            let payloadObject: [String: Any] = [
+                "collections": [String](),
+                "contentType": "text/uri-list",
+                "itemType": "attachment",
+                "key": attachmentKey,
+                "linkMode": "linked_url",
+                "parentItem": resolvedItemKey,
+                "relations": [String: String](),
+                "tags": [Any](),
+                "title": resolvedTitle,
+                "url": normalizedURL,
+                "version": 0,
+            ]
+            let payload = try StableJSON.string(from: payloadObject, pretty: false)
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes,
+                    page_count, local_state, zotero_link_mode, version, sync_state, updated_at, title, url
+                ) VALUES (?, ?, '', 'text/uri-list', '', NULL, NULL, NULL, 'present', 'linked_url', 0, 'dirty', ?, ?, ?)
+                """,
+                arguments: [
+                    attachmentKey,
+                    resolvedItemKey,
+                    now,
+                    resolvedTitle,
+                    normalizedURL,
+                ]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.attachment.rawValue,
+                entityKey: attachmentKey,
+                table: "attachments",
+                payload: payload,
+                now: now
+            )
+            return (resolvedItemKey, attachmentKey)
+        }
+
+        try writeMeta(itemKey: created.itemKey)
+        VaultChangeNotifier.shared.vaultDidChange()
+        return created.attachmentKey
+    }
+
+    /// Updates an attachment's display title without renaming the underlying file on disk.
+    public func renameAttachment(attachmentKey: String, title: String) throws {
+        try guardProductionVault()
+        let trimmedKey = attachmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw LibraryError.invalidArgument("请指定附件")
+        }
+        guard !trimmedTitle.isEmpty else {
+            throw LibraryError.invalidArgument("附件名称不能为空")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let parentItemKey = try database.write { db -> String in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT parent_item_key, filename, content_type, zotero_link_mode, url, version
+                FROM attachments WHERE zotero_key = ?
+                """,
+                arguments: [trimmedKey]
+            ) else {
+                throw LibraryError.invalidArgument("找不到这个附件")
+            }
+            let parentKey: String = row["parent_item_key"]
+            let filename: String = row["filename"]
+            let contentType: String = row["content_type"]
+            let linkMode: String = row["zotero_link_mode"]
+            let url: String? = row["url"]
+            let version: Int = row["version"]
+
+            var payloadObject: [String: Any] = [
+                "collections": [String](),
+                "contentType": contentType,
+                "itemType": "attachment",
+                "key": trimmedKey,
+                "linkMode": linkMode,
+                "parentItem": parentKey,
+                "relations": [String: String](),
+                "tags": [Any](),
+                "title": trimmedTitle,
+                "version": version,
+            ]
+            if !filename.isEmpty { payloadObject["filename"] = filename }
+            if let url, !url.isEmpty { payloadObject["url"] = url }
+            let payload = try StableJSON.string(from: payloadObject, pretty: false)
+
+            try db.execute(
+                sql: "UPDATE attachments SET title = ?, updated_at = ? WHERE zotero_key = ?",
+                arguments: [trimmedTitle, now, trimmedKey]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.attachment.rawValue,
+                entityKey: trimmedKey,
+                table: "attachments",
+                payload: payload,
+                now: now
+            )
+            return parentKey
+        }
+
+        try writeMeta(itemKey: parentItemKey)
+        VaultChangeNotifier.shared.vaultDidChange()
+    }
+
+    /// Sets a PDF attachment belonging to `itemKey` as the item's explicit primary PDF.
+    public func setPrimaryAttachment(itemKey: String, attachmentKey: String) throws {
+        try guardProductionVault()
+        let trimmedAtt = attachmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAtt.isEmpty else {
+            throw LibraryError.invalidArgument("请指定附件")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let resolvedItemKey = try database.write { db -> String in
+            guard let itemKeyResolved = try Self.resolveItemKey(itemKey, db: db) else {
+                throw LibraryError.itemNotFound(itemKey)
+            }
+            guard let attRow = try Row.fetchOne(
+                db,
+                sql: "SELECT parent_item_key, filename, content_type FROM attachments WHERE zotero_key = ?",
+                arguments: [trimmedAtt]
+            ) else {
+                throw LibraryError.invalidArgument("找不到这个附件")
+            }
+            let parent: String = attRow["parent_item_key"]
+            let filename: String = attRow["filename"]
+            let contentType: String = attRow["content_type"]
+            guard parent == itemKeyResolved else {
+                throw LibraryError.invalidArgument("该附件不属于当前文献")
+            }
+            guard LibraryStore.isPDF(contentType: contentType, filename: filename) else {
+                throw LibraryError.invalidArgument("只有 PDF 附件可以设为主附件")
+            }
+            guard let rawJSON = try String.fetchOne(
+                db,
+                sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                arguments: [itemKeyResolved]
+            ) else {
+                throw LibraryError.itemNotFound(itemKeyResolved)
+            }
+            try db.execute(
+                sql: "UPDATE items SET primary_attachment_key = ?, updated_at = ? WHERE zotero_key = ?",
+                arguments: [trimmedAtt, now, itemKeyResolved]
+            )
+            try Self.markDirty(
+                db,
+                entityType: OutboxEntityType.item.rawValue,
+                entityKey: itemKeyResolved,
+                table: "items",
+                payload: rawJSON,
+                now: now
+            )
+            return itemKeyResolved
+        }
+
+        try writeMeta(itemKey: resolvedItemKey)
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
     }
 
     /// Deletes an attachment, trashes its local file if present, cleans child rows, and updates sync_outbox.
@@ -1316,6 +1537,28 @@ extension LibraryStore {
             try db.execute(sql: "DELETE FROM chunks WHERE attachment_key = ?", arguments: [trimmed])
             try db.execute(sql: "DELETE FROM annotations WHERE attachment_key = ?", arguments: [trimmed])
             try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: [trimmed])
+
+            if try db.columns(in: "items").contains(where: { $0.name == "primary_attachment_key" }),
+               let parentRow = try Row.fetchOne(
+                   db,
+                   sql: "SELECT primary_attachment_key, raw_zotero_json FROM items WHERE zotero_key = ?",
+                   arguments: [parentItemKey]
+               ),
+               (parentRow["primary_attachment_key"] as String?) == trimmed {
+                let parentRaw: String = parentRow["raw_zotero_json"]
+                try db.execute(
+                    sql: "UPDATE items SET primary_attachment_key = NULL, updated_at = ? WHERE zotero_key = ?",
+                    arguments: [now, parentItemKey]
+                )
+                try Self.markDirty(
+                    db,
+                    entityType: OutboxEntityType.item.rawValue,
+                    entityKey: parentItemKey,
+                    table: "items",
+                    payload: parentRaw,
+                    now: now
+                )
+            }
 
             for annotationKey in annotationKeys {
                 try db.execute(
@@ -1793,6 +2036,51 @@ private enum CRUDHelpers {
         var suffix = 2
         while true {
             let candidate = "\(baseStem)-\(attachmentKey)-\(suffix).\(ext)"
+            if isAvailable(candidate) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    static func inferredContentType(for url: URL) -> String {
+        let ext = url.pathExtension.lowercased()
+        if ext == "pdf" { return "application/pdf" }
+        if !ext.isEmpty, let mime = UTType(filenameExtension: ext)?.preferredMIMEType, !mime.isEmpty {
+            return mime
+        }
+        return "application/octet-stream"
+    }
+
+    static func chooseAttachmentFilename(
+        sourceURL: URL,
+        attachmentKey: String,
+        folderURL: URL,
+        existingLowercased: Set<String>
+    ) -> String {
+        func isAvailable(_ name: String) -> Bool {
+            let lower = name.lowercased()
+            if VaultPath.reservedSidecarFileNames.contains(lower) { return false }
+            if existingLowercased.contains(lower) { return false }
+            return !FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(name).storagePath)
+        }
+
+        var sanitized = VaultPath.sanitizeFileName(sourceURL.lastPathComponent)
+        if sanitized.isEmpty {
+            let ext = sourceURL.pathExtension.lowercased()
+            sanitized = ext.isEmpty ? "attachment" : "attachment.\(ext)"
+        }
+        if isAvailable(sanitized) {
+            return sanitized
+        }
+
+        let ns = sanitized as NSString
+        let stem = ns.deletingPathExtension
+        let ext = ns.pathExtension
+        let baseStem = stem.isEmpty ? "attachment" : stem
+        var suffix = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(baseStem)-\(suffix)" : "\(baseStem)-\(suffix).\(ext)"
             if isAvailable(candidate) {
                 return candidate
             }

@@ -1,3 +1,4 @@
+import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -19,6 +20,7 @@ import { compactNoteLabel } from "./CompanionPane"
 import { openContextMenuAt } from "./ContextMenu"
 import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
+import { AttachmentList } from "./AttachmentList"
 
 function ReadOnlyMarkdown({
   markdown,
@@ -232,57 +234,65 @@ export function DeskInspector({
     <aside className="desk-inspector" style={style} aria-label={item.title}>
       <header className="desk-insp-topbar">
         {isTrashed ? (
-          <button
+          <Button
             type="button"
-            className="tool-btn primary desk-open-studio-btn"
+            size="1"
+            variant="solid"
             onClick={() => void restoreItems([item.key])}
           >
             <RestoreIcon size={13} />
             <span>{t("restoreFromTrash")}</span>
-          </button>
+          </Button>
         ) : (
-          <button
+          <Button
             type="button"
-            className="tool-btn primary desk-open-studio-btn"
+            size="1"
+            variant="solid"
             onClick={() => enterStudio(item.key)}
           >
             <span>{t("openInStudioEnter")}</span>
-          </button>
+          </Button>
         )}
 
         <div className="desk-insp-top-actions">
-          <button
+          <Button
             type="button"
-            className="desk-pill-btn"
+            size="1"
+            variant="soft"
+            color="gray"
             title={t("copyCitation")}
             onClick={openCiteMenu}
           >
             <CopyIcon size={12} />
             <span>{t("quickCite")}</span>
             <ChevronIcon open={false} size={10} />
-          </button>
+          </Button>
           {!isTrashed ? (
-            <button
+            <IconButton
               type="button"
-              className={starred ? "icp-star active" : "icp-star"}
+              size="1"
+              variant={starred ? "soft" : "ghost"}
+              color={starred ? "amber" : "gray"}
               aria-pressed={starred}
               title={starred ? t("unstarPaper") : t("starPaper")}
               aria-label={starred ? t("unstarPaper") : t("starPaper")}
               onClick={() => void updateItemState(item.key, { starred: !starred })}
             >
               <StarIcon filled={starred} size={14} />
-            </button>
+            </IconButton>
           ) : null}
-          <button
+          <IconButton
             type="button"
-            className="icon-btn active"
+            size="1"
+            variant="ghost"
+            color="gray"
             aria-pressed={true}
             title={`${t("toggleInspector")} (⌘I)`}
             aria-label={t("toggleInspector")}
             onClick={toggleDeskInspector}
           >
             <PanelRightIcon size={15} />
-          </button>
+          </IconButton>
         </div>
       </header>
 
@@ -332,6 +342,8 @@ export function DeskInspector({
           ) : null}
         </section>
 
+        <Separator size="4" className="desk-insp-sep" />
+
         <section className="desk-insp-org">
           <dl className="facts facts-compact overview-facts">
             <CollectionEditor item={item} />
@@ -339,29 +351,24 @@ export function DeskInspector({
           </dl>
         </section>
 
+        <Separator size="4" className="desk-insp-sep" />
+
         <section className="desk-insp-preview">
-          <div className="desk-insp-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "abstract"}
-              className={activeTab === "abstract" ? "desk-insp-tab active" : "desk-insp-tab"}
-              onClick={() => setDeskInspectorTab("abstract")}
-            >
-              {t("inspectorTabAbstract")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "notes"}
-              className={activeTab === "notes" ? "desk-insp-tab active" : "desk-insp-tab"}
-              onClick={() => setDeskInspectorTab("notes")}
-            >
+          <SegmentedControl.Root
+            size="1"
+            className="desk-insp-seg"
+            value={activeTab}
+            onValueChange={(value) => setDeskInspectorTab(value as "abstract" | "notes")}
+          >
+            <SegmentedControl.Item value="abstract">
+              {t("companionTabOverview")}
+            </SegmentedControl.Item>
+            <SegmentedControl.Item value="notes">
               {item.notes.length > 0
                 ? `${t("inspectorTabNotes")} · ${item.notes.length}`
                 : t("inspectorTabNotes")}
-            </button>
-          </div>
+            </SegmentedControl.Item>
+          </SegmentedControl.Root>
 
           {activeTab === "abstract" ? (
             <div className="desk-insp-abstract-wrap">
@@ -370,28 +377,31 @@ export function DeskInspector({
               ) : (
                 <div className="desk-insp-empty-block">
                   <p className="desk-insp-empty">{t("noAbstract")}</p>
-                  <button
+                  <Button
                     type="button"
-                    className="tool-btn"
+                    size="1"
+                    variant="soft"
+                    color="gray"
                     disabled={refreshing}
                     onClick={() => void checkPublishedMetadata()}
                   >
                     <RefreshIcon size={12} />
                     <span>{refreshing ? t("refreshMetaChecking") : t("refreshPublishedMeta")}</span>
-                  </button>
+                  </Button>
                   {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
                   {refreshPreview ? (
                     <div className="icp-refresh-preview">
                       <div className="icp-refresh-head">
                         <span>{refreshPreview.source}</span>
-                        <button
+                        <Button
                           type="button"
-                          className="tool-btn primary"
+                          size="1"
+                          variant="solid"
                           disabled={applying}
                           onClick={() => void applyPublishedMetadata()}
                         >
                           {t("refreshMetaApply")}
-                        </button>
+                        </Button>
                       </div>
                       <ul>
                         {refreshPreview.changes.map((diff) => (
@@ -405,6 +415,9 @@ export function DeskInspector({
                   ) : null}
                 </div>
               )}
+              <div className="desk-insp-attachments-section">
+                <AttachmentList item={item} mode="desk" showTitle />
+              </div>
             </div>
           ) : (
             <div className="desk-insp-notes-wrap">
@@ -444,16 +457,18 @@ export function DeskInspector({
                 <div className="desk-insp-empty-block">
                   <p className="desk-insp-empty">{t("noNotes")}</p>
                   {!isTrashed ? (
-                    <button
+                    <Button
                       type="button"
-                      className="tool-btn"
+                      size="1"
+                      variant="soft"
+                      color="gray"
                       onClick={() => {
                         openCompanionTab("notes")
                         enterStudio(item.key)
                       }}
                     >
                       <span>{t("newNote")} →</span>
-                    </button>
+                    </Button>
                   ) : null}
                 </div>
               )}

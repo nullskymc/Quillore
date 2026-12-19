@@ -174,3 +174,30 @@ func ingestParsesDOI(_ sample: DOIParseCase) throws {
     #expect(arxiv.arxiv?.version == "v5")
     #expect(arxiv.doi == nil)
 }
+
+@Test func ingestPDFTextExtractsAbstract() {
+    let aclPage = """
+    Sample Paper Title
+    Alice Smith, Bob Jones
+    Abstract
+    [Success rate (%)]
+    We propose a continual documenta-
+    tion adaptation framework for tool-using agents. It balances stability and adaptation across evolving APIs.
+    1 Introduction
+    Large language models are widely used.
+    """
+    #expect(
+        IngestPDFText.abstract(pages: [aclPage])
+            == "We propose a continual documentation adaptation framework for tool-using agents. It balances stability and adaptation across evolving APIs."
+    )
+
+    let ieeePage = """
+    Journal Paper Title
+    Abstract—This paper introduces an efﬁcient source-free adaptation method for visual recognition under domain shift.
+    Index Terms—Domain adaptation, test-time training.
+    """
+    #expect(
+        IngestPDFText.abstract(pages: [ieeePage])
+            == "This paper introduces an efficient source-free adaptation method for visual recognition under domain shift."
+    )
+}

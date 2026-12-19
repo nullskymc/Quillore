@@ -147,6 +147,15 @@ public enum AttachmentFileSync {
         return report
     }
 
+    static func isSyncableFile(_ row: AttachmentRecord) -> Bool {
+        !row.relPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func defaultContentType(for row: AttachmentRecord) -> String {
+        if !row.contentType.isEmpty { return row.contentType }
+        return LibraryStore.isPDF(contentType: "", filename: row.filename) ? "application/pdf" : "application/octet-stream"
+    }
+
     private static func uploadIfNeeded(
         _ row: AttachmentRecord,
         library: LibraryStore,
@@ -156,6 +165,7 @@ public enum AttachmentFileSync {
         report: inout AttachmentFileSyncReport,
         changed: inout Set<String>
     ) async throws -> Bool {
+        guard isSyncableFile(row) else { return false }
         guard row.localState == "present" || row.localState == "dirty" else { return false }
         let file = try VaultLayout(root: library.vaultRoot).url(relativePath: row.relPath)
         guard FileManager.default.fileExists(atPath: file.storagePath) else { return false }
@@ -170,7 +180,7 @@ public enum AttachmentFileSync {
         let descriptor = try await blobStore.put(
             localURL: file,
             objectKey: row.relPath,
-            contentType: row.contentType.isEmpty ? "application/pdf" : row.contentType,
+            contentType: defaultContentType(for: row),
             sha256: digest,
             onProgress: nil
         )
@@ -208,6 +218,7 @@ public enum AttachmentFileSync {
         report: inout AttachmentFileSyncReport,
         changed: inout Set<String>
     ) async throws -> Bool {
+        guard isSyncableFile(row) else { return false }
         guard let remoteKey = row.remoteObjectKey, remoteKey != row.relPath else { return false }
         guard !AttachmentCatalog.blank(row.remoteBackend) else { return false }
         let existing = try await blobStore.stat(objectKey: remoteKey, providerId: row.remoteProviderId)
@@ -231,7 +242,7 @@ public enum AttachmentFileSync {
         let descriptor = try await blobStore.put(
             localURL: file,
             objectKey: row.relPath,
-            contentType: row.contentType.isEmpty ? "application/pdf" : row.contentType,
+            contentType: defaultContentType(for: row),
             sha256: digest,
             onProgress: nil
         )
@@ -294,9 +305,9 @@ public enum AttachmentFileSync {
         now: Int64,
         report: inout AttachmentFileSyncReport
     ) async throws -> Bool {
+        guard isSyncableFile(row) else { return false }
         guard row.localState == "missing" else { return false }
         guard AttachmentCatalog.blank(row.remoteBackend) && AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
-        guard LibraryStore.isPDF(contentType: row.contentType, filename: row.filename) else { return false }
         guard let descriptor = try await discoverRemoteDescriptor(for: row, blobStore: blobStore) else { return false }
         if dryRun {
             report.discovered += 1
@@ -317,6 +328,7 @@ public enum AttachmentFileSync {
         report: inout AttachmentFileSyncReport,
         changed: inout Set<String>
     ) async throws -> Bool {
+        guard isSyncableFile(row) else { return false }
         guard row.localState == "missing" else { return false }
         guard !AttachmentCatalog.blank(row.remoteBackend) || !AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
         let objectKey = AttachmentCatalog.blank(row.remoteObjectKey) ? row.relPath : row.remoteObjectKey!
@@ -411,7 +423,7 @@ public enum AttachmentFileSync {
 
     private static func localPDFBytes(_ rows: [AttachmentRecord], vaultRoot: URL) throws -> Int64 {
         var total: Int64 = 0
-        for row in rows where LibraryStore.isPDF(contentType: row.contentType, filename: row.filename) {
+        for row in rows where isSyncableFile(row) {
             guard row.localState == "present" || row.localState == "dirty" else { continue }
             let file = try VaultLayout(root: vaultRoot).url(relativePath: row.relPath)
             guard FileManager.default.fileExists(atPath: file.storagePath) else { continue }
@@ -421,8 +433,8 @@ public enum AttachmentFileSync {
     }
 
     private static func evictionCandidate(_ row: AttachmentRecord, vaultRoot: URL) -> Bool {
+        guard isSyncableFile(row) else { return false }
         guard row.localState == "present" else { return false }
-        guard LibraryStore.isPDF(contentType: row.contentType, filename: row.filename) else { return false }
         guard !AttachmentCatalog.blank(row.remoteBackend), !AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
         guard let stored = row.sha256, !AttachmentCatalog.blank(stored) else { return false }
         guard let file = try? VaultLayout(root: vaultRoot).url(relativePath: row.relPath),

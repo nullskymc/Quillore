@@ -1,0 +1,164 @@
+/* Scoped multi-attachment list styles (DeskInspector + CompanionPane) */
+.att-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 8px;
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+.att-list.att-drop-active {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  padding: 8px;
+}
+
+.att-list .att-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.att-list .att-list-head .overview-section-label {
+  margin: 0;
+}
+
+.att-list .att-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.att-list .att-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--well);
+}
+
+.att-list .att-inline-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.att-list .att-drop-banner {
+  font-size: 11.5px;
+  color: var(--accent);
+  text-align: center;
+  padding: 6px 8px;
+  border: 1px dashed var(--accent);
+  border-radius: 6px;
+}
+
+.att-list .att-empty {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.att-list .att-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.att-list .att-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.att-list .att-row:hover {
+  background: var(--hover, rgba(0, 0, 0, 0.035));
+}
+
+.att-list .att-row.active {
+  background: var(--accent-soft);
+  border-color: rgba(0, 0, 0, 0.06);
+}
+
+.att-list .att-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.att-list .att-row-icon {
+  flex-shrink: 0;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+}
+
+.att-list .att-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.att-list .att-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.att-list .att-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-list .att-row-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-list .att-row-ext {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+
+.att-list .att-row-del {
+  flex-shrink: 0;
+  margin-right: 4px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.att-list .att-row:hover .att-row-del,
+.att-list .att-row-del:focus-visible {
+  opacity: 1;
+}
+
+.att-list .att-rename-input {
+  flex: 1;
+  margin: 4px 6px;
+}

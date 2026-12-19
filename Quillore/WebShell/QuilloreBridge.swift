@@ -19,6 +19,7 @@ final class QuilloreBridge: NSObject {
     weak var webView: WKWebView?
     weak var pdfContainer: NativePDFContainerView?
     var onSetWindowTitle: (@MainActor (String) -> Void)?
+    var onSetAttachmentDropTarget: (@MainActor (_ itemKey: String?, _ rect: CGRect?) -> Void)?
 
     func receive(_ message: WKScriptMessage) {
         guard message.name == Self.handlerName else { return }
@@ -357,6 +358,150 @@ final class QuilloreBridge: NSObject {
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
+        case "attachments.addFile":
+            let attachID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                let directPath = (params["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = (params["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { @MainActor in
+                    let urls: [URL]
+                    if let directPath, !directPath.isEmpty {
+                        urls = [URL(fileURLWithPath: directPath)]
+                    } else {
+                        urls = self.pickAttachmentFiles(message: "选择要附加到该文献的文件（PDF、幻灯片、图片等）")
+                    }
+                    guard !urls.isEmpty else {
+                        self.deliver(id: attachID, ok: true, result: ["cancelled": true], error: nil)
+                        return
+                    }
+                    let reply = await Task.detached {
+                        if urls.count == 1, let title, !title.isEmpty {
+                            return EditBridge.attachFile(itemKey: itemKey, sourceURL: urls[0], title: title)
+                        }
+                        return EditBridge.attachFiles(itemKey: itemKey, sourceURLs: urls)
+                    }.value
+                    self.deliver(reply, id: attachID)
+                    if reply.ok { self.notifyVaultDidChange() }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.addLink":
+            let reqID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                let url = try EditBridge.requiredString(params, key: "url", message: "请输入链接地址")
+                let title = params["title"] as? String
+                mutate(reqID) {
+                    EditBridge.addLinkAttachment(itemKey: itemKey, url: url, title: title)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.rename":
+            let reqID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                let title = try EditBridge.requiredString(params, key: "title", message: "附件名称不能为空")
+                mutate(reqID) {
+                    EditBridge.renameAttachment(attachmentKey: attachmentKey, title: title)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.setPrimary":
+            let reqID = id
+            do {
+                let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                mutate(reqID) {
+                    EditBridge.setPrimaryAttachment(itemKey: itemKey, attachmentKey: attachmentKey)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.delete":
+            let reqID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                mutate(reqID) {
+                    EditBridge.deleteAttachment(attachmentKey: attachmentKey)
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.open":
+            let openID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                Task { @MainActor in
+                    let outcome = await Task.detached {
+                        EditBridge.resolveAttachmentTarget(attachmentKey: attachmentKey)
+                    }.value
+                    switch outcome {
+                    case .failure(let reply):
+                        self.deliver(reply, id: openID)
+                    case .success(.url(let url)):
+                        NSWorkspace.shared.open(url)
+                        self.deliver(id: openID, ok: true, result: ["opened": true, "kind": "url"], error: nil)
+                    case .success(.file(let fileURL, let localState, _)):
+                        if localState == "missing" || !FileManager.default.fileExists(atPath: fileURL.path) {
+                            let matReply = await AttachmentDownloadCenter.shared.materialize(attachmentKey: attachmentKey)
+                            guard matReply.ok else {
+                                self.deliver(matReply, id: openID)
+                                return
+                            }
+                        }
+                        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                            self.deliver(id: openID, ok: false, result: nil, error: ["message": "找不到该附件的本地文件", "category": "notFound"])
+                            return
+                        }
+                        NSWorkspace.shared.open(fileURL)
+                        self.deliver(id: openID, ok: true, result: ["opened": true, "kind": "file"], error: nil)
+                    }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.reveal":
+            let revealID = id
+            do {
+                let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
+                Task { @MainActor in
+                    let outcome = await Task.detached {
+                        EditBridge.resolveAttachmentTarget(attachmentKey: attachmentKey)
+                    }.value
+                    switch outcome {
+                    case .failure(let reply):
+                        self.deliver(reply, id: revealID)
+                    case .success(.url):
+                        self.deliver(id: revealID, ok: false, result: nil, error: ["message": "网页链接没有本地文件", "category": "invalidFormat"])
+                    case .success(.file(let fileURL, _, _)):
+                        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                            self.deliver(id: revealID, ok: false, result: nil, error: ["message": "本地文件不存在或尚未下载", "category": "notFound"])
+                            return
+                        }
+                        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                        self.deliver(id: revealID, ok: true, result: ["revealed": true], error: nil)
+                    }
+                }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "attachments.setDropTarget":
+            let rawKey = (params["itemKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rawKey, !rawKey.isEmpty, let rectDict = params["rect"] as? [String: Any],
+               let x = Self.doubleParam(rectDict["x"]),
+               let y = Self.doubleParam(rectDict["y"]),
+               let width = Self.doubleParam(rectDict["width"]),
+               let height = Self.doubleParam(rectDict["height"]),
+               width > 0, height > 0 {
+                onSetAttachmentDropTarget?(rawKey, CGRect(x: x, y: y, width: width, height: height))
+            } else {
+                onSetAttachmentDropTarget?(nil, nil)
+            }
+            deliver(id: id, ok: true, result: ["ok": true], error: nil)
         case "items.reveal":
             let revealItemID = id
             do {
@@ -778,6 +923,19 @@ final class QuilloreBridge: NSObject {
         panel.message = message
         guard panel.runModal() == .OK else { return nil }
         return panel.url
+    }
+
+    private func pickAttachmentFiles(message: String) -> [URL] {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = []
+        panel.prompt = "添加"
+        panel.message = message
+        guard panel.runModal() == .OK else { return [] }
+        return panel.urls
     }
 
     private func pickBibOutputPath(suggestedName: String) -> String? {

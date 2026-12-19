@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import QuilloreCore
 
 /// Item/collection/attachment CRUD, ingest, and per-note save/delete. Database and network work runs off the main thread.
@@ -238,15 +239,144 @@ enum EditBridge {
     }
 
     static func attachPDF(itemKey: String, sourceURL: URL) -> SettingsReply {
+        attachFile(itemKey: itemKey, sourceURL: sourceURL, title: nil)
+    }
+
+    static func attachFile(itemKey: String, sourceURL: URL, title: String?) -> SettingsReply {
         switch openStore() {
         case .reply(let reply):
             return reply
         case .store(let store):
             do {
-                let attachmentKey = try store.attachLocalPDF(itemKey: itemKey, sourceURL: sourceURL)
+                let attachmentKey = try store.attachLocalFile(itemKey: itemKey, sourceURL: sourceURL, title: title)
                 return .success(AttachedPDFResult(cancelled: false, attachmentKey: attachmentKey))
             } catch {
                 return reply(for: error)
+            }
+        }
+    }
+
+    static func attachFiles(itemKey: String, sourceURLs: [URL]) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            var keys: [String] = []
+            var firstError: Error?
+            for url in sourceURLs {
+                do {
+                    keys.append(try store.attachLocalFile(itemKey: itemKey, sourceURL: url, title: nil))
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            if keys.isEmpty, let firstError {
+                return reply(for: firstError)
+            }
+            return .success(AttachedFilesResult(cancelled: false, attachmentKey: keys.first ?? "", attachmentKeys: keys))
+        }
+    }
+
+    static func addLinkAttachment(itemKey: String, url: String, title: String?) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                let attachmentKey = try store.addLinkAttachment(itemKey: itemKey, url: url, title: title)
+                return .success(AttachedPDFResult(cancelled: false, attachmentKey: attachmentKey))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func renameAttachment(attachmentKey: String, title: String) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.renameAttachment(attachmentKey: attachmentKey, title: title)
+                return .success(RenamedAttachmentResult(attachmentKey: attachmentKey, title: title.trimmingCharacters(in: .whitespacesAndNewlines)))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func setPrimaryAttachment(itemKey: String, attachmentKey: String) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.setPrimaryAttachment(itemKey: itemKey, attachmentKey: attachmentKey)
+                return .success(PrimaryAttachmentResult(itemKey: itemKey, primaryAttachmentKey: attachmentKey))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func deleteAttachment(attachmentKey: String) -> SettingsReply {
+        switch openStore() {
+        case .reply(let reply):
+            return reply
+        case .store(let store):
+            do {
+                try store.deleteAttachment(attachmentKey: attachmentKey)
+                return .success(DeletedAttachmentResult(attachmentKey: attachmentKey))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    enum AttachmentOpenTarget {
+        case url(URL)
+        case file(url: URL, localState: String, isPDF: Bool)
+    }
+
+    static func resolveAttachmentTarget(attachmentKey: String) -> Result<AttachmentOpenTarget, SettingsReply> {
+        switch openStore() {
+        case .reply(let reply):
+            return .failure(reply)
+        case .store(let store):
+            do {
+                let row: (linkMode: String, relPath: String, contentType: String, filename: String, localState: String, url: String?)? = try store.database.read { db in
+                    guard let r = try Row.fetchOne(
+                        db,
+                        sql: "SELECT zotero_link_mode, rel_path, content_type, filename, local_state, url FROM attachments WHERE zotero_key = ?",
+                        arguments: [attachmentKey]
+                    ) else { return nil }
+                    return (
+                        r["zotero_link_mode"],
+                        r["rel_path"],
+                        r["content_type"],
+                        r["filename"],
+                        r["local_state"],
+                        r["url"]
+                    )
+                }
+                guard let row else {
+                    return .failure(.failure(LocalizedBridgeError(message: "找不到这个附件", category: "notFound")))
+                }
+                if row.linkMode == "linked_url" {
+                    guard let rawURL = row.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let parsed = URL(string: rawURL) else {
+                        return .failure(.failure(LocalizedBridgeError(message: "链接地址无效", category: "invalidFormat")))
+                    }
+                    return .success(.url(parsed))
+                }
+                guard !row.relPath.isEmpty else {
+                    return .failure(.failure(LocalizedBridgeError(message: "该附件没有本地文件路径", category: "notFound")))
+                }
+                let fileURL = try VaultLayout(root: store.vaultRoot).url(relativePath: row.relPath)
+                let isPDF = row.contentType.lowercased().hasPrefix("application/pdf") || row.filename.lowercased().hasSuffix(".pdf")
+                return .success(.file(url: fileURL, localState: row.localState, isPDF: isPDF))
+            } catch {
+                return .failure(reply(for: error))
             }
         }
     }
@@ -603,6 +733,26 @@ private struct ImportedPDFResult: Encodable {
 
 private struct AttachedPDFResult: Encodable {
     var cancelled: Bool
+    var attachmentKey: String
+}
+
+private struct AttachedFilesResult: Encodable {
+    var cancelled: Bool
+    var attachmentKey: String
+    var attachmentKeys: [String]
+}
+
+private struct RenamedAttachmentResult: Encodable {
+    var attachmentKey: String
+    var title: String
+}
+
+private struct PrimaryAttachmentResult: Encodable {
+    var itemKey: String
+    var primaryAttachmentKey: String
+}
+
+private struct DeletedAttachmentResult: Encodable {
     var attachmentKey: String
 }
 

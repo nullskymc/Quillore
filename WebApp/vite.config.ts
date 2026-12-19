@@ -28,6 +28,14 @@ function katexWoff2Only(): Plugin {
 // (quillore:// or a folder reference) as well as from the dev server.
 export default defineConfig(({ command }) => ({
   base: "./",
+  resolve: {
+    alias: {
+      react: "preact/compat",
+      "react-dom/test-utils": "preact/test-utils",
+      "react-dom": "preact/compat",
+      "react/jsx-runtime": "preact/jsx-runtime",
+    },
+  },
   esbuild: { jsx: "automatic", jsxImportSource: "preact" },
   define: {
     __QUILLORE_DEV_PDF__: JSON.stringify(command === "serve" && Boolean(process.env.QUILLORE_DEV_VAULT)),

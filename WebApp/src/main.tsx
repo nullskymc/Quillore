@@ -1,4 +1,7 @@
+import "@radix-ui/themes/styles.css"
+import { Theme } from "@radix-ui/themes"
 import { render } from "preact"
+import { useEffect, useState } from "preact/hooks"
 import { App } from "./app"
 import { loadShellVersion, setOpenSettingsHandler } from "./bridge"
 import { copyToClipboard } from "./components/Annotations"
@@ -6,6 +9,34 @@ import { initLanguageFromBridge } from "./i18n"
 import "./markdown/markdown.css"
 import { openSettings } from "./state"
 import "./styles.css"
+import "./ui/radix-theme.css"
+
+function AppTheme() {
+  const [isDark, setIsDark] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false,
+  )
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)")
+    const onChange = (event: MediaQueryListEvent) => setIsDark(event.matches)
+    setIsDark(mq.matches)
+    mq.addEventListener("change", onChange)
+    return () => mq.removeEventListener("change", onChange)
+  }, [])
+
+  return (
+    <Theme
+      appearance={isDark ? "dark" : "light"}
+      accentColor="indigo"
+      grayColor="slate"
+      radius="medium"
+      scaling="95%"
+      hasBackground={false}
+    >
+      <App />
+    </Theme>
+  )
+}
 
 setOpenSettingsHandler(openSettings)
 
@@ -29,6 +60,6 @@ document.addEventListener("click", (event) => {
 const root = document.getElementById("app")
 if (!root) throw new Error("missing #app")
 
-render(<App />, root)
+render(<AppTheme />, root)
 void initLanguageFromBridge()
 void loadShellVersion()

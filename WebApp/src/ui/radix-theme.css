@@ -1,0 +1,97 @@
+/* macOS native linear minimalist overrides for @radix-ui/themes */
+.radix-themes {
+  background-color: transparent;
+  min-height: 0;
+  height: 100%;
+  --default-font-family: var(--sans);
+  --heading-font-family: var(--sans);
+  --code-font-family: var(--mono);
+  --cursor-button: pointer;
+  --cursor-menu-item: pointer;
+  --cursor-checkbox: pointer;
+  --cursor-switch: pointer;
+  --radius-1: 5px;
+  --radius-2: 6px;
+  --radius-3: 8px;
+  --gray-a4: rgba(0, 0, 0, 0.08);
+  --gray-a5: rgba(0, 0, 0, 0.12);
+}
+
+.radix-themes[data-appearance="dark"],
+.radix-themes.dark {
+  --gray-a4: rgba(255, 255, 255, 0.09);
+  --gray-a5: rgba(255, 255, 255, 0.14);
+}
+
+/* Keep SegmentedControl crisp and full-width where used as panel tabs */
+.desk-insp-seg,
+.companion-seg {
+  width: 100%;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+
+.desk-insp-seg .rt-SegmentedControlItem,
+.companion-seg .rt-SegmentedControlItem {
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.companion-seg-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* Subtle section separators inside DeskInspector and CompanionPane */
+.desk-insp-sep {
+  margin: 0;
+  background-color: var(--hairline);
+}
+
+.overview-sep {
+  margin: 14px 0 12px;
+  background-color: var(--hairline);
+}
+
+/* Keep Radix buttons crisp & single-line in inspector and studio headers */
+.desk-insp-topbar .rt-Button,
+.desk-insp-topbar .rt-IconButton,
+.studio-topbar .rt-Button,
+.studio-topbar .rt-IconButton,
+.att-list-actions .rt-Button,
+.overview-actions .rt-Button {
+  white-space: nowrap;
+}
+
+.studio-page-btn {
+  font-variant-numeric: tabular-nums;
+  min-width: 54px;
+}
+
+.studio-page-input {
+  width: 52px;
+}
+
+.pdf-find-field {
+  flex: 1;
+  max-width: 260px;
+}
+
+/* Normalize Radix ghost buttons so toolbar icons never negative-margin squish or jump */
+.radix-themes .rt-IconButton.rt-variant-ghost {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  width: var(--base-button-height);
+  height: var(--base-button-height);
+}
+
+.radix-themes .rt-Button.rt-variant-ghost {
+  margin: 0;
+  box-sizing: border-box;
+  height: var(--base-button-height);
+  padding: 0 var(--space-2);
+}

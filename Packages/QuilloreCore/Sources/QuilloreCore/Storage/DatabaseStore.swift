@@ -47,6 +47,7 @@ public final class DatabaseStore: Sendable {
         ("items", "read_status", "TEXT"),
         ("items", "trashed_at", "INTEGER"),
         ("items", "cover_annotation_key", "TEXT"),
+        ("items", "primary_attachment_key", "TEXT"),
         ("attachments", "last_read_page", "INTEGER"),
         ("attachments", "last_read_scale", "REAL"),
         ("attachments", "last_read_zoom_mode", "TEXT"),

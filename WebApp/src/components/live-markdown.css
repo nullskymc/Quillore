@@ -1,0 +1,308 @@
+/* Scoped CodeMirror 6 Live Preview styles aligned with macOS SF Pro linear theme */
+.lm-editor-host {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.lm-editor-host .cm-editor {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.65;
+  outline: none;
+}
+
+.lm-editor-host .cm-editor.cm-focused {
+  outline: none;
+}
+
+.lm-editor-host .cm-scroller {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 20px 36px;
+  font-family: var(--sans);
+}
+
+.lm-editor-host .cm-content {
+  caret-color: var(--accent);
+  padding: 0;
+  min-height: 100%;
+}
+
+.lm-editor-host .cm-line {
+  padding: 1px 0;
+}
+
+.lm-editor-host .cm-placeholder {
+  color: var(--text-3);
+}
+
+.lm-editor-host .cm-selectionBackground,
+.lm-editor-host .cm-focused .cm-selectionBackground {
+  background: var(--accent-soft) !important;
+}
+
+.lm-editor-host .cm-cursor {
+  border-left: 1.5px solid var(--accent);
+}
+
+/* Headings */
+.lm-editor-host .cm-md-h1 {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.02em;
+  padding-top: 10px !important;
+  padding-bottom: 4px !important;
+}
+
+.lm-editor-host .cm-md-h2 {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.36;
+  letter-spacing: -0.015em;
+  padding-top: 8px !important;
+  padding-bottom: 3px !important;
+}
+
+.lm-editor-host .cm-md-h3 {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding-top: 6px !important;
+  padding-bottom: 2px !important;
+}
+
+.lm-editor-host .cm-md-h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  padding-top: 4px !important;
+}
+
+/* Inline marks */
+.lm-editor-host .cm-md-bold {
+  font-weight: 650;
+}
+
+.lm-editor-host .cm-md-italic {
+  font-style: italic;
+}
+
+.lm-editor-host .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--text-3);
+}
+
+.lm-editor-host .cm-md-code-inline {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--accent-text);
+}
+
+/* Syntax punctuation dimmed when visible on the active line */
+.lm-editor-host .cm-md-punct {
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
+/* Blockquote */
+.lm-editor-host .cm-md-quote {
+  border-left: 2.5px solid var(--hairline-strong);
+  padding-left: 12px !important;
+  color: var(--text-2);
+}
+
+/* Fenced code block */
+.lm-editor-host .cm-md-codeblock {
+  font-family: var(--mono);
+  font-size: 12.2px;
+  line-height: 1.55;
+  background: var(--well);
+  padding: 0 10px !important;
+}
+
+/* Math source when active */
+.lm-editor-host .cm-md-math-source {
+  font-family: var(--mono);
+  font-size: 12.2px;
+  line-height: 1.55;
+  background: var(--well);
+  color: var(--text-2);
+  padding: 0 10px !important;
+}
+
+/* Rendered KaTeX widgets */
+.lm-editor-host .cm-math-inline {
+  display: inline-block;
+  padding: 0 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.lm-editor-host .cm-math-inline:hover {
+  background: var(--hover);
+}
+
+.lm-editor-host .cm-math-block {
+  display: block;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--well);
+  overflow-x: auto;
+  cursor: pointer;
+  text-align: center;
+}
+
+.lm-editor-host .cm-math-block:hover {
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
+}
+
+.lm-editor-host .cm-math-block .katex-display {
+  margin: 0;
+}
+
+.lm-editor-host .cm-math-preview-live {
+  display: block;
+  margin: 4px 0 6px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px dashed var(--hairline-strong);
+  background: var(--well);
+  overflow-x: auto;
+  text-align: center;
+  pointer-events: none;
+}
+
+.lm-editor-host .cm-math-preview-live .katex-display {
+  margin: 0;
+}
+
+/* Task checkbox widget */
+.lm-editor-host .cm-md-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0 6px 0 0;
+  vertical-align: -2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* Horizontal rule widget */
+.lm-editor-host .cm-md-hr {
+  display: block;
+  width: 100%;
+  height: 1px;
+  margin: 10px 0;
+  background: var(--hairline-strong);
+  cursor: pointer;
+}
+
+/* Link & Wiki-link widgets */
+.lm-editor-host .cm-md-link {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-ring);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.lm-editor-host .cm-md-link:hover {
+  text-decoration-color: var(--accent);
+}
+
+.lm-editor-host .cm-md-wiki {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 0.92em;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.lm-editor-host .cm-md-wiki:hover {
+  filter: brightness(0.95);
+}
+
+/* Inline image widget (figure crops & web images) */
+.lm-editor-host .cm-md-img-wrap {
+  display: block;
+  margin: 6px 0;
+  padding: 6px;
+  border-radius: 8px;
+  background: #f5f4ef;
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  cursor: pointer;
+  text-align: center;
+}
+
+@media (prefers-color-scheme: dark) {
+  .lm-editor-host .cm-md-img-wrap {
+    background: #e4e2da;
+  }
+}
+
+.lm-editor-host .cm-md-img {
+  max-width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: 4px;
+  display: inline-block;
+}
+
+/* GFM Table widget */
+.lm-editor-host .cm-md-table-wrap {
+  display: block;
+  margin: 8px 0;
+  overflow-x: auto;
+  border: 0.5px solid var(--hairline-strong);
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.lm-editor-host .cm-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.lm-editor-host .cm-md-table th,
+.lm-editor-host .cm-md-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 0.5px solid var(--hairline);
+  border-right: 0.5px solid var(--hairline);
+}
+
+.lm-editor-host .cm-md-table th:last-child,
+.lm-editor-host .cm-md-table td:last-child {
+  border-right: none;
+}
+
+.lm-editor-host .cm-md-table tr:last-child td {
+  border-bottom: none;
+}
+
+.lm-editor-host .cm-md-table th {
+  font-weight: 600;
+  background: var(--well);
+  color: var(--text);
+}

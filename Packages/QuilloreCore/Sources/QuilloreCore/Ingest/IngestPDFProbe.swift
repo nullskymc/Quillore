@@ -16,6 +16,7 @@ struct IngestPDFProbe: Equatable {
     var authors: [ZoteroCreator]
     var identity: IngestPDFIdentity
     var largestLine: String?
+    var abstract: String? = nil
     var fileName: String
 }
 
@@ -46,6 +47,127 @@ enum IngestPDFText {
             kept.append(String(line))
         }
         return kept.joined(separator: "\n")
+    }
+
+    /// Extracts an abstract block from page 1 (or page 2) of a PDF text dump.
+    static func abstract(pages: [String]) -> String? {
+        for page in pages.prefix(2) {
+            if let extracted = extractAbstract(from: page) {
+                return extracted
+            }
+        }
+        return nil
+    }
+
+    private static func extractAbstract(from page: String) -> String? {
+        let lines = page.split(whereSeparator: \.isNewline).map { String($0) }
+        var startIndex: Int?
+        var seedLine: String?
+
+        for (index, rawLine) in lines.enumerated() {
+            let line = normalizeLigatures(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+
+            if ["abstract", "abstract:", "abstract.", "abstract—", "abstract-", "摘要", "摘要：", "摘要:"].contains(lower) {
+                startIndex = index + 1
+                break
+            }
+
+            if let match = inlineAbstractBody(in: line) {
+                startIndex = index + 1
+                seedLine = match
+                break
+            }
+        }
+
+        guard let start = startIndex else { return nil }
+        var collected: [String] = []
+        if let seedLine, !seedLine.isEmpty {
+            collected.append(seedLine)
+        }
+
+        for rawLine in lines[start...] {
+            let line = normalizeLigatures(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if isAbstractTerminator(line) { break }
+            if isStandaloneBracketLabel(line) { continue }
+            collected.append(line)
+            if collected.reduce(0, { $0 + $1.count }) > 6_500 { break }
+        }
+
+        let joined = joinWrappedLines(collected)
+        let collapsed = IngestText.collapseWhitespace(joined)
+        guard collapsed.count >= 60, collapsed.count <= 6_000 else { return nil }
+        return collapsed
+    }
+
+    private static func inlineAbstractBody(in line: String) -> String? {
+        let pattern = #"^(?i)(?:abstract\s*[—–\-:\.]|摘要\s*[：:])\s*(.+)$"#
+        guard let groups = IngestText.firstMatch(pattern, in: line), groups.count > 1 else {
+            return nil
+        }
+        let body = groups[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? nil : body
+    }
+
+    private static func isAbstractTerminator(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        let exact: Set<String> = [
+            "introduction", "1 introduction", "1. introduction", "i. introduction", "i introduction",
+            "引言", "1 引言", "1. 引言", "关键词", "contents", "references", "bibliography",
+        ]
+        if exact.contains(lower) { return true }
+
+        let prefixes = [
+            "keywords:", "keywords ", "keywords—", "keywords–", "key words:", "key words ",
+            "index terms:", "index terms—", "index terms–", "index terms.",
+            "ccs concepts", "acm reference format", "关键词：", "关键词:",
+            "correspondence to", "©", "copyright ", "preprint.", "published as a conference paper",
+        ]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+
+        // Handle clipped heading such as "1 Introduc" or "1 I" only when short and clearly section 1.
+        if lower.range(of: #"^(?:1\.?|i\.?)\s+intro(?:duction)?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func isStandaloneBracketLabel(_ line: String) -> Bool {
+        line.range(of: #"^\[[A-Za-z][A-Za-z0-9\s%()/-]{1,38}\]$"#, options: .regularExpression) != nil
+    }
+
+    private static func joinWrappedLines(_ lines: [String]) -> String {
+        var result = ""
+        for line in lines {
+            if result.isEmpty {
+                result = line
+                continue
+            }
+            if result.hasSuffix("-"),
+               result.count >= 2,
+               let beforeHyphen = result.dropLast().last,
+               beforeHyphen.isLetter,
+               let nextFirst = line.first,
+               nextFirst.isLetter,
+               nextFirst.isLowercase {
+                result.removeLast()
+                result += line
+            } else {
+                result += " " + line
+            }
+        }
+        return result
+    }
+
+    private static func normalizeLigatures(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\u{FB00}", with: "ff")
+            .replacingOccurrences(of: "\u{FB01}", with: "fi")
+            .replacingOccurrences(of: "\u{FB02}", with: "fl")
+            .replacingOccurrences(of: "\u{FB03}", with: "ffi")
+            .replacingOccurrences(of: "\u{FB04}", with: "ffl")
     }
 }
 
@@ -80,6 +202,7 @@ enum IngestPDFProbeReader {
             authors: IngestNames.people(from: attribute(document, PDFDocumentAttribute.authorAttribute) ?? ""),
             identity: IngestPDFText.identity(pages: pages),
             largestLine: usableTitle(largest),
+            abstract: IngestPDFText.abstract(pages: pages),
             fileName: fileName
         )
     }
@@ -102,6 +225,9 @@ enum IngestPDFProbeReader {
         var item = ZoteroItemData(key: key, itemType: "document", title: title, creators: probe.authors)
         if let doi = probe.identity.doi {
             item.setField("DOI", doi)
+        }
+        if let abstract = probe.abstract {
+            item.setField("abstractNote", abstract)
         }
         return (item, warnings)
     }

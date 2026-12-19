@@ -86,7 +86,12 @@ export const noteEditorMode = signal<NoteEditorMode>(
 export const companionOpen = signal<boolean>(readBool("quillore.companionOpen", true))
 export const outlineSidebarOpen = signal<boolean>(readBool("quillore.outlineSidebarOpen", false))
 export const studioFindOpen = signal(false)
-export const externalDragActive = signal<{ count: number; extensions: string[] } | null>(null)
+export const externalDragActive = signal<{
+  count: number
+  extensions: string[]
+  target?: "global" | "attachment"
+  itemKey?: string
+} | null>(null)
 export const ingestJobs = signal<IngestJob[]>([])
 
 type StudioPdfState = PdfStateEvent & {

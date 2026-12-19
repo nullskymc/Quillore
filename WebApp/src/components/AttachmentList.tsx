@@ -1,0 +1,353 @@
+import { Badge, Button, IconButton, TextField } from "@radix-ui/themes"
+import type { JSX } from "preact"
+import { useEffect, useRef, useState } from "preact/hooks"
+import { bridgeAvailable, callBridge } from "../bridge"
+import {
+  addLinkAttachmentToItem,
+  attachFileToItem,
+  deleteAttachmentItem,
+  openAttachmentItem,
+  renameAttachmentItem,
+  revealAttachmentItem,
+  setPrimaryAttachmentItem,
+} from "../edit-state"
+import { t } from "../i18n"
+import { attachmentKind, primaryPdf } from "../library"
+import { enterStudio, externalDragActive, focusChild } from "../state"
+import type { Attachment, LibraryItem } from "../types"
+import { openContextMenuAt, type ContextMenuItem } from "./ContextMenu"
+import { DocIcon, ExternalIcon, GlobeIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
+import "./attachment-list.css"
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return ""
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function attachmentSubtitle(att: Attachment): string {
+  const kind = attachmentKind(att)
+  if (kind === "link") {
+    const raw = att.url?.trim() ?? ""
+    if (!raw) return ""
+    try {
+      return new URL(raw).host
+    } catch {
+      return raw
+    }
+  }
+  const parts: string[] = []
+  if (att.filename && att.filename !== att.title) parts.push(att.filename)
+  if (att.pageCount && att.pageCount > 0) parts.push(`${att.pageCount} p.`)
+  const size = formatBytes(att.sizeBytes)
+  if (size) parts.push(size)
+  if (att.localState === "missing") {
+    parts.push(att.remoteBackend ? t("availCloud") : t("availMissing"))
+  }
+  return parts.join(" · ")
+}
+
+function AttachmentKindIcon({ att }: { att: Attachment }): JSX.Element {
+  const kind = attachmentKind(att)
+  if (kind === "link" || kind === "snapshot") return <GlobeIcon size={14} />
+  if (kind === "pdf") return <DocIcon size={14} />
+  return <PaperclipIcon size={14} />
+}
+
+export function AttachmentList({
+  item,
+  mode,
+  activeAttachmentKey = null,
+  showTitle = mode === "studio",
+}: {
+  item: LibraryItem
+  mode: "desk" | "studio"
+  activeAttachmentKey?: string | null
+  showTitle?: boolean
+}): JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [addingLink, setAddingLink] = useState(false)
+  const [linkUrl, setLinkUrl] = useState("")
+  const [linkTitle, setLinkTitle] = useState("")
+  const [submittingLink, setSubmittingLink] = useState(false)
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState("")
+
+  const mainPdf = primaryPdf(item)
+  const drag = externalDragActive.value
+  const isDropActive = drag?.target === "attachment" && drag.itemKey === item.key
+
+  useEffect(() => {
+    setAddingLink(false)
+    setLinkUrl("")
+    setLinkTitle("")
+    setRenamingKey(null)
+  }, [item.key])
+
+  useEffect(() => {
+    if (!bridgeAvailable()) return
+    const reportRect = () => {
+      const el = rootRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return
+      void callBridge("attachments.setDropTarget", {
+        itemKey: item.key,
+        rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+      }).catch(() => {})
+    }
+    reportRect()
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reportRect) : null
+    if (observer && rootRef.current) observer.observe(rootRef.current)
+    window.addEventListener("resize", reportRect)
+    window.addEventListener("scroll", reportRect, true)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener("resize", reportRect)
+      window.removeEventListener("scroll", reportRect, true)
+      void callBridge("attachments.setDropTarget", { itemKey: null, rect: null }).catch(() => {})
+    }
+  }, [item.key, item.attachments.length, addingLink])
+
+  async function submitLink(event: Event): Promise<void> {
+    event.preventDefault()
+    if (submittingLink) return
+    setSubmittingLink(true)
+    try {
+      const ok = await addLinkAttachmentToItem(item.key, linkUrl, linkTitle)
+      if (ok) {
+        setLinkUrl("")
+        setLinkTitle("")
+        setAddingLink(false)
+      }
+    } finally {
+      setSubmittingLink(false)
+    }
+  }
+
+  async function commitRename(att: Attachment): Promise<void> {
+    const trimmed = renameDraft.trim()
+    setRenamingKey(null)
+    if (!trimmed || trimmed === (att.title || att.filename || "")) return
+    await renameAttachmentItem(att.key, trimmed)
+  }
+
+  function handleOpen(att: Attachment): void {
+    const kind = attachmentKind(att)
+    if (kind === "pdf") {
+      if (mode === "studio") {
+        focusChild(att.key)
+      } else {
+        enterStudio(item.key, { tab: "read" })
+        focusChild(att.key)
+      }
+      return
+    }
+    void openAttachmentItem(att.key)
+  }
+
+  function openMenu(event: MouseEvent, att: Attachment): void {
+    event.preventDefault()
+    event.stopPropagation()
+    const kind = attachmentKind(att)
+    const isPrimary = mainPdf?.key === att.key
+    const label = att.title || att.filename || att.url || "attachment"
+    const items: ContextMenuItem[] = []
+
+    items.push({
+      type: "item" as const,
+      label: kind === "link" ? t("openInBrowser") : kind === "pdf" ? t("openForReading") : t("openWithDefaultApp"),
+      onSelect: () => handleOpen(att),
+    })
+
+    if (kind === "pdf" && !isPrimary) {
+      items.push({
+        type: "item" as const,
+        label: t("attachSetPrimary"),
+        onSelect: () => void setPrimaryAttachmentItem(item.key, att.key),
+      })
+    }
+
+    items.push({
+      type: "item" as const,
+      label: t("attachRename"),
+      onSelect: () => {
+        setRenamingKey(att.key)
+        setRenameDraft(att.title || att.filename || "")
+      },
+    })
+
+    if (kind !== "link" && att.localState === "present") {
+      items.push({
+        type: "item" as const,
+        label: t("revealInFinder"),
+        onSelect: () => void revealAttachmentItem(att.key),
+      })
+    }
+
+    items.push({ type: "separator" as const })
+    items.push({
+      type: "item" as const,
+      label: t("attachDelete"),
+      danger: true,
+      onSelect: () => {
+        if (window.confirm(t("attachDeleteConfirm", label))) {
+          void deleteAttachmentItem(att.key)
+        }
+      },
+    })
+
+    openContextMenuAt(event.clientX, event.clientY, items)
+  }
+
+  return (
+    <div
+      ref={rootRef}
+      className={isDropActive ? "att-list att-drop-active" : "att-list"}
+    >
+      <div className="att-list-head">
+        {showTitle ? (
+          <h3 className="overview-section-label">
+            {item.attachments.length > 0
+              ? `${t("attachSectionTitle")} · ${item.attachments.length}`
+              : t("attachSectionTitle")}
+          </h3>
+        ) : (
+          <span />
+        )}
+        <div className="att-list-actions">
+          <Button
+            type="button"
+            size="1"
+            variant="soft"
+            color="gray"
+            onClick={() => void attachFileToItem(item.key)}
+          >
+            <PlusIcon size={11} />
+            <span>{t("attachFile")}</span>
+          </Button>
+          <Button
+            type="button"
+            size="1"
+            variant="soft"
+            color={addingLink ? "indigo" : "gray"}
+            onClick={() => setAddingLink((prev) => !prev)}
+          >
+            <GlobeIcon size={11} />
+            <span>{t("attachLink")}</span>
+          </Button>
+        </div>
+      </div>
+
+      {addingLink ? (
+        <form className="att-inline-form" onSubmit={(e) => void submitLink(e)}>
+          <TextField.Root
+            size="1"
+            type="url"
+            placeholder={t("attachLinkUrlPlaceholder")}
+            value={linkUrl}
+            onInput={(e) => setLinkUrl((e.currentTarget as HTMLInputElement).value)}
+            required
+            autoFocus
+          />
+          <TextField.Root
+            size="1"
+            type="text"
+            placeholder={t("attachLinkTitlePlaceholder")}
+            value={linkTitle}
+            onInput={(e) => setLinkTitle((e.currentTarget as HTMLInputElement).value)}
+          />
+          <div className="att-inline-form-actions">
+            <Button type="button" size="1" variant="ghost" color="gray" onClick={() => setAddingLink(false)}>
+              {t("cancel")}
+            </Button>
+            <Button type="submit" size="1" variant="solid" disabled={submittingLink || !linkUrl.trim()}>
+              {t("add")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+
+      {isDropActive ? <div className="att-drop-banner">{t("attachDropHint")}</div> : null}
+
+      {item.attachments.length === 0 ? (
+        <p className="att-empty">{t("attachEmpty")}</p>
+      ) : (
+        <ul className="att-rows">
+          {item.attachments.map((att) => {
+            const kind = attachmentKind(att)
+            const isPrimary = mainPdf?.key === att.key
+            const isActive = mode === "studio" && activeAttachmentKey === att.key
+            const displayTitle = att.title || att.filename || att.url || "Attachment"
+            const subtitle = attachmentSubtitle(att)
+            return (
+              <li
+                key={att.key}
+                className={isActive ? "att-row active" : "att-row"}
+                onContextMenu={(e) => openMenu(e, att)}
+              >
+                {renamingKey === att.key ? (
+                  <TextField.Root
+                    size="1"
+                    type="text"
+                    className="att-rename-input"
+                    value={renameDraft}
+                    autoFocus
+                    onInput={(e) => setRenameDraft((e.currentTarget as HTMLInputElement).value)}
+                    onBlur={() => void commitRename(att)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        void commitRename(att)
+                      } else if (e.key === "Escape") {
+                        e.preventDefault()
+                        setRenamingKey(null)
+                      }
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="att-row-main"
+                    onClick={() => handleOpen(att)}
+                    title={kind === "link" ? att.url ?? displayTitle : att.filename ?? displayTitle}
+                  >
+                    <span className="att-row-icon">
+                      <AttachmentKindIcon att={att} />
+                    </span>
+                    <span className="att-row-body">
+                      <span className="att-row-title-line">
+                        <span className="att-row-title">{displayTitle}</span>
+                        {isPrimary ? <Badge size="1" variant="soft">{t("attachPrimaryBadge")}</Badge> : null}
+                      </span>
+                      {subtitle ? <span className="att-row-sub">{subtitle}</span> : null}
+                    </span>
+                    {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
+                  </button>
+                )}
+                <IconButton
+                  type="button"
+                  size="1"
+                  variant="ghost"
+                  color="red"
+                  className="att-row-del"
+                  aria-label={t("attachDelete")}
+                  title={t("attachDelete")}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (window.confirm(t("attachDeleteConfirm", displayTitle))) {
+                      void deleteAttachmentItem(att.key)
+                    }
+                  }}
+                >
+                  <TrashIcon size={12} />
+                </IconButton>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}

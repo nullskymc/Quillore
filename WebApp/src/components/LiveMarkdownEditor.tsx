@@ -1,0 +1,135 @@
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
+import { EditorView, ViewPlugin, keymap, placeholder as cmPlaceholder, type ViewUpdate } from "@codemirror/view"
+import type { Ref } from "preact"
+import { useEffect, useImperativeHandle, useRef } from "preact/hooks"
+import "./live-markdown.css"
+import {
+  LiveEditorController,
+  LivePreviewEngine,
+  type LiveCursorTrigger,
+  type LiveMarkdownEditorHandle,
+} from "../markdown/live-preview-engine"
+import type { LinkHandler, WikiHoverHandler } from "../markdown/live-preview-widgets"
+
+export type { LiveCursorTrigger, LiveMarkdownEditorHandle }
+
+export function LiveMarkdownEditor({
+  value,
+  placeholderText,
+  onChange,
+  onTrigger,
+  onKeyDown,
+  onBlur,
+  onLinkClick,
+  onWikiHover,
+  editorRef,
+}: {
+  value: string
+  placeholderText?: string
+  onChange: (next: string) => void
+  onTrigger: (trigger: LiveCursorTrigger | null) => void
+  onKeyDown?: (event: KeyboardEvent) => boolean
+  onBlur?: () => void
+  onLinkClick: LinkHandler
+  onWikiHover: WikiHoverHandler
+  editorRef?: Ref<LiveMarkdownEditorHandle>
+}) {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const controllerRef = useRef<LiveEditorController | null>(null)
+  const onChangeRef = useRef(onChange)
+  const onTriggerRef = useRef(onTrigger)
+  const onKeyDownRef = useRef(onKeyDown)
+  const onBlurRef = useRef(onBlur)
+  const onLinkRef = useRef(onLinkClick)
+  const onHoverRef = useRef(onWikiHover)
+
+  onChangeRef.current = onChange
+  onTriggerRef.current = onTrigger
+  onKeyDownRef.current = onKeyDown
+  onBlurRef.current = onBlur
+  onLinkRef.current = onLinkClick
+  onHoverRef.current = onWikiHover
+
+  useImperativeHandle(editorRef ?? null, () => ({
+    focus: (pos) => controllerRef.current?.focus(pos),
+    scrollToLine: (lineOneBased) => controllerRef.current?.scrollToLine(lineOneBased),
+    wrapSelection: (prefix, suffix, placeholder) =>
+      controllerRef.current?.wrapSelection(prefix, suffix, placeholder),
+    prefixCurrentLine: (prefix) => controllerRef.current?.prefixCurrentLine(prefix),
+    insertBlockSnippet: (snippet, cursorOffset) =>
+      controllerRef.current?.insertBlockSnippet(snippet, cursorOffset),
+    replaceRange: (from, to, text, cursorOffset) =>
+      controllerRef.current?.replaceRange(from, to, text, cursorOffset),
+    insertAtCursor: (text) => controllerRef.current?.insertAtCursor(text),
+    getSelectionRange: () => controllerRef.current?.getSelectionRange() ?? { from: 0, to: 0 },
+    getDoc: () => controllerRef.current?.getDoc() ?? "",
+  }))
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+
+    const engine = new LivePreviewEngine(
+      () => onLinkRef.current,
+      () => onHoverRef.current,
+    )
+
+    const listener = ViewPlugin.fromClass(
+      class {
+        update(update: ViewUpdate) {
+          const ctrl = controllerRef.current
+          if (update.docChanged && !ctrl?.isEmittingSuppressed && !update.view.composing) {
+            onChangeRef.current(update.state.doc.toString())
+          }
+          if ((update.docChanged || update.selectionSet) && !update.view.composing) {
+            onTriggerRef.current(LivePreviewEngine.detectTrigger(update.state))
+          }
+        }
+      },
+    )
+
+    const domHandlers = EditorView.domEventHandlers({
+      keydown(event) {
+        if (onKeyDownRef.current?.(event)) {
+          event.preventDefault()
+          return true
+        }
+        return false
+      },
+      blur() {
+        onBlurRef.current?.()
+        return false
+      },
+    })
+
+    const view = new EditorView({
+      doc: value,
+      parent: host,
+      extensions: [
+        markdown({ base: markdownLanguage }),
+        history(),
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        EditorView.lineWrapping,
+        placeholderText ? cmPlaceholder(placeholderText) : [],
+        engine.createStateField(),
+        listener,
+        domHandlers,
+      ],
+    })
+
+    const controller = new LiveEditorController(view)
+    controllerRef.current = controller
+    return () => {
+      controller.destroy()
+      controllerRef.current = null
+    }
+  }, [])
+
+  // Sync external document updates without disturbing IME composition
+  useEffect(() => {
+    controllerRef.current?.syncExternalDoc(value)
+  }, [value])
+
+  return <div ref={hostRef} className="lm-editor-host" />
+}

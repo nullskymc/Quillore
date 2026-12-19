@@ -1,3 +1,4 @@
+import { IconButton, SegmentedControl } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
@@ -449,15 +450,17 @@ export function TopicDesk(): JSX.Element {
           <header className={sidebarCollapsed ? "desk-header traffic-pad" : "desk-header"}>
             <div className="desk-header-left">
               {sidebarCollapsed ? (
-                <button
+                <IconButton
                   type="button"
-                  className="icon-btn"
+                  size="1"
+                  variant="ghost"
+                  color="gray"
                   title={t("showSidebarShortcut")}
                   aria-label={t("showSidebar")}
                   onClick={() => (focusMode.value = false)}
                 >
                   <SidebarIcon size={15} />
-                </button>
+                </IconButton>
               ) : null}
               <h1 className="desk-title">{collectionName(collectionKey)}</h1>
               <span className="desk-count">{formatItemCount(filteredItems.length)}</span>
@@ -486,82 +489,75 @@ export function TopicDesk(): JSX.Element {
                 />
               </label>
 
-              <button
+              <IconButton
                 type="button"
-                className={hasActiveDeskFilter ? "icon-btn active" : "icon-btn"}
+                size="1"
+                variant={hasActiveDeskFilter ? "soft" : "ghost"}
+                color={hasActiveDeskFilter ? "indigo" : "gray"}
                 title={filterTooltip}
                 aria-label={filterTooltip}
                 aria-haspopup="menu"
                 onClick={openFilterMenu}
               >
                 <SlidersIcon size={14} />
-              </button>
+              </IconButton>
 
-              <div className="segmented desk-view-switch" role="radiogroup" aria-label={t("deskViewList")}>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={view === "list"}
-                  className={view === "list" ? "segment active" : "segment"}
-                  title={`${t("deskViewList")} (⌘1)`}
-                  onClick={() => setDeskView("list")}
-                >
+              <SegmentedControl.Root
+                size="1"
+                value={view}
+                onValueChange={(value) => setDeskView(value as "list" | "cards")}
+              >
+                <SegmentedControl.Item value="list" aria-label={t("deskViewList")}>
                   <ListCompactIcon size={13} />
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={view === "cards"}
-                  className={view === "cards" ? "segment active" : "segment"}
-                  title={`${t("deskViewCards")} (⌘2)`}
-                  onClick={() => setDeskView("cards")}
-                >
+                </SegmentedControl.Item>
+                <SegmentedControl.Item value="cards" aria-label={t("deskViewCards")}>
                   <GridIcon size={13} />
-                </button>
-              </div>
+                </SegmentedControl.Item>
+              </SegmentedControl.Root>
 
-              <button
+              <IconButton
                 type="button"
-                className="desk-add-btn"
+                size="1"
+                variant="solid"
                 title={t("addItemShortcut")}
+                aria-label={t("addItemShortcut")}
                 onClick={() => openAddItemModal(isVirtualCollection(collectionKey) ? null : collectionKey)}
               >
                 <PlusIcon size={14} />
-              </button>
+              </IconButton>
 
               {!inspectorOpen || filteredItems.length === 0 ? (
-                <button
+                <IconButton
                   type="button"
-                  className="icon-btn"
+                  size="1"
+                  variant="ghost"
+                  color="gray"
                   aria-pressed={false}
                   title={`${t("toggleInspector")} (⌘I)`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >
                   <PanelRightIcon size={15} />
-                </button>
+                </IconButton>
               ) : null}
             </div>
           </header>
 
           {trimmedSearch && !isTrash ? (
             <div className="desk-search-bar">
-              <div className="segmented desk-search-modes" role="radiogroup" aria-label={t("searchModeAria")}>
+              <SegmentedControl.Root
+                size="1"
+                value={currentSearchMode}
+                onValueChange={(value) => {
+                  searchMode.value = value as SearchMode
+                }}
+              >
                 {DESK_SEARCH_MODES.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={currentSearchMode === entry.id}
-                    className={currentSearchMode === entry.id ? "segment active" : "segment"}
-                    onClick={() => {
-                      searchMode.value = entry.id
-                    }}
-                  >
+                  <SegmentedControl.Item key={entry.id} value={entry.id}>
                     {t(entry.labelKey)}
-                  </button>
+                  </SegmentedControl.Item>
                 ))}
-              </div>
+              </SegmentedControl.Root>
               <span
                 className={
                   searchErr

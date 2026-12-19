@@ -185,6 +185,96 @@ struct WorkspaceRedesignM4Tests {
         #expect(after?.tags == ["must-keep"])
     }
 
+    @Test func proposeMetadataRefreshBackfillsAbstractFromArxivWhenCrossrefOmitsIt() async throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let key = try store.createItem(CreateItemInput(
+            itemType: "conferencePaper",
+            title: "Test Paper With Missing Abstract",
+            authors: ["Grace Hopper"],
+            year: 2025,
+            venue: "ACL",
+            doi: "10.18653/v1/2025.acl-long.1",
+            arxivID: "2501.00001"
+        ))
+
+        let crossrefJSON = #"""
+        {
+          "status": "ok",
+          "message": {
+            "DOI": "10.18653/v1/2025.acl-long.1",
+            "type": "proceedings-article",
+            "title": ["Test Paper With Missing Abstract"],
+            "author": [{"given": "Grace", "family": "Hopper"}],
+            "container-title": ["Proceedings of ACL 2025"],
+            "issued": {"date-parts": [[2025]]}
+          }
+        }
+        """#
+        let arxivAtom = #"""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>http://arxiv.org/abs/2501.00001v1</id>
+            <published>2025-01-01T00:00:00Z</published>
+            <title>Test Paper With Missing Abstract</title>
+            <summary>We introduce a method that fills missing abstracts reliably from arXiv when Crossref omits them.</summary>
+            <author><name>Grace Hopper</name></author>
+          </entry>
+        </feed>
+        """#
+
+        let transport = IngestRouter([
+            IngestRoute("api.crossref.org", text: crossrefJSON),
+            IngestRoute("export.arxiv.org", text: arxivAtom),
+        ])
+        let service = IngestService(transport: transport, sleeper: ImmediateRetrySleeper())
+        let proposal = try await service.proposeMetadataRefresh(vaultRoot: root, itemKey: key)
+
+        #expect(proposal.source == "crossref+arxiv")
+        #expect(proposal.patch.abstract == "We introduce a method that fills missing abstracts reliably from arXiv when Crossref omits them.")
+        #expect(proposal.changes.contains { $0.field == "abstract" })
+
+        try store.updateItem(key: key, patch: proposal.patch)
+        let after = try store.appSnapshot().items.first(where: { $0.key == key })
+        #expect(after?.abstract == "We introduce a method that fills missing abstracts reliably from arXiv when Crossref omits them.")
+    }
+
+    @Test func proposeMetadataRefreshDoesNotOverwriteExistingAbstract() async throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let key = try store.createItem(CreateItemInput(
+            itemType: "conferencePaper",
+            title: "Paper With Existing Abstract",
+            authors: ["Alan Turing"],
+            year: 2025,
+            doi: "10.1000/existing",
+            abstract: "User-curated abstract stays intact."
+        ))
+
+        let crossrefJSON = #"""
+        {
+          "status": "ok",
+          "message": {
+            "DOI": "10.1000/existing",
+            "type": "proceedings-article",
+            "title": ["Paper With Existing Abstract"],
+            "abstract": "<jats:p>Remote abstract should not replace existing.</jats:p>",
+            "issued": {"date-parts": [[2025]]}
+          }
+        }
+        """#
+
+        let transport = MockBibCrossrefTransport(body: Data(crossrefJSON.utf8))
+        let service = IngestService(transport: transport, sleeper: ImmediateRetrySleeper())
+        let proposal = try await service.proposeMetadataRefresh(vaultRoot: root, itemKey: key)
+
+        #expect(proposal.patch.abstract == nil)
+        #expect(!proposal.changes.contains { $0.field == "abstract" })
+    }
+
     @Test func syncConflictResolverListsAndResolvesOutboxAndNoteConflicts() throws {
         let (root, store) = try makeTempVault()
         defer { try? FileManager.default.removeItem(at: root) }

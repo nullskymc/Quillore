@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
+import { Button, IconButton } from "@radix-ui/themes"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
@@ -6,25 +7,21 @@ import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from 
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
 import { itemsSignal } from "../library-data"
-import { MarkdownView } from "../markdown/render"
+import { MarkdownNoteDocument, type OutlineHeading } from "../markdown/note-document"
+import { unicodeMathToLatex } from "../markdown/unicode-math"
 import {
   companionTab,
   enterStudio,
-  noteEditorMode,
-  setNoteEditorMode,
-  type NoteEditorMode,
 } from "../state"
 import type { LibraryItem, Note } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
+import {
+  LiveMarkdownEditor,
+  type LiveCursorTrigger,
+  type LiveMarkdownEditorHandle,
+} from "./LiveMarkdownEditor"
 import "./notion-note.css"
-
-type OutlineHeading = {
-  level: number
-  text: string
-  line: number
-  index: number
-}
 
 type SlashCommand = {
   id: string
@@ -43,268 +40,14 @@ type ActiveTrigger =
   | { kind: "wiki"; query: string; start: number }
 
 export function compactNoteLabel(note: Note, paperTitle: string): string {
-  const firstLine = note.markdown
-    .split("\n")
-    .map((line) => line.replace(/^#+\s*/, "").replace(/[*_`]/g, "").trim())
-    .find(Boolean)
-  let raw = note.title.trim() || firstLine || t("notes")
-  const colonIdx = raw.search(/[：:]/)
-  if (colonIdx > 0) {
-    const prefix = raw.slice(0, colonIdx).trim()
-    const suffix = raw.slice(colonIdx + 1).trim()
-    const normPaper = paperTitle.trim().toLowerCase()
-    const normSuffix = suffix.toLowerCase()
-    if (
-      prefix &&
-      normSuffix &&
-      (normPaper.startsWith(normSuffix.slice(0, Math.min(12, normSuffix.length))) ||
-        normSuffix.startsWith(normPaper.slice(0, Math.min(12, normPaper.length))))
-    ) {
-      raw = prefix
-    }
-  }
-  return raw.length > 18 ? `${raw.slice(0, 17)}…` : raw
-}
-
-function hasYamlFrontMatter(markdown: string): boolean {
-  return /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(markdown)
-}
-
-function splitTitleAndBody(markdown: string): { title: string; body: string; hasFrontMatter: boolean } {
-  if (hasYamlFrontMatter(markdown)) {
-    return { title: "", body: markdown, hasFrontMatter: true }
-  }
-  const match = markdown.match(/^# ([^\n]*)(?:\n\n?([\s\S]*))?$/)
-  if (!match) {
-    return { title: "", body: markdown, hasFrontMatter: false }
-  }
-  return {
-    title: match[1] ?? "",
-    body: match[2] ?? "",
-    hasFrontMatter: false,
-  }
-}
-
-function combineTitleAndBody(title: string, body: string, hasFrontMatter: boolean): string {
-  if (hasFrontMatter) return body
-  const cleanTitle = title.replace(/\r?\n/g, " ").trim()
-  if (!cleanTitle) return body
-  if (!body) return `# ${cleanTitle}\n`
-  if (body.startsWith("\n")) return `# ${cleanTitle}\n${body}`
-  return `# ${cleanTitle}\n\n${body}`
-}
-
-function extractOutline(markdown: string): OutlineHeading[] {
-  const lines = markdown.split("\n")
-  const headings: OutlineHeading[] = []
-  let inFence = false
-  let fenceMarker = ""
-  let idx = 0
-  let i = 0
-
-  if (lines[0]?.trim() === "---") {
-    for (let j = 1; j < lines.length; j += 1) {
-      if (lines[j]?.trim() === "---") {
-        i = j + 1
-        break
-      }
-    }
-  }
-
-  for (; i < lines.length; i += 1) {
-    const raw = lines[i] ?? ""
-    const fence = raw.match(/^\s*(```+|~~~+)/)
-    if (fence) {
-      const marker = fence[1][0]
-      if (!inFence) {
-        inFence = true
-        fenceMarker = marker
-      } else if (marker === fenceMarker) {
-        inFence = false
-        fenceMarker = ""
-      }
-      continue
-    }
-    if (inFence) continue
-    const match = raw.match(/^(#{1,4})\s+(.+?)\s*#*$/)
-    if (!match) continue
-    const text = match[2]
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/[*_`~]/g, "")
-      .trim()
-    if (!text) continue
-    headings.push({
-      level: match[1].length,
-      text,
-      line: i,
-      index: idx,
-    })
-    idx += 1
-  }
-  return headings
-}
-
-function toggleTaskAtIndex(markdown: string, targetIndex: number): string {
-  const lines = markdown.split("\n")
-  let inFence = false
-  let fenceMarker = ""
-  let taskIdx = 0
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i] ?? ""
-    const fence = raw.match(/^\s*(```+|~~~+)/)
-    if (fence) {
-      const marker = fence[1][0]
-      if (!inFence) {
-        inFence = true
-        fenceMarker = marker
-      } else if (marker === fenceMarker) {
-        inFence = false
-        fenceMarker = ""
-      }
-      continue
-    }
-    if (inFence) continue
-    const match = raw.match(/^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\])(.*)$/)
-    if (!match) continue
-    if (taskIdx === targetIndex) {
-      const nextMark = match[2] === " " ? "x" : " "
-      lines[i] = `${match[1]}${nextMark}${match[3]}${match[4]}`
-      return lines.join("\n")
-    }
-    taskIdx += 1
-  }
-  return markdown
-}
-
-function countStats(markdown: string): { words: number; minutes: number } {
-  const stripped = markdown
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_`~|-]/g, " ")
-  const cjk = stripped.match(/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g)?.length ?? 0
-  const latin = stripped.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g)?.length ?? 0
-  const words = cjk + latin
-  const minutes = words === 0 ? 0 : Math.max(1, Math.ceil(words / 260))
-  return { words, minutes }
-}
-
-function formatAnnotationMarkdown(entry: PdfAnnotation, itemKey: string): string {
-  const pageLabel = entry.pageLabel || String(entry.pageIndex + 1)
-  const link = `quillore://open?item=${itemKey}&page=${encodeURIComponent(pageLabel)}&annotation=${entry.key}`
-  const comment = entry.comment.trim()
-  if (entry.type === "image") {
-    const head = `![Figure p.${pageLabel}](quillore://figure/${entry.key}) ([p.${pageLabel}](${link}))`
-    return comment ? `${head}\n\n${comment}` : head
-  }
-  const quote = entry.text.trim()
-  if (quote) {
-    const head = `> “${quote}” ([p.${pageLabel}](${link}))`
-    return comment ? `${head}\n>\n> ${comment}` : head
-  }
-  return comment ? `> ${comment} ([p.${pageLabel}](${link}))` : `> ([p.${pageLabel}](${link}))`
-}
-
-function buildAnnotationsStreamMarkdown(entries: PdfAnnotation[], item: LibraryItem): string {
-  const title = splitPaperTitle(item.title).shortName || item.title
-  const heading = locale.value === "zh" ? `# ${title} · 批注流` : `# ${title} · Annotations`
-  const blocks = entries.map((entry) => formatAnnotationMarkdown(entry, item.key))
-  return [heading, ...blocks].join("\n\n")
-}
-
-function InteractiveMarkdown({
-  markdown,
-  annList,
-  onLinkClick,
-  onWikiHover,
-  onWikiLeave,
-  onToggleTask,
-  containerRef,
-}: {
-  markdown: string
-  annList?: PdfAnnotation[]
-  onLinkClick?: (event: MouseEvent) => void
-  onWikiHover?: (event: MouseEvent) => void
-  onWikiLeave?: () => void
-  onToggleTask?: (taskIndex: number) => void
-  containerRef?: { current: HTMLDivElement | null }
-}) {
-  const internalRef = useRef<HTMLDivElement>(null)
-  const view = useRef<MarkdownView | null>(null)
-  const currentLocale = locale.value
-
-  useLayoutEffect(() => {
-    const root = internalRef.current
-    if (!root) return
-    if (containerRef) containerRef.current = root
-    view.current = new MarkdownView(root)
-    return () => {
-      view.current?.dispose()
-      if (containerRef) containerRef.current = null
-    }
-  }, [])
-
-  useLayoutEffect(() => {
-    view.current?.set(markdown, currentLocale)
-    const root = internalRef.current
-    if (!root) return
-    const boxes = root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
-    boxes.forEach((box, idx) => {
-      box.disabled = false
-      box.dataset.taskIndex = String(idx)
-    })
-    const colorByKey = new Map<string, string>()
-    if (annList) {
-      for (const ann of annList) {
-        if (ann.key && ann.color) colorByKey.set(ann.key, ann.color)
-      }
-    }
-    const quotes = root.querySelectorAll<HTMLElement>("blockquote")
-    quotes.forEach((bq) => {
-      const link = bq.querySelector<HTMLAnchorElement>('a[href^="quillore://open"]')
-      if (!link) return
-      try {
-        const parsed = new URL(link.getAttribute("href") ?? "")
-        const annKey = parsed.searchParams.get("annotation")
-        if (!annKey) return
-        bq.classList.add("notion-ann-quote")
-        bq.style.setProperty("--ann-color", colorByKey.get(annKey) ?? "var(--accent)")
-      } catch {
-        // Ignore malformed deep-link
-      }
-    })
-  }, [markdown, currentLocale, annList])
-
-  function handleClick(event: MouseEvent) {
-    const target = event.target
-    if (target instanceof HTMLInputElement && target.type === "checkbox" && target.dataset.taskIndex !== undefined) {
-      event.stopPropagation()
-      const idx = Number.parseInt(target.dataset.taskIndex, 10)
-      if (Number.isFinite(idx) && onToggleTask) {
-        onToggleTask(idx)
-      }
-      return
-    }
-    onLinkClick?.(event)
-  }
-
-  return (
-    <div
-      ref={internalRef}
-      className="notion-md-root"
-      onClick={handleClick}
-      onMouseOver={onWikiHover}
-      onMouseOut={onWikiLeave}
-    />
-  )
+  return MarkdownNoteDocument.compactLabel(note, paperTitle, t("notes"))
 }
 
 export function NotionNoteEditor({
   item,
   attachmentKey,
   currentPage,
-  paneWidth,
+  paneWidth: _paneWidth,
   onJumpPage,
   onFocusAnnotation,
   onWikiTooltip,
@@ -320,7 +63,6 @@ export function NotionNoteEditor({
   ) => void
 }) {
   const isZh = locale.value === "zh"
-  const mode = noteEditorMode.value
 
   const [viewingAnnotations, setViewingAnnotations] = useState(false)
   const [annColorFilter, setAnnColorFilter] = useState<string | null>(null)
@@ -354,27 +96,20 @@ export function NotionNoteEditor({
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null)
   const [menuIndex, setMenuIndex] = useState(0)
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const liveEditorRef = useRef<LiveMarkdownEditorHandle>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
-  const readerColRef = useRef<HTMLDivElement>(null)
-  const previewContainerRef = useRef<HTMLDivElement | null>(null)
   const outlineWrapRef = useRef<HTMLDivElement>(null)
   const saveTimerRef = useRef<number>(0)
-  const scrollSyncLockRef = useRef<"editor" | "preview" | null>(null)
-  const scrollLockRafRef = useRef<number>(0)
   const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
   const activeTargetRef = useRef<{ itemKey: string; noteKey: string | null }>({
     itemKey: item.key,
     noteKey: activeNote?.key ?? null,
   })
 
-  const { title: docTitle, body: docBody, hasFrontMatter } = useMemo(
-    () => splitTitleAndBody(noteDraft),
-    [noteDraft],
-  )
-  const outline = useMemo(() => extractOutline(noteDraft), [noteDraft])
-  const stats = useMemo(() => countStats(noteDraft), [noteDraft])
-  const isWideSplit = paneWidth >= 620
+  const noteDoc = useMemo(() => MarkdownNoteDocument.parse(noteDraft), [noteDraft])
+  const { title: docTitle, body: docBody, hasFrontMatter } = noteDoc
+  const outline = useMemo(() => noteDoc.outline(), [noteDoc])
+  const stats = useMemo(() => noteDoc.stats(), [noteDoc])
 
   // Reset when switching papers
   useEffect(() => {
@@ -405,11 +140,11 @@ export function NotionNoteEditor({
       setTrigger(null)
       return
     }
-    if (mode === "read" && incoming !== lastCommittedRef.current) {
+    if (incoming !== lastCommittedRef.current && draftRef.current === lastCommittedRef.current) {
       lastCommittedRef.current = incoming
       setNoteDraft(incoming)
     }
-  }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew, mode])
+  }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew])
 
   // Close outline popover on outside click
   useEffect(() => {
@@ -425,43 +160,9 @@ export function NotionNoteEditor({
 
   useEffect(() => () => {
     window.clearTimeout(saveTimerRef.current)
-    window.cancelAnimationFrame(scrollLockRafRef.current)
   }, [])
 
-  function syncScrollRatio(source: "editor" | "preview") {
-    if (mode !== "split") return
-    const editor = textareaRef.current
-    const preview = readerColRef.current
-    if (!editor || !preview) return
-    if (scrollSyncLockRef.current && scrollSyncLockRef.current !== source) return
-
-    scrollSyncLockRef.current = source
-    window.cancelAnimationFrame(scrollLockRafRef.current)
-    scrollLockRafRef.current = window.requestAnimationFrame(() => {
-      scrollSyncLockRef.current = null
-    })
-
-    const from = source === "editor" ? editor : preview
-    const to = source === "editor" ? preview : editor
-    const fromMax = from.scrollHeight - from.clientHeight
-    const toMax = to.scrollHeight - to.clientHeight
-    if (fromMax <= 0 || toMax <= 0) {
-      to.scrollTop = 0
-      return
-    }
-    const ratio = Math.min(1, Math.max(0, from.scrollTop / fromMax))
-    to.scrollTop = Math.round(ratio * toMax)
-  }
-
-  useEffect(() => {
-    if (mode !== "split") return
-    const raf = window.requestAnimationFrame(() => {
-      syncScrollRatio("editor")
-    })
-    return () => window.cancelAnimationFrame(raf)
-  }, [mode, activeNote?.key])
-
-  // Preserve PDF excerpt / figure insertion into active note
+  // Preserve PDF excerpt / figure / formula insertion into active note
   useEffect(() => {
     setPdfExcerptToNoteListener((payload) => {
       if (!payload || typeof payload !== "object") return
@@ -471,6 +172,7 @@ export function NotionNoteEditor({
         pageLabel?: unknown
         type?: unknown
         text?: unknown
+        asFormula?: unknown
       }
       const annKey = typeof row.annotationKey === "string" ? row.annotationKey : ""
       const attKey = typeof row.attachmentKey === "string" ? row.attachmentKey : ""
@@ -479,10 +181,13 @@ export function NotionNoteEditor({
       const pageLabel = typeof row.pageLabel === "string" && row.pageLabel ? row.pageLabel : "1"
       const quote = typeof row.text === "string" ? row.text.trim() : ""
       const isImage = row.type === "image"
+      const asFormula = row.asFormula === true
       const link = `quillore://open?item=${item.key}&page=${encodeURIComponent(pageLabel)}&annotation=${annKey}`
       const snippet = isImage
         ? `![Figure p.${pageLabel}](quillore://figure/${annKey}) ([p.${pageLabel}](${link}))`
-        : `> “${quote}” ([p.${pageLabel}](${link}))`
+        : asFormula
+          ? `$$\n${unicodeMathToLatex(quote)}\n$$\n\n*— [p.${pageLabel}](${link})*`
+          : `> “${quote}” ([p.${pageLabel}](${link}))`
       companionTab.value = "notes"
       setViewingAnnotations(false)
       void appendExcerptToNote(item.key, activeTargetRef.current.noteKey, snippet, draftRef.current).then((saved) => {
@@ -543,133 +248,59 @@ export function NotionNoteEditor({
   }
 
   function handleTitleInput(nextTitle: string) {
-    const combined = combineTitleAndBody(nextTitle, docBody, hasFrontMatter)
+    const combined = MarkdownNoteDocument.combine(nextTitle, docBody, hasFrontMatter)
     scheduleSave(combined)
   }
 
-  function detectTrigger(bodyValue: string, cursorPos: number): ActiveTrigger | null {
-    const before = bodyValue.slice(0, cursorPos)
-    const lineStart = before.lastIndexOf("\n") + 1
-    const lineBefore = before.slice(lineStart)
-
-    const wikiMatch = lineBefore.match(/(?:^|[\s(（\[])\[\[([^\]\n]*)$/)
-    if (wikiMatch) {
-      const q = wikiMatch[1] ?? ""
-      return { kind: "wiki", query: q, start: cursorPos - q.length - 2 }
+  function handleLiveTrigger(next: LiveCursorTrigger | null) {
+    if (!next) {
+      setTrigger(null)
+      return
     }
-
-    const slashMatch = lineBefore.match(/(?:^|\s)\/([^\s/]*)$/)
-    if (slashMatch) {
-      const q = slashMatch[1] ?? ""
-      return { kind: "slash", query: q, start: cursorPos - q.length - 1 }
-    }
-    return null
+    setTrigger({ kind: next.kind, query: next.query, start: next.start })
+    setMenuIndex(0)
   }
 
-  function handleBodyInput(nextBody: string, cursorPos?: number) {
-    const combined = combineTitleAndBody(docTitle, nextBody, hasFrontMatter)
+  function handleBodyInput(nextBody: string) {
+    const combined = MarkdownNoteDocument.combine(docTitle, nextBody, hasFrontMatter)
     scheduleSave(combined)
-    if (typeof cursorPos === "number") {
-      const detected = detectTrigger(nextBody, cursorPos)
-      setTrigger(detected)
-      setMenuIndex(0)
-    }
-  }
-
-  function applyBodyReplacement(start: number, end: number, insertText: string, cursorOffsetFromInsertStart?: number) {
-    const el = textareaRef.current
-    const nextBody = `${docBody.slice(0, start)}${insertText}${docBody.slice(end)}`
-    const nextCursor = start + (cursorOffsetFromInsertStart ?? insertText.length)
-    const combined = combineTitleAndBody(docTitle, nextBody, hasFrontMatter)
-    scheduleSave(combined)
-    setTrigger(null)
-    requestAnimationFrame(() => {
-      if (!el) return
-      el.focus()
-      el.setSelectionRange(nextCursor, nextCursor)
-    })
   }
 
   function wrapSelection(prefix: string, suffix: string, placeholder: string) {
-    const el = textareaRef.current
-    if (!el) return
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    const selected = docBody.slice(start, end)
-    if (selected) {
-      applyBodyReplacement(start, end, `${prefix}${selected}${suffix}`, prefix.length + selected.length + suffix.length)
-    } else {
-      const nextBody = `${docBody.slice(0, start)}${prefix}${placeholder}${suffix}${docBody.slice(end)}`
-      const combined = combineTitleAndBody(docTitle, nextBody, hasFrontMatter)
-      scheduleSave(combined)
-      setTrigger(null)
-      requestAnimationFrame(() => {
-        el.focus()
-        el.setSelectionRange(start + prefix.length, start + prefix.length + placeholder.length)
-      })
-    }
+    liveEditorRef.current?.wrapSelection(prefix, suffix, placeholder)
   }
 
   function prefixCurrentLine(prefix: string) {
-    const el = textareaRef.current
-    if (!el) return
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    const lineStart = docBody.lastIndexOf("\n", start - 1) + 1
-    const lineEndIdx = docBody.indexOf("\n", end)
-    const lineEnd = lineEndIdx === -1 ? docBody.length : lineEndIdx
-    const block = docBody.slice(lineStart, lineEnd)
-    const lines = block.split("\n")
-    const updated = lines
-      .map((line) => {
-        const cleaned = line.replace(/^(?:#{1,4}\s+|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+|>\s?)/, "")
-        return `${prefix}${cleaned}`
-      })
-      .join("\n")
-    applyBodyReplacement(lineStart, lineEnd, updated, updated.length)
+    liveEditorRef.current?.prefixCurrentLine(prefix)
   }
 
   function insertBlockSnippet(snippet: string, cursorOffset: number) {
-    const el = textareaRef.current
-    if (!el) {
+    if (!liveEditorRef.current) {
       const nextBody = docBody.trim() ? `${docBody.trimEnd()}\n\n${snippet}` : snippet
-      scheduleSave(combineTitleAndBody(docTitle, nextBody, hasFrontMatter))
+      scheduleSave(MarkdownNoteDocument.combine(docTitle, nextBody, hasFrontMatter))
       return
     }
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    const needLeadNewline = start > 0 && docBody[start - 1] !== "\n"
-    const lead = needLeadNewline ? "\n" : ""
-    applyBodyReplacement(start, end, `${lead}${snippet}`, lead.length + cursorOffset)
+    liveEditorRef.current.insertBlockSnippet(snippet, cursorOffset)
   }
 
   function insertPageRef() {
     if (!currentPage) return
     const link = `[p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}) `
-    const el = textareaRef.current
-    if (!el) {
+    if (!liveEditorRef.current) {
       const nextBody = docBody ? `${docBody}\n${link}` : link
-      scheduleSave(combineTitleAndBody(docTitle, nextBody, hasFrontMatter))
+      scheduleSave(MarkdownNoteDocument.combine(docTitle, nextBody, hasFrontMatter))
       return
     }
-    applyBodyReplacement(el.selectionStart, el.selectionEnd, link, link.length)
+    liveEditorRef.current.insertAtCursor(link)
   }
 
   function openWikiTriggerFromToolbar() {
-    const el = textareaRef.current
-    if (!el) return
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    const nextBody = `${docBody.slice(0, start)}[[${docBody.slice(end)}`
-    const combined = combineTitleAndBody(docTitle, nextBody, hasFrontMatter)
-    scheduleSave(combined)
-    const nextCursor = start + 2
-    setTrigger({ kind: "wiki", query: "", start })
+    const ed = liveEditorRef.current
+    if (!ed) return
+    const sel = ed.getSelectionRange()
+    ed.replaceRange(sel.from, sel.to, "[[", 2)
+    setTrigger({ kind: "wiki", query: "", start: sel.from })
     setMenuIndex(0)
-    requestAnimationFrame(() => {
-      el.focus()
-      el.setSelectionRange(nextCursor, nextCursor)
-    })
   }
 
   const slashCommands = useMemo<SlashCommand[]>(() => {
@@ -866,61 +497,50 @@ export function NotionNoteEditor({
   }, [trigger, itemsSignal.value])
 
   function applySlashCommand(cmd: SlashCommand) {
-    const el = textareaRef.current
-    if (!el || trigger?.kind !== "slash") return
-    const end = el.selectionStart
+    const ed = liveEditorRef.current
+    if (!ed || trigger?.kind !== "slash") return
+    const sel = ed.getSelectionRange()
     if (cmd.id === "cite") {
-      const nextBody = `${docBody.slice(0, trigger.start)}[[${docBody.slice(end)}`
-      scheduleSave(combineTitleAndBody(docTitle, nextBody, hasFrontMatter))
-      const nextCursor = trigger.start + 2
+      ed.replaceRange(trigger.start, sel.to, "[[", 2)
       setTrigger({ kind: "wiki", query: "", start: trigger.start })
       setMenuIndex(0)
-      requestAnimationFrame(() => {
-        el.focus()
-        el.setSelectionRange(nextCursor, nextCursor)
-      })
       return
     }
-    applyBodyReplacement(trigger.start, end, cmd.snippet, cmd.cursorOffset)
+    ed.replaceRange(trigger.start, sel.to, cmd.snippet, cmd.cursorOffset)
+    setTrigger(null)
   }
 
   function applyWikiSelection(targetItem: LibraryItem) {
-    const el = textareaRef.current
-    if (!el || trigger?.kind !== "wiki") return
-    const end = el.selectionStart
+    const ed = liveEditorRef.current
+    if (!ed || trigger?.kind !== "wiki") return
+    const sel = ed.getSelectionRange()
     const key = citeKey(targetItem)
-    const after = docBody.slice(end)
+    const after = ed.getDoc().slice(sel.to)
     const closingAlready = after.startsWith("]]")
     const inserted = closingAlready ? `[[${key}` : `[[${key}]]`
     const cursorAdvance = closingAlready ? inserted.length + 2 : inserted.length
-    applyBodyReplacement(trigger.start, end, inserted, cursorAdvance)
+    ed.replaceRange(trigger.start, sel.to, inserted, cursorAdvance)
+    setTrigger(null)
   }
 
-  function handleBodyKeyDown(event: KeyboardEvent) {
-    const el = textareaRef.current
-    if (!el) return
-
+  function handleBodyKeyDown(event: KeyboardEvent): boolean {
     // Handle active Slash / Wiki popovers first
     if (trigger) {
       const count = trigger.kind === "slash" ? filteredSlash.length : filteredWikiItems.length
       if (event.key === "Escape") {
-        event.preventDefault()
         setTrigger(null)
-        return
+        return true
       }
       if (count > 0) {
         if (event.key === "ArrowDown") {
-          event.preventDefault()
           setMenuIndex((idx) => (idx + 1) % count)
-          return
+          return true
         }
         if (event.key === "ArrowUp") {
-          event.preventDefault()
           setMenuIndex((idx) => (idx - 1 + count) % count)
-          return
+          return true
         }
         if (event.key === "Enter" || event.key === "Tab") {
-          event.preventDefault()
           const safeIdx = Math.min(menuIndex, count - 1)
           if (trigger.kind === "slash") {
             const cmd = filteredSlash[safeIdx]
@@ -929,7 +549,7 @@ export function NotionNoteEditor({
             const target = filteredWikiItems[safeIdx]
             if (target) applyWikiSelection(target)
           }
-          return
+          return true
         }
       }
     }
@@ -938,182 +558,39 @@ export function NotionNoteEditor({
     if (event.metaKey || event.ctrlKey) {
       const key = event.key.toLowerCase()
       if (key === "b" && !event.shiftKey && !event.altKey) {
-        event.preventDefault()
         wrapSelection("**", "**", isZh ? "加粗文本" : "bold")
-        return
+        return true
       }
       if (key === "i" && !event.shiftKey && !event.altKey) {
-        event.preventDefault()
         wrapSelection("*", "*", isZh ? "斜体文本" : "italic")
-        return
+        return true
       }
       if (key === "e" && !event.shiftKey && !event.altKey) {
-        event.preventDefault()
         wrapSelection("`", "`", "code")
-        return
+        return true
       }
       if (key === "x" && event.shiftKey && !event.altKey) {
-        event.preventDefault()
         wrapSelection("~~", "~~", isZh ? "删除线" : "strikethrough")
-        return
+        return true
       }
       if (key === "s" && !event.shiftKey && !event.altKey) {
-        event.preventDefault()
         flushNoteNow()
-        return
-      }
-      if (key === "p" && event.shiftKey && !event.altKey) {
-        event.preventDefault()
-        const order: NoteEditorMode[] = ["read", "split", "write"]
-        const nextMode = order[(order.indexOf(mode) + 1) % order.length]
-        if (nextMode === "read") flushNoteNow()
-        setNoteEditorMode(nextMode)
-        return
+        return true
       }
     }
 
-    // Tab / Shift+Tab indentation
-    if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      event.preventDefault()
-      const start = el.selectionStart
-      const end = el.selectionEnd
-      const lineStart = docBody.lastIndexOf("\n", start - 1) + 1
-      const lineEndIdx = docBody.indexOf("\n", end)
-      const lineEnd = lineEndIdx === -1 ? docBody.length : lineEndIdx
-      const block = docBody.slice(lineStart, lineEnd)
-      const lines = block.split("\n")
-
-      if (event.shiftKey) {
-        let removedFirst = 0
-        let totalRemoved = 0
-        const outdented = lines.map((line, idx) => {
-          const match = line.match(/^( {1,2}|\t)/)
-          if (!match) return line
-          const len = match[0].length
-          if (idx === 0) removedFirst = len
-          totalRemoved += len
-          return line.slice(len)
-        })
-        const nextBody = `${docBody.slice(0, lineStart)}${outdented.join("\n")}${docBody.slice(lineEnd)}`
-        scheduleSave(combineTitleAndBody(docTitle, nextBody, hasFrontMatter))
-        requestAnimationFrame(() => {
-          el.focus()
-          el.setSelectionRange(Math.max(lineStart, start - removedFirst), Math.max(lineStart, end - totalRemoved))
-        })
-      } else if (start === end && !block.includes("\n")) {
-        applyBodyReplacement(start, end, "  ", 2)
-      } else {
-        const indented = lines.map((line) => `  ${line}`)
-        const nextBody = `${docBody.slice(0, lineStart)}${indented.join("\n")}${docBody.slice(lineEnd)}`
-        scheduleSave(combineTitleAndBody(docTitle, nextBody, hasFrontMatter))
-        requestAnimationFrame(() => {
-          el.focus()
-          el.setSelectionRange(start + 2, end + lines.length * 2)
-        })
-      }
-      return
-    }
-
-    // Smart Markdown list & quote continuation on Enter
-    if (
-      event.key === "Enter" &&
-      !event.shiftKey &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      !event.isComposing
-    ) {
-      const start = el.selectionStart
-      const end = el.selectionEnd
-      if (start !== end) return
-      const lineStart = docBody.lastIndexOf("\n", start - 1) + 1
-      const currentLine = docBody.slice(lineStart, start)
-
-      const taskMatch = currentLine.match(/^(\s*)([-*+])\s+\[[ xX]\]\s*(.*)$/)
-      if (taskMatch) {
-        event.preventDefault()
-        if (!taskMatch[3].trim()) {
-          applyBodyReplacement(lineStart, start, "", 0)
-        } else {
-          const insert = `\n${taskMatch[1]}${taskMatch[2]} [ ] `
-          applyBodyReplacement(start, start, insert, insert.length)
-        }
-        return
-      }
-
-      const bulletMatch = currentLine.match(/^(\s*)([-*+])\s+(.*)$/)
-      if (bulletMatch) {
-        event.preventDefault()
-        if (!bulletMatch[3].trim()) {
-          applyBodyReplacement(lineStart, start, "", 0)
-        } else {
-          const insert = `\n${bulletMatch[1]}${bulletMatch[2]} `
-          applyBodyReplacement(start, start, insert, insert.length)
-        }
-        return
-      }
-
-      const numMatch = currentLine.match(/^(\s*)(\d+)\.\s+(.*)$/)
-      if (numMatch) {
-        event.preventDefault()
-        if (!numMatch[3].trim()) {
-          applyBodyReplacement(lineStart, start, "", 0)
-        } else {
-          const nextNum = Number.parseInt(numMatch[2], 10) + 1
-          const insert = `\n${numMatch[1]}${nextNum}. `
-          applyBodyReplacement(start, start, insert, insert.length)
-        }
-        return
-      }
-
-      const quoteMatch = currentLine.match(/^(\s*>\s?)(.*)$/)
-      if (quoteMatch) {
-        event.preventDefault()
-        if (!quoteMatch[2].trim()) {
-          applyBodyReplacement(lineStart, start, "", 0)
-        } else {
-          const insert = `\n${quoteMatch[1]}`
-          applyBodyReplacement(start, start, insert, insert.length)
-        }
-      }
-    }
-  }
-
-  function handleToggleTask(taskIndex: number) {
-    const next = toggleTaskAtIndex(noteDraft, taskIndex)
-    if (next === noteDraft) return
-    setNoteDraft(next)
-    window.clearTimeout(saveTimerRef.current)
-    void commitNote(item.key, activeTargetRef.current.noteKey, next)
+    return false
   }
 
   function jumpToHeading(heading: OutlineHeading) {
     setOutlineOpen(false)
-    if (mode !== "write" && previewContainerRef.current) {
-      const nodes = previewContainerRef.current.querySelectorAll("h1, h2, h3, h4")
-      const target = nodes[heading.index]
-      if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "start" })
-      }
+    if (heading.line === 0 && !hasFrontMatter && docTitle) {
+      titleInputRef.current?.focus()
+      return
     }
-    if (mode !== "read" && textareaRef.current) {
-      const lines = noteDraft.split("\n")
-      let charOffset = 0
-      const headerOffset = !hasFrontMatter && docTitle ? 1 : 0
-      const bodyLines = docBody.split("\n")
-      const bodyLineTarget = Math.max(0, heading.line - (headerOffset ? 2 : 0))
-      if (heading.line === 0 && !hasFrontMatter && docTitle) {
-        titleInputRef.current?.focus()
-        return
-      }
-      for (let i = 0; i < Math.min(bodyLineTarget, bodyLines.length); i += 1) {
-        charOffset += (bodyLines[i]?.length ?? 0) + 1
-      }
-      const el = textareaRef.current
-      el.focus()
-      el.setSelectionRange(charOffset, charOffset)
-      void lines
-    }
+    const headerOffset = !hasFrontMatter && docTitle ? 2 : 0
+    const bodyLineOneBased = Math.max(1, heading.line - headerOffset + 1)
+    liveEditorRef.current?.scrollToLine(bodyLineOneBased)
   }
 
   function selectAnnotationsPill() {
@@ -1125,7 +602,7 @@ export function NotionNoteEditor({
   }
 
   function quoteAnnotationToNote(entry: PdfAnnotation) {
-    const snippet = formatAnnotationMarkdown(entry, item.key)
+    const snippet = MarkdownNoteDocument.formatAnnotation(entry, item.key)
     void appendExcerptToNote(item.key, activeTargetRef.current.noteKey, snippet, draftRef.current).then((saved) => {
       if (saved) {
         window.clearTimeout(saveTimerRef.current)
@@ -1163,7 +640,6 @@ export function NotionNoteEditor({
     setNoteDraft("")
     setAutoSaveState("idle")
     setTrigger(null)
-    if (mode === "read") setNoteEditorMode("write")
     requestAnimationFrame(() => titleInputRef.current?.focus())
   }
 
@@ -1175,9 +651,8 @@ export function NotionNoteEditor({
     const template = isZh
       ? `# ${shortName} 精读笔记\n\n## 核心问题与动机\n- 本文解决什么痛点？${pageRef}\n\n## 方法与关键公式\n\n$$\n\\mathcal{L} = \n$$\n\n## 实验结论\n| 维度 | 本文方法 | 基线对比 |\n| --- | --- | --- |\n| 效果 |  |  |\n| 开销 |  |  |\n\n## 启发与待办\n- [ ] 复核核心实验设置与消融结论\n- [ ] 关联对比库内相关论文\n`
       : `# ${shortName} Reading Notes\n\n## Problem & Motivation\n- What bottleneck does this paper address?${pageRef}\n\n## Method & Key Equations\n\n$$\n\\mathcal{L} = \n$$\n\n## Key Findings\n| Aspect | Proposed | Baseline |\n| --- | --- | --- |\n| Performance |  |  |\n| Cost |  |  |\n\n## Follow-ups\n- [ ] Check ablations and experimental setup\n- [ ] Link related papers via [[CiteKey]]\n`
-    setNoteEditorMode("split")
     scheduleSave(template)
-    requestAnimationFrame(() => textareaRef.current?.focus())
+    requestAnimationFrame(() => liveEditorRef.current?.focus(0))
   }
 
   async function removeActiveNote() {
@@ -1197,12 +672,25 @@ export function NotionNoteEditor({
     setTrigger(null)
   }
 
-  function handleMarkdownLinkClick(event: MouseEvent) {
-    const anchor = event.target instanceof Element ? event.target.closest("a") : null
-    if (!anchor) return
-    const href = anchor.getAttribute("href") ?? ""
+  function handleCopyMarkdown() {
+    const payload = viewingAnnotations
+      ? filteredAnnotations.length > 0
+        ? MarkdownNoteDocument.buildAnnotationsStream(
+            filteredAnnotations,
+            item,
+            splitPaperTitle(item.title).shortName ?? "",
+            isZh,
+          )
+        : ""
+      : noteDraft
+    if (!payload.trim()) return
+    void copyToClipboard(payload)
+    setCopiedAll(true)
+    window.setTimeout(() => setCopiedAll(false), 1500)
+  }
+
+  function handleLiveLinkClick(href: string, wikiKey: string | null) {
     if (href.startsWith("quillore://open")) {
-      event.preventDefault()
       try {
         const parsed = new URL(href)
         const targetItemKey = parsed.searchParams.get("item") || item.key
@@ -1236,26 +724,35 @@ export function NotionNoteEditor({
       }
       return
     }
-    const wikiKey = anchor.getAttribute("data-cite-key")
     if (wikiKey || href.startsWith("quillore://cite/")) {
-      event.preventDefault()
       const key = (wikiKey ?? decodeURIComponent(href.slice("quillore://cite/".length))).trim().toLowerCase()
       const target = itemsSignal.value.find(
         (candidate) => citeKey(candidate).toLowerCase() === key && !candidate.trashedAt,
       )
       if (!target) return
       enterStudio(target.key)
+      return
+    }
+    if (/^https?:\/\//i.test(href)) {
+      if (bridgeAvailable()) {
+        void callBridge("system.openExternal", { url: href }).catch(() => {})
+      } else {
+        window.open(href, "_blank", "noopener,noreferrer")
+      }
     }
   }
 
-  function handleWikiHover(event: MouseEvent) {
-    const anchor = event.target instanceof Element ? event.target.closest("a.wiki-link") : null
-    if (!anchor) return
-    const rawKey = anchor.getAttribute("data-cite-key")?.trim()
-    if (!rawKey) return
+  function handleLiveWikiHover(rawKey: string | null, anchorEl: HTMLElement) {
+    if (!rawKey) {
+      onWikiTooltip(null)
+      return
+    }
     const target = itemsSignal.value.find((c) => citeKey(c).toLowerCase() === rawKey.toLowerCase() && !c.trashedAt)
-    if (!target) return
-    const rect = anchor.getBoundingClientRect()
+    if (!target) {
+      onWikiTooltip(null)
+      return
+    }
+    const rect = anchorEl.getBoundingClientRect()
     onWikiTooltip({
       key: rawKey,
       title: target.title,
@@ -1263,27 +760,6 @@ export function NotionNoteEditor({
       x: Math.max(12, Math.min(window.innerWidth - 300, rect.left)),
       y: Math.max(12, rect.top - 8),
     })
-  }
-
-  function switchMode(nextMode: NoteEditorMode) {
-    if (nextMode === mode) return
-    if (mode !== "read" && nextMode === "read") flushNoteNow()
-    setNoteEditorMode(nextMode)
-    if (nextMode !== "read") {
-      requestAnimationFrame(() => textareaRef.current?.focus())
-    }
-  }
-
-  function handleCopyMarkdown() {
-    const payload = viewingAnnotations
-      ? filteredAnnotations.length > 0
-        ? buildAnnotationsStreamMarkdown(filteredAnnotations, item)
-        : ""
-      : noteDraft
-    if (!payload.trim()) return
-    void copyToClipboard(payload)
-    setCopiedAll(true)
-    window.setTimeout(() => setCopiedAll(false), 1500)
   }
 
   const editorSurface = (
@@ -1300,30 +776,30 @@ export function NotionNoteEditor({
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.isComposing) {
               e.preventDefault()
-              textareaRef.current?.focus()
-              textareaRef.current?.setSelectionRange(0, 0)
+              liveEditorRef.current?.focus(0)
             }
           }}
         />
       ) : null}
 
       <div className="notion-body-wrap">
-        <textarea
-          ref={textareaRef}
-          className="notion-textarea"
-          placeholder={
+        <LiveMarkdownEditor
+          editorRef={liveEditorRef}
+          value={docBody}
+          placeholderText={
             isZh
               ? "输入正文，键入 / 插入标题、公式、表格或代码块，键入 [[ 引用库内文献…"
               : "Write notes… Type / for blocks (headings, math, tables, code), or [[ to cite a paper…"
           }
-          value={docBody}
-          onScroll={() => syncScrollRatio("editor")}
-          onInput={(e) => handleBodyInput(e.currentTarget.value, e.currentTarget.selectionStart)}
+          onChange={handleBodyInput}
+          onTrigger={handleLiveTrigger}
           onKeyDown={handleBodyKeyDown}
           onBlur={() => {
             flushNoteNow()
             window.setTimeout(() => setTrigger(null), 160)
           }}
+          onLinkClick={(href, wikiKey) => handleLiveLinkClick(href, wikiKey)}
+          onWikiHover={(key, el) => handleLiveWikiHover(key, el)}
         />
 
         {trigger?.kind === "slash" && filteredSlash.length > 0 ? (
@@ -1398,51 +874,6 @@ export function NotionNoteEditor({
           </div>
         ) : null}
       </div>
-    </div>
-  )
-
-  const readerSurface = (
-    <div
-      ref={readerColRef}
-      className="notion-reader-col scroll"
-      onScroll={() => syncScrollRatio("preview")}
-      onDblClick={(event) => {
-        if (mode !== "read") return
-        const target = event.target as HTMLElement | null
-        if (target?.closest("a, button, input, summary, .code-copy, .math-copy")) return
-        switchMode("write")
-      }}
-    >
-      {!noteDraft.trim() ? (
-        <div className="notion-empty-state">
-          <div className="notion-empty-title">{isZh ? "为这篇论文建立精读笔记" : "Start reading notes"}</div>
-          <p className="notion-empty-desc">
-            {isZh
-              ? "支持标题目录、KaTeX 公式、代码高亮、交互式待办清单、[[文献引用]] 与 PDF 页码锚点。"
-              : "Supports heading outline, KaTeX math, code highlighting, interactive checklists, [[citations]], and PDF page links."}
-          </p>
-          <div className="notion-empty-actions">
-            <button type="button" className="tool-btn primary" onClick={() => switchMode("write")}>
-              {isZh ? "开始写作" : "Start writing"}
-            </button>
-            <button type="button" className="tool-btn" onClick={insertReadingTemplate}>
-              {isZh ? "插入精读模板" : "Insert reading template"}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="notion-reader-page">
-          <InteractiveMarkdown
-            markdown={noteDraft}
-            annList={allAnnotations}
-            containerRef={previewContainerRef}
-            onLinkClick={handleMarkdownLinkClick}
-            onWikiHover={handleWikiHover}
-            onWikiLeave={() => onWikiTooltip(null)}
-            onToggleTask={handleToggleTask}
-          />
-        </div>
-      )}
     </div>
   )
 
@@ -1580,40 +1011,12 @@ export function NotionNoteEditor({
             ) : null
           ) : (
             <>
-              <div className="segmented notion-mode-switch" role="tablist" aria-label={isZh ? "笔记视图模式" : "Note mode"}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === "read"}
-                  className={mode === "read" ? "segment active" : "segment"}
-                  onClick={() => switchMode("read")}
-                >
-                  {isZh ? "阅读" : "Read"}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === "split"}
-                  className={mode === "split" ? "segment active" : "segment"}
-                  onClick={() => switchMode("split")}
-                >
-                  {isZh ? "分屏" : "Split"}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === "write"}
-                  className={mode === "write" ? "segment active" : "segment"}
-                  onClick={() => switchMode("write")}
-                >
-                  {isZh ? "编辑" : "Write"}
-                </button>
-              </div>
-
               <div ref={outlineWrapRef} className="notion-outline-wrap">
-                <button
+                <IconButton
                   type="button"
-                  className={outlineOpen ? "icon-btn active" : "icon-btn"}
+                  size="1"
+                  variant={outlineOpen ? "soft" : "ghost"}
+                  color={outlineOpen ? "indigo" : "gray"}
                   title={isZh ? "笔记目录" : "Note Outline"}
                   aria-label={isZh ? "笔记目录" : "Note Outline"}
                   aria-expanded={outlineOpen}
@@ -1621,7 +1024,7 @@ export function NotionNoteEditor({
                   onClick={() => setOutlineOpen((v) => !v)}
                 >
                   <OutlineIcon size={13} />
-                </button>
+                </IconButton>
                 {outlineOpen && outline.length > 0 ? (
                   <div className="notion-outline-popover" role="menu">
                     <div className="notion-popover-head">
@@ -1645,22 +1048,24 @@ export function NotionNoteEditor({
               </div>
 
               {activeNote ? (
-                <button
+                <IconButton
                   type="button"
-                  className="icon-btn"
+                  size="1"
+                  variant="ghost"
+                  color="red"
                   title={t("delete")}
                   aria-label={t("delete")}
                   onClick={() => void removeActiveNote()}
                 >
                   <TrashIcon size={12} />
-                </button>
+                </IconButton>
               ) : null}
             </>
           )}
         </div>
       </div>
 
-      {!viewingAnnotations && mode !== "read" ? (
+      {!viewingAnnotations ? (
         <div className="notion-toolbar" role="toolbar" aria-label={isZh ? "Markdown 格式工具栏" : "Formatting toolbar"}>
           <button type="button" className="nt-btn" title="Heading 1" onClick={() => prefixCurrentLine("# ")}>
             H1
@@ -1790,31 +1195,36 @@ export function NotionNoteEditor({
         </div>
       ) : null}
 
-      <div
-        className={
-          viewingAnnotations
-            ? "notion-canvas read"
-            : mode === "split"
-              ? isWideSplit
-                ? "notion-canvas split horizontal"
-                : "notion-canvas split vertical"
-              : `notion-canvas ${mode}`
-        }
-      >
+      <div className={viewingAnnotations ? "notion-canvas read" : "notion-canvas write"}>
         {viewingAnnotations ? (
           annotationsSurface
+        ) : !noteDraft.trim() && !creatingNew ? (
+          <div className="notion-empty-state">
+            <div className="notion-empty-title">{isZh ? "为这篇论文建立精读笔记" : "Start reading notes"}</div>
+            <p className="notion-empty-desc">
+              {isZh
+                ? "实时所见即所得：标题、KaTeX 公式、表格、待办清单、[[文献引用]] 与 PDF 公式/页码锚点。"
+                : "Live preview editing: headings, KaTeX math, tables, checklists, [[citations]], and PDF formula/page links."}
+            </p>
+            <div className="notion-empty-actions">
+              <Button
+                type="button"
+                size="1"
+                variant="solid"
+                onClick={() => {
+                  setCreatingNew(true)
+                  requestAnimationFrame(() => liveEditorRef.current?.focus(0))
+                }}
+              >
+                {isZh ? "开始写作" : "Start writing"}
+              </Button>
+              <Button type="button" size="1" variant="soft" color="gray" onClick={insertReadingTemplate}>
+                {isZh ? "插入精读模板" : "Insert reading template"}
+              </Button>
+            </div>
+          </div>
         ) : (
-          <>
-            {mode === "read" ? readerSurface : null}
-            {mode === "write" ? editorSurface : null}
-            {mode === "split" ? (
-              <>
-                {editorSurface}
-                <div className="notion-split-divider" />
-                {readerSurface}
-              </>
-            ) : null}
-          </>
+          editorSurface
         )}
       </div>
 
@@ -1842,11 +1252,7 @@ export function NotionNoteEditor({
                   ? `${stats.words} 字${stats.minutes > 0 ? ` · 约 ${stats.minutes} 分钟` : ""}`
                   : `${stats.words} words${stats.minutes > 0 ? ` · ~${stats.minutes} min` : ""}`}
               </span>
-              {mode !== "read" ? (
-                <span className="notion-hint">{isZh ? "键入 / 插入块 · [[ 引用文献" : "/ blocks · [[ cite"}</span>
-              ) : noteDraft.trim() ? (
-                <span className="notion-hint">{isZh ? "双击正文编辑" : "Double-click to edit"}</span>
-              ) : null}
+              <span className="notion-hint">{isZh ? "实时预览 · / 插入块 · [[ 引用文献 · 光标点入编辑源码" : "Live preview · / blocks · [[ cite"}</span>
             </>
           )}
         </div>

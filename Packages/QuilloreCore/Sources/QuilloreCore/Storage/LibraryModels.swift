@@ -448,6 +448,7 @@ public struct AppLibraryItem: Sendable, Equatable {
     public var effectiveReadStatus: String = "inbox"
     public var trashedAt: Int64? = nil
     public var coverAnnotationKey: String? = nil
+    public var primaryAttachmentKey: String? = nil
 
     public func jsonObject() -> [String: Any] {
         [
@@ -469,6 +470,7 @@ public struct AppLibraryItem: Sendable, Equatable {
             "notes": notes.map { $0.jsonObject() },
             "pages": StableJSON.value(pages),
             "place": StableJSON.value(place),
+            "primaryAttachmentKey": StableJSON.value(primaryAttachmentKey),
             "proceedingsTitle": StableJSON.value(proceedingsTitle),
             "publisher": StableJSON.value(publisher),
             "readStatus": StableJSON.value(readStatus),

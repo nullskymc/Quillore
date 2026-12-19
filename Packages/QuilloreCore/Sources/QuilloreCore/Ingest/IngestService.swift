@@ -27,29 +27,61 @@ public struct IngestService: Sendable {
     }
 
     /// Queries Crossref / arXiv for an existing item without touching user collections, tags, notes, or attachments.
+    /// When the item is missing an abstract and the primary source omits it, falls back to arXiv (if `item.arxiv` is set).
     public func proposeMetadataRefresh(for item: AppLibraryItem) async throws -> MetadataRefreshProposal {
         let candidate: IngestCandidate
         let cleanDOI = item.doi?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArxiv = item.arxiv?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var fallbackAbstract: String?
+        var sourceLabel: String
 
         if let doi = cleanDOI, !doi.isEmpty, !IngestText.isDataCiteArxivDOI(doi) {
             candidate = try await fetch(.doi(doi))
+            sourceLabel = candidate.provenance.source.rawValue
         } else if let arxivID = cleanArxiv, !arxivID.isEmpty {
             let parsed = IngestSource.canonicalArxivID(in: arxivID)
             let arxivCand = try await fetch(.arxiv(id: parsed?.id ?? arxivID, version: parsed?.version))
             if let discoveredDOI = arxivCand.identifiers.doi,
                !IngestText.isDataCiteArxivDOI(discoveredDOI) {
-                candidate = (try? await fetch(.doi(discoveredDOI))) ?? arxivCand
+                if let doiCand = try? await fetch(.doi(discoveredDOI)) {
+                    candidate = doiCand
+                    sourceLabel = doiCand.provenance.source.rawValue
+                    fallbackAbstract = IngestText.nilIfEmpty(arxivCand.itemData.abstractNote)
+                } else {
+                    candidate = arxivCand
+                    sourceLabel = arxivCand.provenance.source.rawValue
+                }
             } else {
                 candidate = arxivCand
+                sourceLabel = arxivCand.provenance.source.rawValue
             }
         } else if let doi = cleanDOI, !doi.isEmpty {
             candidate = try await fetch(.doi(doi))
+            sourceLabel = candidate.provenance.source.rawValue
         } else {
             throw IngestError.invalidResponse("该文献缺少 DOI 或 arXiv ID，无法自动匹配正式发表信息")
         }
 
         let fetched = candidate.itemData
+        var resolvedAbstract = IngestText.nilIfEmpty(fetched.abstractNote)
+        let needsAbstract = item.abstract.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if needsAbstract && resolvedAbstract == nil {
+            if let fallbackAbstract {
+                resolvedAbstract = fallbackAbstract
+                if !sourceLabel.contains("arxiv") {
+                    sourceLabel += "+arxiv"
+                }
+            } else if let arxivID = cleanArxiv, !arxivID.isEmpty, candidate.provenance.source != .arxiv {
+                let parsed = IngestSource.canonicalArxivID(in: arxivID)
+                if let arxivCand = try? await fetch(.arxiv(id: parsed?.id ?? arxivID, version: parsed?.version)),
+                   let arxivAbstract = IngestText.nilIfEmpty(arxivCand.itemData.abstractNote) {
+                    resolvedAbstract = arxivAbstract
+                    sourceLabel += "+arxiv"
+                }
+            }
+        }
+
         var patch = UpdateItemInput()
         var changes: [MetadataFieldDiff] = []
 
@@ -78,6 +110,7 @@ public struct IngestService: Sendable {
         consider("issue", current: item.issue, next: fetched.issue) { patch.issue = $0 }
         consider("pages", current: item.pages, next: fetched.pages) { patch.pages = $0 }
         consider("url", current: item.url, next: fetched.url) { patch.url = $0 }
+        consider("abstract", current: item.abstract, next: resolvedAbstract) { patch.abstract = $0 }
 
         if let fetchedDate = fetched.date,
            let parsedYear = PublicationYear.parse(fetchedDate),
@@ -94,7 +127,7 @@ public struct IngestService: Sendable {
 
         return MetadataRefreshProposal(
             itemKey: item.key,
-            source: candidate.provenance.source.rawValue,
+            source: sourceLabel,
             changes: changes,
             patch: patch
         )
@@ -105,7 +138,44 @@ public struct IngestService: Sendable {
         guard let item = snapshot.items.first(where: { $0.key == itemKey }) else {
             throw LibraryError.itemNotFound(itemKey)
         }
-        return try await proposeMetadataRefresh(for: item)
+        let needsAbstract = item.abstract.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        do {
+            var proposal = try await proposeMetadataRefresh(for: item)
+            if needsAbstract, proposal.patch.abstract == nil,
+               let pdfAbstract = Self.extractPDFAbstract(vaultRoot: vaultRoot, item: item) {
+                proposal.patch.abstract = pdfAbstract
+                proposal.changes.append(MetadataFieldDiff(field: "abstract", oldValue: nil, newValue: pdfAbstract))
+                if !proposal.source.contains("pdf") {
+                    proposal.source += "+pdf"
+                }
+            }
+            return proposal
+        } catch {
+            if needsAbstract, let pdfAbstract = Self.extractPDFAbstract(vaultRoot: vaultRoot, item: item) {
+                return MetadataRefreshProposal(
+                    itemKey: item.key,
+                    source: "pdf",
+                    changes: [MetadataFieldDiff(field: "abstract", oldValue: nil, newValue: pdfAbstract)],
+                    patch: UpdateItemInput(abstract: pdfAbstract)
+                )
+            }
+            throw error
+        }
+    }
+
+    private static func extractPDFAbstract(vaultRoot: URL, item: AppLibraryItem) -> String? {
+        guard let attachment = item.attachments.first(where: {
+            $0.contentType == "application/pdf" && $0.localState == "present"
+        }) else {
+            return nil
+        }
+        let layout = VaultLayout(root: vaultRoot)
+        guard let location = try? LibraryStore.pdfAttachment(vaultRoot: vaultRoot, key: attachment.key),
+              let pdfURL = try? layout.url(relativePath: location.relativePath),
+              let document = try? DocumentReader.read(url: pdfURL, pages: "1-2", maxCharacters: 20_000) else {
+            return nil
+        }
+        return IngestPDFText.abstract(pages: document.pages.map(\.text))
     }
 
     public func fetch(_ source: IngestSource) async throws -> IngestCandidate {

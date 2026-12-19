@@ -150,6 +150,7 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
     public var readStatus: String?
     public var trashedAt: Int64?
     public var coverAnnotationKey: String?
+    public var primaryAttachmentKey: String?
 
     public init(
         key: String,
@@ -175,7 +176,8 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
         starred: Bool? = nil,
         readStatus: String? = nil,
         trashedAt: Int64? = nil,
-        coverAnnotationKey: String? = nil
+        coverAnnotationKey: String? = nil,
+        primaryAttachmentKey: String? = nil
     ) {
         self.key = key
         self.itemType = itemType
@@ -201,6 +203,7 @@ public struct SyncItemRecord: Codable, Equatable, Sendable {
         self.readStatus = readStatus
         self.trashedAt = trashedAt
         self.coverAnnotationKey = coverAnnotationKey
+        self.primaryAttachmentKey = primaryAttachmentKey
     }
 }
 
@@ -1372,9 +1375,9 @@ public enum BlobMetadataSync {
             INSERT INTO items (
                 zotero_key, item_type, title, creators_json, year, date_raw, venue,
                 doi, arxiv_id, url, abstract, cite_key, folder_rel_path, extra,
-                raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key,
+                raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key, primary_attachment_key,
                 version, sync_state, last_synced_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', NULL, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'synced', NULL, ?, ?)
             ON CONFLICT(zotero_key) DO UPDATE SET
                 item_type = excluded.item_type,
                 title = excluded.title,
@@ -1394,6 +1397,7 @@ public enum BlobMetadataSync {
                 read_status = excluded.read_status,
                 trashed_at = excluded.trashed_at,
                 cover_annotation_key = excluded.cover_annotation_key,
+                primary_attachment_key = excluded.primary_attachment_key,
                 version = CASE WHEN items.version < 1 THEN 1 ELSE items.version + 1 END,
                 sync_state = 'synced',
                 updated_at = excluded.updated_at
@@ -1402,6 +1406,7 @@ public enum BlobMetadataSync {
                 record.key, record.itemType, record.title, creatorsJSON, record.year, record.dateRaw, record.venue,
                 record.doi, record.arxivID, record.url, record.abstract, record.citeKey, record.folderRelPath, record.extra,
                 record.rawZoteroJSON, starredValue, record.readStatus, record.trashedAt, record.coverAnnotationKey,
+                record.primaryAttachmentKey,
                 record.createdAt, record.updatedAt,
             ]
         )
@@ -1692,7 +1697,8 @@ public enum BlobMetadataSync {
             starred: starredValue != 0,
             readStatus: row["read_status"],
             trashedAt: row["trashed_at"],
-            coverAnnotationKey: row["cover_annotation_key"]
+            coverAnnotationKey: row["cover_annotation_key"],
+            primaryAttachmentKey: row["primary_attachment_key"]
         )
     }
 

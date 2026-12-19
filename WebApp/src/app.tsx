@@ -324,13 +324,21 @@ export function App() {
         externalDragActive.value = null
         return
       }
-      const row = payload as { active?: unknown; count?: unknown; extensions?: unknown }
+      const row = payload as {
+        active?: unknown
+        count?: unknown
+        extensions?: unknown
+        target?: unknown
+        itemKey?: unknown
+      }
       if (row.active === true) {
         externalDragActive.value = {
           count: typeof row.count === "number" ? row.count : 1,
           extensions: Array.isArray(row.extensions)
             ? row.extensions.filter((x): x is string => typeof x === "string")
             : [],
+          target: row.target === "attachment" ? "attachment" : "global",
+          itemKey: typeof row.itemKey === "string" ? row.itemKey : undefined,
         }
       } else {
         externalDragActive.value = null
@@ -477,7 +485,7 @@ export function App() {
       <CommandPalette />
       <GlobalContextMenu />
       <IngestQueuePill />
-      {externalDragActive.value ? (
+      {externalDragActive.value && externalDragActive.value.target !== "attachment" ? (
         <div className="external-drop-overlay" aria-hidden="true">
           <div className="external-drop-card">
             <FolderIcon size={28} />

@@ -78,6 +78,7 @@ export type LibraryItem = {
   effectiveReadStatus?: ReadStatus
   trashedAt?: number | null
   coverAnnotationKey?: string | null
+  primaryAttachmentKey?: string | null
 }
 
 export type BridgeMethod =
@@ -120,6 +121,14 @@ export type BridgeMethod =
   | "tags.rename"
   | "tags.delete"
   | "attachments.attachPDF"
+  | "attachments.addFile"
+  | "attachments.addLink"
+  | "attachments.rename"
+  | "attachments.setPrimary"
+  | "attachments.delete"
+  | "attachments.open"
+  | "attachments.reveal"
+  | "attachments.setDropTarget"
   | "collections.create"
   | "collections.rename"
   | "collections.delete"

@@ -54,6 +54,8 @@ final class QuilloreHostView: NSView {
     private weak var observedWindow: NSWindow?
     private var isPageLoaded = false
     private var queuedDeepLink: QuilloreDeepLink?
+    private var attachmentDropTarget: (itemKey: String, rect: CGRect)?
+    private var activeDragTarget: String?
 
     override var isFlipped: Bool { true }
 
@@ -97,6 +99,13 @@ final class QuilloreHostView: NSView {
         bridge.onSetWindowTitle = { [weak self] title in
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             self?.window?.title = trimmed.isEmpty ? "Quillore" : trimmed
+        }
+        bridge.onSetAttachmentDropTarget = { [weak self] itemKey, rect in
+            if let itemKey, let rect {
+                self?.attachmentDropTarget = (itemKey, rect)
+            } else {
+                self?.attachmentDropTarget = nil
+            }
         }
         if detachedRequest == nil {
             BackgroundSync.shared.attach(bridge: bridge)
@@ -360,6 +369,53 @@ final class QuilloreHostView: NSView {
         }
     }
 
+    static func extractAnyExternalFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        guard sender.draggingSource == nil else { return [] }
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+            return []
+        }
+        return urls.filter { url in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+    }
+
+    func attachmentDropItemKey(for sender: NSDraggingInfo) -> String? {
+        guard let target = attachmentDropTarget else { return nil }
+        let point = convert(sender.draggingLocation, from: nil)
+        return target.rect.contains(point) ? target.itemKey : nil
+    }
+
+    func handleAttachmentDraggingEntered(_ urls: [URL], itemKey: String) -> NSDragOperation {
+        let exts = Array(Set(urls.map { $0.pathExtension.lowercased() })).sorted()
+        bridge.emit(name: "window.externalFileDrag", payload: [
+            "active": true,
+            "count": urls.count,
+            "extensions": exts,
+            "target": "attachment",
+            "itemKey": itemKey,
+        ])
+        return .copy
+    }
+
+    func handleAttachmentPerformDrop(_ urls: [URL], itemKey: String) -> Bool {
+        handleExternalDraggingExited()
+        guard !urls.isEmpty else { return false }
+        Task { @MainActor in
+            let reply = await Task.detached {
+                EditBridge.attachFiles(itemKey: itemKey, sourceURLs: urls)
+            }.value
+            if reply.ok {
+                self.bridge.notifyVaultDidChange()
+            } else if let obj = (try? JSONSerialization.jsonObject(with: reply.json)) as? [String: Any],
+                      let msg = obj["message"] as? String {
+                self.bridge.emit(name: "window.externalDropError", payload: ["message": msg])
+            }
+        }
+        return true
+    }
+
     func handleExternalDraggingEntered(_ urls: [URL]) -> NSDragOperation {
         let exts = Array(Set(urls.map { $0.pathExtension.lowercased() })).sorted()
         bridge.emit(name: "window.externalFileDrag", payload: [
@@ -371,6 +427,7 @@ final class QuilloreHostView: NSView {
     }
 
     func handleExternalDraggingExited() {
+        activeDragTarget = nil
         bridge.emit(name: "window.externalFileDrag", payload: [
             "active": false,
             "count": 0,
@@ -385,15 +442,50 @@ final class QuilloreHostView: NSView {
         return true
     }
 
-    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+    func routeExternalDragEnteredOrUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation? {
+        if let itemKey = attachmentDropItemKey(for: sender) {
+            let anyFiles = Self.extractAnyExternalFileURLs(from: sender)
+            if !anyFiles.isEmpty {
+                let targetKey = "attachment:\(itemKey)"
+                if activeDragTarget != targetKey {
+                    activeDragTarget = targetKey
+                    return handleAttachmentDraggingEntered(anyFiles, itemKey: itemKey)
+                }
+                return .copy
+            }
+        }
         let urls = Self.extractExternalDropURLs(from: sender)
-        guard !urls.isEmpty else { return super.draggingEntered(sender) }
-        return handleExternalDraggingEntered(urls)
+        if !urls.isEmpty {
+            if activeDragTarget != "library" {
+                activeDragTarget = "library"
+                return handleExternalDraggingEntered(urls)
+            }
+            return .copy
+        }
+        if activeDragTarget != nil {
+            handleExternalDraggingExited()
+        }
+        return nil
+    }
+
+    func routeExternalDragPerform(_ sender: any NSDraggingInfo) -> Bool? {
+        if let itemKey = attachmentDropItemKey(for: sender) {
+            let anyFiles = Self.extractAnyExternalFileURLs(from: sender)
+            if !anyFiles.isEmpty {
+                return handleAttachmentPerformDrop(anyFiles, itemKey: itemKey)
+            }
+        }
+        let urls = Self.extractExternalDropURLs(from: sender)
+        guard !urls.isEmpty else { return nil }
+        return handleExternalPerformDrop(urls)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        routeExternalDragEnteredOrUpdated(sender) ?? super.draggingEntered(sender)
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let urls = Self.extractExternalDropURLs(from: sender)
-        return urls.isEmpty ? super.draggingUpdated(sender) : .copy
+        routeExternalDragEnteredOrUpdated(sender) ?? super.draggingUpdated(sender)
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
@@ -402,9 +494,7 @@ final class QuilloreHostView: NSView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        let urls = Self.extractExternalDropURLs(from: sender)
-        guard !urls.isEmpty else { return super.performDragOperation(sender) }
-        return handleExternalPerformDrop(urls)
+        routeExternalDragPerform(sender) ?? super.performDragOperation(sender)
     }
 
     private static func makeWebView(
@@ -613,17 +703,11 @@ final class QuilloreWebView: WKWebView {
     weak var externalDropHost: QuilloreHostView?
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
-        if !urls.isEmpty, let host = externalDropHost {
-            return host.handleExternalDraggingEntered(urls)
-        }
-        return super.draggingEntered(sender)
+        externalDropHost?.routeExternalDragEnteredOrUpdated(sender) ?? super.draggingEntered(sender)
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
-        if !urls.isEmpty { return .copy }
-        return super.draggingUpdated(sender)
+        externalDropHost?.routeExternalDragEnteredOrUpdated(sender) ?? super.draggingUpdated(sender)
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
@@ -632,10 +716,6 @@ final class QuilloreWebView: WKWebView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        let urls = QuilloreHostView.extractExternalDropURLs(from: sender)
-        if !urls.isEmpty, let host = externalDropHost {
-            return host.handleExternalPerformDrop(urls)
-        }
-        return super.performDragOperation(sender)
+        externalDropHost?.routeExternalDragPerform(sender) ?? super.performDragOperation(sender)
     }
 }

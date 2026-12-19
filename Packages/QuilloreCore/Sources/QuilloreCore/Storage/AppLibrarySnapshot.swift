@@ -99,6 +99,7 @@ extension LibraryStore {
         let readStatusSQL = itemColumns.contains("read_status") ? "i.read_status" : "NULL"
         let trashedAtSQL = itemColumns.contains("trashed_at") ? "i.trashed_at" : "NULL"
         let coverAnnSQL = itemColumns.contains("cover_annotation_key") ? "i.cover_annotation_key" : "NULL"
+        let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "i.primary_attachment_key" : "NULL"
 
         let collections = try Row.fetchAll(
             db,
@@ -200,6 +201,7 @@ extension LibraryStore {
                i.doi, i.arxiv_id, i.url, i.abstract, i.raw_zotero_json, i.created_at, i.updated_at,
                \(starredSQL) AS starred, \(readStatusSQL) AS read_status,
                \(trashedAtSQL) AS trashed_at, \(coverAnnSQL) AS cover_annotation_key,
+               \(primaryAttSQL) AS primary_attachment_key,
                \(readSQL) AS last_read_at
         FROM items i
         ORDER BY CASE WHEN i.year IS NULL THEN 1 ELSE 0 END, i.year DESC, i.title ASC, i.zotero_key ASC
@@ -224,6 +226,7 @@ extension LibraryStore {
             let explicitReadStatus = nonEmpty(row["read_status"] as String?)
             let trashedAtSec: Int64? = row["trashed_at"]
             let coverAnnotationKey = nonEmpty(row["cover_annotation_key"] as String?)
+            let primaryAttachmentKey = nonEmpty(row["primary_attachment_key"] as String?)
             let itemAttachments = attachments[key] ?? []
             let itemNotes = notes[key] ?? []
             let effectiveStatus = inferEffectiveReadStatus(
@@ -263,7 +266,8 @@ extension LibraryStore {
                 readStatus: explicitReadStatus,
                 effectiveReadStatus: effectiveStatus,
                 trashedAt: trashedAtSec.flatMap { $0 > 0 ? $0 * 1000 : nil },
-                coverAnnotationKey: coverAnnotationKey
+                coverAnnotationKey: coverAnnotationKey,
+                primaryAttachmentKey: primaryAttachmentKey
             )
         }
 

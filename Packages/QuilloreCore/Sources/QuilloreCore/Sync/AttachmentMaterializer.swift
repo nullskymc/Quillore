@@ -128,7 +128,7 @@ public actor AttachmentMaterializer {
                 expectedSHA256: row.sha256,
                 onProgress: { progress.emit($0) }
             )
-        } else if let store, LibraryStore.isPDF(contentType: row.contentType, filename: row.filename),
+        } else if let store, AttachmentFileSync.isSyncableFile(row),
                   let descriptor = try await AttachmentFileSync.discoverRemoteDescriptor(for: row, blobStore: store) {
             used = store
             objectKey = descriptor.objectKey

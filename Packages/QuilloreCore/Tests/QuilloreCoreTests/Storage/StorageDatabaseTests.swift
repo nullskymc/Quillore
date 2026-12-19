@@ -139,7 +139,7 @@ final class StorageDatabaseTests: XCTestCase {
                     "zotero_key", "item_type", "title", "creators_json", "year", "date_raw", "venue", "doi",
                     "arxiv_id", "url", "abstract", "cite_key", "folder_rel_path", "extra", "raw_zotero_json",
                     "version", "sync_state", "last_synced_json", "created_at", "updated_at",
-                    "starred", "read_status", "trashed_at", "cover_annotation_key",
+                    "starred", "read_status", "trashed_at", "cover_annotation_key", "primary_attachment_key",
                 ],
                 "collection_items": ["collection_key", "item_key"],
                 "tags": ["name"],
