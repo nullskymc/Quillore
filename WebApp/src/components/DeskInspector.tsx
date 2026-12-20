@@ -1,12 +1,10 @@
 import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
 import type { JSX } from "preact"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
-import { locale, t } from "../i18n"
+import { t } from "../i18n"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
-import { itemsSignal } from "../library-data"
-import { MarkdownView } from "../markdown/render"
 import {
   deskInspectorTab,
   enterStudio,
@@ -22,29 +20,14 @@ import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, Resto
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 
-function ReadOnlyMarkdown({
-  markdown,
-  onLinkClick,
-}: {
-  markdown: string
-  onLinkClick?: (event: MouseEvent) => void
-}): JSX.Element {
-  const ref = useRef<HTMLDivElement>(null)
-  const view = useRef<MarkdownView | null>(null)
-  const currentLocale = locale.value
-
-  useLayoutEffect(() => {
-    const root = ref.current
-    if (!root) return
-    view.current = new MarkdownView(root)
-    return () => view.current?.dispose()
-  }, [])
-
-  useLayoutEffect(() => {
-    view.current?.set(markdown, currentLocale)
-  }, [markdown, currentLocale])
-
-  return <div ref={ref} className="desk-insp-md" onClick={onLinkClick} />
+function noteSnippet(markdown: string): string {
+  return markdown
+    .replace(/^---[\s\S]*?---\s*/, "")
+    .replace(/^#+\s+.*$/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*_>#|]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
 }
 
 type MetadataDiff = {
@@ -68,26 +51,15 @@ export function DeskInspector({
   if (!item) return null
 
   const activeTab = deskInspectorTab.value
-  const [selectedNoteKey, setSelectedNoteKey] = useState<string | null>(() => item.notes[0]?.key ?? null)
   const [refreshing, setRefreshing] = useState(false)
   const [applying, setApplying] = useState(false)
   const [refreshPreview, setRefreshPreview] = useState<RefreshPreview | null>(null)
   const [refreshNote, setRefreshNote] = useState<string | null>(null)
 
   useEffect(() => {
-    setSelectedNoteKey(item.notes[0]?.key ?? null)
     setRefreshPreview(null)
     setRefreshNote(null)
   }, [item.key])
-
-  const activeNote = useMemo(() => {
-    if (item.notes.length === 0) return null
-    if (selectedNoteKey) {
-      const found = item.notes.find((n) => n.key === selectedNoteKey)
-      if (found) return found
-    }
-    return item.notes[0] ?? null
-  }, [item.notes, selectedNoteKey])
 
   const isTrashed = item.trashedAt != null
   const starred = Boolean(item.starred)
@@ -154,37 +126,6 @@ export function DeskInspector({
         onSelect: () => openEditItemModal(item),
       },
     ])
-  }
-
-  function handleNoteLinkClick(event: MouseEvent): void {
-    const anchor = event.target instanceof Element ? event.target.closest("a") : null
-    if (!anchor || !item) return
-    const href = anchor.getAttribute("href") ?? ""
-    if (href.startsWith("quillore://open")) {
-      event.preventDefault()
-      try {
-        const parsed = new URL(href)
-        const targetItemKey = parsed.searchParams.get("item") || item.key
-        const pageStr = parsed.searchParams.get("page")
-        const targetPage = pageStr ? Number.parseInt(pageStr, 10) : NaN
-        const annKey = parsed.searchParams.get("annotation")
-        enterStudio(targetItemKey, {
-          tab: "read",
-          page: Number.isFinite(targetPage) ? targetPage : null,
-          annotationKey: annKey ?? null,
-        })
-      } catch {
-        // Ignore malformed deep-link.
-      }
-      return
-    }
-    const wikiKey = anchor.getAttribute("data-cite-key")
-    if (wikiKey || href.startsWith("quillore://cite/")) {
-      event.preventDefault()
-      const key = (wikiKey ?? decodeURIComponent(href.slice("quillore://cite/".length))).trim().toLowerCase()
-      const target = itemsSignal.value.find((c) => citeKey(c).toLowerCase() === key && !c.trashedAt)
-      if (target) enterStudio(target.key)
-    }
   }
 
   async function checkPublishedMetadata(): Promise<void> {
@@ -421,38 +362,30 @@ export function DeskInspector({
             </div>
           ) : (
             <div className="desk-insp-notes-wrap">
-              {item.notes.length > 0 && activeNote ? (
-                <>
-                  <div className="desk-insp-notes-head">
-                    {item.notes.length > 1 ? (
-                      <div className="notes-pill-scroll scroll">
-                        {item.notes.map((note) => (
-                          <button
-                            key={note.key}
-                            type="button"
-                            className={activeNote.key === note.key ? "notes-pill active" : "notes-pill"}
-                            onClick={() => setSelectedNoteKey(note.key)}
-                          >
-                            {compactNoteLabel(note, item.title)}
-                          </button>
-                        ))}
-                      </div>
-                    ) : <span />}
-                    {!isTrashed ? (
+              {item.notes.length > 0 ? (
+                <div className="desk-insp-note-list">
+                  {item.notes.map((note) => {
+                    const snippet = noteSnippet(note.markdown)
+                    return (
                       <button
+                        key={note.key}
                         type="button"
-                        className="text-btn"
+                        className="desk-insp-note-row"
+                        disabled={isTrashed}
                         onClick={() => {
                           openCompanionTab("notes")
-                          enterStudio(item.key)
+                          enterStudio(item.key, { tab: "notes", noteKey: note.key })
                         }}
                       >
-                        {t("editNoteInStudio")}
+                        <div className="desk-insp-note-row-top">
+                          <span className="desk-insp-note-title">{compactNoteLabel(note, item.title)}</span>
+                          <span className="desk-insp-note-open" aria-hidden="true">→</span>
+                        </div>
+                        {snippet ? <p className="desk-insp-note-snippet">{snippet}</p> : null}
                       </button>
-                    ) : null}
-                  </div>
-                  <ReadOnlyMarkdown markdown={activeNote.markdown} onLinkClick={handleNoteLinkClick} />
-                </>
+                    )
+                  })}
+                </div>
               ) : (
                 <div className="desk-insp-empty-block">
                   <p className="desk-insp-empty">{t("noNotes")}</p>

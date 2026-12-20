@@ -269,7 +269,7 @@ export class LivePreviewEngine {
         tableFrom,
         tableTo,
         Decoration.replace({
-          widget: new TableWidget(rows, tableFrom),
+          widget: new TableWidget(rows, tableFrom, this.getOnOpen, this.getOnHover),
           block: true,
         }),
         1,

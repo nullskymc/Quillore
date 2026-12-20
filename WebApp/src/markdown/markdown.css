@@ -140,32 +140,35 @@
 .md .math-inline,
 .md .katex,
 .md .katex * { overflow-wrap: normal; }
-.md .math-display { display: block; max-width: 100%; text-align: center; }
-.md .math-frame { display: inline-block; position: relative; max-width: 100%; vertical-align: top; text-align: initial; }
+.md .math-display { display: block; position: relative; max-width: 100%; text-align: center; }
+.md .math-frame { display: inline-block; max-width: 100%; vertical-align: top; text-align: initial; }
 .md .math-frame > .katex-display { display: inline-block; width: max-content; max-width: 100%; text-align: center; }
 .md .math-copy {
   position: absolute;
-  top: 0;
-  left: 100%;
-  z-index: 1;
+  top: 4px;
+  right: 6px;
+  z-index: 2;
   display: grid;
   place-items: center;
   width: 22px;
   height: 22px;
   margin: 0;
-  padding: 0 0 0 6px;
-  box-sizing: content-box;
+  padding: 0;
+  box-sizing: border-box;
   border: 0;
   border-radius: 6px;
-  background: transparent;
+  background: color-mix(in srgb, var(--raised-strong) 82%, transparent);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   color: var(--text-3);
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
   -webkit-user-select: none;
   user-select: none;
 }
-.md .math-frame:hover > .math-copy,
+.md .math-display:hover .math-copy,
 .md .math-copy.done { opacity: 1; pointer-events: auto; }
 .md .math-copy:hover { background: var(--hover); color: var(--text); }
 .md .math-copy-check { display: none; }

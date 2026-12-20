@@ -1,5 +1,6 @@
 import { WidgetType, type EditorView } from "@codemirror/view"
 import katex from "katex"
+import { renderInlineMarkdown } from "./render"
 
 export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
 export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
@@ -198,6 +199,8 @@ export class TableWidget extends WidgetType {
   constructor(
     readonly rows: string[][],
     readonly pos: number,
+    readonly onOpen: () => LinkHandler = () => () => {},
+    readonly onHover: () => WikiHoverHandler = () => () => {},
   ) {
     super()
   }
@@ -216,13 +219,35 @@ export class TableWidget extends WidgetType {
       const tag = rIdx === 0 ? "th" : "td"
       cells.forEach((cell) => {
         const td = document.createElement(tag)
-        td.textContent = cell.trim()
+        renderInlineMarkdown(td, cell.trim())
+        td.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a) => {
+          const href = a.getAttribute("href") ?? ""
+          const wikiKey = a.getAttribute("data-cite-key")
+          a.classList.add(wikiKey ? "cm-md-wiki" : "cm-md-link")
+          if (wikiKey) {
+            a.addEventListener("mouseenter", () => {
+              this.onHover()(wikiKey, a)
+            })
+            a.addEventListener("mouseleave", () => {
+              this.onHover()(null, a)
+            })
+          }
+          a.addEventListener("mousedown", (e) => {
+            e.stopPropagation()
+          })
+          a.addEventListener("click", (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            this.onOpen()(href, wikiKey, a, e)
+          })
+        })
         tr.appendChild(td)
       })
       table.appendChild(tr)
     })
     wrap.appendChild(table)
     wrap.addEventListener("mousedown", (e) => {
+      if ((e.target as HTMLElement | null)?.closest("a")) return
       e.preventDefault()
       view.focus()
       view.dispatch({ selection: { anchor: this.pos } })

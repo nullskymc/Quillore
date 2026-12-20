@@ -1219,6 +1219,7 @@ button.disclosure:hover { color: var(--text); }
   padding: 0 14px;
   border-bottom: 0.5px solid var(--hairline);
   background: var(--list);
+  overflow: hidden;
 }
 .desk-header.traffic-pad {
   padding-left: 84px;
@@ -1232,7 +1233,8 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   align-items: center;
   gap: 7px;
   min-width: 0;
-  flex-shrink: 1;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 .desk-title {
   font-size: 16px;
@@ -1242,13 +1244,15 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  min-width: 0;
+  max-width: 220px;
 }
 .desk-count {
   font-size: 11px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .desk-controls {
@@ -1256,7 +1260,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  flex-shrink: 0;
+  flex: 0 1 auto;
 }
 .desk-search {
   display: inline-flex;
@@ -1268,8 +1272,10 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--well);
   box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
   color: var(--text-2);
-  width: clamp(150px, 20vw, 260px);
-  min-width: 120px;
+  flex: 1 1 160px;
+  width: auto;
+  min-width: 84px;
+  max-width: 260px;
   transition: box-shadow var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 .desk-search:focus-within {
@@ -1463,6 +1469,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   display: flex;
   flex-direction: column;
   position: relative;
+  overflow: hidden;
 }
 .desk-body {
   flex: 1;
@@ -1611,6 +1618,64 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
+}
+.desk-insp-note-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.desk-insp-note-row {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  color: var(--text);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+.desk-insp-note-row:hover {
+  background: var(--hover);
+  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
+}
+.desk-insp-note-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.desk-insp-note-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.desk-insp-note-open {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+  transition: color var(--dur-fast) ease;
+}
+.desk-insp-note-row:hover .desk-insp-note-open {
+  color: var(--accent-text);
+}
+.desk-insp-note-snippet {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .desk-insp-md {
   font-size: 13px;
@@ -2122,8 +2187,13 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   z-index: 25;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 10px 7px 14px;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 5px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding: 6px 8px 6px 12px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--raised-strong) 88%, transparent);
   -webkit-backdrop-filter: blur(22px) saturate(1.5);

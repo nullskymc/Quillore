@@ -84,6 +84,13 @@ const purify = (html: string) =>
     ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
   })
 
+/** Render inline GFM Markdown (emphasis, code, links, wiki-links, inline math) safely into an element. */
+export function renderInlineMarkdown(el: HTMLElement, text: string): void {
+  const html = marked.parseInline(text) as string
+  el.innerHTML = purify(html)
+  mountMath(el)
+}
+
 // Documents keep GFM checkboxes. They are forced disabled so a note cannot
 // embed a working form control.
 const purifyDocument = (html: string) =>
