@@ -1,0 +1,19 @@
+[package]
+name = "quillore-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[features]
+default = []
+# Enable native GTK3/WebKitGTK window via tao + wry when webkit2gtk-4.1 dev headers are installed.
+desktop-webview = ["dep:tao", "dep:wry"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = { version = "0.30", optional = true }
+wry = { version = "0.47", optional = true }
