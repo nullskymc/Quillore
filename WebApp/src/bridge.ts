@@ -1,6 +1,15 @@
 import { signal } from "@preact/signals"
 import { t } from "./i18n"
+import {
+  getBridgeTransport,
+  normalizeInboundMessage,
+  onBridgeTransportChange,
+} from "./lib/transport"
+import type { BridgeTransport } from "./lib/transport"
 import type { BridgeMethod, BridgeRequest, BridgeResponse } from "./types"
+
+export { detectBridgeTransport, getBridgeTransport, setBridgeTransport } from "./lib/transport"
+export type { BridgeTransport, BridgeTransportKind } from "./lib/transport"
 
 /**
  * Native shell contract:
@@ -95,11 +104,6 @@ export const shellVersion = signal<string | null>(null)
 
 declare global {
   interface Window {
-    webkit?: {
-      messageHandlers?: {
-        quillore?: { postMessage(message: BridgeRequest): void }
-      }
-    }
     quillore: {
       __reply(response: BridgeResponse): void
       __event(event: { type?: string } | string, payload?: unknown): void
@@ -109,13 +113,26 @@ declare global {
   }
 }
 
-function messageHandler(): { postMessage(message: BridgeRequest): void } | undefined {
-  return window.webkit?.messageHandlers?.quillore
+export function bridgeAvailable(): boolean {
+  return getBridgeTransport().isAvailable()
 }
 
-export function bridgeAvailable(): boolean {
-  return typeof messageHandler()?.postMessage === "function"
+let detachInbound: (() => void) | null = null
+
+function bindInbound(transport: BridgeTransport): void {
+  detachInbound?.()
+  detachInbound = null
+  if (!transport.onMessage) return
+  detachInbound = transport.onMessage((raw) => {
+    const message = normalizeInboundMessage(raw)
+    if (!message) return
+    if (message.kind === "reply") reply(message.response)
+    else window.quillore.__event(message.event, message.payload)
+  })
 }
+
+onBridgeTransportChange(bindInbound)
+bindInbound(getBridgeTransport())
 
 function nextId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID()
@@ -137,8 +154,8 @@ function formatVersion(result: unknown): string {
 }
 
 export function callBridge(method: BridgeMethod, params?: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
-  const handler = messageHandler()
-  if (!handler) return Promise.reject(new BridgeCallError("quillore bridge is not available"))
+  const transport = getBridgeTransport()
+  if (!transport.isAvailable()) return Promise.reject(new BridgeCallError("quillore bridge is not available"))
 
   const id = nextId()
   const request: BridgeRequest = params ? { id, method, params } : { id, method }
@@ -168,7 +185,7 @@ export function callBridge(method: BridgeMethod, params?: Record<string, unknown
     })
 
     try {
-      handler.postMessage(request)
+      transport.post(request)
     } catch (error) {
       clear()
       pending.delete(id)

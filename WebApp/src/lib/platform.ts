@@ -1,0 +1,54 @@
+/**
+ * Platform attributes on <html>.
+ *
+ * data-platform          "macos" | "windows" | "linux"
+ * data-native-vibrancy   "true" | "false" (left untouched on macOS until the shell sets it)
+ *
+ * The macOS shell owns data-native-vibrancy through the window.state event, so
+ * this initializer never overwrites an attribute that is already present.
+ */
+
+export type PlatformName = "macos" | "windows" | "linux"
+
+export type PlatformHints = {
+  userAgentDataPlatform?: string
+  platform?: string
+  userAgent?: string
+}
+
+export function detectPlatform(hints: PlatformHints = readNavigatorHints()): PlatformName {
+  const candidates = [hints.userAgentDataPlatform, hints.platform, hints.userAgent]
+  for (const raw of candidates) {
+    const value = (raw ?? "").toLowerCase()
+    if (!value) continue
+    if (value.includes("win")) return "windows"
+    if (value.includes("android")) continue
+    if (value.includes("linux") || value.includes("x11")) return "linux"
+    if (value.includes("mac")) return "macos"
+  }
+  return "macos"
+}
+
+function readNavigatorHints(): PlatformHints {
+  if (typeof navigator === "undefined") return {}
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  return {
+    userAgentDataPlatform: nav.userAgentData?.platform,
+    platform: nav.platform,
+    userAgent: nav.userAgent,
+  }
+}
+
+export function initPlatformAttributes(
+  root: HTMLElement | undefined = typeof document !== "undefined" ? document.documentElement : undefined,
+  hints?: PlatformHints,
+): PlatformName {
+  const platform = detectPlatform(hints)
+  if (!root) return platform
+  if (!root.dataset.platform) root.dataset.platform = platform
+  // Only non-macOS hosts get a default here; the macOS shell sets it via window.state.
+  if (!root.dataset.nativeVibrancy && root.dataset.platform !== "macos") {
+    root.dataset.nativeVibrancy = "false"
+  }
+  return (root.dataset.platform as PlatformName) ?? platform
+}

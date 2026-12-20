@@ -25,6 +25,7 @@ import {
   visibleCardTags,
 } from "../library"
 import { collectionsSignal } from "../library-data"
+import { figureUrl } from "../lib/assetUrl"
 import {
   clearDeskSelection,
   deskActiveKey,
@@ -553,7 +554,7 @@ function MinimalCard({
       {item.coverAnnotationKey ? (
         <div className="minimal-cover-wrap">
           <img
-            src={`quillore://figure/${item.coverAnnotationKey}`}
+            src={figureUrl(item.coverAnnotationKey)}
             alt={parts.shortName ?? item.title}
             loading="lazy"
           />

@@ -10,6 +10,7 @@ import {
   type LinkHandler,
   type WikiHoverHandler,
 } from "./live-preview-widgets"
+import { citeUrl } from "../lib/assetUrl"
 
 export type LiveCursorTrigger =
   | { kind: "slash"; query: string; start: number; end: number }
@@ -411,7 +412,7 @@ export class LivePreviewEngine {
           Decoration.replace({
             widget: new LinkWidget(
               key,
-              `quillore://cite/${encodeURIComponent(key)}`,
+              citeUrl(key),
               key,
               f + 2,
               this.getOnOpen,

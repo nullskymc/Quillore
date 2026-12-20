@@ -6,6 +6,7 @@ import { App } from "./app"
 import { loadShellVersion, setOpenSettingsHandler } from "./bridge"
 import { copyToClipboard } from "./components/Annotations"
 import { initLanguageFromBridge } from "./i18n"
+import { initPlatformAttributes } from "./lib/platform"
 import "./markdown/markdown.css"
 import { openSettings } from "./state"
 import "./styles.css"
@@ -38,6 +39,7 @@ function AppTheme() {
   )
 }
 
+initPlatformAttributes()
 setOpenSettingsHandler(openSettings)
 
 document.addEventListener("click", (event) => {

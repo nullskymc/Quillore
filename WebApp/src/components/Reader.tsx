@@ -4,6 +4,7 @@ import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
+import { openItemUrl } from "../lib/assetUrl"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
 import {
   COMPANION_WIDTH_MAX,
@@ -286,7 +287,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         type: "item",
         label: t("copyAgentRef"),
         onSelect: () => {
-          void copyToClipboard(`[[${key}]] (quillore://open?item=${item.key})`)
+          void copyToClipboard(`[[${key}]] (${openItemUrl({ item: item.key })})`)
           showEditToast(t("copied"))
         },
       },

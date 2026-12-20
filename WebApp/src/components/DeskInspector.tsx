@@ -5,6 +5,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
+import { figureUrl, openItemUrl } from "../lib/assetUrl"
 import {
   deskInspectorTab,
   enterStudio,
@@ -106,7 +107,7 @@ export function DeskInspector({
         type: "item",
         label: t("copyAgentRef"),
         onSelect: () => {
-          void copyToClipboard(`[[${key}]] (quillore://open?item=${item.key})`)
+          void copyToClipboard(`[[${key}]] (${openItemUrl({ item: item.key })})`)
           showEditToast(t("copied"))
         },
       },
@@ -249,7 +250,7 @@ export function DeskInspector({
               }}
             >
               <img
-                src={`quillore://figure/${item.coverAnnotationKey}`}
+                src={figureUrl(item.coverAnnotationKey)}
                 alt={item.title}
                 loading="lazy"
               />

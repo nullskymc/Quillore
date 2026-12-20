@@ -6,6 +6,7 @@ import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bri
 import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
+import { canonicalFigureUrl, citeKeyFromUrl, figureUrl, isCiteUrl, isOpenItemUrl, openItemUrl } from "../lib/assetUrl"
 import { itemsSignal } from "../library-data"
 import { MarkdownNoteDocument, type OutlineHeading } from "../markdown/note-document"
 import { unicodeMathToLatex } from "../markdown/unicode-math"
@@ -182,9 +183,9 @@ export function NotionNoteEditor({
       const quote = typeof row.text === "string" ? row.text.trim() : ""
       const isImage = row.type === "image"
       const asFormula = row.asFormula === true
-      const link = `quillore://open?item=${item.key}&page=${encodeURIComponent(pageLabel)}&annotation=${annKey}`
+      const link = openItemUrl({ item: item.key, page: pageLabel, annotation: annKey })
       const snippet = isImage
-        ? `![Figure p.${pageLabel}](quillore://figure/${annKey}) ([p.${pageLabel}](${link}))`
+        ? `![Figure p.${pageLabel}](${canonicalFigureUrl(annKey)}) ([p.${pageLabel}](${link}))`
         : asFormula
           ? `$$\n${unicodeMathToLatex(quote)}\n$$\n\n*— [p.${pageLabel}](${link})*`
           : `> “${quote}” ([p.${pageLabel}](${link}))`
@@ -285,7 +286,7 @@ export function NotionNoteEditor({
 
   function insertPageRef() {
     if (!currentPage) return
-    const link = `[p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}) `
+    const link = `[p.${currentPage}](${openItemUrl({ item: item.key, page: currentPage })}) `
     if (!liveEditorRef.current) {
       const nextBody = docBody ? `${docBody}\n${link}` : link
       scheduleSave(MarkdownNoteDocument.combine(docTitle, nextBody, hasFrontMatter))
@@ -452,7 +453,7 @@ export function NotionNoteEditor({
       },
     ]
     if (currentPage) {
-      const pageSnippet = `[p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}) `
+      const pageSnippet = `[p.${currentPage}](${openItemUrl({ item: item.key, page: currentPage })}) `
       base.unshift({
         id: "page",
         badge: `p.${currentPage}`,
@@ -646,7 +647,7 @@ export function NotionNoteEditor({
   function insertReadingTemplate() {
     const shortName = splitPaperTitle(item.title).shortName || item.title
     const pageRef = currentPage
-      ? ` ([p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}))`
+      ? ` ([p.${currentPage}](${openItemUrl({ item: item.key, page: currentPage })}))`
       : ""
     const template = isZh
       ? `# ${shortName} 精读笔记\n\n## 核心问题与动机\n- 本文解决什么痛点？${pageRef}\n\n## 方法与关键公式\n\n$$\n\\mathcal{L} = \n$$\n\n## 实验结论\n| 维度 | 本文方法 | 基线对比 |\n| --- | --- | --- |\n| 效果 |  |  |\n| 开销 |  |  |\n\n## 启发与待办\n- [ ] 复核核心实验设置与消融结论\n- [ ] 关联对比库内相关论文\n`
@@ -690,7 +691,7 @@ export function NotionNoteEditor({
   }
 
   function handleLiveLinkClick(href: string, wikiKey: string | null) {
-    if (href.startsWith("quillore://open")) {
+    if (isOpenItemUrl(href)) {
       try {
         const parsed = new URL(href)
         const targetItemKey = parsed.searchParams.get("item") || item.key
@@ -724,8 +725,8 @@ export function NotionNoteEditor({
       }
       return
     }
-    if (wikiKey || href.startsWith("quillore://cite/")) {
-      const key = (wikiKey ?? decodeURIComponent(href.slice("quillore://cite/".length))).trim().toLowerCase()
+    if (wikiKey || isCiteUrl(href)) {
+      const key = (wikiKey ?? citeKeyFromUrl(href)).trim().toLowerCase()
       const target = itemsSignal.value.find(
         (candidate) => citeKey(candidate).toLowerCase() === key && !candidate.trashedAt,
       )
@@ -906,7 +907,7 @@ export function NotionNoteEditor({
                       {isImage ? (
                         <img
                           className="ann-figure-thumb"
-                          src={`quillore://figure/${entry.key}`}
+                          src={figureUrl(entry.key)}
                           alt={`p.${entry.pageLabel}`}
                           loading="lazy"
                         />

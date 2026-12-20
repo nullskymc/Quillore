@@ -6,6 +6,7 @@ import { Marked, Renderer, type Token, type Tokens } from "marked"
 import { CHECK_ICON_BODY, COPY_ICON_BODY, svgIconHtml } from "../components/Icons"
 import { t } from "../i18n"
 import { canonicalLang, highlight } from "./highlight"
+import { citeUrl } from "../lib/assetUrl"
 import { mathExtensions, mountMath, renderMathFence } from "./math"
 
 const escapeHTML = (s: string) =>
@@ -52,7 +53,7 @@ const wikiLinkExtension = {
   },
   renderer(token: { key?: string }) {
     const key = token.key ?? ""
-    return `<a class="wiki-link" href="quillore://cite/${encodeURIComponent(key)}" data-cite-key="${escapeHTML(key)}">[[${escapeHTML(key)}]]</a>`
+    return `<a class="wiki-link" href="${citeUrl(key)}" data-cite-key="${escapeHTML(key)}">[[${escapeHTML(key)}]]</a>`
   },
 }
 
