@@ -1,0 +1,4 @@
+module CQuilloreMobile {
+    header "include/quillore_mobile.h"
+    export *
+}
