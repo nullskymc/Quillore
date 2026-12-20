@@ -1,0 +1,852 @@
+{
+  "schemaVersion": 1,
+  "protocolVersion": 1,
+  "status": "contract draft for the future Rust app-server; describes the current macOS bridge surface as of this commit",
+  "identity": {
+    "algorithm": "sha256",
+    "fingerprint": "7536d55ebcbd3839ca93e07c69c22023911cbce8721d54fcd4ffc47f41191a88",
+    "canonicalization": "Collect one line per entry: 'method <name>' for every RPC in methods and 'event <name>' for every host event. Sort lines by Unicode code point ascending, join with LF, terminate the last line with LF, encode as UTF-8, hash with SHA-256, output lowercase hex.",
+    "canonicalLines": [
+      "event annotations.changed",
+      "event app.deepLink",
+      "event attachment.download",
+      "event ingest.progress",
+      "event model.progress",
+      "event pdf.error",
+      "event pdf.excerptToNote",
+      "event pdf.shortcut",
+      "event pdf.state",
+      "event sync.status",
+      "event vaultDidChange",
+      "event window.externalDropError",
+      "event window.externalFileDrag",
+      "event window.state",
+      "method annotations.list",
+      "method attachments.addFile",
+      "method attachments.addLink",
+      "method attachments.attachPDF",
+      "method attachments.delete",
+      "method attachments.materialize",
+      "method attachments.open",
+      "method attachments.rename",
+      "method attachments.reveal",
+      "method attachments.setDropTarget",
+      "method attachments.setPrimary",
+      "method cli.install",
+      "method cli.status",
+      "method cli.uninstall",
+      "method collections.create",
+      "method collections.delete",
+      "method collections.rename",
+      "method collections.setAutoExportBib",
+      "method items.batchOrganize",
+      "method items.create",
+      "method items.importPDF",
+      "method items.ingest",
+      "method items.organize",
+      "method items.purge",
+      "method items.refreshMetadata",
+      "method items.restore",
+      "method items.reveal",
+      "method items.trash",
+      "method items.update",
+      "method items.updateState",
+      "method library.snapshot",
+      "method model.cancel",
+      "method model.install",
+      "method model.status",
+      "method model.uninstall",
+      "method notes.delete",
+      "method notes.save",
+      "method onboarding.chooseLocation",
+      "method onboarding.createEmpty",
+      "method onboarding.inspect",
+      "method onboarding.openExisting",
+      "method pdf.clearFind",
+      "method pdf.close",
+      "method pdf.find",
+      "method pdf.findNext",
+      "method pdf.findPrevious",
+      "method pdf.focusAnnotation",
+      "method pdf.goBack",
+      "method pdf.goForward",
+      "method pdf.goToPage",
+      "method pdf.layout",
+      "method pdf.open",
+      "method pdf.outline",
+      "method pdf.setHighlightStyle",
+      "method pdf.setViewOptions",
+      "method pdf.syncAnnotations",
+      "method pdf.zoom",
+      "method ping",
+      "method remoteSearch.copyToken",
+      "method remoteSearch.disableHost",
+      "method remoteSearch.enableHost",
+      "method remoteSearch.rotateToken",
+      "method remoteSearch.saveClient",
+      "method remoteSearch.status",
+      "method remoteSearch.testClient",
+      "method search.query",
+      "method settings.blobConfig",
+      "method settings.chooseBlobDirectory",
+      "method settings.chooseVault",
+      "method settings.clearGoogleDriveClient",
+      "method settings.get",
+      "method settings.getLanguage",
+      "method settings.googleDriveStatus",
+      "method settings.saveBlobConfig",
+      "method settings.saveGoogleDriveClient",
+      "method settings.setLanguage",
+      "method sync.googleDriveCancel",
+      "method sync.googleDriveLogin",
+      "method sync.googleDriveLogout",
+      "method sync.listConflicts",
+      "method sync.resolveConflict",
+      "method sync.runNow",
+      "method sync.status",
+      "method system.openExternal",
+      "method system.showContextMenu",
+      "method tags.delete",
+      "method tags.rename",
+      "method version",
+      "method window.close",
+      "method window.openReader",
+      "method window.setTitle"
+    ]
+  },
+  "currentBridge": {
+    "transport": {
+      "macos": "WKScriptMessageHandler 'quillore' receives the request; Swift answers by evaluating window.quillore.__reply(response) and pushes window.quillore.__event(name, payload) or __event({type}).",
+      "webapp": "WebApp/src/bridge.ts via WebApp/src/lib/transport.ts (WebKitTransport, WebView2Transport, MockTransport)."
+    },
+    "request": {
+      "id": "string",
+      "method": "string",
+      "params": "object, omitted when absent"
+    },
+    "response": {
+      "id": "string",
+      "ok": "boolean",
+      "result": "any, on success",
+      "error": "{ message, category? } or string, on failure"
+    },
+    "unknownMethod": {
+      "ok": false,
+      "error": {
+        "message": "Unknown method: <method>"
+      }
+    },
+    "schemeRoutes": {
+      "quillore://app/... (alias quillore://local/...)": "WebApp dist files",
+      "quillore://figure/<annotationKey>": "annotation figure crop image"
+    }
+  },
+  "appServerFraming": {
+    "status": "planned for Stage 1+; not implemented yet",
+    "encoding": "UTF-8 JSON, one JSON object per line (JSON-Lines)",
+    "channels": {
+      "macos": "Unix domain socket",
+      "linux": "Unix domain socket",
+      "windows": "Named pipe"
+    },
+    "auth": {
+      "firstLine": "client sends the 32-byte hex token as the first line",
+      "timeoutSeconds": 5,
+      "onFailure": "server closes the connection"
+    },
+    "envelope": {
+      "sequence": "integer",
+      "method": "string",
+      "params": "object"
+    },
+    "sequenceRules": [
+      {
+        "sequence": "== 0",
+        "kind": "one-way notification",
+        "reply": false,
+        "examples": [
+          "shutdown",
+          "vault.changed",
+          "cancel"
+        ]
+      },
+      {
+        "sequence": "> 0",
+        "kind": "RPC request/response",
+        "reply": "response echoes the request sequence"
+      },
+      {
+        "sequence": "== -1",
+        "kind": "server streaming feed",
+        "examples": [
+          "sync.status",
+          "ingest.progress",
+          "model.progress"
+        ]
+      },
+      {
+        "sequence": "<= -2",
+        "kind": "reverse request from app-server to the shell",
+        "examples": [
+          "embed.compute"
+        ]
+      }
+    ]
+  },
+  "methods": {
+    "annotations": [
+      {
+        "method": "annotations.list",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "attachments": [
+      {
+        "method": "attachments.addFile",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.addLink",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.attachPDF",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.delete",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.materialize",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.open",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Resolves the attachment, downloading if needed, then opens it with the system default app."
+      },
+      {
+        "method": "attachments.rename",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "attachments.reveal",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Reveals the attachment file in the system file manager."
+      },
+      {
+        "method": "attachments.setDropTarget",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Registers the native drop target rectangle for external file drags."
+      },
+      {
+        "method": "attachments.setPrimary",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "cli": [
+      {
+        "method": "cli.install",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "cli.status",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "cli.uninstall",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "collections": [
+      {
+        "method": "collections.create",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "collections.delete",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "collections.rename",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "collections.setAutoExportBib",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "core": [
+      {
+        "method": "ping",
+        "owner": "app-server",
+        "calledByWebApp": false
+      },
+      {
+        "method": "version",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Returns app build info (version, build, commit, buildDate)."
+      }
+    ],
+    "items": [
+      {
+        "method": "items.batchOrganize",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.create",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.importPDF",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.ingest",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.organize",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.purge",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.refreshMetadata",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.restore",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.reveal",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Reveals the item folder in the system file manager."
+      },
+      {
+        "method": "items.trash",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.update",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "items.updateState",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "library": [
+      {
+        "method": "library.snapshot",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "model": [
+      {
+        "method": "model.cancel",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "model.install",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "model.status",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "model.uninstall",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "notes": [
+      {
+        "method": "notes.delete",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "notes.save",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "onboarding": [
+      {
+        "method": "onboarding.chooseLocation",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Native folder picker for a new vault location."
+      },
+      {
+        "method": "onboarding.createEmpty",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "onboarding.inspect",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "onboarding.openExisting",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "pdf": [
+      {
+        "method": "pdf.clearFind",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.close",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.find",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.findNext",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.findPrevious",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.focusAnnotation",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.goBack",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.goForward",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.goToPage",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.layout",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.open",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.outline",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.setHighlightStyle",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.setViewOptions",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.syncAnnotations",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      },
+      {
+        "method": "pdf.zoom",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Controls the native PDFKit reader."
+      }
+    ],
+    "remoteSearch": [
+      {
+        "method": "remoteSearch.copyToken",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Copies the remote search token to the system clipboard."
+      },
+      {
+        "method": "remoteSearch.disableHost",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "remoteSearch.enableHost",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "remoteSearch.rotateToken",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "remoteSearch.saveClient",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "remoteSearch.status",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "remoteSearch.testClient",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "search": [
+      {
+        "method": "search.query",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "settings": [
+      {
+        "method": "settings.blobConfig",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.chooseBlobDirectory",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Native folder picker for the local blob directory."
+      },
+      {
+        "method": "settings.chooseVault",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Opens a native folder picker, then stores the chosen vault."
+      },
+      {
+        "method": "settings.clearGoogleDriveClient",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.get",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.getLanguage",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.googleDriveStatus",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.saveBlobConfig",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.saveGoogleDriveClient",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "settings.setLanguage",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "sync": [
+      {
+        "method": "sync.googleDriveCancel",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.googleDriveLogin",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.googleDriveLogout",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.listConflicts",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.resolveConflict",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.runNow",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "sync.status",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "system": [
+      {
+        "method": "system.openExternal",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Opens a URL in the system browser."
+      },
+      {
+        "method": "system.showContextMenu",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Shows a native context menu and returns the chosen item."
+      }
+    ],
+    "tags": [
+      {
+        "method": "tags.delete",
+        "owner": "app-server",
+        "calledByWebApp": true
+      },
+      {
+        "method": "tags.rename",
+        "owner": "app-server",
+        "calledByWebApp": true
+      }
+    ],
+    "window": [
+      {
+        "method": "window.close",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Closes the native window."
+      },
+      {
+        "method": "window.openReader",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Opens a native reader window."
+      },
+      {
+        "method": "window.setTitle",
+        "owner": "shell",
+        "calledByWebApp": true,
+        "shellReason": "Sets the native window title."
+      }
+    ]
+  },
+  "events": [
+    {
+      "event": "vaultDidChange",
+      "form": "object",
+      "payload": "{ type: \"vaultDidChange\" }",
+      "handledByWebApp": true,
+      "source": "QuilloreBridge.notifyVaultDidChange (debounced 300ms)"
+    },
+    {
+      "event": "sync.status",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "BackgroundSync"
+    },
+    {
+      "event": "attachment.download",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "AttachmentDownloadCenter; WebApp also synthesizes it in dev mode"
+    },
+    {
+      "event": "model.progress",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "BridgeHandlers model install relay"
+    },
+    {
+      "event": "ingest.progress",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "EditBridge ingest queue"
+    },
+    {
+      "event": "pdf.state",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "NativePDFView"
+    },
+    {
+      "event": "pdf.shortcut",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "NativePDFView"
+    },
+    {
+      "event": "pdf.error",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "NativePDFView"
+    },
+    {
+      "event": "pdf.excerptToNote",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "NativePDFView"
+    },
+    {
+      "event": "annotations.changed",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "NativePDFView"
+    },
+    {
+      "event": "app.deepLink",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "QuilloreHostView"
+    },
+    {
+      "event": "window.state",
+      "form": "string",
+      "payload": "{ nativeVibrancy?, focused?, fullscreen? }",
+      "handledByWebApp": true,
+      "source": "QuilloreHostView"
+    },
+    {
+      "event": "window.externalFileDrag",
+      "form": "string",
+      "handledByWebApp": true,
+      "source": "QuilloreHostView"
+    },
+    {
+      "event": "window.externalDropError",
+      "form": "string",
+      "payload": "{ message }",
+      "handledByWebApp": false,
+      "source": "QuilloreHostView",
+      "note": "Emitted by the macOS shell but not handled by WebApp/src/bridge.ts today."
+    }
+  ],
+  "errorCategories": [
+    {
+      "category": "invalidFormat",
+      "meaning": "Bad or missing parameters, unknown enum value."
+    },
+    {
+      "category": "notFound",
+      "meaning": "Item, attachment, annotation, file, or bundled CLI missing."
+    },
+    {
+      "category": "vault",
+      "meaning": "No vault selected or vault unavailable."
+    },
+    {
+      "category": "network",
+      "meaning": "Network or OAuth transport failure."
+    },
+    {
+      "category": "cancelled",
+      "meaning": "User cancelled, e.g. model install or Google Drive login."
+    },
+    {
+      "category": "unavailable",
+      "meaning": "Feature not configured, e.g. attachment storage not set up."
+    },
+    {
+      "category": "forbidden",
+      "meaning": "Operation not allowed."
+    },
+    {
+      "category": "invalidKey",
+      "meaning": "Google Drive authorization failed or must be repeated."
+    },
+    {
+      "category": "needsConfirmation",
+      "meaning": "cli.install found an existing file or foreign link; retry with force."
+    },
+    {
+      "category": "unexpected",
+      "meaning": "Other failures."
+    }
+  ],
+  "errorCategoryNote": "Errors may also omit category. 'Unknown method' replies carry only a message."
+}
