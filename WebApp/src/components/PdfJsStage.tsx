@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import { getAssetBase } from "../lib/assetUrl"
+import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
+import { getPdfAssetBase } from "../lib/assetUrl"
 import { pdfPointsToUnitRects, unitRectToViewportPx, viewportPxToPdfPointRect } from "../lib/pdfMode"
 import type { PdfAnnotation } from "../annotations-state"
 import type { PdfFindResult, PdfStateEvent } from "../types"
@@ -16,7 +17,7 @@ type PdfJsStageProps = {
 }
 
 function pdfAssetUrl(attachmentKey: string): string {
-  const base = getAssetBase()
+  const base = getPdfAssetBase()
   if (base === "quillore://") return "quillore://pdf/" + encodeURIComponent(attachmentKey)
   return base + "/pdf/" + encodeURIComponent(attachmentKey)
 }
@@ -48,7 +49,12 @@ export function PdfJsStage({
 
     ;(async () => {
       try {
-        const pdfjs = await import("pdfjs-dist")
+        // Legacy build ships the Map/WeakMap.getOrInsertComputed polyfills that
+        // older WebView2 runtimes (e.g. 131) lack.
+        const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs")
+        if (!pdfjs.GlobalWorkerOptions.workerSrc) {
+          pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerSrc
+        }
         const loadingTask = pdfjs.getDocument({ url: pdfAssetUrl(attachmentKey) })
         const pdf = await loadingTask.promise
         if (cancelled) {

@@ -198,3 +198,96 @@
 @media (prefers-reduced-motion: reduce) {
   .ann-progress.indeterminate > span { animation: none; width: 100%; opacity: 0.45; }
 }
+
+/* PDF.js fallback stage (Windows, Linux, mobile, headless). The native macOS
+   .pdf-native-stage above is untouched. */
+.pdf-js-stage {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  overflow: hidden;
+  contain: layout paint;
+  background: var(--list);
+}
+
+.pdf-js-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.18));
+  font-size: 12px;
+  color: var(--text-2, inherit);
+  user-select: none;
+}
+
+.pdf-js-toolbar button {
+  appearance: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font: inherit;
+  color: inherit;
+  background: var(--raised, rgba(127, 127, 127, 0.12));
+  cursor: pointer;
+}
+
+.pdf-js-toolbar button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.pdf-js-toolbar span {
+  min-width: 56px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-js-stage > .pdf-status-inline {
+  padding: 18px;
+}
+
+/* Scroll container: the page wrapper is centered and never spills into the
+   neighbouring Reading Notes pane. */
+.pdf-js-stage {
+  overflow: auto;
+}
+
+.pdf-js-page-wrap {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 12px auto;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.pdf-js-canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.pdf-js-annotation-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pdf-js-highlight {
+  mix-blend-mode: multiply;
+}
+
+.pdf-js-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  color: transparent;
+  user-select: text;
+}

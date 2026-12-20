@@ -11,6 +11,28 @@ export const DEFAULT_ASSET_BASE = "quillore://"
 
 let assetBase = DEFAULT_ASSET_BASE
 
+declare global {
+  interface Window {
+    /** Injected by the Windows WebView2 shell, e.g. "https://quillore-asset.local". */
+    __QUILLORE_ASSET_BASE__?: string
+  }
+}
+
+/**
+ * Base for PDF bytes. Hosts that inject window.__QUILLORE_ASSET_BASE__ (Windows
+ * WebView2 serves PDFs from https://quillore-asset.local/pdf/<key>) win; otherwise
+ * the configured asset base is used, so macOS keeps quillore://pdf/<key>.
+ */
+export function getPdfAssetBase(): string {
+  if (typeof window !== "undefined") {
+    const injected = window.__QUILLORE_ASSET_BASE__
+    if (typeof injected === "string" && injected.trim()) {
+      return injected.trim().replace(/\/+$/, "")
+    }
+  }
+  return assetBase
+}
+
 export function getAssetBase(): string {
   return assetBase
 }

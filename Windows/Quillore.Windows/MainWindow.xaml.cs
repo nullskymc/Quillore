@@ -2,18 +2,36 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 using Quillore.Windows.Bridge;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
+using Windows.Storage.Streams;
 
 namespace Quillore.Windows;
 
 public sealed partial class MainWindow : Window
 {
     private const string VirtualHost = "quillore.local";
+    private const string AssetHost = "quillore-asset.local";
     private AppServerClient? _appServer;
     private string _vaultDir = "";
+    private readonly AppServerClient? _sharedAppServer;
+    private readonly string? _readerQuery;
+    private readonly bool _ownsAppServer;
+    private static readonly List<MainWindow> ReaderWindows = new();
 
-    public MainWindow()
+    public MainWindow() : this(null, null)
     {
+    }
+
+    /// <summary>
+    /// Standalone reader window. Shares the library window's app-server connection and vault,
+    /// and loads index.html with the standalone reader query.
+    /// </summary>
+    private MainWindow(AppServerClient? sharedAppServer, string? readerQuery)
+    {
+        _sharedAppServer = sharedAppServer;
+        _readerQuery = readerQuery;
+        _ownsAppServer = sharedAppServer is null;
         InitializeComponent();
         ConfigureWindowChrome();
         Closed += OnWindowClosed;
@@ -46,12 +64,21 @@ public sealed partial class MainWindow : Window
             distDir,
             CoreWebView2HostResourceAccessKind.Allow);
 
-        // Inject platform attributes and asset base before any page script executes.
+        // Inject the asset base and platform attributes before any page script executes.
+        // window exists at document creation, but document.documentElement may not yet.
         await core.AddScriptToExecuteOnDocumentCreatedAsync(
-            "document.documentElement.dataset.platform = 'windows';" +
-            "document.documentElement.dataset.nativeVibrancy = 'true';" +
-            "window.__QUILLORE_ASSET_BASE__ = 'https://quillore.local';"
+            "window.__QUILLORE_ASSET_BASE__ = 'https://" + AssetHost + "';" +
+            "(function(){function apply(){var el=document.documentElement;if(!el){return false;}" +
+            "el.dataset.platform='windows';el.dataset.nativeVibrancy='true';return true;}" +
+            "if(!apply()){document.addEventListener('readystatechange',function onReady(){" +
+            "if(apply()){document.removeEventListener('readystatechange',onReady);}});" +
+            "document.addEventListener('DOMContentLoaded',apply);}})();"
         );
+
+        // PDFs are served from a separate host: quillore.local is folder-mapped to dist/,
+        // and folder-mapped hosts do not raise WebResourceRequested.
+        core.AddWebResourceRequestedFilter($"https://{AssetHost}/*", CoreWebView2WebResourceContext.All);
+        core.WebResourceRequested += OnAssetWebResourceRequested;
 
         core.WebMessageReceived += OnWebMessageReceived;
 
@@ -63,6 +90,12 @@ public sealed partial class MainWindow : Window
         Directory.CreateDirectory(vaultDir);
         _vaultDir = vaultDir;
 
+        if (_sharedAppServer is not null)
+        {
+            _appServer = _sharedAppServer;
+        }
+        else
+        {
         var quilloreExe = ResolveQuilloreExePath();
         if (File.Exists(quilloreExe))
         {
@@ -77,8 +110,10 @@ public sealed partial class MainWindow : Window
             };
             await _appServer.StartAsync();
         }
+        }
 
-        core.Navigate($"https://{VirtualHost}/index.html");
+        var query = string.IsNullOrEmpty(_readerQuery) ? "" : "?" + _readerQuery;
+        core.Navigate($"https://{VirtualHost}/index.html{query}");
     }
 
     private async void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -101,6 +136,19 @@ public sealed partial class MainWindow : Window
             if (method == "window.close")
             {
                 Close();
+                return;
+            }
+
+            if (method == "window.openReader")
+            {
+                OpenReaderWindow(paramsEl);
+                ReplyToWeb(sender, id, true, new { ok = true }, null);
+                return;
+            }
+
+            if (method.StartsWith("pdf.", StringComparison.Ordinal))
+            {
+                await HandlePdfBridgeAsync(sender, id, method, paramsEl);
                 return;
             }
 
@@ -422,10 +470,242 @@ public sealed partial class MainWindow : Window
 
     private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
-        if (_appServer is not null)
+        ReaderWindows.Remove(this);
+        if (_ownsAppServer && _appServer is not null)
         {
             await _appServer.DisposeAsync();
-            _appServer = null;
         }
+        _appServer = null;
+    }
+
+    // MARK: - Standalone reader windows
+
+    private void OpenReaderWindow(JsonElement paramsEl)
+    {
+        var itemKey = Str(paramsEl, "itemKey") ?? Str(paramsEl, "item");
+        if (string.IsNullOrWhiteSpace(itemKey)) return;
+
+        var search = new List<string> { "standalone=1", "item=" + Uri.EscapeDataString(itemKey) };
+        var tab = Str(paramsEl, "tab");
+        search.Add("tab=" + Uri.EscapeDataString(string.IsNullOrWhiteSpace(tab) ? "read" : tab));
+        if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("page", out var pageProp) &&
+            pageProp.ValueKind == JsonValueKind.Number && pageProp.GetInt32() >= 1)
+        {
+            search.Add("page=" + pageProp.GetInt32());
+        }
+        var noteKey = Str(paramsEl, "noteKey");
+        if (!string.IsNullOrWhiteSpace(noteKey)) search.Add("note=" + Uri.EscapeDataString(noteKey));
+        var annotationKey = Str(paramsEl, "annotationKey");
+        if (!string.IsNullOrWhiteSpace(annotationKey)) search.Add("annotation=" + Uri.EscapeDataString(annotationKey));
+
+        var reader = new MainWindow(_appServer, string.Join("&", search));
+        ReaderWindows.Add(reader);
+        reader.Activate();
+    }
+
+    // MARK: - pdf.* bridge calls (PDF.js renders; the shell only reports availability)
+
+    private async Task HandlePdfBridgeAsync(CoreWebView2 sender, string id, string method, JsonElement paramsEl)
+    {
+        switch (method)
+        {
+            case "pdf.open":
+            {
+                var attachmentKey = Str(paramsEl, "attachmentKey") ?? "";
+                var path = await ResolveAttachmentPathAsync(attachmentKey);
+                if (path is null)
+                {
+                    ReplyToWeb(sender, id, true, new { status = "missing", downloadable = false }, null);
+                    return;
+                }
+                var initialPage = 1;
+                if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("initialPage", out var ip) &&
+                    ip.ValueKind == JsonValueKind.Number && ip.GetInt32() >= 1)
+                {
+                    initialPage = ip.GetInt32();
+                }
+                ReplyToWeb(sender, id, true, new
+                {
+                    status = "ready",
+                    currentPage = initialPage,
+                    pageCount = 0,
+                    scale = 1.0,
+                    fitMode = true,
+                    zoomMode = "fit-width",
+                    canGoBack = false,
+                    canGoForward = false,
+                }, null);
+                return;
+            }
+            case "pdf.outline":
+                ReplyToWeb(sender, id, true, new { items = Array.Empty<object>() }, null);
+                return;
+            case "pdf.find":
+            case "pdf.findNext":
+            case "pdf.findPrevious":
+                ReplyToWeb(sender, id, true, new { query = Str(paramsEl, "query") ?? "", current = 0, total = 0, page = (int?)null }, null);
+                return;
+            default:
+                // pdf.close, pdf.layout, pdf.goToPage, pdf.zoom, pdf.clearFind, pdf.syncAnnotations,
+                // pdf.setHighlightStyle, pdf.focusAnnotation, pdf.setViewOptions: handled by PDF.js in the page.
+                ReplyToWeb(sender, id, true, new { ok = true }, null);
+                return;
+        }
+    }
+
+    /// <summary>Maps an attachment key to an existing local PDF path inside the vault.</summary>
+    private async Task<string?> ResolveAttachmentPathAsync(string attachmentKey)
+    {
+        if (string.IsNullOrWhiteSpace(attachmentKey) || _appServer is null) return null;
+        try
+        {
+            using var emptyDoc = JsonDocument.Parse("{}");
+            var (ok, snapshot, _) = await _appServer.CallAsync("library.snapshot", emptyDoc.RootElement);
+            if (!ok || snapshot is not { } snap || !snap.TryGetProperty("attachments", out var atts) ||
+                atts.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+            foreach (var att in atts.EnumerateArray())
+            {
+                if (!string.Equals(Str(att, "key"), attachmentKey, StringComparison.Ordinal)) continue;
+                var rel = Str(att, "relPath");
+                if (string.IsNullOrWhiteSpace(rel)) return null;
+                var root = Path.GetFullPath(_vaultDir);
+                var full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+                return File.Exists(full) ? full : null;
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    // MARK: - https://quillore-asset.local/pdf/<key>
+
+    private async void OnAssetWebResourceRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
+    {
+        var deferral = args.GetDeferral();
+        try
+        {
+            const string cors = "Access-Control-Allow-Origin: *
+" +
+                                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS
+" +
+                                "Access-Control-Allow-Headers: Range, Content-Type
+" +
+                                "Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length
+";
+            var method = args.Request.Method?.ToUpperInvariant() ?? "GET";
+            if (method == "OPTIONS")
+            {
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 204, "No Content", cors);
+                return;
+            }
+
+            var uri = new Uri(args.Request.Uri);
+            var segments = uri.AbsolutePath.Trim('/').Split('/');
+            if (segments.Length != 2 || segments[0] != "pdf")
+            {
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 404, "Not Found", cors);
+                return;
+            }
+            var key = Uri.UnescapeDataString(segments[1]);
+            var path = await ResolveAttachmentPathAsync(key);
+            if (path is null)
+            {
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 404, "Not Found", cors);
+                return;
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            long start = 0;
+            long end = bytes.LongLength - 1;
+            var partial = false;
+            if (args.Request.Headers.Contains("Range"))
+            {
+                var range = args.Request.Headers.GetHeader("Range") ?? "";
+                if (TryParseRange(range, bytes.LongLength, out var rs, out var re))
+                {
+                    start = rs;
+                    end = re;
+                    partial = true;
+                }
+                else if (range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Response = sender.Environment.CreateWebResourceResponse(
+                        null, 416, "Range Not Satisfiable",
+                        cors + $"Content-Range: bytes */{bytes.LongLength}
+");
+                    return;
+                }
+            }
+
+            var length = (int)(end - start + 1);
+            IRandomAccessStream? body = null;
+            if (method != "HEAD" && length > 0)
+            {
+                var slice = new byte[length];
+                System.Buffer.BlockCopy(bytes, (int)start, slice, 0, length);
+                body = slice.AsBuffer().AsStream().AsRandomAccessStream();
+            }
+            var headers = cors +
+                          "Content-Type: application/pdf
+" +
+                          "Accept-Ranges: bytes
+" +
+                          $"Content-Length: {Math.Max(0, length)}
+" +
+                          (partial ? $"Content-Range: bytes {start}-{end}/{bytes.LongLength}
+" : "");
+            args.Response = sender.Environment.CreateWebResourceResponse(
+                body, partial ? 206 : 200, partial ? "Partial Content" : "OK", headers);
+        }
+        catch
+        {
+            try
+            {
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 500, "Internal Server Error", "Access-Control-Allow-Origin: *");
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private static bool TryParseRange(string header, long total, out long start, out long end)
+    {
+        start = 0;
+        end = total - 1;
+        if (total <= 0 || !header.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return false;
+        var spec = header.Substring(6).Split(',')[0].Trim();
+        var dash = spec.IndexOf('-');
+        if (dash < 0) return false;
+        var startText = spec.Substring(0, dash).Trim();
+        var endText = spec.Substring(dash + 1).Trim();
+        if (startText.Length == 0)
+        {
+            if (!long.TryParse(endText, out var suffix) || suffix <= 0) return false;
+            start = Math.Max(0, total - suffix);
+            end = total - 1;
+            return true;
+        }
+        if (!long.TryParse(startText, out start) || start < 0 || start >= total) return false;
+        if (endText.Length == 0)
+        {
+            end = total - 1;
+        }
+        else if (!long.TryParse(endText, out end))
+        {
+            return false;
+        }
+        end = Math.Min(end, total - 1);
+        return end >= start;
     }
 }

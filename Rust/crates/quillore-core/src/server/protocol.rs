@@ -538,7 +538,7 @@ fn library_snapshot(vault: &Vault) -> Result<Value> {
             "SELECT a.parent_item_key, a.zotero_key, a.filename, a.content_type, a.local_state,
                     a.size_bytes, a.page_count, a.zotero_link_mode, a.remote_backend,
                     a.title, a.url, a.last_read_page, a.last_read_scale, a.last_read_zoom_mode,
-                    a.last_read_dest_y, a.auto_crop, a.last_accessed_at,
+                    a.last_read_dest_y, a.auto_crop, a.last_accessed_at, a.rel_path,
                     (SELECT COUNT(*) FROM annotations an WHERE an.attachment_key = a.zotero_key)
              FROM attachments a
              ORDER BY a.parent_item_key, a.zotero_key",
@@ -562,13 +562,15 @@ fn library_snapshot(vault: &Vault) -> Result<Value> {
                 r.get::<_, Option<f64>>(14)?,
                 r.get::<_, Option<i64>>(15)?,
                 r.get::<_, Option<i64>>(16)?,
-                r.get::<_, i64>(17)?,
+                r.get::<_, String>(17)?,
+                r.get::<_, i64>(18)?,
             ))
         })?;
         for row in rows {
             let (
                 parent, key, filename, content_type, local_state, size, pages, link_mode, remote,
                 title, url, last_page, last_scale, last_zoom, last_dest_y, auto_crop, accessed,
+                rel_path,
                 ann_count,
             ) = row?;
             let trimmed = filename.trim().to_string();
@@ -599,6 +601,7 @@ fn library_snapshot(vault: &Vault) -> Result<Value> {
                 "lastReadDestY": last_dest_y,
                 "autoCrop": auto_crop.map(|v| v != 0),
                 "lastAccessedAt": accessed,
+                "relPath": rel_path,
             });
             flat_attachments.push(value.clone());
             attachments.entry(parent).or_default().push(value);
