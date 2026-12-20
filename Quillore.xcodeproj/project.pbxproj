@@ -23,6 +23,7 @@
 		QB10000000000000000000E3 /* CLIInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000E3 /* CLIInstaller.swift */; };
 		QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F1 /* OnboardingBridge.swift */; };
 		QB10000000000000000000F2 /* NativePDFView.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F2 /* NativePDFView.swift */; };
+		QB10000000000000000000F4 /* RustAppServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F4 /* RustAppServerClient.swift */; };
 		QB10000000000000000000F3 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = QF10000000000000000000F3 /* Localization.swift */; };
 		QB100000000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = QA0000000000000000000002 /* QuilloreCore */; };
 /* End PBXBuildFile section */
@@ -46,6 +47,7 @@
 		QF10000000000000000000E3 /* CLIInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLIInstaller.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F1 /* OnboardingBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingBridge.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F2 /* NativePDFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePDFView.swift; sourceTree = "<group>"; };
+		QF10000000000000000000F4 /* RustAppServerClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustAppServerClient.swift; sourceTree = "<group>"; };
 		QF10000000000000000000F3 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -98,6 +100,7 @@
 				QF10000000000000000000E3 /* CLIInstaller.swift */,
 				QF10000000000000000000F1 /* OnboardingBridge.swift */,
 				QF10000000000000000000F2 /* NativePDFView.swift */,
+				QF10000000000000000000F4 /* RustAppServerClient.swift */,
 			);
 			path = WebShell;
 			sourceTree = "<group>";
@@ -263,6 +266,7 @@
 				QB10000000000000000000E3 /* CLIInstaller.swift in Sources */,
 				QB10000000000000000000F1 /* OnboardingBridge.swift in Sources */,
 				QB10000000000000000000F2 /* NativePDFView.swift in Sources */,
+				QB10000000000000000000F4 /* RustAppServerClient.swift in Sources */,
 				QB10000000000000000000F3 /* Localization.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

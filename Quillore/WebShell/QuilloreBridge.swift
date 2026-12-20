@@ -20,6 +20,27 @@ final class QuilloreBridge: NSObject {
     weak var pdfContainer: NativePDFContainerView?
     var onSetWindowTitle: (@MainActor (String) -> Void)?
     var onSetAttachmentDropTarget: (@MainActor (_ itemKey: String?, _ rect: CGRect?) -> Void)?
+    private var rustClient: RustAppServerClient?
+
+    private func ensureRustClient() -> RustAppServerClient? {
+        guard RustAppServerClient.isEnabled else { return nil }
+        if let existing = rustClient { return existing }
+        let client = RustAppServerClient()
+        client.onFeedEvent = { [weak self] name, payload in
+            Task { @MainActor in
+                self?.emit(name: name, payload: payload)
+            }
+        }
+        let vaultPath = ProcessInfo.processInfo.environment["QUILLORE_VAULT"]
+            ?? (FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("QuilloreVault").path)
+        do {
+            try client.start(vaultPath: vaultPath)
+            rustClient = client
+            return client
+        } catch {
+            return nil
+        }
+    }
 
     func receive(_ message: WKScriptMessage) {
         guard message.name == Self.handlerName else { return }
@@ -38,6 +59,18 @@ final class QuilloreBridge: NSObject {
         let id = Self.bridgeID(body["id"])
         let method = body["method"] as? String ?? ""
         let params = body["params"] as? [String: Any] ?? [:]
+        if RustAppServerClient.routableMethods.contains(method), let client = ensureRustClient() {
+            let requestID = id
+            Task { @MainActor in
+                do {
+                    let (ok, res, err) = try await client.call(method: method, params: params)
+                    self.deliver(id: requestID, ok: ok, result: res, error: err)
+                } catch {
+                    self.deliver(id: requestID, ok: false, result: nil, error: ["message": error.localizedDescription])
+                }
+            }
+            return
+        }
         switch method {
         case "version":
             let info = AppBuildInfo.current
