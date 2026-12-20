@@ -3,6 +3,15 @@ import Foundation
 import QuilloreCore
 import Security
 
+/// Boxes a non-Sendable JSON dictionary/tuple so it can cross concurrency domains.
+/// The wrapped value is only read after the hand-off, never mutated concurrently.
+struct UncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
 /// POSIX Unix Domain Socket client for the Rust `quillore app-server` process.
 ///
 /// Protocol framing matches `protocol/rpc-schema.json`:
@@ -66,7 +75,8 @@ final class RustAppServerClient: @unchecked Sendable {
     private var fd: Int32 = -1
     private var socketPath: String?
     private var nextSeq: Int64 = 1
-    private var pending: [Int64: CheckedContinuation<(Bool, [String: Any]?, [String: Any]?), Error>] = [:]
+    typealias CallReply = (Bool, [String: Any]?, [String: Any]?)
+    private var pending: [Int64: CheckedContinuation<UncheckedSendable<CallReply>, Error>] = [:]
     private let readQueue = DispatchQueue(label: "site.nullskymc.quillore.rust-app-server.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "site.nullskymc.quillore.rust-app-server.write", qos: .userInitiated)
 
@@ -154,7 +164,8 @@ final class RustAppServerClient: @unchecked Sendable {
         }
     }
 
-    func call(method: String, params: [String: Any]) async throws -> (Bool, [String: Any]?, [String: Any]?) {
+    func call(method: String, params boxedParams: UncheckedSendable<[String: Any]>) async throws -> UncheckedSendable<CallReply> {
+        let params = boxedParams.value
         let (seq, currentFD): (Int64, Int32) = lock.withLock {
             let s = nextSeq
             nextSeq += 1
@@ -190,7 +201,7 @@ final class RustAppServerClient: @unchecked Sendable {
     }
 
     func stop() {
-        let (currentFD, proc, sock, leftovers): (Int32, Process?, String?, [CheckedContinuation<(Bool, [String: Any]?, [String: Any]?), Error>]) = lock.withLock {
+        let (currentFD, proc, sock, leftovers): (Int32, Process?, String?, [CheckedContinuation<UncheckedSendable<CallReply>, Error>]) = lock.withLock {
             let f = fd
             fd = -1
             let p = process
@@ -238,16 +249,16 @@ final class RustAppServerClient: @unchecked Sendable {
                 onFeedEvent?(method, payload)
             } else if seq <= -2 {
                 let method = obj["method"] as? String ?? ""
-                let params = obj["params"] as? [String: Any] ?? [:]
+                let boxedParams = UncheckedSendable(obj["params"] as? [String: Any] ?? [:])
                 Task { [weak self] in
-                    await self?.handleReverseRequest(fd: fd, sequence: seq, method: method, params: params)
+                    await self?.handleReverseRequest(fd: fd, sequence: seq, method: method, params: boxedParams.value)
                 }
             } else if seq > 0 {
                 let ok = (obj["ok"] as? Bool) ?? false
                 let result = obj["result"] as? [String: Any]
                 let error = obj["error"] as? [String: Any]
                 if let cont = lock.withLock({ pending.removeValue(forKey: seq) }) {
-                    cont.resume(returning: (ok, result, error))
+                    cont.resume(returning: UncheckedSendable((ok, result, error)))
                 }
             }
         }

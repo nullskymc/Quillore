@@ -27,8 +27,9 @@ final class QuilloreBridge: NSObject {
         if let existing = rustClient { return existing }
         let client = RustAppServerClient()
         client.onFeedEvent = { [weak self] name, payload in
+            let boxedPayload = UncheckedSendable(payload)
             Task { @MainActor in
-                self?.emit(name: name, payload: payload)
+                self?.emit(name: name, payload: boxedPayload.value)
             }
         }
         let vaultPath = ProcessInfo.processInfo.environment["QUILLORE_VAULT"]
@@ -61,9 +62,10 @@ final class QuilloreBridge: NSObject {
         let params = body["params"] as? [String: Any] ?? [:]
         if RustAppServerClient.routableMethods.contains(method), let client = ensureRustClient() {
             let requestID = id
+            let boxedParams = UncheckedSendable(params)
             Task { @MainActor in
                 do {
-                    let (ok, res, err) = try await client.call(method: method, params: params)
+                    let (ok, res, err) = try await client.call(method: method, params: boxedParams).value
                     self.deliver(id: requestID, ok: ok, result: res, error: err)
                 } catch {
                     self.deliver(id: requestID, ok: false, result: nil, error: ["message": error.localizedDescription])
