@@ -7,10 +7,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub fn l2_normalize(vec: &mut [f32]) {
+    for v in vec.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
     let norm = vec.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
-    if norm > 1e-12 {
+    if norm.is_finite() && norm > 1e-12 {
         for v in vec.iter_mut() {
             *v = (*v as f64 / norm) as f32;
+        }
+    } else {
+        for v in vec.iter_mut() {
+            *v = 0.0;
         }
     }
 }
@@ -25,12 +34,15 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
     let mut na = 0.0_f64;
     let mut nb = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         dot += (x as f64) * (y as f64);
         na += (x as f64) * (x as f64);
         nb += (y as f64) * (y as f64);
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom <= 1e-12 {
+    if !denom.is_finite() || denom <= 1e-12 {
         Ok(0.0)
     } else {
         Ok((dot / denom) as f32)

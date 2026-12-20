@@ -105,16 +105,16 @@ impl HybridSearchEngine {
         limit: usize,
         config: RrfConfig,
     ) -> Result<Vec<HybridSearchHit>> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut meta_ranks: HashMap<String, usize> = HashMap::new();
         let segmented_query = UnifiedTokenizer::new().tokenize_for_index(query);
-        let fts_query = if segmented_query.is_empty() {
-            query
-        } else {
-            &segmented_query
-        };
-        let fts_hits = vault.search_fts(fts_query, limit.max(50))?;
-        for (idx, h) in fts_hits.iter().enumerate() {
-            meta_ranks.entry(h.item_key.clone()).or_insert(idx + 1);
+        if !segmented_query.is_empty() {
+            let fts_hits = vault.search_fts(&segmented_query, limit.max(50))?;
+            for (idx, h) in fts_hits.iter().enumerate() {
+                meta_ranks.entry(h.item_key.clone()).or_insert(idx + 1);
+            }
         }
 
         let mut dense_ranks: HashMap<String, usize> = HashMap::new();
@@ -125,8 +125,13 @@ impl HybridSearchEngine {
                 let mut rank = 0usize;
                 for vh in vhits {
                     if !dense_ranks.contains_key(&vh.item_key) {
-                        rank += 1;
-                        dense_ranks.insert(vh.item_key, rank);
+                        // Skip deleted or trashed ghost items so they never pollute dense ranks.
+                        if let Some(item) = vault.get_item(&vh.item_key)? {
+                            if item.trashed_at.is_none() {
+                                rank += 1;
+                                dense_ranks.insert(vh.item_key, rank);
+                            }
+                        }
                     }
                 }
             }
@@ -135,8 +140,14 @@ impl HybridSearchEngine {
         let body_ranks: HashMap<String, usize> = HashMap::new();
         let fused = fuse_rrf(&dense_ranks, &body_ranks, &meta_ranks, config);
         let mut out = Vec::new();
-        for row in fused.into_iter().take(limit) {
+        for row in fused {
+            if out.len() >= limit {
+                break;
+            }
             if let Some(item) = vault.get_item(&row.item_key)? {
+                if item.trashed_at.is_some() {
+                    continue;
+                }
                 out.push(HybridSearchHit {
                     item_key: item.key,
                     title: item.title,

@@ -5,6 +5,7 @@ use quillore_core::search::{HashEmbedder, HybridSearchEngine, MmapVectorIndex, R
 use quillore_core::server::{run_app_server, run_http_serve, AppServerConfig, HttpServeConfig};
 use quillore_core::storage::vault::NoopWarmServerProbe;
 use quillore_core::storage::{Creator, NewItem, Vault, WarmServerProbe};
+use quillore_core::sync::{BlobMetadataSyncEngine, LocalBlobStore};
 use std::fs;
 use std::path::PathBuf;
 
@@ -74,6 +75,20 @@ enum Commands {
         pdf: Option<PathBuf>,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// Attach a local PDF file to an existing item
+    Attach {
+        item_key: String,
+        pdf: PathBuf,
+        #[arg(long)]
+        page_count: Option<i32>,
+    },
+    /// Synchronize metadata with a local BlobStore directory
+    Sync {
+        #[arg(long)]
+        local_root: PathBuf,
+        #[arg(long, default_value = "cli")]
+        device_id: String,
     },
     /// Batch-import BibTeX files or PDF folders (AI-agent library migration)
     Import {
@@ -332,6 +347,38 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&item)?);
             } else {
                 println!("Created {} ({})", item.key, item.folder_rel_path);
+            }
+        }
+        Commands::Attach {
+            item_key,
+            pdf,
+            page_count,
+        } => {
+            let att = vault.add_attachment_from_file(&item_key, &pdf, page_count)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&att)?);
+            } else {
+                println!("Attached {} ({}) to {}", att.key, att.filename, att.parent_item_key);
+            }
+        }
+        Commands::Sync {
+            local_root,
+            device_id,
+        } => {
+            let store = LocalBlobStore::new(&local_root)?;
+            let engine = BlobMetadataSyncEngine::new(&vault, &store, &device_id);
+            let report = engine.sync()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Synced: pulled {} items, {} collections, {} notes, {} tombstones; pushed {} entities",
+                    report.pulled_items,
+                    report.pulled_collections,
+                    report.pulled_notes,
+                    report.applied_tombstones,
+                    report.pushed_entities
+                );
             }
         }
         Commands::Import { source } => match source {

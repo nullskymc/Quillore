@@ -377,6 +377,27 @@ impl<'a> RpcSession<'a> {
                     self.vault.create_note(None, item_key, title, md)?,
                 )?)
             }
+            "attachments.add" => {
+                let item_key = params
+                    .get("itemKey")
+                    .or_else(|| params.get("key"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::InvalidArgument("missing itemKey".into()))?;
+                let path_str = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::InvalidArgument("missing path".into()))?;
+                let page_count = params
+                    .get("pageCount")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32);
+                let att = self.vault.add_attachment_from_file(
+                    item_key,
+                    std::path::Path::new(path_str),
+                    page_count,
+                )?;
+                Ok(serde_json::to_value(att)?)
+            }
             "annotations.list" => {
                 let att_key = params
                     .get("attachmentKey")

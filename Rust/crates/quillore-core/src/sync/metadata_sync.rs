@@ -1,10 +1,10 @@
-use crate::error::Result;
-use crate::storage::{Collection, Creator, Item, NewItem, Note, Vault};
-use crate::sync::blob_store::BlobStore;
+use crate::error::{CoreError, Result};
+use crate::storage::{Collection, Creator, Item, NewItem, Note, Vault, VaultPath};
+use crate::sync::blob_store::{sha256_hex, BlobStore};
 use crate::sync::hlc::{should_apply, HybridLogicalClock};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_OBJECT_KEY: &str = "meta/snapshot.json";
@@ -322,43 +322,74 @@ impl<'a> BlobMetadataSyncEngine<'a> {
         let mut meta = self.load_meta_map()?;
         let pending = self.load_pending_outbox()?;
 
-        // 1. Stamp any local entities that don't yet have an HLC or whose updated_at advanced.
+        // 1. Stamp any local entities that don't yet have an HLC, whose updated_at advanced,
+        //    or whose sync_state != 'synced' (catches same-second local edits).
+        let mut live_ids: HashSet<(String, String)> = HashSet::new();
         for c in self.vault.list_collections()? {
             let key = ("collection".to_string(), c.key.clone());
+            live_ids.insert(key.clone());
+            let dirty = self.entity_sync_state("collections", &c.key)?.as_deref() != Some("synced");
             let needs_stamp = match meta.get(&key) {
                 None => true,
-                Some((_, deleted, ts)) => *deleted || c.updated_at > *ts,
+                Some((_, deleted, ts)) => *deleted || c.updated_at > *ts || dirty,
             };
             if needs_stamp {
                 let hlc = self.tick()?;
                 self.upsert_meta("collection", &c.key, &hlc, false, c.updated_at)?;
+                self.mark_entity_synced("collections", &c.key)?;
                 meta.insert(key, (hlc, false, c.updated_at));
             }
         }
         let local_items = self.vault.list_items(None, None, None)?;
         for it in &local_items {
             let key = ("item".to_string(), it.key.clone());
+            live_ids.insert(key.clone());
+            let dirty = self.entity_sync_state("items", &it.key)?.as_deref() != Some("synced");
             let needs_stamp = match meta.get(&key) {
                 None => true,
-                Some((_, deleted, ts)) => *deleted || it.updated_at > *ts,
+                Some((_, deleted, ts)) => *deleted || it.updated_at > *ts || dirty,
             };
             if needs_stamp {
                 let hlc = self.tick()?;
                 self.upsert_meta("item", &it.key, &hlc, false, it.updated_at)?;
+                self.mark_entity_synced("items", &it.key)?;
                 meta.insert(key, (hlc, false, it.updated_at));
             }
             for n in self.vault.list_notes(&it.key)? {
                 let nkey = ("note".to_string(), n.key.clone());
+                live_ids.insert(nkey.clone());
+                let ndirty = self.entity_sync_state("notes", &n.key)?.as_deref() != Some("synced");
                 let n_needs = match meta.get(&nkey) {
                     None => true,
-                    Some((_, deleted, ts)) => *deleted || n.updated_at > *ts,
+                    Some((_, deleted, ts)) => *deleted || n.updated_at > *ts || ndirty,
                 };
                 if n_needs {
                     let hlc = self.tick()?;
                     self.upsert_meta("note", &n.key, &hlc, false, n.updated_at)?;
+                    self.mark_entity_synced("notes", &n.key)?;
                     meta.insert(nkey, (hlc, false, n.updated_at));
                 }
             }
+        }
+        // Auto-tombstone entities that were previously synced/stamped locally but have since been deleted.
+        let missing_live: Vec<(String, String)> = meta
+            .iter()
+            .filter_map(|((etype, ekey), (_, deleted, _))| {
+                if !*deleted
+                    && matches!(etype.as_str(), "collection" | "item" | "note")
+                    && !live_ids.contains(&(etype.clone(), ekey.clone()))
+                {
+                    Some((etype.clone(), ekey.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (etype, ekey) in missing_live {
+            let hlc = self.tick()?;
+            let now = Vault::now_unix();
+            self.upsert_meta(&etype, &ekey, &hlc, true, now)?;
+            meta.insert((etype, ekey), (hlc, true, now));
         }
 
         // 2. Pull remote snapshot if present.
@@ -366,23 +397,48 @@ impl<'a> BlobMetadataSyncEngine<'a> {
             let bytes = self.store.get_bytes(SNAPSHOT_OBJECT_KEY)?;
             let remote: SyncSnapshot = serde_json::from_slice(&bytes)?;
 
+            let mut applied_cols: Vec<&SyncCollectionRecord> = Vec::new();
             for rc in &remote.collections {
                 let id = ("collection".to_string(), rc.key.clone());
                 let local_hlc = meta.get(&id).map(|m| m.0.as_str());
                 let pend = pending.get(&id).copied();
                 if should_apply(local_hlc, &rc.hlc, pend, rc.updated_at) {
+                    // Pass 1: insert/update with parent_key = NULL so child-before-parent order never violates FK.
                     self.vault.connection().execute(
                         "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at)
-                         VALUES (?1, ?2, ?3, 0, 'synced', ?4)
+                         VALUES (?1, NULL, ?2, 0, 'synced', ?3)
                          ON CONFLICT(zotero_key) DO UPDATE SET
-                           parent_key = excluded.parent_key, name = excluded.name, updated_at = excluded.updated_at",
-                        params![rc.key, rc.parent_key, rc.name, rc.updated_at],
+                           name = excluded.name, sync_state = 'synced', updated_at = excluded.updated_at",
+                        params![rc.key, rc.name, rc.updated_at],
                     )?;
                     self.upsert_meta("collection", &rc.key, &rc.hlc, false, rc.updated_at)?;
                     meta.insert(id, (rc.hlc.clone(), false, rc.updated_at));
                     self.observe(&rc.hlc)?;
+                    applied_cols.push(rc);
                     report.pulled_collections += 1;
                 }
+            }
+            // Pass 2: link parent_key once all collections exist.
+            for rc in applied_cols {
+                let valid_parent: Option<&str> = match rc.parent_key.as_deref() {
+                    Some(pk) => {
+                        let exists: Option<i64> = self
+                            .vault
+                            .connection()
+                            .query_row(
+                                "SELECT 1 FROM collections WHERE zotero_key = ?1",
+                                params![pk],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if exists.is_some() { Some(pk) } else { None }
+                    }
+                    None => None,
+                };
+                self.vault.connection().execute(
+                    "UPDATE collections SET parent_key = ?2 WHERE zotero_key = ?1",
+                    params![rc.key, valid_parent],
+                )?;
             }
 
             for ri in &remote.items {
@@ -408,6 +464,10 @@ impl<'a> BlobMetadataSyncEngine<'a> {
                                 ..Default::default()
                             },
                         )?;
+                        self.vault.connection().execute(
+                            "DELETE FROM collection_items WHERE item_key = ?1",
+                            params![ri.key],
+                        )?;
                         for ckey in &ri.collections {
                             let _ = self.vault.add_item_to_collection(ckey, &ri.key);
                         }
@@ -430,7 +490,7 @@ impl<'a> BlobMetadataSyncEngine<'a> {
                         })?;
                     }
                     self.vault.connection().execute(
-                        "UPDATE items SET updated_at = ?2 WHERE zotero_key = ?1",
+                        "UPDATE items SET updated_at = ?2, sync_state = 'synced' WHERE zotero_key = ?1",
                         params![ri.key, ri.updated_at],
                     )?;
                     self.upsert_meta("item", &ri.key, &ri.hlc, false, ri.updated_at)?;
@@ -566,5 +626,81 @@ impl<'a> BlobMetadataSyncEngine<'a> {
         self.store
             .put_bytes(SNAPSHOT_OBJECT_KEY, &encoded, "application/json")?;
         Ok(report)
+    }
+
+    fn entity_sync_state(&self, table: &str, key: &str) -> Result<Option<String>> {
+        self.vault
+            .connection()
+            .query_row(
+                &format!("SELECT sync_state FROM {table} WHERE zotero_key = ?1"),
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn mark_entity_synced(&self, table: &str, key: &str) -> Result<()> {
+        self.vault.connection().execute(
+            &format!("UPDATE {table} SET sync_state = 'synced' WHERE zotero_key = ?1"),
+            params![key],
+        )?;
+        Ok(())
+    }
+
+    /// Uploads a local attachment binary to the BlobStore under `blobs/<sha256>.bin` (verifying SHA-256).
+    pub fn push_attachment_blob(&self, attachment_key: &str) -> Result<String> {
+        let (rel_path, stored_sha): (String, Option<String>) = self
+            .vault
+            .connection()
+            .query_row(
+                "SELECT rel_path, sha256 FROM attachments WHERE zotero_key = ?1",
+                params![attachment_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("attachment {attachment_key}")))?;
+        let local_path = VaultPath::resolve_safe(self.vault.root(), &rel_path)?;
+        let bytes = std::fs::read(&local_path)?;
+        let actual_sha = sha256_hex(&bytes);
+        if let Some(expected) = stored_sha.as_deref() {
+            if !expected.is_empty() && expected != actual_sha {
+                return Err(CoreError::Sync(format!(
+                    "local attachment {attachment_key} sha256 mismatch: expected {expected}, got {actual_sha}"
+                )));
+            }
+        }
+        let object_key = format!("blobs/{actual_sha}.bin");
+        self.store
+            .put_bytes(&object_key, &bytes, "application/octet-stream")?;
+        Ok(object_key)
+    }
+
+    /// Downloads an attachment binary from the BlobStore and strictly verifies its SHA-256 before writing.
+    /// Corrupted or missing blobs return an error without overwriting or leaving partial files on disk.
+    pub fn pull_attachment_blob(
+        &self,
+        object_key: &str,
+        expected_sha256: &str,
+        dest_rel_path: &str,
+    ) -> Result<std::path::PathBuf> {
+        let dest = VaultPath::resolve_safe(self.vault.root(), dest_rel_path)?;
+        if self.store.stat(object_key)?.is_none() {
+            return Err(CoreError::NotFound(format!("remote blob {object_key}")));
+        }
+        let bytes = self.store.get_bytes(object_key)?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(CoreError::Sync(format!(
+                "corrupted blob {object_key}: expected sha256 {expected_sha256}, got {actual}"
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension("download.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &dest)?;
+        Ok(dest)
     }
 }

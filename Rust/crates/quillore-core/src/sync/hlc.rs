@@ -45,10 +45,18 @@ impl HybridLogicalClock {
         let ms: i64 = parts.next()?.parse().ok()?;
         let counter: u16 = parts.next()?.parse().ok()?;
         let device_id = parts.next()?;
-        if device_id.is_empty() {
+        if ms < 0 || counter > 9999 || device_id.is_empty() {
             return None;
         }
         Some(HlcTimestamp::new(ms, counter, device_id))
+    }
+
+    fn advance_counter(wall_millis: i64, counter: u16) -> (i64, u16) {
+        if counter >= 9999 {
+            (wall_millis.saturating_add(1), 0)
+        } else {
+            (wall_millis, counter + 1)
+        }
     }
 
     pub fn tick(last: Option<&str>, now_millis: i64, device_id: &str) -> String {
@@ -56,8 +64,8 @@ impl HybridLogicalClock {
             if now_millis > prev.wall_millis {
                 HlcTimestamp::new(now_millis, 0, device_id).raw_value()
             } else {
-                HlcTimestamp::new(prev.wall_millis, prev.counter.saturating_add(1), device_id)
-                    .raw_value()
+                let (w, c) = Self::advance_counter(prev.wall_millis, prev.counter);
+                HlcTimestamp::new(w, c, device_id).raw_value()
             }
         } else {
             HlcTimestamp::new(now_millis, 0, device_id).raw_value()
@@ -71,16 +79,18 @@ impl HybridLogicalClock {
         };
         let prev_wall = prev.as_ref().map(|p| p.wall_millis).unwrap_or(0);
         let max_wall = now_millis.max(prev_wall).max(rem.wall_millis);
-        let counter = if max_wall == prev_wall && max_wall == rem.wall_millis {
-            prev.as_ref().map(|p| p.counter).unwrap_or(0).max(rem.counter) + 1
+        let (final_wall, counter) = if max_wall == prev_wall && max_wall == rem.wall_millis {
+            let base = prev.as_ref().map(|p| p.counter).unwrap_or(0).max(rem.counter);
+            Self::advance_counter(max_wall, base)
         } else if max_wall == prev_wall {
-            prev.as_ref().map(|p| p.counter).unwrap_or(0) + 1
+            let base = prev.as_ref().map(|p| p.counter).unwrap_or(0);
+            Self::advance_counter(max_wall, base)
         } else if max_wall == rem.wall_millis {
-            rem.counter + 1
+            Self::advance_counter(max_wall, rem.counter)
         } else {
-            0
+            (max_wall, 0)
         };
-        HlcTimestamp::new(max_wall, counter, device_id).raw_value()
+        HlcTimestamp::new(final_wall, counter, device_id).raw_value()
     }
 }
 
@@ -94,7 +104,17 @@ pub fn should_apply(
     remote_updated_at: i64,
 ) -> bool {
     if let Some(local) = local_hlc {
-        if local >= remote_hlc {
+        let local_wins = match (
+            HybridLogicalClock::parse(local),
+            HybridLogicalClock::parse(remote_hlc),
+        ) {
+            (Some(l), Some(r)) => {
+                (l.wall_millis, l.counter, l.device_id.as_str())
+                    >= (r.wall_millis, r.counter, r.device_id.as_str())
+            }
+            _ => local >= remote_hlc,
+        };
+        if local_wins {
             return false;
         }
     }

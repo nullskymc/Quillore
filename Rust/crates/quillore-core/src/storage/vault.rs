@@ -1,10 +1,11 @@
 use crate::error::{CoreError, Result};
+use crate::search::tokenizer::UnifiedTokenizer;
 use crate::storage::annotations::{AnnotationGeometry, AnnotationSortIndex};
 use crate::storage::keys::ZoteroKey;
 use crate::storage::models::*;
 use crate::storage::schema::{apply_schema, configure_connection};
 use crate::storage::vault_path::VaultPath;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -48,6 +49,28 @@ impl Vault {
         configure_connection(&conn)?;
         apply_schema(&conn)?;
 
+        Ok(Self {
+            root,
+            db_path,
+            conn,
+        })
+    }
+
+    /// Opens an existing Quillore Vault in strict SQLite read-only mode (safe for concurrent WAL readers / mobile FFI).
+    pub fn open_readonly(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let db_path = root.join(".quillore").join("library.sqlite");
+        if !db_path.is_file() {
+            return Err(CoreError::NotFound(format!(
+                "vault database not found at {}",
+                db_path.display()
+            )));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self {
             root,
             db_path,
@@ -368,7 +391,7 @@ impl Vault {
             "UPDATE items SET
                 item_type = ?2, title = ?3, creators_json = ?4, year = ?5,
                 venue = ?6, doi = ?7, arxiv_id = ?8, url = ?9, abstract = ?10,
-                cite_key = ?11, starred = ?12, read_status = ?13, updated_at = ?14
+                cite_key = ?11, starred = ?12, read_status = ?13, sync_state = 'local', updated_at = ?14
              WHERE zotero_key = ?1",
             params![
                 key,
@@ -705,13 +728,13 @@ impl Vault {
             .ok_or_else(|| CoreError::NotFound(format!("item {parent_item_key}")))?;
         let bytes = fs::read(source_path)?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        let filename = source_path
+        let raw_name = source_path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("attachment.pdf")
-            .to_string();
-        let rel_path = format!("{}/{filename}", item.folder_rel_path);
-        let dest = self.root.join(&rel_path);
+            .unwrap_or("attachment.pdf");
+        let filename = VaultPath::sanitize_component(raw_name);
+        let rel_path = VaultPath::normalize_rel_path(&format!("{}/{filename}", item.folder_rel_path))?;
+        let dest = VaultPath::resolve_safe(&self.root, &rel_path)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -930,26 +953,37 @@ impl Vault {
         Ok(out)
     }
 
-    /// User-facing FTS5 search: tries raw FTS5 expression first; if invalid syntax, quotes each whitespace token.
+    /// User-facing FTS5 search: safely quotes user tokens so punctuation, quotes, hyphens,
+    /// colons, and FTS5 boolean keywords (AND/OR/NOT/NEAR) never cause SQLite FTS5 syntax errors.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        match self.search_fts_raw(trimmed, limit) {
-            Ok(hits) => Ok(hits),
-            Err(_) => {
-                let escaped = trimmed
-                    .split_whitespace()
-                    .map(|tok| format!("\"{}\"", tok.replace('"', "")))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if escaped.is_empty() {
-                    Ok(Vec::new())
+        let segmented = UnifiedTokenizer::new().tokenize_for_index(trimmed);
+        let source = if segmented.is_empty() { trimmed } else { segmented.as_str() };
+        let tokens: Vec<String> = source
+            .split_whitespace()
+            .filter_map(|tok| {
+                let cleaned: String = tok
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\0')
+                    .collect();
+                let cleaned = cleaned.trim();
+                if cleaned.is_empty() || !cleaned.chars().any(|c| c.is_alphanumeric()) {
+                    None
                 } else {
-                    self.search_fts_raw(&escaped, limit)
+                    Some(format!("\"{cleaned}\""))
                 }
-            }
+            })
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let safe_expr = tokens.join(" ");
+        match self.search_fts_raw(&safe_expr, limit) {
+            Ok(hits) => Ok(hits),
+            Err(_) => Ok(Vec::new()),
         }
     }
 
@@ -1034,16 +1068,23 @@ impl Vault {
             .collect::<std::result::Result<Vec<_>, _>>()?
             .join(" ");
 
+        let tok = UnifiedTokenizer::new();
+        let title_idx = tok.tokenize_for_index(&title);
+        let creators_idx = tok.tokenize_for_index(&creators_text);
+        let abstract_idx = tok.tokenize_for_index(abstract_text.as_deref().unwrap_or(""));
+        let notes_idx = tok.tokenize_for_index(&notes_text);
+        let tags_idx = tok.tokenize_for_index(&tags_text);
+
         conn.execute(
             "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 item_key,
-                title,
-                creators_text,
-                abstract_text.unwrap_or_default(),
-                notes_text,
-                tags_text
+                if title_idx.is_empty() { title } else { title_idx },
+                if creators_idx.is_empty() { creators_text } else { creators_idx },
+                abstract_idx,
+                notes_idx,
+                tags_idx
             ],
         )?;
         Ok(())

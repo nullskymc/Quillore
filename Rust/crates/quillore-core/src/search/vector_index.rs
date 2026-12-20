@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static QVEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAGIC: &[u8; 4] = b"QVEC";
 const VERSION: u32 = 1;
@@ -57,6 +60,11 @@ impl VectorIndexBuilder {
                 vector.len()
             )));
         }
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::InvalidArgument(
+                "vector contains NaN or Inf".into(),
+            ));
+        }
         l2_normalize(&mut vector);
         self.entries.push(meta);
         self.vectors.extend_from_slice(&vector);
@@ -75,20 +83,31 @@ impl VectorIndexBuilder {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("qvec.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(MAGIC)?;
-        f.write_all(&VERSION.to_le_bytes())?;
-        f.write_all(&(self.dim as u32).to_le_bytes())?;
-        f.write_all(&(self.entries.len() as u32).to_le_bytes())?;
-        for &v in &self.vectors {
-            f.write_all(&v.to_le_bytes())?;
+        let seq = QVEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("vectors.qvec");
+        let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(MAGIC)?;
+            f.write_all(&VERSION.to_le_bytes())?;
+            f.write_all(&(self.dim as u32).to_le_bytes())?;
+            f.write_all(&(self.entries.len() as u32).to_le_bytes())?;
+            for &v in &self.vectors {
+                f.write_all(&v.to_le_bytes())?;
+            }
+            let meta_bytes = serde_json::to_vec(&self.entries)?;
+            f.write_all(&(meta_bytes.len() as u64).to_le_bytes())?;
+            f.write_all(&meta_bytes)?;
+            f.sync_all()?;
+            // File handle MUST be dropped before rename for Windows compatibility.
         }
-        let meta_bytes = serde_json::to_vec(&self.entries)?;
-        f.write_all(&(meta_bytes.len() as u64).to_le_bytes())?;
-        f.write_all(&meta_bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
@@ -118,20 +137,32 @@ impl MmapVectorIndex {
             )));
         }
         let dim = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
+        if dim == 0 {
+            return Err(CoreError::InvalidArgument("vector index dim must be > 0".into()));
+        }
         let count = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
         let vec_bytes = count
             .checked_mul(dim)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| CoreError::InvalidArgument("vector index size overflow".into()))?;
-        let meta_len_off = HEADER_LEN + vec_bytes;
-        if mmap.len() < meta_len_off + 8 {
+        let meta_len_off = HEADER_LEN
+            .checked_add(vec_bytes)
+            .ok_or_else(|| CoreError::InvalidArgument("vector index offset overflow".into()))?;
+        let meta_start = meta_len_off
+            .checked_add(8)
+            .ok_or_else(|| CoreError::InvalidArgument("vector index offset overflow".into()))?;
+        if mmap.len() < meta_start {
             return Err(CoreError::InvalidArgument("truncated vector index".into()));
         }
-        let meta_len = u64::from_le_bytes(
-            mmap[meta_len_off..meta_len_off + 8].try_into().unwrap(),
-        ) as usize;
-        let meta_start = meta_len_off + 8;
-        if mmap.len() < meta_start + meta_len {
+        let meta_len_u64 = u64::from_le_bytes(
+            mmap[meta_len_off..meta_start].try_into().unwrap(),
+        );
+        let meta_len = usize::try_from(meta_len_u64)
+            .map_err(|_| CoreError::InvalidArgument("vector metadata length overflow".into()))?;
+        let meta_end = meta_start
+            .checked_add(meta_len)
+            .ok_or_else(|| CoreError::InvalidArgument("vector metadata end overflow".into()))?;
+        if mmap.len() < meta_end {
             return Err(CoreError::InvalidArgument("truncated vector metadata".into()));
         }
         let entries: Vec<VectorEntryMeta> =
@@ -147,6 +178,19 @@ impl MmapVectorIndex {
             count,
             entries,
         })
+    }
+
+    /// Windows-safe atomic reload: drops any live `Mmap` handle BEFORE overwriting `path`,
+    /// then re-opens the newly written index.
+    pub fn replace(
+        slot: &mut Option<Self>,
+        path: &Path,
+        builder: &VectorIndexBuilder,
+    ) -> Result<()> {
+        *slot = None;
+        builder.save(path)?;
+        *slot = Some(Self::open(path)?);
+        Ok(())
     }
 
     pub fn dim(&self) -> usize {
@@ -180,10 +224,20 @@ impl MmapVectorIndex {
                 query_vec.len()
             )));
         }
+        if top_k == 0 || self.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut q = query_vec.to_vec();
         l2_normalize(&mut q);
+        let q_norm_sq: f32 = q.iter().map(|v| v * v).sum();
+        if q_norm_sq <= 1e-12 {
+            return Ok(Vec::new());
+        }
         let mut scored: Vec<(usize, f32)> = (0..self.count)
-            .map(|row| (row, self.dot_at(row, &q)))
+            .map(|row| {
+                let s = self.dot_at(row, &q);
+                (row, if s.is_finite() { s } else { 0.0 })
+            })
             .collect();
         scored.sort_by(|a, b| {
             b.1.total_cmp(&a.1)

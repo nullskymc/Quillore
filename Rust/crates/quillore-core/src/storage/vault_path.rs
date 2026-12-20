@@ -128,4 +128,54 @@ impl VaultPath {
             trimmed.chars().take(80).collect()
         }
     }
+
+    /// Normalizes a vault-relative path to POSIX '/' separators and rejects traversal ('..'),
+    /// absolute paths, NUL bytes, and Windows drive prefixes.
+    pub fn normalize_rel_path(rel: &str) -> crate::error::Result<String> {
+        if rel.is_empty() || rel.contains('\0') {
+            return Err(crate::error::CoreError::InvalidArgument(
+                "invalid relative path".into(),
+            ));
+        }
+        let replaced = rel.replace('\\', "/");
+        if replaced.starts_with('/') {
+            return Err(crate::error::CoreError::InvalidArgument(format!(
+                "path must be relative: {rel}"
+            )));
+        }
+        let bytes = replaced.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(crate::error::CoreError::InvalidArgument(format!(
+                "drive-qualified path not allowed: {rel}"
+            )));
+        }
+        let mut parts = Vec::new();
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(crate::error::CoreError::InvalidArgument(format!(
+                    "path traversal not allowed: {rel}"
+                )));
+            }
+            parts.push(seg);
+        }
+        if parts.is_empty() {
+            return Err(crate::error::CoreError::InvalidArgument(
+                "empty relative path".into(),
+            ));
+        }
+        Ok(parts.join("/"))
+    }
+
+    /// Safely resolves a normalized POSIX relative path under `root` on any OS.
+    pub fn resolve_safe(root: &std::path::Path, rel: &str) -> crate::error::Result<std::path::PathBuf> {
+        let norm = Self::normalize_rel_path(rel)?;
+        let mut out = root.to_path_buf();
+        for seg in norm.split('/') {
+            out.push(seg);
+        }
+        Ok(out)
+    }
 }
