@@ -34,7 +34,10 @@ import {
   studioPdfState,
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import { selectPdfRenderMode } from "../lib/pdfMode"
+import { annotations } from "../annotations-state"
 import { DownloadPanel } from "./Annotations"
+import { PdfJsStage } from "./PdfJsStage"
 import { contextMenuOpen } from "./ContextMenu"
 import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
 import "./reader-inspector.css"
@@ -291,6 +294,7 @@ export function PdfView({
   const selecting = highlightMode.value
   const color = highlightColor.value
   const nativeAvailable = bridgeAvailable()
+  const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
   const current = studioPdfState.value.currentPage
 
   useEffect(() => {
@@ -732,7 +736,19 @@ export function PdfView({
             onGoToPage={goToPage}
           />
         ) : null}
-        {phase === "loading" ? (
+        {usePdfJs ? (
+          <PdfJsStage
+            attachmentKey={attachment.key}
+            initialPage={initialPage ?? readerPage.value ?? 1}
+            scale={studioPdfState.value.scale}
+            findQuery={findText}
+            annotations={annotations.value}
+            onStateChange={(next) => {
+              studioPdfState.value = { ...next, phase: "ready" }
+            }}
+            onFindResult={setFindResult}
+          />
+        ) : phase === "loading" ? (
           <div className="pdf-status-inline">{t("openingPdf")}</div>
         ) : phase === "error" ? (
           <div className="pdf-status-inline">{message}</div>

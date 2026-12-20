@@ -24,6 +24,7 @@
     "dompurify": "^3.5.1",
     "katex": "^0.16.47",
     "marked": "^15.0.12",
+    "pdfjs-dist": "^6.5.438",
     "preact": "^10.26.4"
   },
   "devDependencies": {
