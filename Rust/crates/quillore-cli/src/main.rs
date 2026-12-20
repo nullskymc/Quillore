@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use quillore_core::ingest::{export_vault_bibtex, import_bibtex_file, import_pdf_folder};
+use quillore_core::search::{HashEmbedder, HybridSearchEngine, MmapVectorIndex, RrfConfig};
 use quillore_core::storage::vault::NoopWarmServerProbe;
 use quillore_core::storage::{Creator, NewItem, Vault, WarmServerProbe};
 use std::fs;
@@ -83,6 +84,9 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Run RRF hybrid search (FTS5 + mmap vector index if present)
+        #[arg(long)]
+        hybrid: bool,
     },
     /// Export library records
     Export {
@@ -313,16 +317,42 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Search { query, limit } => {
+        Commands::Search { query, limit, hybrid } => {
             let probe = NoopWarmServerProbe;
             let _warm = probe.is_warm_server_available(vault.root());
-            let hits = vault.search_fts(&query, limit)?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&hits)?);
+            if hybrid {
+                let idx_path = vault.root().join(".quillore").join("vectors.qvec");
+                let mmap_idx = if idx_path.is_file() {
+                    MmapVectorIndex::open(&idx_path).ok()
+                } else {
+                    None
+                };
+                let emb = mmap_idx.as_ref().map(|idx| HashEmbedder::new(idx.dim()));
+                let hits = HybridSearchEngine::search(
+                    &vault,
+                    mmap_idx.as_ref(),
+                    emb.as_ref().map(|e| e as &dyn quillore_core::search::Embedder),
+                    &query,
+                    limit,
+                    RrfConfig::default(),
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else {
+                    for h in hits {
+                        let yr = h.year.map(|y| y.to_string()).unwrap_or_else(|| "----".into());
+                        println!("{}  {}  {:.6}  {}", h.item_key, yr, h.score, h.title);
+                    }
+                }
             } else {
-                for h in hits {
-                    let yr = h.year.map(|y| y.to_string()).unwrap_or_else(|| "----".into());
-                    println!("{}  {}  {:.4}  {}", h.item_key, yr, h.bm25_score, h.title);
+                let hits = vault.search_fts(&query, limit)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else {
+                    for h in hits {
+                        let yr = h.year.map(|y| y.to_string()).unwrap_or_else(|| "----".into());
+                        println!("{}  {}  {:.4}  {}", h.item_key, yr, h.bm25_score, h.title);
+                    }
                 }
             }
         }

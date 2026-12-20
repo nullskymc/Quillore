@@ -1,6 +1,7 @@
 pub mod error;
 pub mod ingest;
 pub mod platform;
+pub mod search;
 pub mod storage;
 pub mod sync;
 
