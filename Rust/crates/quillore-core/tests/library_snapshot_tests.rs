@@ -82,7 +82,7 @@ fn library_snapshot_matches_webapp_shape() {
     assert_eq!(attachments[0]["filename"], "paper.pdf");
     assert_eq!(attachments[0]["pageCount"], 11);
     assert_eq!(attachments[0]["annotationCount"], 0);
-    assert_eq!(attachments[0]["linkMode"], "linked_url");
+    assert_eq!(attachments[0]["linkMode"], "imported_file");
 
     let notes = it["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 1);
@@ -106,4 +106,35 @@ fn library_snapshot_empty_vault_has_empty_arrays() {
     for key in ["collections", "items", "notes", "attachments"] {
         assert_eq!(snap[key].as_array().map(Vec::len), Some(0), "{key}");
     }
+}
+
+#[test]
+fn add_attachment_from_file_stores_imported_file_link_mode() {
+    let tmp = TempDir::new().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let item = vault
+        .create_item(NewItem {
+            item_type: "journalArticle".into(),
+            title: "Local PDF".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let pdf = tmp.path().join("local.pdf");
+    fs::write(&pdf, b"%PDF-1.4
+%%EOF
+").unwrap();
+    let att = vault.add_attachment_from_file(&item.key, &pdf, Some(3)).unwrap();
+
+    let link_mode: String = vault
+        .connection()
+        .query_row(
+            "SELECT zotero_link_mode FROM attachments WHERE zotero_key = ?1",
+            [&att.key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(link_mode, "imported_file");
+
+    let reply = rpc(&vault, "library.snapshot");
+    assert_eq!(reply["result"]["items"][0]["attachments"][0]["linkMode"], "imported_file");
 }

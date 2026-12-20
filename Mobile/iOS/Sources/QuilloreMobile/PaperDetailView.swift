@@ -1,12 +1,17 @@
 import SwiftUI
 
+private struct PDFSheetItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let title: String
+}
+
 public struct PaperDetailView: View {
     public let bridge: QuilloreMobileBridge
     public let itemKey: String
 
     @State private var detail: MobileItemDetail?
-    @State private var pdfPath: String?
-    @State private var showPdf = false
+    @State private var pdfSheet: PDFSheetItem?
 
     public init(bridge: QuilloreMobileBridge, itemKey: String) {
         self.bridge = bridge
@@ -24,8 +29,9 @@ public struct PaperDetailView: View {
                         if let year = detail.item.year { Text(String(year)).foregroundStyle(.secondary) }
                     }
                     Button {
-                        pdfPath = bridge.fetchPdfBlobPath(itemKey: itemKey)
-                        showPdf = pdfPath != nil
+                        if let pdfPath = bridge.fetchPdfBlobPath(itemKey: itemKey) {
+                            pdfSheet = PDFSheetItem(url: URL(fileURLWithPath: pdfPath), title: detail.item.title)
+                        }
                     } label: {
                         Label("Open PDF (Read-Only)", systemImage: "doc.richtext")
                             .frame(maxWidth: .infinity)
@@ -70,10 +76,8 @@ public struct PaperDetailView: View {
             detail = bridge.itemDetail(itemKey: itemKey)
         }
         #if os(iOS)
-        .sheet(isPresented: $showPdf) {
-            if let pdfPath {
-                ReadOnlyPDFView(pdfURL: URL(fileURLWithPath: pdfPath), annotations: detail?.annotations ?? [])
-            }
+        .sheet(item: $pdfSheet) { sheet in
+            ReadOnlyPDFView(pdfURL: sheet.url, annotations: detail?.annotations ?? [])
         }
         #endif
     }

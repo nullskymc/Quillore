@@ -723,8 +723,8 @@ impl Vault {
         self.conn.execute(
             "INSERT INTO attachments (
                 zotero_key, parent_item_key, filename, content_type, rel_path,
-                sha256, size_bytes, page_count, local_state, version, sync_state, updated_at
-            ) VALUES (?1,?2,?3,'application/pdf',?4,?5,?6,?7,'present',0,'local',?8)",
+                sha256, size_bytes, page_count, local_state, zotero_link_mode, version, sync_state, updated_at
+            ) VALUES (?1,?2,?3,'application/pdf',?4,?5,?6,?7,'present','imported_file',0,'local',?8)",
             params![
                 key,
                 parent_item_key,
