@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use quillore_core::ingest::{export_vault_bibtex, import_bibtex_file, import_pdf_folder};
 use quillore_core::storage::vault::NoopWarmServerProbe;
 use quillore_core::storage::{Creator, NewItem, Vault, WarmServerProbe};
 use std::fs;
@@ -72,6 +73,11 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Batch-import BibTeX files or PDF folders (AI-agent library migration)
+    Import {
+        #[command(subcommand)]
+        source: ImportSource,
+    },
     /// Search the vault (direct FTS5; probes warm app-server when available)
     Search {
         query: String,
@@ -96,8 +102,24 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+enum ImportSource {
+    /// Import entries from a .bib file with deduplication
+    Bibtex {
+        path: PathBuf,
+        #[arg(long)]
+        collection: Option<String>,
+    },
+    /// Import all PDFs in a folder with metadata & page count extraction
+    Pdfs {
+        dir: PathBuf,
+        #[arg(long)]
+        collection: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ExportFormat {
-    /// Export items as BibTeX
+    /// Export items as canonical BibTeX
     Bibtex {
         #[arg(long)]
         collection: Option<String>,
@@ -148,60 +170,6 @@ enum NoteAction {
     Delete {
         note_key: String,
     },
-}
-
-fn format_basic_bibtex(item: &quillore_core::storage::Item) -> String {
-    let cite_key = item
-        .cite_key
-        .clone()
-        .unwrap_or_else(|| format!("item_{}", item.key));
-    let mut lines = Vec::new();
-    if !item.creators.is_empty() {
-        let authors = item
-            .creators
-            .iter()
-            .map(|c| {
-                if !c.name.is_empty() {
-                    format!("{{{}}}", c.name)
-                } else if c.first_name.is_empty() {
-                    c.last_name.clone()
-                } else {
-                    format!("{}, {}", c.last_name, c.first_name)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" and ");
-        lines.push(format!("  author = {{{authors}}}"));
-    }
-    lines.push(format!("  title = {{{{{}}}}}", item.title));
-    if let Some(y) = item.year {
-        lines.push(format!("  year = {{{y}}}"));
-    }
-    if let Some(v) = &item.venue {
-        if !v.is_empty() {
-            let field = if item.item_type == "conferencePaper" {
-                "booktitle"
-            } else {
-                "journal"
-            };
-            lines.push(format!("  {field} = {{{v}}}"));
-        }
-    }
-    if let Some(doi) = &item.doi {
-        if !doi.is_empty() {
-            lines.push(format!("  doi = {{{doi}}}"));
-        }
-    }
-    if let Some(url) = &item.url {
-        if !url.is_empty() {
-            lines.push(format!("  url = {{{url}}}"));
-        }
-    }
-    format!("@misc{{{cite_key},
-{}
-}}
-", lines.join(",
-"))
 }
 
 fn main() -> Result<()> {
@@ -321,6 +289,30 @@ fn main() -> Result<()> {
                 println!("Created {} ({})", item.key, item.folder_rel_path);
             }
         }
+        Commands::Import { source } => match source {
+            ImportSource::Bibtex { path, collection } => {
+                let report = import_bibtex_file(&vault, &path, collection.as_deref())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Imported {} items ({} duplicates skipped)",
+                        report.imported, report.skipped_duplicates
+                    );
+                }
+            }
+            ImportSource::Pdfs { dir, collection } => {
+                let report = import_pdf_folder(&vault, &dir, collection.as_deref(), None)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Imported {} PDFs ({} duplicates skipped)",
+                        report.imported, report.skipped_duplicates
+                    );
+                }
+            }
+        },
         Commands::Search { query, limit } => {
             let probe = NoopWarmServerProbe;
             let _warm = probe.is_warm_server_available(vault.root());
@@ -336,13 +328,7 @@ fn main() -> Result<()> {
         }
         Commands::Export { format } => match format {
             ExportFormat::Bibtex { collection, output } => {
-                let items = vault.list_items(collection.as_deref(), None, None)?;
-                let rendered = items
-                    .iter()
-                    .map(format_basic_bibtex)
-                    .collect::<Vec<_>>()
-                    .join("
-");
+                let rendered = export_vault_bibtex(&vault, collection.as_deref())?;
                 if let Some(out_path) = output {
                     fs::write(&out_path, &rendered)?;
                 } else {

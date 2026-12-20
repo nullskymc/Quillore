@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+pdfium = []
+
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 libc = "0.2"
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
