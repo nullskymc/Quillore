@@ -1,0 +1,92 @@
+{
+  "fixture": "bibtex-export",
+  "schemaVersion": 1,
+  "provenance": "Expected output computed by a Python port of BibTeX.entry in Storage/BibTeX.swift. Not executed against the Swift core.",
+  "rules": [
+    "author field uses creators of type author, or all creators when none are authors",
+    "title is wrapped in an extra brace pair",
+    "DOI and URL are not escaped; other fields are escaped",
+    "entries are sorted by citeKey then itemKey"
+  ],
+  "cases": [
+    {
+      "citeKey": "Wang2021Tent",
+      "itemType": "conferencePaper",
+      "title": "Tent: Fully Test-Time Adaptation by Entropy Minimization",
+      "creators": [
+        {
+          "firstName": "Dequan",
+          "lastName": "Wang",
+          "name": "",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Evan",
+          "lastName": "Shelhamer",
+          "name": "",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2021,
+      "venue": "International Conference on Learning Representations",
+      "doi": null,
+      "url": "https://openreview.net/forum?id=uXl3bZLkr3c",
+      "fields": {},
+      "expectedBibtex": "@inproceedings{Wang2021Tent,\n  author = {Wang, Dequan and Shelhamer, Evan},\n  title = {{Tent: Fully Test-Time Adaptation by Entropy Minimization}},\n  year = {2021},\n  booktitle = {International Conference on Learning Representations},\n  url = {https://openreview.net/forum?id=uXl3bZLkr3c}\n}\n"
+    },
+    {
+      "citeKey": "Zhang2022Memo",
+      "itemType": "preprint",
+      "title": "MEMO: Test Time Robustness via Adaptation & Augmentation_v2",
+      "creators": [
+        {
+          "firstName": "Marvin",
+          "lastName": "Zhang",
+          "name": "",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2022,
+      "venue": null,
+      "arxivID": "2110.09506",
+      "primaryClass": "cs.LG",
+      "fields": {},
+      "expectedBibtex": "@misc{Zhang2022Memo,\n  author = {Zhang, Marvin},\n  title = {{MEMO: Test Time Robustness via Adaptation \\& Augmentation\\_v2}},\n  year = {2022},\n  eprint = {2110.09506},\n  archivePrefix = {arXiv},\n  primaryClass = {cs.LG}\n}\n"
+    },
+    {
+      "citeKey": "Li2024Survey",
+      "itemType": "journalArticle",
+      "title": "测试时自适应方法综述",
+      "creators": [
+        {
+          "firstName": "",
+          "lastName": "",
+          "name": "李明",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2024,
+      "venue": "软件学报",
+      "doi": "10.13328/j.cnki.jos.000001",
+      "fields": {
+        "volume": "35",
+        "issue": "4",
+        "pages": "1-20"
+      },
+      "expectedBibtex": "@article{Li2024Survey,\n  author = {{李明}},\n  title = {{测试时自适应方法综述}},\n  year = {2024},\n  journal = {软件学报},\n  volume = {35},\n  number = {4},\n  pages = {1-20},\n  doi = {10.13328/j.cnki.jos.000001}\n}\n"
+    },
+    {
+      "citeKey": "UnknownUntitled",
+      "itemType": "bookSection",
+      "title": "A Chapter",
+      "creators": [],
+      "year": null,
+      "venue": "Ignored Venue",
+      "fields": {
+        "bookTitle": "Collected Works",
+        "publisher": "Example Press"
+      },
+      "expectedBibtex": "@incollection{UnknownUntitled,\n  title = {{A Chapter}},\n  booktitle = {Collected Works},\n  publisher = {Example Press}\n}\n"
+    }
+  ]
+}

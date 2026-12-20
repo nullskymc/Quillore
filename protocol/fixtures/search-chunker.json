@@ -1,0 +1,442 @@
+{
+  "fixture": "search-chunker",
+  "schemaVersion": 1,
+  "provenance": "Expected chunks computed by a Python port of Search/Chunker.swift (Chunker v2) with the lettered appendix rule included. Sentence boundaries use a punctuation heuristic because Apple NLTokenizer is unavailable on Linux, so chunk text boundaries may differ from the Swift output where NLTokenizer splits differently. Token estimates, chunk IDs, reference filtering, and RRF scores do not depend on sentence splitting.",
+  "chunker": {
+    "version": 2,
+    "defaults": {
+      "maxTitleTokens": 24,
+      "targetBodyTokens": 96,
+      "overlapTokens": 16,
+      "minimumPageCharacters": 50,
+      "minimumChunkCharacters": 40,
+      "maxEmbedContentTokens": 127
+    },
+    "chunkID": "lowercase hex SHA-256 of UTF-8 '{attachmentKey}|{pageNumber}|{chunkIndex}', pageNumber is 1-based",
+    "tokenEstimate": "CJK 1; ASCII digit 1; ASCII letter or whitespace 1/3.5; other ASCII 0.6; other 1.5; ceil, minimum 1 for non-empty text",
+    "references": "A references heading starts skipping only from page index min(4, max(1, int(pageCount*0.25))); skipping ends at an appendix or supplementary heading.",
+    "sentenceSplitting": "punctuation heuristic: split after . ! ? followed by whitespace, or after 。！？",
+    "tokenEstimateCases": [
+      {
+        "text": "Domain Adaptation Study",
+        "expected": 7
+      },
+      {
+        "text": "测试时自适应",
+        "expected": 6
+      },
+      {
+        "text": "Tent: Fully Test-Time",
+        "expected": 7
+      },
+      {
+        "text": "col1_val col2_val",
+        "expected": 7
+      },
+      {
+        "text": "",
+        "expected": 0
+      }
+    ],
+    "cases": [
+      {
+        "name": "english sentence packing with overlap",
+        "title": "Domain Adaptation Study",
+        "attachmentKey": "ATT",
+        "pages": [
+          "Sentence 1 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 2 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 3 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 4 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 5 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 6 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 7 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 8 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 9 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 10 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 11 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 12 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 13 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 14 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 15 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 16 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 17 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 18 investigates source-free domain adaptation with entropy minimization and calibration."
+        ],
+        "expectedChunks": [
+          {
+            "chunkID": "395049975fb8d1e36d99ce20dbc24357af21f27327478213cae2f437f9b4083e",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "text": "Sentence 1 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 2 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 3 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nSentence 1 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 2 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 3 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 94
+          },
+          {
+            "chunkID": "edb572eb85271682958e563aa2e46a51b85f6024065840ab70d3e0c12229218a",
+            "pageNumber": 1,
+            "chunkIndex": 1,
+            "text": "adaptation with entropy minimization and calibration. Sentence 4 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 5 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 4 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 5 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 81
+          },
+          {
+            "chunkID": "aa0e7e7546bf7e221c02d3dcca32d84269650868a17ae6f62bd77bf07e78c561",
+            "pageNumber": 1,
+            "chunkIndex": 2,
+            "text": "adaptation with entropy minimization and calibration. Sentence 6 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 7 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 6 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 7 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 81
+          },
+          {
+            "chunkID": "5219a06bc240dd397ff261b829e75877a7371e8baac6711833cfce158b547a5b",
+            "pageNumber": 1,
+            "chunkIndex": 3,
+            "text": "adaptation with entropy minimization and calibration. Sentence 8 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 9 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 8 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 9 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 81
+          },
+          {
+            "chunkID": "bb5aad7e19661a66d11eea53a9e1dd905e65196dc1c7d4a16bff1fe3e83ad267",
+            "pageNumber": 1,
+            "chunkIndex": 4,
+            "text": "adaptation with entropy minimization and calibration. Sentence 10 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 11 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 10 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 11 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 83
+          },
+          {
+            "chunkID": "363d8affdb10306b9a8e05c9099cc4ad98139d14d6d4415918737b8b80875140",
+            "pageNumber": 1,
+            "chunkIndex": 5,
+            "text": "adaptation with entropy minimization and calibration. Sentence 12 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 13 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 12 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 13 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 83
+          },
+          {
+            "chunkID": "aa59e56c6f517bb65a2cb6a6689760a0eeed39db9dbda048e5e29a08f8f61b5c",
+            "pageNumber": 1,
+            "chunkIndex": 6,
+            "text": "adaptation with entropy minimization and calibration. Sentence 14 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 15 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 14 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 15 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 83
+          },
+          {
+            "chunkID": "448e3048078cac607ba845d6b041c8291f52a32f92459fbe7059e2ee4cb6c5f6",
+            "pageNumber": 1,
+            "chunkIndex": 7,
+            "text": "adaptation with entropy minimization and calibration. Sentence 16 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 17 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 16 investigates source-free domain adaptation with entropy minimization and calibration. Sentence 17 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 83
+          },
+          {
+            "chunkID": "1d59a435dbec8b9139199325a2e89ecb304fdb4455ace0d31ac3635c4ecce719",
+            "pageNumber": 1,
+            "chunkIndex": 8,
+            "text": "adaptation with entropy minimization and calibration. Sentence 18 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "embedText": "Domain Adaptation Study\nadaptation with entropy minimization and calibration. Sentence 18 investigates source-free domain adaptation with entropy minimization and calibration.",
+            "estimatedTokens": 53
+          }
+        ]
+      },
+      {
+        "name": "references skipped after the first quarter and appendix resumes, English and Chinese headings",
+        "title": "Test Paper",
+        "attachmentKey": "REF",
+        "pages": [
+          "Introduction to our framework.\nReferences\nEarly discussion of related literature and baseline comparisons in detail.",
+          "Method section describing test-time adaptation and entropy minimization in depth across batches.",
+          "Experiments section reporting accuracy improvements on CIFAR-10-C and ImageNet-C benchmarks.",
+          "Conclusion summarizes key findings from our empirical study across medical imaging datasets.\n7. References\n[1] D. Wang et al. Tent: Fully Test-Time Adaptation by Entropy Minimization, ICLR 2021.\nA. Smith, B. Jones, Unrelated Bibliography Entry, CVPR 2023.",
+          "[2] J. Liang et al. Do we really need to access the source data? ICML 2020.\nA. Krizhevsky, I. Sutskever, and G. Hinton, ImageNet classification with deep CNNs, NeurIPS 2012.",
+          "A. Additional Experiments\nAblation results in the appendix demonstrate robustness to severe corruption levels and small batch sizes.",
+          "Supplementary hyperparameter tables and convergence proofs for our adaptive normalization layers.",
+          "Summary of appendix findings for all benchmarks evaluated in this work.\n参考文献\n[3] 某参考文献条目不应被索引到正文中。\n附录 A：实现细节\n本附录详细介绍了超参数设置和实验复现步骤，确保读者能够完整复现本文结果。"
+        ],
+        "expectedChunks": [
+          {
+            "chunkID": "2bff3637510a618f3122c33243d8b6368dd1e9f45ca80eb8222b1c759f2726bd",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "text": "Introduction to our framework. References Early discussion of related literature and baseline comparisons in detail.",
+            "embedText": "Test Paper\nIntroduction to our framework. References Early discussion of related literature and baseline comparisons in detail.",
+            "estimatedTokens": 37
+          },
+          {
+            "chunkID": "59486ac5d6728c5bc2c545090e889c0b06eb50dd45868f99b7a935ff9a6f1620",
+            "pageNumber": 2,
+            "chunkIndex": 0,
+            "text": "Method section describing test-time adaptation and entropy minimization in depth across batches.",
+            "embedText": "Test Paper\nMethod section describing test-time adaptation and entropy minimization in depth across batches.",
+            "estimatedTokens": 32
+          },
+          {
+            "chunkID": "a8613cca0c58f3944b10fda6ab794b24a51690cc7879f6ef953d7112c50ecfa9",
+            "pageNumber": 3,
+            "chunkIndex": 0,
+            "text": "Experiments section reporting accuracy improvements on CIFAR-10-C and ImageNet-C benchmarks.",
+            "embedText": "Test Paper\nExperiments section reporting accuracy improvements on CIFAR-10-C and ImageNet-C benchmarks.",
+            "estimatedTokens": 33
+          },
+          {
+            "chunkID": "aaa5dd149baf66991f415d9200707de7bbfe5aeedbee9c61fcd74344e50f4575",
+            "pageNumber": 4,
+            "chunkIndex": 0,
+            "text": "Conclusion summarizes key findings from our empirical study across medical imaging datasets.",
+            "embedText": "Test Paper\nConclusion summarizes key findings from our empirical study across medical imaging datasets.",
+            "estimatedTokens": 30
+          },
+          {
+            "chunkID": "f63bccaf2038d7bc90ea750d9c23c64e0d375a241d196c313d269a2389c3c961",
+            "pageNumber": 6,
+            "chunkIndex": 0,
+            "text": "A. Additional Experiments Ablation results in the appendix demonstrate robustness to severe corruption levels and small batch sizes.",
+            "embedText": "Test Paper\nA. Additional Experiments Ablation results in the appendix demonstrate robustness to severe corruption levels and small batch sizes.",
+            "estimatedTokens": 42
+          },
+          {
+            "chunkID": "76b3af096e0e8ecc53283adb3e8d4e150c7ad18efc831661f5584fdaf5ba4433",
+            "pageNumber": 7,
+            "chunkIndex": 0,
+            "text": "Supplementary hyperparameter tables and convergence proofs for our adaptive normalization layers.",
+            "embedText": "Test Paper\nSupplementary hyperparameter tables and convergence proofs for our adaptive normalization layers.",
+            "estimatedTokens": 32
+          },
+          {
+            "chunkID": "c6cf5e17b0b154447e8bb0d74f1ac06cf92b9409bb1ea4812fc0e36bee0a7068",
+            "pageNumber": 8,
+            "chunkIndex": 0,
+            "text": "Summary of appendix findings for all benchmarks evaluated in this work. 附录 A：实现细节 本附录详细介绍了超参数设置和实验复现步骤，确保读者能够完整复现本文结果。",
+            "embedText": "Test Paper\nSummary of appendix findings for all benchmarks evaluated in this work. 附录 A：实现细节 本附录详细介绍了超参数设置和实验复现步骤，确保读者能够完整复现本文结果。",
+            "estimatedTokens": 70
+          }
+        ],
+        "expectedContains": [
+          {
+            "text": "Early discussion of related literature",
+            "present": true
+          },
+          {
+            "text": "Conclusion summarizes key findings",
+            "present": true
+          },
+          {
+            "text": "Unrelated Bibliography Entry",
+            "present": false
+          },
+          {
+            "text": "Krizhevsky",
+            "present": false
+          },
+          {
+            "text": "Do we really need to access",
+            "present": false
+          },
+          {
+            "text": "Ablation results in the appendix",
+            "present": true
+          },
+          {
+            "text": "Supplementary hyperparameter tables",
+            "present": true
+          },
+          {
+            "text": "某参考文献条目不应被索引",
+            "present": false
+          },
+          {
+            "text": "超参数设置和实验复现步骤",
+            "present": true
+          },
+          {
+            "text": "附录 A：实现细节",
+            "present": true
+          }
+        ]
+      },
+      {
+        "name": "long Chinese page hard split",
+        "title": "测试时自适应研究",
+        "attachmentKey": "ZH01",
+        "pages": [
+          "在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。"
+        ],
+        "expectedChunks": [
+          {
+            "chunkID": "37be7d2227dd9f7c9a21ea443112e7efcca2cbfce81008d3b8e704880ccb8855",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "text": "在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "embedText": "测试时自适应研究\n在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "estimatedTokens": 95
+          },
+          {
+            "chunkID": "3f7f824c8ae4ef1ffa25dd66d0837bbb7b39a36aac2d9e8efffa8502637ffc84",
+            "pageNumber": 1,
+            "chunkIndex": 1,
+            "text": "解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "embedText": "测试时自适应研究\n解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "estimatedTokens": 68
+          },
+          {
+            "chunkID": "8a86bef5933096ec9a1e98d0aa79b6f500e7ab9674cbe791f8bb0c4d6b8072d4",
+            "pageNumber": 1,
+            "chunkIndex": 2,
+            "text": "解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "embedText": "测试时自适应研究\n解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "estimatedTokens": 68
+          },
+          {
+            "chunkID": "da3e43045eb8446296ffc18451f901754ab92e38cac839c1bb3a3497a8511b45",
+            "pageNumber": 1,
+            "chunkIndex": 3,
+            "text": "解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "embedText": "测试时自适应研究\n解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "estimatedTokens": 68
+          },
+          {
+            "chunkID": "1e0b6fba553b61f7896413365f4495a3d9b5a8b387d625be823e256b5b66ae4e",
+            "pageNumber": 1,
+            "chunkIndex": 4,
+            "text": "解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "embedText": "测试时自适应研究\n解源域与目标域之间的分布偏移。 在无源域自适应场景中，我们通过熵最小化与伪标签去噪来缓解源域与目标域之间的分布偏移。",
+            "estimatedTokens": 68
+          }
+        ]
+      },
+      {
+        "name": "mixed English page with citation markers",
+        "title": "Citation Preservation",
+        "attachmentKey": "CIT1",
+        "pages": [
+          "Paragraph sentence 1 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 2 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 3 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 4 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 5 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 6 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 7 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 8 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 9 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 10 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 11 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 12 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 13 reports accuracy, calibration, and robustness under distribution shift. Prior work [12, 15] and Wang et al. (2021) support this claim."
+        ],
+        "expectedChunks": [
+          {
+            "chunkID": "015957a8253b1055804f01ee46d52d2c1b45c8086a43e5ef4f9f0fb175fa0524",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "text": "Paragraph sentence 1 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 2 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 3 reports accuracy, calibration, and robustness under distribution shift.",
+            "embedText": "Citation Preservation\nParagraph sentence 1 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 2 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 3 reports accuracy, calibration, and robustness under distribution shift.",
+            "estimatedTokens": 91
+          },
+          {
+            "chunkID": "6770e54e158d24aac3770d55fa7c0890dcd1c4940236c22229ceb9a66b5c8a2a",
+            "pageNumber": 1,
+            "chunkIndex": 1,
+            "text": "calibration, and robustness under distribution shift. Paragraph sentence 4 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 5 reports accuracy, calibration, and robustness under distribution shift.",
+            "embedText": "Citation Preservation\ncalibration, and robustness under distribution shift. Paragraph sentence 4 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 5 reports accuracy, calibration, and robustness under distribution shift.",
+            "estimatedTokens": 79
+          },
+          {
+            "chunkID": "15a11b0a6fc5a66a2f100203b534c0b14e19c703b06869ffccfdcda7d918ec4c",
+            "pageNumber": 1,
+            "chunkIndex": 2,
+            "text": "calibration, and robustness under distribution shift. Paragraph sentence 6 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 7 reports accuracy, calibration, and robustness under distribution shift.",
+            "embedText": "Citation Preservation\ncalibration, and robustness under distribution shift. Paragraph sentence 6 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 7 reports accuracy, calibration, and robustness under distribution shift.",
+            "estimatedTokens": 79
+          },
+          {
+            "chunkID": "8a3515ca0bd0a9c22627b84dcb86a00e3cc8ad7dfcbc6e2cc3c386f00beb6b54",
+            "pageNumber": 1,
+            "chunkIndex": 3,
+            "text": "calibration, and robustness under distribution shift. Paragraph sentence 8 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 9 reports accuracy, calibration, and robustness under distribution shift.",
+            "embedText": "Citation Preservation\ncalibration, and robustness under distribution shift. Paragraph sentence 8 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 9 reports accuracy, calibration, and robustness under distribution shift.",
+            "estimatedTokens": 79
+          },
+          {
+            "chunkID": "83c886019567239d38ba01c502182bb570333459278cec75f9d529e2da29fd9a",
+            "pageNumber": 1,
+            "chunkIndex": 4,
+            "text": "calibration, and robustness under distribution shift. Paragraph sentence 10 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 11 reports accuracy, calibration, and robustness under distribution shift.",
+            "embedText": "Citation Preservation\ncalibration, and robustness under distribution shift. Paragraph sentence 10 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 11 reports accuracy, calibration, and robustness under distribution shift.",
+            "estimatedTokens": 81
+          },
+          {
+            "chunkID": "acc08075a02150030441efc99cc3198943cc4bb1563ded962f3636d1822e7729",
+            "pageNumber": 1,
+            "chunkIndex": 5,
+            "text": "calibration, and robustness under distribution shift. Paragraph sentence 12 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 13 reports accuracy, calibration, and robustness under distribution shift. Prior work [12, 15] and Wang et al.",
+            "embedText": "Citation Preservation\ncalibration, and robustness under distribution shift. Paragraph sentence 12 reports accuracy, calibration, and robustness under distribution shift. Paragraph sentence 13 reports accuracy, calibration, and robustness under distribution shift. Prior work [12, 15] and Wang et al.",
+            "estimatedTokens": 95
+          },
+          {
+            "chunkID": "587a470a013fa494ccef4569762dc79b283c214224727a357918d3e19e13c2ce",
+            "pageNumber": 1,
+            "chunkIndex": 6,
+            "text": "Prior work [12, 15] and Wang et al. (2021) support this claim.",
+            "embedText": "Citation Preservation\nPrior work [12, 15] and Wang et al. (2021) support this claim.",
+            "estimatedTokens": 32
+          }
+        ]
+      }
+    ]
+  },
+  "hybridRRF": {
+    "formula": "score = denseWeight/(k+denseRank) + bodyBM25Weight/(k+bodyRank) + metaBM25Weight/(k+metaRank); missing ranks contribute 0",
+    "defaults": {
+      "k": 4,
+      "denseWeight": 1.0,
+      "bodyBM25Weight": 0.18,
+      "metaBM25Weight": 0.1
+    },
+    "ranks": "1-based paper ranks; equal scores share a rank in the Swift implementation. Tie ordering between equal final scores is not specified by the fixture beyond sorting by itemKey.",
+    "cases": [
+      {
+        "name": "dense leader over lexical matches",
+        "denseRanks": {
+          "8WZPBSM7": 1,
+          "DUET2345": 2,
+          "MEMO2345": 3
+        },
+        "bodyRanks": {
+          "DUET2345": 1,
+          "CNTTA234": 2
+        },
+        "metaRanks": {
+          "CNTTA234": 1,
+          "8WZPBSM7": 2
+        },
+        "expectedRanking": [
+          {
+            "itemKey": "8WZPBSM7",
+            "score": 0.216666666667
+          },
+          {
+            "itemKey": "DUET2345",
+            "score": 0.202666666667
+          },
+          {
+            "itemKey": "MEMO2345",
+            "score": 0.142857142857
+          },
+          {
+            "itemKey": "CNTTA234",
+            "score": 0.05
+          }
+        ]
+      },
+      {
+        "name": "lexical only candidate",
+        "denseRanks": {
+          "MEMO2345": 1
+        },
+        "bodyRanks": {},
+        "metaRanks": {
+          "DUET2345": 1
+        },
+        "expectedRanking": [
+          {
+            "itemKey": "MEMO2345",
+            "score": 0.2
+          },
+          {
+            "itemKey": "DUET2345",
+            "score": 0.02
+          }
+        ]
+      },
+      {
+        "name": "tie broken by itemKey",
+        "denseRanks": {
+          "BBBB2345": 1,
+          "AAAA2345": 1
+        },
+        "bodyRanks": {},
+        "metaRanks": {},
+        "expectedRanking": [
+          {
+            "itemKey": "AAAA2345",
+            "score": 0.2
+          },
+          {
+            "itemKey": "BBBB2345",
+            "score": 0.2
+          }
+        ]
+      }
+    ]
+  }
+}

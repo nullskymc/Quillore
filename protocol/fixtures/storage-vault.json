@@ -1,0 +1,197 @@
+{
+  "fixture": "storage-vault",
+  "schemaVersion": 1,
+  "provenance": "Expected values derived by reading VaultPath.swift, VaultLayout.swift, DatabaseStore.swift and LibraryStore.swift. Not executed against the Swift core (no Swift toolchain on the Linux box).",
+  "layout": {
+    "database": ".quillore/library.sqlite",
+    "library": "library/",
+    "collectionsProjection": "collections/ (relative symlinks, local only)"
+  },
+  "folderNameRule": "library/{YYYY or 0000}_{firstAuthorLastName or Unknown}_{shortTitle max 48 chars} [{key}]; '/' becomes U+00B7 MIDDLE DOT; *?\"<>| removed; ':' removed from title",
+  "folderNameCases": [
+    {
+      "year": 2021,
+      "firstAuthorLastName": "Wang",
+      "title": "Tent",
+      "key": "8WZPBSM7",
+      "expected": "library/2021_Wang_Tent [8WZPBSM7]"
+    },
+    {
+      "year": null,
+      "firstAuthorLastName": null,
+      "title": "Untitled draft",
+      "key": "ABCD2345",
+      "expected": "library/0000_Unknown_Untitled draft [ABCD2345]"
+    },
+    {
+      "year": 2024,
+      "firstAuthorLastName": "Müller",
+      "title": "Domain Adaptation: A/B Tests? <v2>",
+      "key": "QRST6789",
+      "expected": "library/2024_Muller_Domain Adaptation A·B Tests v2 [QRST6789]"
+    },
+    {
+      "year": 2019,
+      "firstAuthorLastName": "李",
+      "title": "面向测试时自适应的熵最小化方法研究与大规模实验评估综述",
+      "key": "WXYZ2345",
+      "expected": "library/2019_李_面向测试时自适应的熵最小化方法研究与大规模实验评估综述 [WXYZ2345]"
+    }
+  ],
+  "collections": [
+    {
+      "collectionKey": "TTA12345",
+      "name": "Test-Time Adaptation",
+      "parentKey": null
+    },
+    {
+      "collectionKey": "SURV2345",
+      "name": "Surveys",
+      "parentKey": "TTA12345"
+    }
+  ],
+  "items": [
+    {
+      "itemKey": "8WZPBSM7",
+      "itemType": "conferencePaper",
+      "title": "Tent: Fully Test-Time Adaptation by Entropy Minimization",
+      "creators": [
+        {
+          "firstName": "Dequan",
+          "lastName": "Wang",
+          "name": "",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2021,
+      "venue": "ICLR",
+      "collections": [
+        "TTA12345"
+      ],
+      "tags": [
+        "TTA"
+      ],
+      "notes": [
+        {
+          "noteKey": "NOTE2345",
+          "markdown": "Entropy minimization on BatchNorm affine parameters."
+        }
+      ]
+    },
+    {
+      "itemKey": "DUET2345",
+      "itemType": "conferencePaper",
+      "title": "DUET: Dual Perspective Test Time Adaptation",
+      "creators": [
+        {
+          "firstName": "Mingyu",
+          "lastName": "Lee",
+          "name": "",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2025,
+      "venue": "NeurIPS",
+      "collections": [
+        "TTA12345",
+        "SURV2345"
+      ],
+      "tags": [
+        "TTA"
+      ],
+      "notes": []
+    },
+    {
+      "itemKey": "CNTTA234",
+      "itemType": "journalArticle",
+      "title": "测试时自适应方法综述",
+      "creators": [
+        {
+          "firstName": "",
+          "lastName": "",
+          "name": "李明",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2024,
+      "venue": "软件学报",
+      "collections": [
+        "SURV2345"
+      ],
+      "tags": [
+        "综述"
+      ],
+      "notes": [
+        {
+          "noteKey": "NOTE6789",
+          "markdown": "总结了测试时自适应的主要路线。"
+        }
+      ]
+    },
+    {
+      "itemKey": "MEMO2345",
+      "itemType": "preprint",
+      "title": "MEMO: Test Time Robustness via Adaptation and Augmentation",
+      "creators": [
+        {
+          "firstName": "Marvin",
+          "lastName": "Zhang",
+          "name": "",
+          "creatorType": "author"
+        }
+      ],
+      "year": 2022,
+      "venue": "",
+      "collections": [],
+      "tags": [],
+      "notes": []
+    }
+  ],
+  "fts": {
+    "tables": {
+      "fts_items": "title, creators, abstract, notes, tags (pre-tokenized with SearchTextTokenizer.tokenizeForIndex)",
+      "fts_chunks": "chunk text"
+    },
+    "tokenizer": "unicode61",
+    "note": "CJK text is segmented by Apple NLTokenizer(.word) before indexing, so CJK query expectations are not included here.",
+    "cases": [
+      {
+        "match": "\"entropy\"",
+        "expectedItemKeys": [
+          "8WZPBSM7"
+        ],
+        "ordering": "bm25 ascending (best first), then item_key"
+      },
+      {
+        "match": "\"adaptation\" OR \"robustness\"",
+        "expectedItemKeys": [
+          "MEMO2345",
+          "DUET2345",
+          "8WZPBSM7"
+        ],
+        "ordering": "bm25 ascending (best first), then item_key"
+      },
+      {
+        "match": "\"augmentation\"",
+        "expectedItemKeys": [
+          "MEMO2345"
+        ],
+        "ordering": "bm25 ascending (best first), then item_key"
+      },
+      {
+        "match": "\"BatchNorm\"",
+        "expectedItemKeys": [
+          "8WZPBSM7"
+        ],
+        "ordering": "bm25 ascending (best first), then item_key"
+      },
+      {
+        "match": "title : \"DUET\"",
+        "expectedItemKeys": [
+          "DUET2345"
+        ],
+        "ordering": "bm25 ascending (best first), then item_key"
+      }
+    ]
+  }
+}

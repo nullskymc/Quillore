@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 1,
+  "hashAlgorithm": "sha256",
+  "hashedBytes": "exact file bytes, UTF-8, LF line endings, trailing newline",
+  "fixtures": [
+    {
+      "file": "annotations-normalized.json",
+      "sha256": "e645f45d196e4f4234399e0dc6e51c67b041c8f4220086cf9f939196ea9fecb8",
+      "bytes": 6234
+    },
+    {
+      "file": "bibtex-export.json",
+      "sha256": "bfb20368d84cdaa5f1b000e1d363e77fd3c74a22bd11ea57ec85c232757c4bc1",
+      "bytes": 3355
+    },
+    {
+      "file": "blobstore-sync.json",
+      "sha256": "cb2dacf02f05636dfd6f3e7b018a357ec9e6acda0b086d797afab01d0b15fc3a",
+      "bytes": 6763
+    },
+    {
+      "file": "search-chunker.json",
+      "sha256": "4dfcbbc64ff783b7221cfd1f621c1fab0a7a706bd1f265eec56a5ce537058dca",
+      "bytes": 29932
+    },
+    {
+      "file": "storage-vault.json",
+      "sha256": "e5be949d8f48f43ed24db340647f3bf10072ae43400fea8c83af9064b31ed47a",
+      "bytes": 5240
+    }
+  ]
+}

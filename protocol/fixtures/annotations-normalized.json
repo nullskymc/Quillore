@@ -1,0 +1,257 @@
+{
+  "fixture": "annotations-normalized",
+  "schemaVersion": 1,
+  "provenance": "Stored geometry rules read from AnnotationStore.swift (AnnotationGeometry, AnnotationSortIndex). Not executed against the Swift core.",
+  "storedFormat": "Rects are stored as PDF user-space points [x1, y1, x2, y2] with origin at the bottom-left of the page, rounded to 3 decimals. They are NOT stored normalized to [0,1].",
+  "normalizationRules": [
+    "rows with fewer than 4 numbers are dropped",
+    "reversed corners are swapped",
+    "zero-width or zero-height rects are dropped",
+    "a note with no valid rects gets [0, max(0, pageHeight-22), 22, pageHeight]",
+    "rounding is to 3 decimals, nearest, ties away from zero"
+  ],
+  "derivedUnitView": "derivedUnitRectsTopLeft maps stored points to [0,1] as [x1/pageWidth, (pageHeight-y2)/pageHeight, x2/pageWidth, (pageHeight-y1)/pageHeight], origin top-left, rounded to 6 decimals. It is a derived view for cross-platform renderers, not the stored format.",
+  "roundTrip": "roundTripStoredRects converts the derived unit view back to PDF points and rounds to 3 decimals. maxRoundTripDriftPoints must be 0.",
+  "sortIndex": "PPPPP|OOOOOO|TTTTT with top = floor(pageHeight - max(y2) + 0.5)",
+  "positionJSON": "StableJSON compact form with sorted keys pageIndex, pageLabel, rects. Integral numbers may serialize differently across JSON writers; compare parsed values.",
+  "cases": [
+    {
+      "name": "highlight reversed corners",
+      "type": "highlight",
+      "pageIndex": 0,
+      "textOffset": 120,
+      "pageWidth": 612,
+      "pageHeight": 792,
+      "inputRects": [
+        [
+          300.1234,
+          700.5,
+          72.0004,
+          688.25
+        ]
+      ],
+      "expectedStoredRects": [
+        [
+          72.0,
+          688.25,
+          300.123,
+          700.5
+        ]
+      ],
+      "expectedSortIndex": "00000|000120|00092",
+      "expectedPositionJSON": "{\"pageIndex\":0,\"pageLabel\":\"1\",\"rects\":[[72.0,688.25,300.123,700.5]]}",
+      "derivedUnitRectsTopLeft": [
+        [
+          0.117647,
+          0.11553,
+          0.490397,
+          0.130997
+        ]
+      ],
+      "roundTripStoredRects": [
+        [
+          72.0,
+          688.25,
+          300.123,
+          700.5
+        ]
+      ],
+      "maxRoundTripDriftPoints": 0.0
+    },
+    {
+      "name": "two-line highlight",
+      "type": "highlight",
+      "pageIndex": 2,
+      "textOffset": 1530,
+      "pageWidth": 612,
+      "pageHeight": 792,
+      "inputRects": [
+        [
+          72,
+          640.2,
+          540,
+          652.8
+        ],
+        [
+          72,
+          626.1,
+          310.4567,
+          638.7
+        ]
+      ],
+      "expectedStoredRects": [
+        [
+          72.0,
+          640.2,
+          540.0,
+          652.8
+        ],
+        [
+          72.0,
+          626.1,
+          310.457,
+          638.7
+        ]
+      ],
+      "expectedSortIndex": "00002|001530|00139",
+      "expectedPositionJSON": "{\"pageIndex\":2,\"pageLabel\":\"3\",\"rects\":[[72.0,640.2,540.0,652.8],[72.0,626.1,310.457,638.7]]}",
+      "derivedUnitRectsTopLeft": [
+        [
+          0.117647,
+          0.175758,
+          0.882353,
+          0.191667
+        ],
+        [
+          0.117647,
+          0.193561,
+          0.507283,
+          0.20947
+        ]
+      ],
+      "roundTripStoredRects": [
+        [
+          72.0,
+          640.2,
+          540.0,
+          652.8
+        ],
+        [
+          72.0,
+          626.1,
+          310.457,
+          638.7
+        ]
+      ],
+      "maxRoundTripDriftPoints": 0.0
+    },
+    {
+      "name": "zero-area rect dropped",
+      "type": "underline",
+      "pageIndex": 1,
+      "textOffset": 10,
+      "pageWidth": 595.276,
+      "pageHeight": 841.89,
+      "inputRects": [
+        [
+          10,
+          10,
+          10,
+          40
+        ],
+        [
+          20.0004,
+          30.0006,
+          80.5,
+          41.25
+        ]
+      ],
+      "expectedStoredRects": [
+        [
+          20.0,
+          30.001,
+          80.5,
+          41.25
+        ]
+      ],
+      "expectedSortIndex": "00001|000010|00801",
+      "expectedPositionJSON": "{\"pageIndex\":1,\"pageLabel\":\"2\",\"rects\":[[20.0,30.001,80.5,41.25]]}",
+      "derivedUnitRectsTopLeft": [
+        [
+          0.033598,
+          0.951003,
+          0.135231,
+          0.964365
+        ]
+      ],
+      "roundTripStoredRects": [
+        [
+          20.0,
+          30.001,
+          80.5,
+          41.25
+        ]
+      ],
+      "maxRoundTripDriftPoints": 0.0
+    },
+    {
+      "name": "note without rects gets default 22pt box",
+      "type": "note",
+      "pageIndex": 0,
+      "textOffset": 0,
+      "pageWidth": 612,
+      "pageHeight": 792,
+      "inputRects": [],
+      "expectedStoredRects": [
+        [
+          0,
+          770.0,
+          22,
+          792.0
+        ]
+      ],
+      "expectedSortIndex": "00000|000000|00000",
+      "expectedPositionJSON": "{\"pageIndex\":0,\"pageLabel\":\"1\",\"rects\":[[0,770.0,22,792.0]]}",
+      "derivedUnitRectsTopLeft": [
+        [
+          0.0,
+          0.0,
+          0.035948,
+          0.027778
+        ]
+      ],
+      "roundTripStoredRects": [
+        [
+          0.0,
+          770.0,
+          22.0,
+          792.0
+        ]
+      ],
+      "maxRoundTripDriftPoints": 0.0
+    },
+    {
+      "name": "A4 landscape page",
+      "type": "image",
+      "pageIndex": 4,
+      "textOffset": 0,
+      "pageWidth": 841.89,
+      "pageHeight": 595.276,
+      "inputRects": [
+        [
+          100.5,
+          50.25,
+          400.75,
+          300.125
+        ]
+      ],
+      "expectedStoredRects": [
+        [
+          100.5,
+          50.25,
+          400.75,
+          300.125
+        ]
+      ],
+      "expectedSortIndex": "00004|000000|00295",
+      "expectedPositionJSON": "{\"pageIndex\":4,\"pageLabel\":\"5\",\"rects\":[[100.5,50.25,400.75,300.125]]}",
+      "derivedUnitRectsTopLeft": [
+        [
+          0.119374,
+          0.495822,
+          0.476012,
+          0.915585
+        ]
+      ],
+      "roundTripStoredRects": [
+        [
+          100.5,
+          50.25,
+          400.75,
+          300.125
+        ]
+      ],
+      "maxRoundTripDriftPoints": 0.0
+    }
+  ]
+}

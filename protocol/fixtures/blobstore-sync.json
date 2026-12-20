@@ -1,0 +1,223 @@
+{
+  "fixture": "blobstore-sync",
+  "schemaVersion": 1,
+  "provenance": "Rules read from BlobMetadataSync.swift (HybridLogicalClock, shouldApply, tombstone application) and SyncConflictResolver.swift. Not executed against the Swift core.",
+  "hlc": {
+    "format": "%016d wallMillis : %04d counter : deviceID",
+    "ordering": "lexicographic string comparison of rawValue",
+    "compareCases": [
+      {
+        "a": "00001765850000000:0000:devA",
+        "b": "00001765850001000:0000:devB",
+        "expected": "a<b"
+      },
+      {
+        "a": "00001765850000000:0002:devA",
+        "b": "00001765850000000:0001:devB",
+        "expected": "a>b"
+      },
+      {
+        "a": "00001765850000000:0000:devA",
+        "b": "00001765850000000:0000:devB",
+        "expected": "a<b"
+      }
+    ]
+  },
+  "applyRule": "Apply remote entity or tombstone unless local HLC >= remote HLC, or this device has an unsent outbox edit with updatedAt strictly greater than the remote updatedAt. Last writer by HLC wins.",
+  "applyCases": [
+    {
+      "name": "no local meta, remote applies",
+      "localHLC": null,
+      "remoteHLC": "00001765850000000:0000:devA",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850000,
+      "expectedApplyRemote": true
+    },
+    {
+      "name": "remote newer than local",
+      "localHLC": "00001765850000000:0000:devA",
+      "remoteHLC": "00001765850001000:0000:devB",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850001,
+      "expectedApplyRemote": true
+    },
+    {
+      "name": "remote older than local",
+      "localHLC": "00001765850001000:0000:devB",
+      "remoteHLC": "00001765850000000:0000:devA",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850000,
+      "expectedApplyRemote": false
+    },
+    {
+      "name": "equal HLC keeps local",
+      "localHLC": "00001765850000000:0000:devA",
+      "remoteHLC": "00001765850000000:0000:devA",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850000,
+      "expectedApplyRemote": false
+    },
+    {
+      "name": "same wall, higher counter wins",
+      "localHLC": "00001765850000000:0001:devA",
+      "remoteHLC": "00001765850000000:0002:devB",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850000,
+      "expectedApplyRemote": true
+    },
+    {
+      "name": "same wall and counter, device id breaks tie",
+      "localHLC": "00001765850000000:0000:devA",
+      "remoteHLC": "00001765850000000:0000:devB",
+      "pendingLocalUpdatedAt": null,
+      "remoteUpdatedAt": 1765850000,
+      "expectedApplyRemote": true
+    },
+    {
+      "name": "unsent newer local edit keeps local",
+      "localHLC": "00001765850000000:0000:devA",
+      "remoteHLC": "00001765850001000:0000:devB",
+      "pendingLocalUpdatedAt": 1765850005,
+      "remoteUpdatedAt": 1765850001,
+      "expectedApplyRemote": false
+    },
+    {
+      "name": "unsent local edit not newer, remote applies",
+      "localHLC": "00001765850000000:0000:devA",
+      "remoteHLC": "00001765850001000:0000:devB",
+      "pendingLocalUpdatedAt": 1765850001,
+      "remoteUpdatedAt": 1765850001,
+      "expectedApplyRemote": true
+    }
+  ],
+  "tombstoneCases": [
+    {
+      "name": "remote delete newer than local entity",
+      "entityType": "item",
+      "entityKey": "8WZPBSM7",
+      "localHLC": "00001765850000000:0000:devA",
+      "tombstoneHLC": "00001765850002000:0000:devB",
+      "expected": "delete local entity and record tombstone"
+    },
+    {
+      "name": "remote delete older than local edit",
+      "entityType": "note",
+      "entityKey": "NOTE2345",
+      "localHLC": "00001765850003000:0000:devA",
+      "tombstoneHLC": "00001765850002000:0000:devB",
+      "expected": "keep local entity"
+    },
+    {
+      "name": "tombstones applied in ascending HLC order",
+      "order": [
+        "00001765850001000:0000:devB",
+        "00001765850002000:0000:devB"
+      ],
+      "expected": "apply in listed order"
+    }
+  ],
+  "conflictResolution": {
+    "strategies": [
+      "keepLocal",
+      "keepRemote",
+      "merged"
+    ],
+    "outbox": {
+      "keepRemote": "mark the outbox row sent",
+      "keepLocal": "rotate write token and clear last_error",
+      "merged": "replace payload with merged content when non-empty, rotate write token, clear last_error"
+    },
+    "noteFiles": {
+      "keepLocal": "keep database notes",
+      "keepRemote": "replace notes with the conflict copy, conflict banner stripped",
+      "merged": "replace notes with mergedContent"
+    }
+  },
+  "manifestDiff": {
+    "description": "Entity-level diff between a local and a remote metadata snapshot. Each entity carries its HLC. The newer HLC wins; an entity present on one side only is copied to the other unless a tombstone with a newer HLC exists.",
+    "local": [
+      {
+        "entityType": "item",
+        "entityKey": "8WZPBSM7",
+        "hlc": "00001765850003000:0000:devA",
+        "deleted": false
+      },
+      {
+        "entityType": "item",
+        "entityKey": "DUET2345",
+        "hlc": "00001765850000000:0000:devA",
+        "deleted": false
+      },
+      {
+        "entityType": "note",
+        "entityKey": "NOTE2345",
+        "hlc": "00001765850001000:0000:devA",
+        "deleted": true
+      },
+      {
+        "entityType": "item",
+        "entityKey": "MEMO2345",
+        "hlc": "00001765850000000:0000:devA",
+        "deleted": false
+      }
+    ],
+    "remote": [
+      {
+        "entityType": "item",
+        "entityKey": "8WZPBSM7",
+        "hlc": "00001765850002000:0000:devB",
+        "deleted": false
+      },
+      {
+        "entityType": "item",
+        "entityKey": "DUET2345",
+        "hlc": "00001765850004000:0000:devB",
+        "deleted": false
+      },
+      {
+        "entityType": "note",
+        "entityKey": "NOTE2345",
+        "hlc": "00001765850000000:0000:devB",
+        "deleted": false
+      },
+      {
+        "entityType": "item",
+        "entityKey": "CNTTA234",
+        "hlc": "00001765850005000:0000:devB",
+        "deleted": false
+      }
+    ],
+    "expected": {
+      "pull": [
+        {
+          "entityType": "item",
+          "entityKey": "DUET2345",
+          "action": "apply remote"
+        },
+        {
+          "entityType": "item",
+          "entityKey": "CNTTA234",
+          "action": "apply remote (new)"
+        }
+      ],
+      "push": [
+        {
+          "entityType": "item",
+          "entityKey": "8WZPBSM7",
+          "action": "upload local"
+        },
+        {
+          "entityType": "note",
+          "entityKey": "NOTE2345",
+          "action": "upload tombstone"
+        },
+        {
+          "entityType": "item",
+          "entityKey": "MEMO2345",
+          "action": "upload local (new)"
+        }
+      ],
+      "unchanged": []
+    }
+  }
+}
