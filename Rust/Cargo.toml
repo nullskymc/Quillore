@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/quillore-core",
     "crates/quillore-cli",
+    "crates/quillore-mobile-ffi",
 ]
 
 [workspace.package]

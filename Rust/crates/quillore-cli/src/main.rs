@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use quillore_core::ingest::{export_vault_bibtex, import_bibtex_file, import_pdf_folder};
 use quillore_core::search::{HashEmbedder, HybridSearchEngine, MmapVectorIndex, RrfConfig};
+use quillore_core::server::{run_app_server, run_http_serve, AppServerConfig, HttpServeConfig};
 use quillore_core::storage::vault::NoopWarmServerProbe;
 use quillore_core::storage::{Creator, NewItem, Vault, WarmServerProbe};
 use std::fs;
@@ -103,6 +104,22 @@ enum Commands {
         #[command(subcommand)]
         action: NoteAction,
     },
+    /// Run JSON-Lines IPC app-server over Unix domain socket / Windows named pipe
+    AppServer {
+        #[arg(long)]
+        socket: String,
+        #[arg(long)]
+        token: String,
+    },
+    /// Run lightweight HTTP JSON-RPC server with idle-timeout auto-unload
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        bind: String,
+        #[arg(long, default_value_t = 300)]
+        idle_timeout: u64,
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -178,6 +195,30 @@ enum NoteAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Commands::AppServer { socket, token } = cli.command {
+        run_app_server(AppServerConfig {
+            vault_path: cli.vault,
+            endpoint: socket,
+            token_hex: token,
+        })?;
+        return Ok(());
+    }
+    if let Commands::Serve {
+        bind,
+        idle_timeout,
+        token,
+    } = cli.command
+    {
+        run_http_serve(HttpServeConfig {
+            vault_path: cli.vault,
+            bind,
+            idle_timeout_secs: idle_timeout,
+            bearer_token: token,
+        })?;
+        return Ok(());
+    }
+
     let vault = Vault::open(&cli.vault)
         .with_context(|| format!("failed to open vault at {}", cli.vault.display()))?;
 
@@ -464,6 +505,7 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::AppServer { .. } | Commands::Serve { .. } => unreachable!(),
     }
     Ok(())
 }

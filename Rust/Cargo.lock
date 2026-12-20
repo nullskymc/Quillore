@@ -741,6 +741,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quillore-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "quillore-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
