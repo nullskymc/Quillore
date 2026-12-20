@@ -1,4 +1,3 @@
-using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
@@ -11,6 +10,7 @@ public sealed partial class MainWindow : Window
 {
     private const string VirtualHost = "quillore.local";
     private AppServerClient? _appServer;
+    private string _vaultDir = "";
 
     public MainWindow()
     {
@@ -61,6 +61,7 @@ public sealed partial class MainWindow : Window
                 "Quillore",
                 "Vault");
         Directory.CreateDirectory(vaultDir);
+        _vaultDir = vaultDir;
 
         var quilloreExe = ResolveQuilloreExePath();
         if (File.Exists(quilloreExe))
@@ -103,6 +104,12 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (method.StartsWith("onboarding.", StringComparison.Ordinal))
+            {
+                HandleOnboarding(sender, id, method, paramsEl, vaultDir: _vaultDir);
+                return;
+            }
+
             if (_appServer is null)
             {
                 ReplyToWeb(sender, id, false, null, new { message = "app-server not running", category = "unavailable" });
@@ -110,6 +117,16 @@ public sealed partial class MainWindow : Window
             }
 
             var (ok, result, error) = await _appServer.CallAsync(method, paramsEl);
+            if (method == "library.snapshot" && !ok)
+            {
+                // Older Rust builds lack library.snapshot: compose it from items.list + collections.list.
+                var shim = await ComposeLibrarySnapshotAsync();
+                if (shim is not null)
+                {
+                    ReplyToWeb(sender, id, true, shim, null);
+                    return;
+                }
+            }
             ReplyToWeb(sender, id, ok, result, error);
         }
         catch (Exception ex)
@@ -131,21 +148,276 @@ public sealed partial class MainWindow : Window
         core.PostWebMessageAsJson(payload);
     }
 
+    /// <summary>
+    /// Walks up from the app directory looking for <paramref name="relative"/> so dev builds work
+    /// regardless of output depth (bin\x64\Release\net8.0-windows..., with or without a RID folder).
+    /// </summary>
+    private static string? FindInAncestors(string relative, bool directory)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var depth = 0; dir is not null && depth < 10; depth++, dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, relative);
+            if (directory ? Directory.Exists(candidate) : File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     private static string ResolveWebAppDistPath()
     {
         var baseDir = AppContext.BaseDirectory;
         var bundled = Path.Combine(baseDir, "WebApp");
         if (Directory.Exists(bundled)) return bundled;
-        var repoDist = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "WebApp", "dist"));
-        return Directory.Exists(repoDist) ? repoDist : baseDir;
+        return FindInAncestors(Path.Combine("WebApp", "dist"), directory: true) ?? baseDir;
     }
 
     private static string ResolveQuilloreExePath()
     {
         var baseDir = AppContext.BaseDirectory;
-        var bundled = Path.Combine(baseDir, "quillore.exe");
-        if (File.Exists(bundled)) return bundled;
-        return Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "Rust", "target", "release", "quillore.exe"));
+
+        // Windows file names are case-insensitive: the WinUI shell is Quillore.exe, so a bundled
+        // Rust "quillore.exe" beside it is the shell itself. Never launch ourselves as app-server.
+        var selfPath = Environment.ProcessPath;
+        foreach (var name in new[] { "quillore-core.exe", "quillore-rust.exe", "quillore.exe" })
+        {
+            var bundled = Path.GetFullPath(Path.Combine(baseDir, name));
+            if (!File.Exists(bundled)) continue;
+            if (selfPath is not null &&
+                string.Equals(bundled, Path.GetFullPath(selfPath), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            return bundled;
+        }
+
+        foreach (var profile in new[] { "release", "debug" })
+        {
+            var dev = FindInAncestors(Path.Combine("Rust", "target", profile, "quillore.exe"), directory: false);
+            if (dev is not null) return dev;
+        }
+        return Path.Combine(baseDir, "quillore-core.exe");
+    }
+
+    private async Task<JsonElement?> ComposeLibrarySnapshotAsync()
+    {
+        if (_appServer is null) return null;
+        var empty = JsonDocument.Parse("{}").RootElement;
+        var (itemsOk, itemsRes, _) = await _appServer.CallAsync("items.list", empty);
+        var (colsOk, colsRes, _) = await _appServer.CallAsync("collections.list", empty);
+        if (!itemsOk || !colsOk) return null;
+
+        var items = new List<Dictionary<string, object?>>();
+        if (itemsRes is { ValueKind: JsonValueKind.Array } itemsArr)
+        {
+            foreach (var it in itemsArr.EnumerateArray())
+            {
+                var key = Str(it, "key");
+                if (string.IsNullOrEmpty(key)) continue;
+                var authors = new List<string>();
+                if (it.TryGetProperty("creators", out var creators) && creators.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var c in creators.EnumerateArray())
+                    {
+                        var name = Str(c, "name");
+                        if (string.IsNullOrWhiteSpace(name))
+                        {
+                            name = $"{Str(c, "firstName")} {Str(c, "lastName")}".Trim();
+                        }
+                        if (!string.IsNullOrWhiteSpace(name)) authors.Add(name);
+                    }
+                }
+                var notes = new List<JsonElement>();
+                var attachments = new List<Dictionary<string, object?>>();
+                using var keyDoc = JsonDocument.Parse(JsonSerializer.Serialize(new { itemKey = key }));
+                var (notesOk, notesRes, _) = await _appServer.CallAsync("notes.list", keyDoc.RootElement);
+                if (notesOk && notesRes is { ValueKind: JsonValueKind.Array } notesArr)
+                {
+                    notes.AddRange(notesArr.EnumerateArray().Select(n => n.Clone()));
+                }
+                using var attDoc = JsonDocument.Parse(JsonSerializer.Serialize(new { itemKey = key }));
+                // attachments are fetched per item through items.get (includes notes + attachments).
+                var (getOk, getRes, _) = await _appServer.CallAsync("items.get", attDoc.RootElement);
+                if (getOk && getRes is { } detail && detail.TryGetProperty("attachments", out var atts) &&
+                    atts.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var a in atts.EnumerateArray())
+                    {
+                        var filename = Str(a, "filename");
+                        attachments.Add(new Dictionary<string, object?>
+                        {
+                            ["key"] = Str(a, "key"),
+                            ["title"] = string.IsNullOrWhiteSpace(Str(a, "title")) ? filename : Str(a, "title"),
+                            ["filename"] = string.IsNullOrWhiteSpace(filename) ? null : filename,
+                            ["contentType"] = Str(a, "contentType") ?? "application/pdf",
+                            ["linkMode"] = Str(a, "linkMode") ?? "imported_file",
+                            ["localState"] = Str(a, "localState") ?? "missing",
+                            ["remoteBackend"] = Str(a, "remoteBackend"),
+                            ["url"] = Str(a, "url"),
+                            ["sizeBytes"] = Num(a, "sizeBytes"),
+                            ["pageCount"] = Num(a, "pageCount"),
+                            ["annotationCount"] = 0,
+                        });
+                    }
+                }
+                items.Add(new Dictionary<string, object?>
+                {
+                    ["key"] = key,
+                    ["title"] = Str(it, "title") ?? "",
+                    ["authors"] = authors,
+                    ["year"] = Num(it, "year") ?? 0,
+                    ["venue"] = Str(it, "venue") ?? "",
+                    ["kind"] = Str(it, "itemType") ?? "document",
+                    ["doi"] = Str(it, "doi"),
+                    ["arxiv"] = Str(it, "arxivId"),
+                    ["abstract"] = Str(it, "abstractText") ?? "",
+                    ["tags"] = StrArray(it, "tags"),
+                    ["collectionKeys"] = StrArray(it, "collections"),
+                    ["attachments"] = attachments,
+                    ["notes"] = notes,
+                    ["recent"] = false,
+                    ["starred"] = it.TryGetProperty("starred", out var st) && st.ValueKind == JsonValueKind.True,
+                    ["readStatus"] = Str(it, "readStatus"),
+                });
+            }
+        }
+
+        var collections = new List<Dictionary<string, object?>>();
+        if (colsRes is { ValueKind: JsonValueKind.Array } colsArr)
+        {
+            foreach (var c in colsArr.EnumerateArray())
+            {
+                collections.Add(new Dictionary<string, object?>
+                {
+                    ["key"] = Str(c, "key"),
+                    ["name"] = Str(c, "name") ?? "",
+                    ["parentKey"] = Str(c, "parentKey"),
+                });
+            }
+        }
+
+        var snapshot = new Dictionary<string, object?>
+        {
+            ["vaultRoot"] = _vaultDir,
+            ["vaultPath"] = _vaultDir,
+            ["collections"] = collections,
+            ["items"] = items,
+        };
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(snapshot));
+        return doc.RootElement.Clone();
+    }
+
+    private static string? Str(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+            ? v.GetString()
+            : null;
+
+    private static double? Num(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
+            ? v.GetDouble()
+            : null;
+
+    private static List<string> StrArray(JsonElement el, string name)
+    {
+        var list = new List<string>();
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
+        {
+            list.AddRange(v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!));
+        }
+        return list;
+    }
+
+    private static bool IsAbsentOrEmpty(string path) =>
+        !Directory.Exists(path) || !Directory.EnumerateFileSystemEntries(path).Any();
+
+    private static long? FreeBytes(string path)
+    {
+        try
+        {
+            var probe = Path.GetFullPath(path);
+            while (!Directory.Exists(probe))
+            {
+                var parent = Path.GetDirectoryName(probe);
+                if (string.IsNullOrEmpty(parent) || parent == probe) return null;
+                probe = parent;
+            }
+            return new DriveInfo(Path.GetPathRoot(probe)!).AvailableFreeSpace;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Windows has no native folder picker wired yet, so onboarding answers from the vault the
+    /// shell was started with (QUILLORE_VAULT or %LOCALAPPDATA%\Quillore\Vault).
+    /// </summary>
+    private static void HandleOnboarding(CoreWebView2 sender, string id, string method, JsonElement paramsEl, string vaultDir)
+    {
+        switch (method)
+        {
+            case "onboarding.inspect":
+                ReplyToWeb(sender, id, true, new
+                {
+                    defaultPath = vaultDir,
+                    locationEmpty = IsAbsentOrEmpty(vaultDir),
+                    freeBytes = FreeBytes(vaultDir),
+                }, null);
+                return;
+            case "onboarding.chooseLocation":
+            {
+                var path = Str(paramsEl, "path");
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    ReplyToWeb(sender, id, true, new { cancelled = true, path = (string?)null, empty = true, freeBytes = (long?)null }, null);
+                    return;
+                }
+                var full = Path.GetFullPath(path);
+                ReplyToWeb(sender, id, true, new { cancelled = false, path = full, empty = IsAbsentOrEmpty(full), freeBytes = FreeBytes(full) }, null);
+                return;
+            }
+            case "onboarding.createEmpty":
+            {
+                var path = Str(paramsEl, "path");
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    ReplyToWeb(sender, id, false, null, new { message = "missing path", category = "invalidFormat" });
+                    return;
+                }
+                try
+                {
+                    var full = Path.GetFullPath(path);
+                    Directory.CreateDirectory(Path.Combine(full, ".quillore"));
+                    Directory.CreateDirectory(Path.Combine(full, "library"));
+                    var isVault = File.Exists(Path.Combine(full, ".quillore", "library.sqlite"));
+                    ReplyToWeb(sender, id, true, new { cancelled = false, path = full, exists = true, isVault }, null);
+                }
+                catch (Exception ex)
+                {
+                    ReplyToWeb(sender, id, false, null, new { message = ex.Message, category = "vault" });
+                }
+                return;
+            }
+            case "onboarding.openExisting":
+            {
+                var path = Str(paramsEl, "path");
+                var full = string.IsNullOrWhiteSpace(path) ? vaultDir : Path.GetFullPath(path);
+                var isVault = File.Exists(Path.Combine(full, ".quillore", "library.sqlite"));
+                if (!isVault)
+                {
+                    ReplyToWeb(sender, id, false, null, new { message = "not a Quillore vault", category = "vault" });
+                    return;
+                }
+                ReplyToWeb(sender, id, true, new { cancelled = false, path = full, exists = true, isVault = true }, null);
+                return;
+            }
+            default:
+                ReplyToWeb(sender, id, false, null, new { message = $"Unknown method: {method}", category = "invalidFormat" });
+                return;
+        }
     }
 
     private async void OnWindowClosed(object sender, WindowEventArgs args)

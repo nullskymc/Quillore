@@ -270,6 +270,7 @@ impl<'a> RpcSession<'a> {
                 "identity": IDENTITY_FINGERPRINT,
             })),
             "library.status" | "status" => Ok(serde_json::to_value(self.vault.status()?)?),
+            "library.snapshot" => Ok(library_snapshot(self.vault)?),
             "items.list" => {
                 let col = params.get("collectionKey").and_then(|v| v.as_str());
                 let tag = params.get("tag").and_then(|v| v.as_str());
@@ -468,4 +469,280 @@ impl<'a> RpcSession<'a> {
             Err(err) => Ok(Envelope::err_reply(seq, err.to_string(), Some("unexpected"))),
         }
     }
+}
+
+/// `library.snapshot`: the same shape the macOS `LibraryStore.appSnapshot()` returns and
+/// `WebApp/src/library-data.ts` `parseLibrarySnapshot` reads:
+/// `{ vaultRoot, collections: [{key,name,parentKey}], items: [{ key, title, authors, year, venue,
+/// kind, ..., collectionKeys, attachments: [...], notes: [...] }] }`.
+/// `vaultPath` mirrors `vaultRoot` for hosts that used that name; notes/attachments are nested per item
+/// (where the WebApp reads them) and are also listed flat at the top level.
+fn library_snapshot(vault: &Vault) -> Result<Value> {
+    use std::collections::{HashMap, HashSet};
+
+    let conn = vault.connection();
+    let mut root = vault.root().to_string_lossy().to_string();
+    if root.len() > 1 {
+        root = root.trim_end_matches(['/', '\\']).to_string();
+    }
+
+    let mut collections = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT zotero_key, parent_key, name FROM collections ORDER BY name, zotero_key")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, parent, name) = row?;
+            known.insert(key.clone());
+            let parent = parent.filter(|p| !p.is_empty());
+            collections.push(json!({ "key": key, "name": name, "parentKey": parent }));
+        }
+    }
+
+    let mut collection_keys: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (item, col) = row?;
+            if known.contains(&col) {
+                collection_keys.entry(item).or_default().push(col);
+            }
+        }
+    }
+
+    let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT item_key, tag_name FROM item_tags ORDER BY item_key, tag_name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (item, tag) = row?;
+            tags.entry(item).or_default().push(tag);
+        }
+    }
+
+    let mut attachments: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut flat_attachments = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT a.parent_item_key, a.zotero_key, a.filename, a.content_type, a.local_state,
+                    a.size_bytes, a.page_count, a.zotero_link_mode, a.remote_backend,
+                    a.title, a.url, a.last_read_page, a.last_read_scale, a.last_read_zoom_mode,
+                    a.last_read_dest_y, a.auto_crop, a.last_accessed_at,
+                    (SELECT COUNT(*) FROM annotations an WHERE an.attachment_key = a.zotero_key)
+             FROM attachments a
+             ORDER BY a.parent_item_key, a.zotero_key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<f64>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<f64>>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+                r.get::<_, Option<i64>>(16)?,
+                r.get::<_, i64>(17)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                parent, key, filename, content_type, local_state, size, pages, link_mode, remote,
+                title, url, last_page, last_scale, last_zoom, last_dest_y, auto_crop, accessed,
+                ann_count,
+            ) = row?;
+            let trimmed = filename.trim().to_string();
+            let display_title = non_empty(title.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| trimmed.clone());
+            let url_out = if link_mode == "imported_url" || link_mode == "linked_url" {
+                non_empty(url.as_deref()).map(str::to_string)
+            } else {
+                None
+            };
+            let value = json!({
+                "key": key,
+                "parentItemKey": parent,
+                "title": display_title,
+                "filename": if trimmed.is_empty() { None } else { Some(trimmed) },
+                "contentType": content_type,
+                "linkMode": link_mode,
+                "localState": local_state,
+                "remoteBackend": non_empty(remote.as_deref()),
+                "url": url_out,
+                "sizeBytes": size,
+                "pageCount": pages,
+                "annotationCount": ann_count,
+                "lastReadPage": last_page,
+                "lastReadScale": last_scale,
+                "lastReadZoomMode": non_empty(last_zoom.as_deref()),
+                "lastReadDestY": last_dest_y,
+                "autoCrop": auto_crop.map(|v| v != 0),
+                "lastAccessedAt": accessed,
+            });
+            flat_attachments.push(value.clone());
+            attachments.entry(parent).or_default().push(value);
+        }
+    }
+
+    let mut notes: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut flat_notes = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT parent_item_key, zotero_key, title, markdown, updated_at
+             FROM notes ORDER BY parent_item_key, updated_at, zotero_key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (parent, key, title, markdown, updated) = row?;
+            let value = json!({
+                "key": key,
+                "parentItemKey": parent,
+                "title": non_empty(title.as_deref()).unwrap_or("笔记"),
+                "markdown": markdown,
+                "updatedAt": iso_date(updated),
+            });
+            flat_notes.push(value.clone());
+            notes.entry(parent).or_default().push(value);
+        }
+    }
+
+    let recent_after = Vault::now_unix() - 30 * 24 * 60 * 60;
+    let mut items = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT i.zotero_key, i.item_type, i.title, i.creators_json, i.year, i.date_raw, i.venue,
+                    i.doi, i.arxiv_id, i.url, i.abstract, i.created_at, i.updated_at,
+                    i.starred, i.read_status, i.trashed_at, i.cover_annotation_key, i.primary_attachment_key,
+                    (SELECT MAX(ax.last_accessed_at) FROM attachments ax WHERE ax.parent_item_key = i.zotero_key)
+             FROM items i
+             ORDER BY CASE WHEN i.year IS NULL THEN 1 ELSE 0 END, i.year DESC, i.title ASC, i.zotero_key ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<i64>>(12)?,
+                r.get::<_, Option<i64>>(13)?,
+                r.get::<_, Option<String>>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+                r.get::<_, Option<String>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<i64>>(18)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv, url,
+                abstract_text, created, updated, starred, read_status, trashed, cover, primary,
+                opened,
+            ) = row?;
+            let creators: Vec<Creator> = serde_json::from_str(&creators_json).unwrap_or_default();
+            let authors: Vec<String> = creators
+                .iter()
+                .map(|c| c.display_name())
+                .filter(|n| !n.is_empty())
+                .collect();
+            let item_attachments = attachments.get(&key).cloned().unwrap_or_default();
+            let item_notes = notes.get(&key).cloned().unwrap_or_default();
+            let explicit = non_empty(read_status.as_deref()).map(str::to_string);
+            let effective = match explicit.as_deref() {
+                Some(s @ ("inbox" | "reading" | "read")) => s.to_string(),
+                _ => {
+                    let progress = item_attachments
+                        .iter()
+                        .any(|a| a["lastReadPage"].as_i64().unwrap_or(0) >= 2);
+                    let annotated = item_attachments
+                        .iter()
+                        .any(|a| a["annotationCount"].as_i64().unwrap_or(0) > 0);
+                    if progress || annotated { "reading" } else { "inbox" }.to_string()
+                }
+            };
+            items.push(json!({
+                "key": key,
+                "title": title,
+                "authors": authors,
+                "year": year.unwrap_or(0),
+                "venue": non_empty(venue.as_deref()).unwrap_or(""),
+                "kind": item_type,
+                "doi": non_empty(doi.as_deref()),
+                "arxiv": non_empty(arxiv.as_deref()),
+                "abstract": abstract_text.unwrap_or_default(),
+                "tags": tags.get(&key).cloned().unwrap_or_default(),
+                "collectionKeys": collection_keys.get(&key).cloned().unwrap_or_default(),
+                "attachments": item_attachments,
+                "notes": item_notes,
+                "recent": opened.map(|o| o >= recent_after).unwrap_or(false),
+                "lastOpenedAt": opened.map(|o| o * 1000),
+                "url": non_empty(url.as_deref()),
+                "dateRaw": non_empty(date_raw.as_deref()),
+                "createdAt": created.filter(|v| *v > 0).map(|v| v * 1000),
+                "updatedAt": updated.filter(|v| *v > 0).map(|v| v * 1000),
+                "starred": starred.unwrap_or(0) != 0,
+                "readStatus": explicit,
+                "effectiveReadStatus": effective,
+                "trashedAt": trashed.filter(|v| *v > 0).map(|v| v * 1000),
+                "coverAnnotationKey": non_empty(cover.as_deref()),
+                "primaryAttachmentKey": non_empty(primary.as_deref()),
+            }));
+        }
+    }
+
+    Ok(json!({
+        "vaultRoot": root,
+        "vaultPath": root,
+        "collections": collections,
+        "items": items,
+        "notes": flat_notes,
+        "attachments": flat_attachments,
+    }))
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Unix seconds -> `yyyy-MM-dd` in UTC, matching the macOS snapshot note dates.
+fn iso_date(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
