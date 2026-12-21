@@ -30,6 +30,7 @@ let openSettingsImpl = (): void => {}
 let syncStatusImpl = (_payload: unknown): void => {}
 let attachmentDownloadImpl = (_payload: unknown): void => {}
 let modelProgressImpl = (_payload: unknown): void => {}
+let searchIndexProgressImpl = (_payload: unknown): void => {}
 let pdfStateImpl = (_payload: unknown): void => {}
 let annotationsChangedImpl = (_payload: unknown): void => {}
 let pdfShortcutImpl = (_payload: unknown): void => {}
@@ -73,6 +74,10 @@ export function setExternalFileDragListener(handler: (payload: unknown) => void)
 
 export function setModelProgressListener(handler: (payload: unknown) => void): void {
   modelProgressImpl = handler
+}
+
+export function setSearchIndexProgressListener(handler: (payload: unknown) => void): void {
+  searchIndexProgressImpl = handler
 }
 
 export function setAttachmentDownloadListener(handler: (payload: unknown) => void): void {
@@ -220,9 +225,14 @@ window.quillore = {
   __reply: reply,
   __event(event, payload) {
     if (typeof event === "string") {
+      if (event === "vaultDidChange") {
+        vaultRevision.value += 1
+        return
+      }
       if (event === "sync.status") syncStatusImpl(payload)
       if (event === "attachment.download") attachmentDownloadImpl(payload)
       if (event === "model.progress") modelProgressImpl(payload)
+      if (event === "search.indexProgress") searchIndexProgressImpl(payload)
       if (event === "pdf.state") pdfStateImpl(payload)
       if (event === "annotations.changed") annotationsChangedImpl(payload)
       if (event === "pdf.shortcut") pdfShortcutImpl(payload)

@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import { BridgeCallError, callBridge, setModelProgressListener } from "../../bridge"
+import {
+  BridgeCallError,
+  callBridge,
+  setModelProgressListener,
+  setSearchIndexProgressListener,
+} from "../../bridge"
 import { t } from "../../i18n"
+import { detectPlatform } from "../../lib/platform"
 import type {
   ModelDownloadProgress,
   ModelStatus,
   RemoteSearchSettingsSnapshot,
   RemoteSearchTestResult,
   RemoteSearchTokenReply,
+  SearchIndexProgress,
+  SearchIndexStatus,
 } from "../../types"
 import {
   CheckIcon,
@@ -105,6 +113,9 @@ export function SearchSection({
 }) {
   const [subTab, setSubTab] = useState<SearchSubTab>("local")
   const inApp = !locked
+  const isWindows =
+    detectPlatform() === "windows" ||
+    (typeof document !== "undefined" && document.documentElement.dataset.platform === "windows")
 
   useEffect(() => {
     if (!inApp) return
@@ -116,7 +127,7 @@ export function SearchSection({
         })
         .catch(() => undefined)
     }
-    if (!remoteSnapshot) {
+    if (!isWindows && !remoteSnapshot) {
       void callBridge("remoteSearch.status", {}, 10_000)
         .then((result) => {
           if (!cancelled) onRemoteSnapshotChange(result as RemoteSearchSettingsSnapshot)
@@ -126,7 +137,20 @@ export function SearchSection({
     return () => {
       cancelled = true
     }
-  }, [inApp])
+  }, [inApp, isWindows])
+
+  if (isWindows) {
+    return (
+      <div className="settings-stack">
+        <LocalModelTab
+          locked={locked}
+          isWindows
+          status={modelStatus}
+          onStatusChange={onModelStatusChange}
+        />
+      </div>
+    )
+  }
 
   const localInstalled = (modelStatus ?? previewModelStatus).installed
   const clientEnabled = (remoteSnapshot ?? previewRemoteSnapshot).client.policy === "remote"
@@ -175,6 +199,7 @@ export function SearchSection({
       {subTab === "local" ? (
         <LocalModelTab
           locked={locked}
+          isWindows={false}
           status={modelStatus}
           onStatusChange={onModelStatusChange}
         />
@@ -201,10 +226,12 @@ export function SearchSection({
 
 function LocalModelTab({
   locked,
+  isWindows,
   status,
   onStatusChange,
 }: {
   locked: boolean
+  isWindows: boolean
   status: ModelStatus | null
   onStatusChange: (next: ModelStatus) => void
 }) {
@@ -304,13 +331,17 @@ function LocalModelTab({
             <StatusPill tone={view.neuralEngineAvailable ? "accent" : "warn"} dot={false}>
               <CpuIcon size={12} />
               <span>
-                {t("neuralEngineLabel")} · {view.neuralEngineAvailable ? t("available") : t("unavailable")}
+                {view.acceleratorLabel
+                  ? view.acceleratorLabel
+                  : isWindows
+                    ? t("onnxRuntimeLabel")
+                    : `${t("neuralEngineLabel")} · ${view.neuralEngineAvailable ? t("available") : t("unavailable")}`}
               </span>
             </StatusPill>
           </div>
 
           <div className="s-card-body">
-            <p className="settings-copy">{t("modelIntro")}</p>
+            <p className="settings-copy">{isWindows ? t("modelIntroOnnx") : t("modelIntro")}</p>
             {busy === "install" && progress ? (
               <div className="s-progress-wrap" role="status">
                 <div className="s-progress-track">
@@ -377,7 +408,7 @@ function LocalModelTab({
 
       <Disclosure summary={t("modelMirrorSummary")} open={mirrorOpen} onToggle={setMirrorOpen}>
         <label className="s-field">
-          <span className="s-field-label">{t("mirrorInputLabel")}</span>
+          <span className="s-field-label">{isWindows ? t("mirrorInputLabelOnnx") : t("mirrorInputLabel")}</span>
           <input
             type="text"
             className="s-input mono"
@@ -400,7 +431,160 @@ function LocalModelTab({
           </label>
         </div>
       </Disclosure>
+
+      {isWindows && view.installed ? <LocalVectorIndexGroup locked={locked} /> : null}
     </>
+  )
+}
+
+function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
+  const inApp = !locked
+  const [indexStatus, setIndexStatus] = useState<SearchIndexStatus | null>(null)
+  const [progress, setProgress] = useState<SearchIndexProgress | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+
+  async function refreshStatus() {
+    if (!inApp) return
+    try {
+      const next = (await callBridge("search.indexStatus", {}, 10_000)) as SearchIndexStatus
+      setIndexStatus(next)
+    } catch {
+      // Ignore transient status fetch failure.
+    }
+  }
+
+  useEffect(() => {
+    void refreshStatus()
+    setSearchIndexProgressListener((payload) => {
+      if (!payload || typeof payload !== "object") return
+      const row = payload as Partial<SearchIndexProgress>
+      const state = typeof row.state === "string" ? row.state : "indexing"
+      setProgress({
+        state,
+        indexed: typeof row.indexed === "number" ? row.indexed : 0,
+        skipped: typeof row.skipped === "number" ? row.skipped : 0,
+        failed: typeof row.failed === "number" ? row.failed : 0,
+        total: typeof row.total === "number" ? row.total : 0,
+        currentTitle: typeof row.currentTitle === "string" ? row.currentTitle : null,
+        message: typeof row.message === "string" ? row.message : null,
+      })
+      if (state === "done" || state === "cancelled" || state === "error") {
+        setBusy(false)
+        void refreshStatus()
+      } else if (state === "indexing") {
+        setBusy(true)
+      }
+    })
+    return () => setSearchIndexProgressListener(() => undefined)
+  }, [inApp])
+
+  async function runIndex(rebuild: boolean) {
+    if (!inApp || busy) return
+    setBusy(true)
+    setError("")
+    setProgress({ state: "indexing", indexed: 0, skipped: 0, failed: 0, total: indexStatus?.totalLocalPdfs ?? 0 })
+    try {
+      const reply = (await callBridge("search.reindex", { rebuild }, 0)) as { stats?: SearchIndexStatus }
+      if (reply?.stats) setIndexStatus(reply.stats)
+      else await refreshStatus()
+      setProgress(null)
+    } catch (reason) {
+      setError(presentError(reason))
+      setProgress(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function cancelIndex() {
+    if (!inApp || !busy) return
+    try {
+      await callBridge("search.cancelIndex", {}, 10_000)
+    } catch {
+      // Ignore cancel errors if indexing just finished.
+    }
+  }
+
+  const doneCount = progress ? progress.indexed + progress.skipped + progress.failed : 0
+  const ratio =
+    progress && progress.total > 0 ? Math.max(0, Math.min(1, doneCount / progress.total)) : 0
+
+  return (
+    <SettingsGroup title={t("vectorIndexTitle")}>
+      <div className="s-card">
+        <div className="s-card-body">
+          <p className="settings-copy">
+            {indexStatus
+              ? indexStatus.totalLocalPdfs > 0
+                ? t(
+                    "vectorIndexSummary",
+                    indexStatus.indexedAttachments,
+                    indexStatus.totalLocalPdfs,
+                    indexStatus.totalChunks,
+                  )
+                : t("vectorIndexEmpty")
+              : t("loadingStatus")}
+          </p>
+          {busy && progress && progress.state === "indexing" ? (
+            <div className="s-progress-wrap" role="status">
+              <div className="s-progress-track">
+                <div className="s-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
+              </div>
+              <p className="s-row-desc" style={{ marginTop: 0 }}>
+                {t("vectorIndexIndexing", doneCount, progress.total, progress.currentTitle ?? "…")}
+              </p>
+            </div>
+          ) : null}
+        </div>
+
+        {indexStatus ? (
+          <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+            <FactRow
+              label={t("vectorIndexPapersLabel")}
+              value={`${indexStatus.indexedAttachments} / ${indexStatus.totalLocalPdfs}`}
+              mono
+            />
+            <FactRow
+              label={t("vectorIndexChunksLabel")}
+              value={String(indexStatus.totalChunks)}
+              mono
+            />
+          </dl>
+        ) : null}
+
+        <div className="s-card-foot">
+          {busy ? (
+            <div className="s-row-control">
+              <button type="button" className="tool-btn" onClick={() => void cancelIndex()}>
+                {t("vectorIndexCancel")}
+              </button>
+            </div>
+          ) : (
+            <div className="s-row-control">
+              <button
+                type="button"
+                className="settings-primary"
+                onClick={() => void runIndex(false)}
+                disabled={locked || (indexStatus?.totalLocalPdfs ?? 0) === 0}
+              >
+                {t("vectorIndexBuild")}
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() => void runIndex(true)}
+                disabled={locked || (indexStatus?.totalLocalPdfs ?? 0) === 0}
+              >
+                {t("vectorIndexRebuild")}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+    </SettingsGroup>
   )
 }
 

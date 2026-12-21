@@ -224,6 +224,9 @@ export function normalizeInboundMessage(raw: unknown): BridgeInboundMessage | nu
     if (response && typeof response === "object") {
       return { kind: "reply", response: response as BridgeResponse }
     }
+    if (typeof record.id === "string" && typeof record.ok === "boolean") {
+      return { kind: "reply", response: record as unknown as BridgeResponse }
+    }
     return null
   }
   if (record.kind === "event") {

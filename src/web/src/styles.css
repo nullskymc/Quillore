@@ -878,13 +878,134 @@ button.disclosure:hover { color: var(--text); }
 
 .settings-danger { color: color-mix(in srgb, #c4362c 72%, var(--text)); }
 
+@keyframes ob-card-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.ob-shell {
+  height: 100%;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px 24px;
+  background: var(--window);
+  color: var(--text);
+}
+
+.ob-card {
+  width: min(460px, 100%);
+  padding: 30px 32px;
+  border-radius: 14px;
+  background: var(--reader);
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.14),
+    0 0 0 0.5px var(--hairline-strong);
+  animation: ob-card-in var(--dur-moderate, 220ms) var(--ease-enter-snappy, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.ob-step {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ob-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.ob-sub {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.ob-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 9px;
+  background: var(--well);
+  border: 0.5px solid var(--hairline-strong);
+}
+
+.ob-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ob-meta {
+  margin: -4px 0 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.ob-error {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: color-mix(in srgb, #c4362c 86%, var(--text));
+  background: color-mix(in srgb, #c4362c 10%, transparent);
+  border: 0.5px solid color-mix(in srgb, #c4362c 24%, transparent);
+}
+
+.ob-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ob-actions .settings-primary,
+.ob-actions .tool-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.ob-actions .tool-btn {
+  background: var(--well);
+  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
+}
+
+.ob-actions .tool-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.ob-actions .tool-btn:disabled {
+  opacity: 0.45;
+}
+
 @media (prefers-color-scheme: dark) {
   .sidebar-foot { box-shadow: inset 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.28); }
   .settings-primary { color: #0e1320; }
+  .ob-card {
+    box-shadow:
+      0 24px 64px rgba(0, 0, 0, 0.48),
+      0 0 0 0.5px var(--hairline-strong);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .settings-primary { filter: none; }
+  .ob-card { animation: none; }
 }
 
 /* ---------- PDF reader ---------- */

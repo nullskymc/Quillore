@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.Web.WebView2.Core;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
@@ -13,7 +14,8 @@ namespace Quillore.Windows;
 
 /// <summary>
 /// Native WinUI 3 + WebView2 host backed directly by in-process C# Core:
-/// VaultDatabase (SQLite WAL + FTS5) + GoogleDriveClient (OAuth PKCE + Drive blobs + /auth/google JWT)
+/// VaultDatabase (SQLite WAL + FTS5 + chunks) + OnnxSearchService (DirectML/CPU Qwen3-Embedding)
+/// + GoogleDriveClient (OAuth PKCE + Drive blobs + /auth/google JWT)
 /// + PostgresSyncClient + S3BlobClient + DPAPI. Zero Rust dependency.
 /// </summary>
 public sealed partial class MainWindow : Window
@@ -26,6 +28,7 @@ public sealed partial class MainWindow : Window
 
     private readonly DpapiCredentialStore _credentials = new();
     private readonly S3BlobClient _blobs = new();
+    private readonly OnnxSearchService _search = new();
     private readonly GoogleDriveClient _google;
     private readonly string? _startQuery;
     private VaultDatabase _db;
@@ -46,7 +49,11 @@ public sealed partial class MainWindow : Window
         _db = new VaultDatabase(vaultDir);
         _pg = new PostgresSyncClient(_db);
 
-        Closed += (_, _) => _db.Dispose();
+        Closed += (_, _) =>
+        {
+            _search.Dispose();
+            _db.Dispose();
+        };
         _ = InitializeWebViewAsync();
     }
 
@@ -95,7 +102,7 @@ public sealed partial class MainWindow : Window
 
     private void SendReply(string id, bool ok, object? result = null, object? error = null)
     {
-        var json = JsonSerializer.Serialize(new { kind = "reply", id, ok, result, error });
+        var json = JsonSerializer.Serialize(new { kind = "reply", response = new { id, ok, result, error } });
         DispatcherQueue.TryEnqueue(() => WebView.CoreWebView2.PostWebMessageAsJson(json));
     }
 
@@ -241,6 +248,7 @@ public sealed partial class MainWindow : Window
                     var res = await _pg.SyncAsync(url, provider, mode == "google");
                     EmitEvent("sync.status", new { state = "idle", conflicts = 0, pending = 0, lastSyncedAt = VaultDatabase.NowMs() });
                     EmitEvent("vaultDidChange", new { });
+                    _search.TriggerBackgroundIndexIfReady(_db, null, EmitIndexProgress);
                     return res;
                 }
                 catch (Exception ex)
@@ -262,7 +270,9 @@ public sealed partial class MainWindow : Window
                 var folder = await PickFolderAsync();
                 if (folder is null) return new { cancelled = true };
                 var empty = !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
-                return new { cancelled = false, path = folder, empty };
+                long? free = null;
+                try { free = new DriveInfo(Path.GetPathRoot(folder)!).AvailableFreeSpace; } catch { }
+                return new { cancelled = false, path = folder, empty, freeBytes = free };
             }
             case "onboarding.createEmpty":
             {
@@ -283,7 +293,49 @@ public sealed partial class MainWindow : Window
             case "library.snapshot":
                 return _db.GetLibrarySnapshot();
             case "search.query":
-                return _db.SearchFts(p.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "");
+            {
+                var req = new SearchRequest(
+                    Query: p.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String ? q.GetString() ?? "" : "",
+                    Mode: p.TryGetProperty("mode", out var md) && md.ValueKind == JsonValueKind.String ? md.GetString() ?? "hybrid" : "hybrid",
+                    Top: ReadOptionalInt(p, "top") ?? 20,
+                    CollectionKey: ReadOptionalString(p, "collectionKey"),
+                    Tag: ReadOptionalString(p, "tag"),
+                    Year: ReadOptionalInt(p, "year"),
+                    YearSpec: ReadOptionalString(p, "yearSpec"));
+                return await _search.QueryAsync(_db, req);
+            }
+            case "model.status":
+                return _search.GetModelStatus();
+            case "model.install":
+            {
+                var customUrl = ReadOptionalString(p, "url");
+                var skipVerify = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("skipVerify", out var sv)
+                    && sv.ValueKind == JsonValueKind.True;
+                var status = await _search.InstallModelAsync(
+                    customUrl,
+                    skipVerify,
+                    (phase, done, total) => EmitEvent("model.progress", new { phase, bytesCompleted = done, totalBytes = total }));
+                _search.TriggerBackgroundIndexIfReady(_db, null, EmitIndexProgress);
+                return status;
+            }
+            case "model.cancel":
+                _search.CancelModelInstall();
+                return new { cancelled = true };
+            case "model.uninstall":
+                return await _search.UninstallModelAsync();
+            case "search.indexStatus":
+                return _search.GetIndexStatus(_db);
+            case "search.reindex":
+            {
+                var rebuild = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("rebuild", out var rb)
+                    && rb.ValueKind == JsonValueKind.True;
+                return await _search.IndexLibraryAsync(_db, rebuild, EmitIndexProgress);
+            }
+            case "search.cancelIndex":
+                _search.CancelIndexing();
+                return new { cancelled = true };
             case "annotations.list":
                 return new { annotations = _db.ListAnnotations(p.GetProperty("attachmentKey").GetString()!) };
             case "annotations.create":
@@ -325,6 +377,7 @@ public sealed partial class MainWindow : Window
             {
                 var key = p.GetProperty("attachmentKey").GetString()!;
                 await EnsureAttachmentDownloadedAsync(key);
+                _search.TriggerBackgroundIndexIfReady(_db, key, EmitIndexProgress);
                 return new { attachmentKey = key, localState = "local" };
             }
             case "attachments.attachPDF":
@@ -333,6 +386,7 @@ public sealed partial class MainWindow : Window
                 var picked = await PickPdfAsync();
                 if (picked is null) return new { cancelled = true };
                 var attKey = _db.ImportLocalPdf(itemKey, picked);
+                _search.TriggerBackgroundIndexIfReady(_db, attKey, EmitIndexProgress);
                 return new { cancelled = false, attachmentKey = attKey };
             }
             case "window.openReader":
@@ -408,10 +462,30 @@ public sealed partial class MainWindow : Window
 
     private void SwitchVault(string newVaultDir)
     {
+        _search.InvalidateVault();
         _db.Dispose();
         _db = new VaultDatabase(newVaultDir);
         _pg = new PostgresSyncClient(_db);
         EmitEvent("vaultDidChange", new { });
+    }
+
+    private void EmitIndexProgress(IndexProgress progress) =>
+        EmitEvent("search.indexProgress", progress);
+
+    private static string? ReadOptionalString(JsonElement p, string name) =>
+        p.ValueKind == JsonValueKind.Object
+        && p.TryGetProperty(name, out var el)
+        && el.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(el.GetString())
+            ? el.GetString()!.Trim()
+            : null;
+
+    private static int? ReadOptionalInt(JsonElement p, string name)
+    {
+        if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty(name, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var val)) return val;
+        if (el.ValueKind == JsonValueKind.String && int.TryParse(el.GetString(), out var parsed)) return parsed;
+        return null;
     }
 
     private async Task EnsureAttachmentDownloadedAsync(string attachmentKey)

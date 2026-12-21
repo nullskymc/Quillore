@@ -146,6 +146,9 @@ export type BridgeMethod =
   | "model.install"
   | "model.cancel"
   | "model.uninstall"
+  | "search.indexStatus"
+  | "search.reindex"
+  | "search.cancelIndex"
   | "remoteSearch.status"
   | "remoteSearch.saveClient"
   | "remoteSearch.testClient"
@@ -373,6 +376,7 @@ export type ModelStatus = {
   installed: boolean
   isManagedInstall: boolean
   neuralEngineAvailable: boolean
+  acceleratorLabel?: string | null
   path: string
   installDirectory: string
   diskBytes: number
@@ -385,6 +389,26 @@ export type ModelDownloadProgress = {
   phase: "downloading" | "verifying" | "extracting" | "done" | string
   bytesCompleted: number
   totalBytes: number
+}
+
+export type SearchIndexStatus = {
+  indexedAttachments: number
+  totalLocalPdfs: number
+  totalAttachments: number
+  totalChunks: number
+  staleAttachments: number
+  indexing: boolean
+  embedderId: string
+}
+
+export type SearchIndexProgress = {
+  state: "indexing" | "done" | "cancelled" | "error" | string
+  indexed: number
+  skipped: number
+  failed: number
+  total: number
+  currentTitle?: string | null
+  message?: string | null
 }
 
 type RemoteSearchHealthz = {

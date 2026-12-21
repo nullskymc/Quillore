@@ -2,6 +2,7 @@ import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t, type MessageKey } from "../i18n"
+import { detectPlatform } from "../lib/platform"
 import { closeSettings, accountStatus, settingsInitialSection } from "../state"
 import type {
   BlobSettings,
@@ -243,9 +244,14 @@ export function SettingsPanel() {
     }
   }
 
+  const isWindows =
+    detectPlatform() === "windows" ||
+    (typeof document !== "undefined" && document.documentElement.dataset.platform === "windows")
   const currentSection = allSections.find((item) => item.id === section)
   const title = currentSection ? t(currentSection.labelKey) : t("settings")
-  const subtitle = currentSection ? t(currentSection.descKey) : ""
+  const subtitle = currentSection
+    ? t(isWindows && currentSection.id === "search" ? "settingsSearchDescOnnx" : currentSection.descKey)
+    : ""
   const locked = !inApp
 
   return (

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Quillore.Windows.Core.Search;
 
 namespace Quillore.Windows.Core;
 
@@ -197,6 +198,27 @@ CREATE TABLE IF NOT EXISTS annotations (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id TEXT PRIMARY KEY,
+    item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+    attachment_key TEXT NOT NULL REFERENCES attachments(zotero_key) ON DELETE CASCADE,
+    attachment_sha256 TEXT NOT NULL,
+    page_num INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    text_content TEXT NOT NULL,
+    embedding BLOB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_key);
+CREATE INDEX IF NOT EXISTS idx_chunks_attachment ON chunks(attachment_key);
+
+CREATE TABLE IF NOT EXISTS attachment_index (
+    attachment_key TEXT PRIMARY KEY REFERENCES attachments(zotero_key) ON DELETE CASCADE,
+    content_sha256 TEXT NOT NULL,
+    embedder_id TEXT NOT NULL,
+    indexed_at INTEGER NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(
     item_key UNINDEXED,
     title,
@@ -206,6 +228,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(
     tags,
     tokenize = 'unicode61'
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+    chunk_id UNINDEXED,
+    item_key UNINDEXED,
+    text_segmented,
+    tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_chunks_after_delete
+AFTER DELETE ON chunks
+BEGIN
+    DELETE FROM fts_chunks WHERE rowid = old.rowid;
+END;
 ";
             cmd.ExecuteNonQuery();
         }
@@ -311,12 +346,49 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
 VALUES ($k, $ti, $cr, $ab, $no, $ta)";
         ins.Parameters.AddWithValue("$k", itemKey);
-        ins.Parameters.AddWithValue("$ti", title ?? "");
-        ins.Parameters.AddWithValue("$cr", string.Join(" ", creators));
-        ins.Parameters.AddWithValue("$ab", abs);
-        ins.Parameters.AddWithValue("$no", string.Join("\n", notesParts));
-        ins.Parameters.AddWithValue("$ta", string.Join(" ", tags));
+        ins.Parameters.AddWithValue("$ti", SearchTextTokenizer.TokenizeForIndex(title));
+        ins.Parameters.AddWithValue("$cr", SearchTextTokenizer.TokenizeForIndex(string.Join(" ", creators)));
+        ins.Parameters.AddWithValue("$ab", SearchTextTokenizer.TokenizeForIndex(abs));
+        ins.Parameters.AddWithValue("$no", SearchTextTokenizer.TokenizeForIndex(string.Join("\n", notesParts)));
+        ins.Parameters.AddWithValue("$ta", SearchTextTokenizer.TokenizeForIndex(string.Join(" ", tags)));
         ins.ExecuteNonQuery();
+    }
+
+    public long GetDataVersion()
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "PRAGMA data_version";
+            var val = cmd.ExecuteScalar();
+            return val is long l ? l : Convert.ToInt64(val ?? 0L);
+        }
+    }
+
+    public string? GetPrimaryAttachmentKey(string itemKey)
+    {
+        lock (_lock)
+        {
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT primary_attachment_key FROM items WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$k", itemKey);
+                if (cmd.ExecuteScalar() is string pk && !string.IsNullOrEmpty(pk))
+                {
+                    return pk;
+                }
+            }
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText = @"
+SELECT zotero_key FROM attachments
+WHERE parent_item_key = $k AND (LOWER(content_type) = 'application/pdf' OR LOWER(filename) LIKE '%.pdf')
+ORDER BY zotero_key
+LIMIT 1";
+                cmd.Parameters.AddWithValue("$k", itemKey);
+                return cmd.ExecuteScalar() as string;
+            }
+        }
     }
 
     public object GetLibrarySnapshot()
