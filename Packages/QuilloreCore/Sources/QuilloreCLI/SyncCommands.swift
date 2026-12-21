@@ -6,7 +6,7 @@ struct SyncCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "sync",
         abstract: "Sync metadata, attachments, notes, and search index with your configured cloud storage.",
-        subcommands: [SyncPipelineCommand.self, SyncLocalCommand.self, SyncPGStatusCommand.self, SyncPGMigrateCommand.self],
+        subcommands: [SyncPipelineCommand.self, SyncLocalCommand.self, SyncPGConfigCommand.self, SyncPGStatusCommand.self, SyncPGMigrateCommand.self],
         defaultSubcommand: SyncPipelineCommand.self
     )
 }
@@ -94,6 +94,90 @@ struct SyncLocalCommand: ParsableCommand {
         print("backend: \(report.backend)")
         print("objects: \(report.objectCount)")
         print("path: \(report.path)")
+    }
+}
+
+struct SyncPGConfigCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pg-config",
+        abstract: "Configure or clear the PostgreSQL/PostgREST metadata sync endpoint and JWT token."
+    )
+
+    @Option(name: .long, help: "PostgreSQL/PostgREST sync endpoint URL (e.g. https://quillore-sync.nullskymc.site).")
+    var url: String?
+
+    @Option(name: .long, help: "Bearer JWT token to store in credentials.")
+    var token: String?
+
+    @Option(name: .customLong("token-file"), help: "Path to a file containing the Bearer JWT token.")
+    var tokenFile: String?
+
+    @Flag(name: .long, help: "Clear the configured PostgreSQL sync URL and JWT token.")
+    var clear: Bool = false
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() throws {
+        do {
+            let store = try LibraryCLI.open(library.vault)
+            let keychain = QuilloreCredentials.production()
+            var config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
+
+            if clear {
+                config.postgresSyncURL = nil
+                try config.save(vaultRoot: store.vaultRoot)
+                try PostgresSyncCredentials.deleteToken(from: keychain)
+            } else {
+                if let url {
+                    let cleaned = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleaned.isEmpty,
+                          let parsed = URL(string: cleaned),
+                          let scheme = parsed.scheme?.lowercased(),
+                          scheme == "https" || scheme == "http",
+                          parsed.host != nil else {
+                        throw PostgresSyncError.invalidEndpoint(url)
+                    }
+                    config.postgresSyncURL = cleaned
+                    try config.save(vaultRoot: store.vaultRoot)
+                }
+
+                if let token, let tokenFile, !token.isEmpty, !tokenFile.isEmpty {
+                    throw SyncUsageError(message: "Pass only one of --token or --token-file")
+                }
+
+                if let tokenFile {
+                    let path = (tokenFile as NSString).expandingTildeInPath
+                    let raw = try String(contentsOfFile: path, encoding: .utf8)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else {
+                        throw PostgresSyncError.missingToken
+                    }
+                    try PostgresSyncCredentials.saveToken(raw, to: keychain)
+                } else if let token {
+                    let raw = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else {
+                        throw PostgresSyncError.missingToken
+                    }
+                    try PostgresSyncCredentials.saveToken(raw, to: keychain)
+                }
+            }
+
+            let tokenConfigured = (try PostgresSyncCredentials.loadToken(from: keychain)) != nil
+            if library.json {
+                let obj: [String: Any] = [
+                    "endpoint": config.postgresSyncURL ?? NSNull(),
+                    "tokenConfigured": tokenConfigured,
+                ]
+                try FileHandle.standardOutput.write(contentsOf: StableJSON.data(from: obj, pretty: true))
+            } else {
+                print("endpoint: \(config.postgresSyncURL ?? "(none)")")
+                print("token_configured: \(tokenConfigured)")
+            }
+        } catch let code as ExitCode {
+            throw code
+        } catch {
+            throw fail(error, json: library.json)
+        }
     }
 }
 
