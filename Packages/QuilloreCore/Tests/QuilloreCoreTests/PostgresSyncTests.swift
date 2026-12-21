@@ -321,4 +321,70 @@ struct PostgresSyncTests {
             _ = try await client.status()
         }
     }
+
+    @Test("GoogleOAuthPostgresTokenProvider exchanges token, caches JWT, and refreshes on 401")
+    func googleOAuthExchangeAndRefresh() async throws {
+        actor FakeGoogleTokens: GoogleDriveAccessTokenProviding {
+            var count = 0
+            func accessToken() async throws -> String {
+                count += 1
+                return "ya29.google-token-\(count)"
+            }
+            func forceRefresh() async throws -> String {
+                count += 1
+                return "ya29.google-token-\(count)"
+            }
+        }
+
+        final class ExchangeMockTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var exchangeCount = 0
+            var expiredFirstJWT = false
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                lock.withLock {
+                    if request.url.path.hasSuffix("/auth/google") {
+                        exchangeCount += 1
+                        let jwt = "minted-jwt-\(exchangeCount)"
+                        let body = "{\"token\":\"\(jwt)\",\"expiresIn\":3600,\"userId\":\"google:12345\"}"
+                        return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+                    }
+                    if request.url.path.hasSuffix("/rpc/sync_status") {
+                        let auth = request.header("Authorization") ?? ""
+                        if auth == "Bearer minted-jwt-1" && !expiredFirstJWT {
+                            expiredFirstJWT = true
+                            return HTTPResponse(statusCode: 401, body: Data("{\"message\":\"jwt expired\"}".utf8))
+                        }
+                        let body = "{\"schemaVersion\":2,\"userId\":\"google:12345\",\"latestSeq\":9,\"serverTimeMs\":1766280000000}"
+                        return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+                    }
+                    return HTTPResponse(statusCode: 404, body: Data())
+                }
+            }
+        }
+
+        let transport = ExchangeMockTransport()
+        let google = FakeGoogleTokens()
+        let provider = GoogleOAuthPostgresTokenProvider(
+            endpoint: URL(string: "https://quillore-sync.nullskymc.site")!,
+            googleTokenProvider: google,
+            transport: transport
+        )
+        let client = PostgresSyncClient(
+            baseURL: URL(string: "https://quillore-sync.nullskymc.site")!,
+            tokenProvider: provider,
+            transport: transport
+        )
+        #expect(client.authMode == "google")
+
+        let status = try await client.status()
+        #expect(status.schemaVersion == 2)
+        #expect(status.userId == "google:12345")
+        #expect(status.latestSeq == 9)
+        #expect(transport.exchangeCount == 2)
+
+        // Cached JWT is reused on subsequent call (no extra /auth/google round-trip)
+        _ = try await client.status()
+        #expect(transport.exchangeCount == 2)
+    }
 }

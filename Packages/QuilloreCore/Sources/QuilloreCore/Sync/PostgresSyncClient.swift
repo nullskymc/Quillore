@@ -7,6 +7,7 @@ public enum PostgresSyncError: Error, Equatable, Sendable, LocalizedError, Custo
     case httpStatus(Int, String)
     case invalidResponse(String)
     case missingToken
+    case authExchangeFailed(Int, String)
 
     public var errorDescription: String? { description }
 
@@ -20,7 +21,115 @@ public enum PostgresSyncError: Error, Equatable, Sendable, LocalizedError, Custo
             return "Invalid PostgreSQL sync response: \(detail)"
         case .missingToken:
             return "PostgreSQL sync JWT token is not configured"
+        case .authExchangeFailed(let code, let body):
+            return "Google OAuth sync login failed (HTTP \(code)): \(body)"
         }
+    }
+}
+
+// MARK: - Token Providers
+
+public protocol PostgresSyncTokenProvider: Sendable {
+    var authMode: String { get }
+    func bearerToken(forceRefresh: Bool) async throws -> String
+}
+
+public struct StaticPostgresSyncTokenProvider: PostgresSyncTokenProvider {
+    public let authMode: String = "token"
+    private let token: String
+
+    public init(token: String) {
+        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func bearerToken(forceRefresh: Bool) async throws -> String {
+        guard !token.isEmpty else {
+            throw PostgresSyncError.missingToken
+        }
+        return token
+    }
+}
+
+/// Exchanges the user's existing Google Drive OAuth access token at `POST /auth/google`
+/// for a short-lived PostgREST JWT scoped to `sub: "google:<permissionId>"`.
+public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
+    public nonisolated let authMode: String = "google"
+
+    private let endpoint: URL
+    private let googleTokens: any GoogleDriveAccessTokenProviding
+    private let transport: any HTTPTransport
+    private let expiryLeeway: TimeInterval
+    private var cachedJWT: String?
+    private var expiresAt: Date?
+
+    public init(
+        endpoint: URL,
+        googleTokenProvider: any GoogleDriveAccessTokenProviding,
+        transport: any HTTPTransport,
+        expiryLeeway: TimeInterval = 120
+    ) {
+        let trimmed = endpoint.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.endpoint = URL(string: trimmed) ?? endpoint
+        self.googleTokens = googleTokenProvider
+        self.transport = transport
+        self.expiryLeeway = expiryLeeway
+    }
+
+    public func bearerToken(forceRefresh: Bool) async throws -> String {
+        if !forceRefresh, let cachedJWT, let expiresAt, expiresAt.timeIntervalSinceNow > expiryLeeway {
+            return cachedJWT
+        }
+        let googleAccess = forceRefresh
+            ? try await googleTokens.forceRefresh()
+            : try await googleTokens.accessToken()
+
+        let exchange = try await exchangeGoogleToken(googleAccess)
+        if exchange.statusCode == 401 && !forceRefresh {
+            let refreshedGoogle = try await googleTokens.forceRefresh()
+            let retry = try await exchangeGoogleToken(refreshedGoogle)
+            return try decodeAndCache(retry)
+        }
+        return try decodeAndCache(exchange)
+    }
+
+    private func exchangeGoogleToken(_ googleAccessToken: String) async throws -> HTTPResponse {
+        let url = endpoint.appendingPathComponent("auth/google")
+        let request = HTTPRequest(
+            method: "POST",
+            url: url,
+            headers: [
+                "Authorization": "Bearer \(googleAccessToken)",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            ],
+            body: Data("{}".utf8)
+        )
+        return try await transport.send(request)
+    }
+
+    private func decodeAndCache(_ response: HTTPResponse) throws -> String {
+        guard (200...299).contains(response.statusCode) else {
+            let body = String(data: response.body, encoding: .utf8) ?? ""
+            throw PostgresSyncError.authExchangeFailed(response.statusCode, body)
+        }
+        struct ExchangeReply: Decodable {
+            var token: String
+            var expiresIn: Int?
+        }
+        let decoded: ExchangeReply
+        do {
+            decoded = try JSONDecoder().decode(ExchangeReply.self, from: response.body)
+        } catch {
+            throw PostgresSyncError.invalidResponse("auth/google: \(error)")
+        }
+        let jwt = decoded.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !jwt.isEmpty else {
+            throw PostgresSyncError.invalidResponse("auth/google returned empty token")
+        }
+        let ttl = TimeInterval(max(60, decoded.expiresIn ?? 3600))
+        cachedJWT = jwt
+        expiresAt = Date().addingTimeInterval(ttl)
+        return jwt
     }
 }
 
@@ -30,11 +139,13 @@ public struct PostgresSyncStatus: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var latestSeq: Int64
     public var serverTimeMs: Int64
+    public var userId: String?
 
-    public init(schemaVersion: Int, latestSeq: Int64, serverTimeMs: Int64) {
+    public init(schemaVersion: Int, latestSeq: Int64, serverTimeMs: Int64, userId: String? = nil) {
         self.schemaVersion = schemaVersion
         self.latestSeq = latestSeq
         self.serverTimeMs = serverTimeMs
+        self.userId = userId
     }
 }
 
@@ -238,19 +349,35 @@ public struct PostgresSyncPushResponse: Codable, Equatable, Sendable {
 /// Thin HTTP client for the self-hosted PostgREST sync RPC endpoints (`/rpc/sync_{status,pull,push}`).
 public final class PostgresSyncClient: Sendable {
     public let baseURL: URL
-    private let token: String
+    public let authMode: String
+    private let tokenProvider: any PostgresSyncTokenProvider
     private let client: ResilientHTTPClient
 
     public init(
         baseURL: URL,
-        token: String,
+        tokenProvider: any PostgresSyncTokenProvider,
         transport: any HTTPTransport,
         sleeper: any RetrySleeper = ImmediateRetrySleeper()
     ) {
         let trimmed = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.baseURL = URL(string: trimmed) ?? baseURL
-        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tokenProvider = tokenProvider
+        self.authMode = tokenProvider.authMode
         self.client = ResilientHTTPClient(transport: transport, sleeper: sleeper, policy: .blob)
+    }
+
+    public convenience init(
+        baseURL: URL,
+        token: String,
+        transport: any HTTPTransport,
+        sleeper: any RetrySleeper = ImmediateRetrySleeper()
+    ) {
+        self.init(
+            baseURL: baseURL,
+            tokenProvider: StaticPostgresSyncTokenProvider(token: token),
+            transport: transport,
+            sleeper: sleeper
+        )
     }
 
     public convenience init(
@@ -259,6 +386,11 @@ public final class PostgresSyncClient: Sendable {
         transport: any HTTPTransport,
         sleeper: any RetrySleeper = ImmediateRetrySleeper()
     ) throws {
+        let url = try Self.parseEndpoint(endpoint)
+        self.init(baseURL: url, token: token, transport: transport, sleeper: sleeper)
+    }
+
+    public static func parseEndpoint(_ endpoint: String) throws -> URL {
         let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: cleaned),
               let scheme = url.scheme?.lowercased(),
@@ -266,7 +398,48 @@ public final class PostgresSyncClient: Sendable {
               url.host != nil else {
             throw PostgresSyncError.invalidEndpoint(endpoint)
         }
-        self.init(baseURL: url, token: token, transport: transport, sleeper: sleeper)
+        return url
+    }
+
+    /// Resolves a client for `endpoint`, preferring the user's existing Google Drive OAuth session
+    /// (automatic JWT exchange via `/auth/google`) and falling back to a saved static JWT if any.
+    public static func resolve(
+        endpoint: String,
+        keychain: any KeychainStore,
+        transport: any HTTPTransport,
+        sleeper: any RetrySleeper = ImmediateRetrySleeper(),
+        manualTokenOverride: String? = nil
+    ) async throws -> PostgresSyncClient? {
+        let url = try parseEndpoint(endpoint)
+
+        if let manual = manualTokenOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty {
+            return PostgresSyncClient(baseURL: url, token: manual, transport: transport, sleeper: sleeper)
+        }
+
+        if let resolvedOAuth = try? GoogleDriveOAuth.resolve(keychain: keychain) {
+            let authenticator = GoogleDriveAuthenticator(
+                configuration: resolvedOAuth.oauthConfiguration(),
+                keychain: keychain,
+                transport: transport,
+                openURL: { _ in
+                    throw BlobStoreFactoryError.googleDriveNotSignedIn
+                }
+            )
+            if let status = try? await authenticator.status(), status.hasRefreshToken {
+                let googleProvider = await authenticator.makeTokenProvider()
+                let provider = GoogleOAuthPostgresTokenProvider(
+                    endpoint: url,
+                    googleTokenProvider: googleProvider,
+                    transport: transport
+                )
+                return PostgresSyncClient(baseURL: url, tokenProvider: provider, transport: transport, sleeper: sleeper)
+            }
+        }
+
+        if let staticToken = try PostgresSyncCredentials.loadToken(from: keychain) {
+            return PostgresSyncClient(baseURL: url, token: staticToken, transport: transport, sleeper: sleeper)
+        }
+        return nil
     }
 
     public func status() async throws -> PostgresSyncStatus {
@@ -301,22 +474,13 @@ public final class PostgresSyncClient: Sendable {
         path: String,
         body: Body
     ) async throws -> Response {
-        guard !token.isEmpty else {
-            throw PostgresSyncError.missingToken
-        }
         let url = baseURL.appendingPathComponent(path)
         let encoded = try JSONEncoder().encode(body)
-        let request = HTTPRequest(
-            method: "POST",
-            url: url,
-            headers: [
-                "Authorization": "Bearer \(token)",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            ],
-            body: encoded
-        )
-        let response = try await client.send(request)
+
+        var response = try await sendAuthorized(url: url, encoded: encoded, forceRefresh: false)
+        if response.statusCode == 401 && tokenProvider.authMode == "google" {
+            response = try await sendAuthorized(url: url, encoded: encoded, forceRefresh: true)
+        }
         guard (200...299).contains(response.statusCode) else {
             let text = String(data: response.body, encoding: .utf8) ?? ""
             throw PostgresSyncError.httpStatus(response.statusCode, text)
@@ -326,5 +490,23 @@ public final class PostgresSyncClient: Sendable {
         } catch {
             throw PostgresSyncError.invalidResponse(String(describing: error))
         }
+    }
+
+    private func sendAuthorized(url: URL, encoded: Data, forceRefresh: Bool) async throws -> HTTPResponse {
+        let bearer = try await tokenProvider.bearerToken(forceRefresh: forceRefresh)
+        guard !bearer.isEmpty else {
+            throw PostgresSyncError.missingToken
+        }
+        let request = HTTPRequest(
+            method: "POST",
+            url: url,
+            headers: [
+                "Authorization": "Bearer \(bearer)",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            ],
+            body: encoded
+        )
+        return try await client.send(request)
     }
 }

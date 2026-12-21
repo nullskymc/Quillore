@@ -342,6 +342,7 @@ export type BlobSettings = {
   localBlobPath?: string | null
   postgresSyncURL?: string | null
   postgresTokenConfigured?: boolean
+  postgresAuthMode?: "google" | "token" | "none"
 }
 
 type AttachmentDownloadState = "downloading" | "done" | "failed"

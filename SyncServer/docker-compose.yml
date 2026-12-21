@@ -49,6 +49,21 @@ services:
     networks:
       - quillore_net
 
+  auth:
+    image: python:3.12-alpine
+    container_name: quillore-auth
+    restart: unless-stopped
+    command: ["python3", "/app/auth_bridge.py"]
+    ports:
+      - "127.0.0.1:3457:3457"
+    environment:
+      PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
+      ALLOWED_GOOGLE_CLIENT_IDS: ${ALLOWED_GOOGLE_CLIENT_IDS:-}
+    volumes:
+      - ./auth:/app:ro
+    networks:
+      - quillore_net
+
 networks:
   quillore_net:
     driver: bridge

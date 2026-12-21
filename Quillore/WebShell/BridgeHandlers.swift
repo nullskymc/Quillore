@@ -103,6 +103,7 @@ struct BlobSettingsReply: Encodable, Sendable {
     var localBlobPath: String?
     var postgresSyncURL: String?
     var postgresTokenConfigured: Bool
+    var postgresAuthMode: String
 }
 
 struct PostgresSyncTestRequest: Sendable {
@@ -122,6 +123,8 @@ struct PostgresSyncTestReply: Encodable, Sendable {
     var schemaVersion: Int
     var latestSeq: Int64
     var serverTimeMs: Int64
+    var userId: String?
+    var authMode: String
 }
 
 struct GoogleClientRequest: Sendable {
@@ -186,21 +189,22 @@ enum BlobSettingsBridge {
             guard let endpoint = request.postgresSyncURL ?? savedURL, !endpoint.isEmpty else {
                 return .failure(LocalizedBridgeError(message: "请先填写 PostgreSQL 同步地址", category: "invalidFormat"))
             }
-            let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
-            guard let token = request.postgresSyncToken ?? savedToken, !token.isEmpty else {
-                return .failure(LocalizedBridgeError(message: "请先填写 JWT Token", category: "invalidFormat"))
-            }
-            let client = try PostgresSyncClient(
+            guard let client = try await PostgresSyncClient.resolve(
                 endpoint: endpoint,
-                token: token,
-                transport: URLSessionHTTPTransport()
-            )
+                keychain: keychain,
+                transport: URLSessionHTTPTransport(),
+                manualTokenOverride: request.postgresSyncToken
+            ) else {
+                return .failure(LocalizedBridgeError(message: "请先登录 Google Drive 或填写 JWT Token", category: "invalidFormat"))
+            }
             let status = try await client.status()
             return .success(PostgresSyncTestReply(
                 ok: true,
                 schemaVersion: status.schemaVersion,
                 latestSeq: status.latestSeq,
-                serverTimeMs: status.serverTimeMs
+                serverTimeMs: status.serverTimeMs,
+                userId: status.userId,
+                authMode: client.authMode
             ))
         } catch {
             return .failure(error)
@@ -208,14 +212,21 @@ enum BlobSettingsBridge {
     }
 
     private static func reply(from config: VaultBlobConfig) throws -> BlobSettingsReply {
-        let tokenSet = (try? PostgresSyncCredentials.loadToken(from: QuilloreCredentials.production())) != nil
+        let keychain = QuilloreCredentials.production()
+        let tokenSet = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let hasGoogleRefresh = ((try? keychain.copyPassword(
+            service: GoogleDriveBlobStore.keychainService,
+            account: GoogleDriveKeychainAccount.refreshToken
+        )) ?? "").isEmpty == false
+        let authMode = hasGoogleRefresh ? "google" : (tokenSet ? "token" : "none")
         return BlobSettingsReply(
             activeBlobBackend: config.activeBlobBackend,
             cachePolicy: config.cachePolicy,
             maxCacheGB: config.maxCacheGB,
             localBlobPath: config.localBlobPath,
             postgresSyncURL: config.postgresSyncURL,
-            postgresTokenConfigured: tokenSet
+            postgresTokenConfigured: tokenSet,
+            postgresAuthMode: authMode
         )
     }
 

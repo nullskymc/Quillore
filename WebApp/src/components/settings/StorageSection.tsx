@@ -145,8 +145,10 @@ export function StorageSection({
       const result = (await callBridge("settings.testPostgresSync", {
         postgresSyncURL: normCurrent.postgresSyncURL || null,
         postgresSyncToken: pgToken.trim() || null,
-      })) as { ok?: boolean; latestSeq?: number; schemaVersion?: number }
-      setPgStatus(`OK · v${result.schemaVersion ?? 1} · seq ${result.latestSeq ?? 0}`)
+      })) as { ok?: boolean; latestSeq?: number; schemaVersion?: number; authMode?: string; userId?: string }
+      const who = result.userId ? ` · ${result.userId}` : ""
+      const mode = result.authMode ? ` (${result.authMode})` : ""
+      setPgStatus(`OK · v${result.schemaVersion ?? 1} · seq ${result.latestSeq ?? 0}${who}${mode}`)
     } catch (reason) {
       onError(presentError(reason))
     } finally {
@@ -368,6 +370,9 @@ export function StorageSection({
             </label>
           </div>
           <div className="settings-actions" style={{ marginTop: "12px" }}>
+            {settings.postgresAuthMode === "google" ? (
+              <StatusPill tone="ok" dot>{t("pgSyncUsingGoogle")}</StatusPill>
+            ) : null}
             <button
               type="button"
               className="tool-btn"

@@ -115,6 +115,9 @@ struct SyncPGConfigCommand: ParsableCommand {
     @Flag(name: .long, help: "Clear the configured PostgreSQL sync URL and JWT token.")
     var clear: Bool = false
 
+    @Flag(name: .customLong("clear-token"), help: "Clear only the saved static JWT token (keep URL and reuse Google Drive OAuth).")
+    var clearToken: Bool = false
+
     @OptionGroup var library: LibraryGlobalOptions
 
     func run() throws {
@@ -128,6 +131,9 @@ struct SyncPGConfigCommand: ParsableCommand {
                 try config.save(vaultRoot: store.vaultRoot)
                 try PostgresSyncCredentials.deleteToken(from: keychain)
             } else {
+                if clearToken {
+                    try PostgresSyncCredentials.deleteToken(from: keychain)
+                }
                 if let url {
                     let cleaned = url.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !cleaned.isEmpty,
@@ -197,19 +203,20 @@ struct SyncPGStatusCommand: AsyncParsableCommand {
                 throw SyncCommandError.metadataSourceNotConfigured
             }
             let keychain = QuilloreCredentials.production()
-            guard let token = try PostgresSyncCredentials.loadToken(from: keychain) else {
+            guard let client = try await PostgresSyncClient.resolve(
+                endpoint: endpoint,
+                keychain: keychain,
+                transport: URLSessionHTTPTransport()
+            ) else {
                 throw PostgresSyncError.missingToken
             }
-            let client = try PostgresSyncClient(
-                endpoint: endpoint,
-                token: token,
-                transport: URLSessionHTTPTransport()
-            )
             let status = try await client.status()
             let localSeq = try PostgresMetadataSync.loadLastSeq(store: store)
             if library.json {
                 let obj: [String: Any] = [
                     "endpoint": endpoint,
+                    "authMode": client.authMode,
+                    "userId": status.userId ?? NSNull(),
                     "schemaVersion": status.schemaVersion,
                     "serverLatestSeq": status.latestSeq,
                     "localSeq": localSeq,
@@ -218,6 +225,8 @@ struct SyncPGStatusCommand: AsyncParsableCommand {
                 try FileHandle.standardOutput.write(contentsOf: StableJSON.data(from: obj, pretty: true))
             } else {
                 print("endpoint: \(endpoint)")
+                print("auth_mode: \(client.authMode)")
+                if let uid = status.userId { print("user_id: \(uid)") }
                 print("schema_version: \(status.schemaVersion)")
                 print("server_latest_seq: \(status.latestSeq)")
                 print("local_seq: \(localSeq)")
@@ -249,14 +258,13 @@ struct SyncPGMigrateCommand: AsyncParsableCommand {
                 throw SyncCommandError.metadataSourceNotConfigured
             }
             let keychain = QuilloreCredentials.production()
-            guard let token = try PostgresSyncCredentials.loadToken(from: keychain) else {
+            guard let client = try await PostgresSyncClient.resolve(
+                endpoint: endpoint,
+                keychain: keychain,
+                transport: URLSessionHTTPTransport()
+            ) else {
                 throw PostgresSyncError.missingToken
             }
-            let client = try PostgresSyncClient(
-                endpoint: endpoint,
-                token: token,
-                transport: URLSessionHTTPTransport()
-            )
             let report = try await PostgresMetadataSync.push(
                 vaultRoot: store.vaultRoot,
                 client: client,

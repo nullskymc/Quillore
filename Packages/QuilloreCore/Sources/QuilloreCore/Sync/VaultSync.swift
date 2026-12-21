@@ -190,7 +190,7 @@ public enum VaultSync {
 
         let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let resolvedBlob = try await resolveBlob(vaultRoot: vaultRoot, config: config, dependencies: dependencies)
-        let pgClient = try resolvePostgresClient(config: config, dependencies: dependencies)
+        let pgClient = try await resolvePostgresClient(config: config, dependencies: dependencies)
 
         if let pgClient {
             if !options.filesOnly {
@@ -383,16 +383,13 @@ public enum VaultSync {
     private static func resolvePostgresClient(
         config: VaultBlobConfig,
         dependencies: VaultSyncDependencies
-    ) throws -> PostgresSyncClient? {
+    ) async throws -> PostgresSyncClient? {
         guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
             return nil
         }
-        guard let token = try PostgresSyncCredentials.loadToken(from: dependencies.keychain) else {
-            return nil
-        }
-        return try PostgresSyncClient(
+        return try await PostgresSyncClient.resolve(
             endpoint: endpoint,
-            token: token,
+            keychain: dependencies.keychain,
             transport: dependencies.transport,
             sleeper: dependencies.sleeper
         )
