@@ -3004,3 +3004,30 @@ a.wiki-link:hover {
   margin-top: 0;
   padding-top: 0;
 }
+
+/*
+ * Platform hooks. macOS keeps its existing hardcoded insets; these variables are
+ * only consumed by the windows/linux rules below, so macOS pixels are unchanged.
+ */
+:root {
+  --titlebar-inset-start: 84px;
+  --titlebar-inset-end: 10px;
+}
+
+html[data-platform="windows"],
+html[data-platform="linux"] {
+  --titlebar-inset-start: 12px;
+  --titlebar-inset-end: 140px;
+}
+
+html[data-platform="windows"] .sidebar-bar,
+html[data-platform="linux"] .sidebar-bar,
+html[data-platform="windows"] .desk-header.traffic-pad,
+html[data-platform="linux"] .desk-header.traffic-pad {
+  padding-left: var(--titlebar-inset-start);
+}
+
+html[data-platform="windows"] .sidebar-bar,
+html[data-platform="linux"] .sidebar-bar {
+  padding-right: var(--titlebar-inset-end);
+}

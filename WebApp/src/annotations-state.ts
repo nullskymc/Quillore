@@ -1,6 +1,6 @@
 import { signal } from "@preact/signals"
 import { ZOTERO_COLORS } from "./annotation-geometry"
-import { bridgeAvailable, BridgeCallError, callBridge } from "./bridge"
+import { bridgeAvailable, BridgeCallError, callBridge, callCoreRpc } from "./bridge"
 import { t } from "./i18n"
 import type { AttachmentDownloadEvent } from "./types"
 
@@ -39,7 +39,7 @@ function normalize(raw: unknown): PdfAnnotation | null {
   const pageIndex = Number(record.pageIndex) || 0
   return {
     key,
-    type: textValue(record.type) || "highlight",
+    type: textValue(record.type) || textValue(record.annotationType) || "highlight",
     color: textValue(record.color) || ZOTERO_COLORS[0],
     pageIndex,
     rects,
@@ -66,8 +66,9 @@ export async function loadAnnotations(attachmentKey: string): Promise<void> {
     return
   }
   if (bridgeAvailable()) {
-    const result = (await callBridge("annotations.list", { attachmentKey })) as { annotations?: unknown[] }
-    annotations.value = sortAnnotations((result.annotations ?? []).map(normalize).filter((item): item is PdfAnnotation => item !== null))
+    const result = (await callBridge("annotations.list", { attachmentKey })) as unknown[] | { annotations?: unknown[] }
+    const rawList = Array.isArray(result) ? result : (result?.annotations ?? [])
+    annotations.value = sortAnnotations(rawList.map(normalize).filter((item): item is PdfAnnotation => item !== null))
     return
   }
   let remote: PdfAnnotation[] = []
@@ -121,4 +122,57 @@ export async function materializeAttachment(attachmentKey: string): Promise<{ at
     await new Promise((resolve) => window.setTimeout(resolve, 240))
   }
   throw new BridgeCallError(t("devCannotDownload"))
+}
+
+export async function createAnnotation(input: {
+  attachmentKey: string
+  parentItemKey: string
+  color: string
+  pageIndex: number
+  pageLabel?: string
+  text: string
+  rects: [number, number, number, number][]
+  pageHeight?: number
+}): Promise<PdfAnnotation | null> {
+  if (!input.attachmentKey || input.rects.length === 0) return null
+  if (bridgeAvailable()) {
+    const created = await callCoreRpc("annotations.create", {
+      attachmentKey: input.attachmentKey,
+      parentItemKey: input.parentItemKey,
+      annotationType: "highlight",
+      color: input.color,
+      pageIndex: input.pageIndex,
+      pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
+      text: input.text,
+      comment: null,
+      rects: input.rects,
+      textOffset: 0,
+      pageHeight: input.pageHeight ?? null,
+    })
+    const normalized = normalize(created)
+    if (normalized) {
+      annotations.value = sortAnnotations([
+        ...annotations.value.filter((a) => a.key !== normalized.key),
+        normalized,
+      ])
+      return normalized
+    }
+    await loadAnnotations(input.attachmentKey)
+    return null
+  }
+  const local: PdfAnnotation = {
+    key: "LOCAL-" + Math.random().toString(36).slice(2, 10).toUpperCase(),
+    type: "highlight",
+    color: input.color,
+    pageIndex: input.pageIndex,
+    rects: input.rects,
+    text: input.text,
+    comment: "",
+    pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
+    syncState: "dirty",
+    updatedAt: Date.now(),
+    sortIndex: String(input.pageIndex).padStart(5, "0") + "|000000|00000",
+  }
+  annotations.value = sortAnnotations([...annotations.value, local])
+  return local
 }

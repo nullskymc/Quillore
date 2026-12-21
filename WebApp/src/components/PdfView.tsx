@@ -34,6 +34,9 @@ import {
   studioPdfState,
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import { selectPdfRenderMode } from "../lib/pdfMode"
+import { annotations } from "../annotations-state"
+import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
 import { DownloadPanel } from "./Annotations"
 import { contextMenuOpen } from "./ContextMenu"
 import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
@@ -291,7 +294,21 @@ export function PdfView({
   const selecting = highlightMode.value
   const color = highlightColor.value
   const nativeAvailable = bridgeAvailable()
+  const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
+  const nativePdfActive = nativeAvailable && !usePdfJs
+  const [PdfJsStageMod, setPdfJsStageMod] = useState<typeof PdfJsStageComponent | null>(null)
   const current = studioPdfState.value.currentPage
+
+  useEffect(() => {
+    if (!usePdfJs || PdfJsStageMod) return
+    let cancelled = false
+    void import("./PdfJsStage").then((m) => {
+      if (!cancelled) setPdfJsStageMod(() => m.PdfJsStage)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [usePdfJs, PdfJsStageMod])
 
   useEffect(() => {
     setPdfStateListener((payload) => {
@@ -322,7 +339,7 @@ export function PdfView({
   useEffect(() => {
     if (!attachment) return
     void loadAnnotations(attachment.key)
-    if (nativeAvailable && phase === "ready") {
+    if (nativePdfActive && phase === "ready") {
       void callBridge("pdf.syncAnnotations").catch(() => undefined)
     }
   }, [attachment?.key, revision])
@@ -341,6 +358,10 @@ export function PdfView({
 
   useEffect(() => {
     if (!attachment || demo) return
+    if (usePdfJs) {
+      setPhase("ready")
+      return
+    }
     if (!nativeAvailable) {
       setPhase("error")
       studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "error" }
@@ -435,10 +456,10 @@ export function PdfView({
       cancelled = true
       void callBridge("pdf.close").catch(() => undefined)
     }
-  }, [attachment?.key, reloadToken, demo, nativeAvailable])
+  }, [attachment?.key, reloadToken, demo, nativeAvailable, usePdfJs])
 
   useEffect(() => {
-    if (!nativeAvailable || phase !== "ready" || !attachment) {
+    if (!nativePdfActive || phase !== "ready" || !attachment) {
       setOutline([])
       setOutlineLoading(false)
       return
@@ -458,22 +479,22 @@ export function PdfView({
     return () => {
       cancelled = true
     }
-  }, [phase, attachment?.key, nativeAvailable])
+  }, [phase, attachment?.key, nativePdfActive])
 
   useEffect(() => {
-    if (!nativeAvailable || phase !== "ready" || !initialPage) return
+    if (!nativePdfActive || phase !== "ready" || !initialPage) return
     // One-shot: consume the jump so a later reopen or the same deep link again
     // does not snap back to this page.
     readerPage.value = null
     void callBridge("pdf.goToPage", { page: initialPage }).catch(() => undefined)
-  }, [initialPage, attachment?.key, phase, nativeAvailable])
+  }, [initialPage, attachment?.key, phase, nativePdfActive])
 
   useEffect(() => {
     const annKey = pendingAnnotationKey.value
-    if (!nativeAvailable || phase !== "ready" || !annKey) return
+    if (!nativePdfActive || phase !== "ready" || !annKey) return
     pendingAnnotationKey.value = null
     void callBridge("pdf.focusAnnotation", { key: annKey }).catch(() => undefined)
-  }, [pendingAnnotationKey.value, attachment?.key, phase, nativeAvailable])
+  }, [pendingAnnotationKey.value, attachment?.key, phase, nativePdfActive])
 
   useEffect(() => {
     const onOpenFind = () => {
@@ -494,7 +515,7 @@ export function PdfView({
   }, [attachment?.key])
 
   useEffect(() => {
-    if (!nativeAvailable || phase !== "ready" || !findOpen) return
+    if (!nativePdfActive || phase !== "ready" || !findOpen) return
     const q = findText.trim()
     if (!q) {
       setFindResult({ query: "", total: 0, current: 0, page: null })
@@ -517,10 +538,10 @@ export function PdfView({
         .catch(() => undefined)
     }, 140)
     return () => window.clearTimeout(timer)
-  }, [findText, findOpen, phase, nativeAvailable])
+  }, [findText, findOpen, phase, nativePdfActive])
 
   function stepFind(direction: "next" | "prev") {
-    if (!nativeAvailable || !findText.trim()) return
+    if (!nativePdfActive || !findText.trim()) return
     void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
       .then((res) => {
         if (res && typeof res === "object") {
@@ -540,18 +561,18 @@ export function PdfView({
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
-    if (nativeAvailable) {
+    if (nativePdfActive) {
       void callBridge("pdf.clearFind").catch(() => undefined)
     }
   }
 
   useEffect(() => {
-    if (!nativeAvailable || phase !== "ready") return
+    if (!nativePdfActive || phase !== "ready") return
     void callBridge("pdf.setHighlightStyle", { enabled: selecting, color }).catch(() => undefined)
-  }, [selecting, color, phase, nativeAvailable])
+  }, [selecting, color, phase, nativePdfActive])
 
   useEffect(() => {
-    if (!nativeAvailable) return
+    if (!nativePdfActive) return
     function syncLayout() {
       const slot = stageSlotRef.current
       if (phase !== "ready" || occluded || !slot) {
@@ -584,11 +605,11 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, occluded, outlineOpen, findOpen, companion, attachment?.key, nativeAvailable])
+  }, [phase, occluded, outlineOpen, findOpen, companion, attachment?.key, nativePdfActive])
 
   function goToPage(target: number) {
     const total = studioPdfState.value.pageCount
-    if (!nativeAvailable || total === 0) return
+    if (!nativePdfActive || total === 0) return
     const page = Math.min(total, Math.max(1, target))
     void callBridge("pdf.goToPage", { page }).catch(() => undefined)
   }
@@ -732,7 +753,25 @@ export function PdfView({
             onGoToPage={goToPage}
           />
         ) : null}
-        {phase === "loading" ? (
+        {usePdfJs ? (
+          PdfJsStageMod ? (
+            <PdfJsStageMod
+              attachmentKey={attachment.key}
+              parentItemKey={item.key}
+              initialPage={initialPage ?? readerPage.value ?? 1}
+              scale={studioPdfState.value.scale}
+              findQuery={findText}
+              annotations={annotations.value}
+              highlightColor={color}
+              onStateChange={(next) => {
+                studioPdfState.value = { ...next, phase: "ready" }
+              }}
+              onFindResult={setFindResult}
+            />
+          ) : (
+            <div className="pdf-status-inline">{t("openingPdf")}</div>
+          )
+        ) : phase === "loading" ? (
           <div className="pdf-status-inline">{t("openingPdf")}</div>
         ) : phase === "error" ? (
           <div className="pdf-status-inline">{message}</div>

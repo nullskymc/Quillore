@@ -3,6 +3,7 @@ import { Theme } from "@radix-ui/themes"
 import { render } from "preact"
 import { useEffect, useState } from "preact/hooks"
 import { App } from "./app"
+import { initPlatformAttributes } from "./lib/platform"
 import { loadShellVersion, setOpenSettingsHandler } from "./bridge"
 import { copyToClipboard } from "./components/Annotations"
 import { initLanguageFromBridge } from "./i18n"
@@ -38,6 +39,7 @@ function AppTheme() {
   )
 }
 
+initPlatformAttributes()
 setOpenSettingsHandler(openSettings)
 
 document.addEventListener("click", (event) => {
