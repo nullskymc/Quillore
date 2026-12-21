@@ -41,8 +41,16 @@ public enum EmbeddingContract {
         defaultModelDirectory.appendingPathComponent(tokenizerFileName)
     }
 
+    public static var defaultHomeURL: URL {
+        #if os(macOS)
+        FileManager.default.homeDirectoryForCurrentUser
+        #else
+        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        #endif
+    }
+
     public static func defaultInstallDirectory(
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = defaultHomeURL
     ) -> URL {
         home
             .appendingPathComponent("Library", isDirectory: true)
@@ -90,7 +98,7 @@ public enum EmbeddingContract {
 
     public static func resolvedModelDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        home: URL = defaultHomeURL,
         fileManager: FileManager = .default,
         isLocalVolume: (URL) -> Bool = isOnLocalVolume
     ) -> URL {

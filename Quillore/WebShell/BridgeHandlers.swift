@@ -69,6 +69,9 @@ struct BlobSaveRequest: Sendable {
     var cachePolicy: String
     var maxCacheGB: Double?
     var localBlobPath: String?
+    var postgresSyncURL: String?
+    var postgresSyncToken: String?
+    var clearPostgresToken: Bool
 
     init(_ params: [String: Any]) {
         activeBlobBackend = (params["activeBlobBackend"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "none"
@@ -76,6 +79,11 @@ struct BlobSaveRequest: Sendable {
         maxCacheGB = Self.double(params["maxCacheGB"])
         let path = (params["localBlobPath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         localBlobPath = path.flatMap { $0.isEmpty ? nil : $0 }
+        let pgURL = (params["postgresSyncURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        postgresSyncURL = pgURL.flatMap { $0.isEmpty ? nil : $0 }
+        let pgToken = (params["postgresSyncToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        postgresSyncToken = pgToken.flatMap { $0.isEmpty ? nil : $0 }
+        clearPostgresToken = (params["clearPostgresToken"] as? Bool) ?? false
     }
 
     private static func double(_ value: Any?) -> Double? {
@@ -86,6 +94,34 @@ struct BlobSaveRequest: Sendable {
         if let text = value as? String, let number = Double(text) { return number }
         return nil
     }
+}
+
+struct BlobSettingsReply: Encodable, Sendable {
+    var activeBlobBackend: String?
+    var cachePolicy: String
+    var maxCacheGB: Double
+    var localBlobPath: String?
+    var postgresSyncURL: String?
+    var postgresTokenConfigured: Bool
+}
+
+struct PostgresSyncTestRequest: Sendable {
+    var postgresSyncURL: String?
+    var postgresSyncToken: String?
+
+    init(_ params: [String: Any]) {
+        let url = (params["postgresSyncURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        postgresSyncURL = url.flatMap { $0.isEmpty ? nil : $0 }
+        let tok = (params["postgresSyncToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        postgresSyncToken = tok.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+struct PostgresSyncTestReply: Encodable, Sendable {
+    var ok: Bool
+    var schemaVersion: Int
+    var latestSeq: Int64
+    var serverTimeMs: Int64
 }
 
 struct GoogleClientRequest: Sendable {
@@ -102,7 +138,7 @@ enum BlobSettingsBridge {
     static func load() -> SettingsReply {
         guard let root = vault() else { return .failure(AppSearchError.noVault) }
         do {
-            return .success(try VaultBlobConfig.load(vaultRoot: root))
+            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root)))
         } catch {
             return .failure(error)
         }
@@ -122,18 +158,65 @@ enum BlobSettingsBridge {
             return .failure(LocalizedBridgeError(message: "缓存上限不能为负数", category: "invalidFormat"))
         }
         do {
+            let keychain = QuilloreCredentials.production()
+            if request.clearPostgresToken {
+                try PostgresSyncCredentials.deleteToken(from: keychain)
+            } else if let token = request.postgresSyncToken, !token.isEmpty {
+                try PostgresSyncCredentials.saveToken(token, to: keychain)
+            }
             let current = try VaultBlobConfig.load(vaultRoot: root)
             let settings = VaultBlobConfig(
                 activeBlobBackend: backend == "none" ? nil : backend,
                 cachePolicy: policy,
                 maxCacheGB: request.maxCacheGB ?? current.maxCacheGB,
-                localBlobPath: backend == "local" ? request.localBlobPath : nil
+                localBlobPath: backend == "local" ? request.localBlobPath : nil,
+                postgresSyncURL: request.postgresSyncURL
             )
             try settings.save(vaultRoot: root)
-            return .success(try VaultBlobConfig.load(vaultRoot: root))
+            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root)))
         } catch {
             return .failure(error)
         }
+    }
+
+    static func testPostgres(_ request: PostgresSyncTestRequest) async -> SettingsReply {
+        do {
+            let keychain = QuilloreCredentials.production()
+            let savedURL = vault().flatMap { try? VaultBlobConfig.load(vaultRoot: $0).postgresSyncURL }
+            guard let endpoint = request.postgresSyncURL ?? savedURL, !endpoint.isEmpty else {
+                return .failure(LocalizedBridgeError(message: "请先填写 PostgreSQL 同步地址", category: "invalidFormat"))
+            }
+            let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
+            guard let token = request.postgresSyncToken ?? savedToken, !token.isEmpty else {
+                return .failure(LocalizedBridgeError(message: "请先填写 JWT Token", category: "invalidFormat"))
+            }
+            let client = try PostgresSyncClient(
+                endpoint: endpoint,
+                token: token,
+                transport: URLSessionHTTPTransport()
+            )
+            let status = try await client.status()
+            return .success(PostgresSyncTestReply(
+                ok: true,
+                schemaVersion: status.schemaVersion,
+                latestSeq: status.latestSeq,
+                serverTimeMs: status.serverTimeMs
+            ))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func reply(from config: VaultBlobConfig) throws -> BlobSettingsReply {
+        let tokenSet = (try? PostgresSyncCredentials.loadToken(from: QuilloreCredentials.production())) != nil
+        return BlobSettingsReply(
+            activeBlobBackend: config.activeBlobBackend,
+            cachePolicy: config.cachePolicy,
+            maxCacheGB: config.maxCacheGB,
+            localBlobPath: config.localBlobPath,
+            postgresSyncURL: config.postgresSyncURL,
+            postgresTokenConfigured: tokenSet
+        )
     }
 
     private static func vault() -> URL? {

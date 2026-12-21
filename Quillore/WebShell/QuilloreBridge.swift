@@ -124,6 +124,9 @@ final class QuilloreBridge: NSObject {
         case "settings.saveBlobConfig":
             let request = BlobSaveRequest(params)
             finish(id) { BlobSettingsBridge.save(request) }
+        case "settings.testPostgresSync":
+            let request = PostgresSyncTestRequest(params)
+            finish(id) { await BlobSettingsBridge.testPostgres(request) }
         case "settings.chooseBlobDirectory":
             let requestID = id
             Task { @MainActor in

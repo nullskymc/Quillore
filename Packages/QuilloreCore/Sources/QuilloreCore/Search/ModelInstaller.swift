@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreML
 import CryptoKit
 import Foundation
@@ -477,3 +478,4 @@ private final class DownloadDelegateHolder: NSObject, URLSessionDownloadDelegate
         finish(.success(()))
     }
 }
+#endif

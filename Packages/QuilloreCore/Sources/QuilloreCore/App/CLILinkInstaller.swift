@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 
@@ -201,3 +202,4 @@ public enum CLILinkInstaller {
         return path
     }
 }
+#endif

@@ -27,6 +27,7 @@ function normalizeBlobSettings(settings: BlobSettings) {
     cachePolicy: policy,
     maxCacheGB: policy === "on_demand" ? (settings.maxCacheGB ?? null) : null,
     localBlobPath: backend === "local" ? (settings.localBlobPath ?? "").trim() : "",
+    postgresSyncURL: (settings.postgresSyncURL ?? "").trim(),
   }
 }
 
@@ -56,14 +57,20 @@ export function StorageSection({
   const backend = normCurrent.activeBlobBackend
   const policy = normCurrent.cachePolicy
 
+  const [busy, setBusy] = useState<"save" | "pick" | "pgTest" | null>(null)
+  const [pgToken, setPgToken] = useState("")
+  const [clearPgToken, setClearPgToken] = useState(false)
+  const [pgStatus, setPgStatus] = useState<string>("")
+  const [savedNotice, setSavedNotice] = useState(false)
+
   const dirty =
     normCurrent.activeBlobBackend !== normSaved.activeBlobBackend ||
     normCurrent.cachePolicy !== normSaved.cachePolicy ||
     normCurrent.maxCacheGB !== normSaved.maxCacheGB ||
-    normCurrent.localBlobPath !== normSaved.localBlobPath
-
-  const [busy, setBusy] = useState<"save" | "pick" | null>(null)
-  const [savedNotice, setSavedNotice] = useState(false)
+    normCurrent.localBlobPath !== normSaved.localBlobPath ||
+    normCurrent.postgresSyncURL !== normSaved.postgresSyncURL ||
+    pgToken.trim().length > 0 ||
+    clearPgToken
   const savedTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -104,7 +111,12 @@ export function StorageSection({
         cachePolicy: policy,
         maxCacheGB: policy === "on_demand" ? settings.maxCacheGB ?? null : null,
         localBlobPath: backend === "local" ? settings.localBlobPath ?? "" : "",
+        postgresSyncURL: normCurrent.postgresSyncURL || null,
+        postgresSyncToken: pgToken.trim() || null,
+        clearPostgresToken: clearPgToken,
       })) as BlobSettings
+      setPgToken("")
+      setClearPgToken(false)
       onSaved(result)
       setSavedNotice(true)
       if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
@@ -118,7 +130,28 @@ export function StorageSection({
 
   function discard() {
     onError("")
+    setPgToken("")
+    setClearPgToken(false)
+    setPgStatus("")
     onChange(saved)
+  }
+
+  async function testPostgres() {
+    if (locked || busy) return
+    setBusy("pgTest")
+    setPgStatus("")
+    onError("")
+    try {
+      const result = (await callBridge("settings.testPostgresSync", {
+        postgresSyncURL: normCurrent.postgresSyncURL || null,
+        postgresSyncToken: pgToken.trim() || null,
+      })) as { ok?: boolean; latestSeq?: number; schemaVersion?: number }
+      setPgStatus(`OK · v${result.schemaVersion ?? 1} · seq ${result.latestSeq ?? 0}`)
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
   }
 
   const driveSignedIn = drive.state === "signedIn"
@@ -295,6 +328,72 @@ export function StorageSection({
           ) : null}
         </SettingsGroup>
       ) : null}
+
+      <SettingsGroup title={t("pgSyncTitle")}>
+        <div className="s-card s-card-pad">
+          <p className="s-row-desc" style={{ marginTop: 0, marginBottom: "12px" }}>
+            {t("pgSyncDesc")}
+          </p>
+          <div className="s-form-grid-2">
+            <label className="s-field">
+              <span className="s-field-label">{t("pgSyncEndpoint")}</span>
+              <input
+                className="s-input mono"
+                value={settings.postgresSyncURL ?? ""}
+                placeholder="https://quillore-sync.nullskymc.site"
+                disabled={locked || busy !== null}
+                spellcheck={false}
+                onInput={(event) => {
+                  setPgStatus("")
+                  patch({ postgresSyncURL: (event.currentTarget as HTMLInputElement).value })
+                }}
+              />
+            </label>
+            <label className="s-field">
+              <span className="s-field-label">{t("pgSyncToken")}</span>
+              <input
+                type="password"
+                className="s-input mono"
+                value={pgToken}
+                autoComplete="off"
+                spellcheck={false}
+                placeholder={settings.postgresTokenConfigured && !clearPgToken ? t("pgSyncTokenSaved") : "eyJ..."}
+                disabled={locked || busy !== null}
+                onInput={(event) => {
+                  setClearPgToken(false)
+                  setPgStatus("")
+                  setPgToken((event.currentTarget as HTMLInputElement).value)
+                }}
+              />
+            </label>
+          </div>
+          <div className="settings-actions" style={{ marginTop: "12px" }}>
+            <button
+              type="button"
+              className="tool-btn"
+              disabled={locked || busy !== null || !normCurrent.postgresSyncURL}
+              onClick={() => void testPostgres()}
+            >
+              {busy === "pgTest" ? t("pgSyncTesting") : t("pgSyncTestBtn")}
+            </button>
+            {settings.postgresTokenConfigured && !clearPgToken ? (
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => {
+                  setClearPgToken(true)
+                  setPgToken("")
+                  setPgStatus("")
+                }}
+              >
+                {t("pgSyncClearToken")}
+              </button>
+            ) : null}
+            {pgStatus ? <StatusPill tone="ok" dot>{pgStatus}</StatusPill> : null}
+          </div>
+        </div>
+      </SettingsGroup>
 
       {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
 

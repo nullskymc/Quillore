@@ -17,7 +17,12 @@ public struct QuilloreUserConfigStore: Sendable {
     }
 
     public static func defaultDirectory() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        #if os(macOS)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        #else
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        #endif
+        return home
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("quillore", isDirectory: true)
     }

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import Security
@@ -393,3 +394,4 @@ public enum ServeLaunchAgentManager {
         }
     }
 }
+#endif

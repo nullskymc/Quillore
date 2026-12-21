@@ -97,6 +97,7 @@ export type BridgeMethod =
   | "search.query"
   | "settings.blobConfig"
   | "settings.saveBlobConfig"
+  | "settings.testPostgresSync"
   | "settings.chooseBlobDirectory"
   | "settings.googleDriveStatus"
   | "settings.saveGoogleDriveClient"
@@ -339,6 +340,8 @@ export type BlobSettings = {
   cachePolicy?: string | null
   maxCacheGB?: number | null
   localBlobPath?: string | null
+  postgresSyncURL?: string | null
+  postgresTokenConfigured?: boolean
 }
 
 type AttachmentDownloadState = "downloading" | "done" | "failed"

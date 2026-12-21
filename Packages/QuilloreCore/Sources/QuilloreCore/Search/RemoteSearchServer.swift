@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Network
 
@@ -600,3 +601,4 @@ private final class ServerContinuationBox<T: Sendable>: @unchecked Sendable {
         continuation?.resume(throwing: error)
     }
 }
+#endif

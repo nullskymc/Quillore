@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Library entry points used by the `search`, `read`, and `annotate` commands.
@@ -58,3 +59,4 @@ public enum QuilloreSearch {
         try NoteWriter.append(text: text, to: noteURL)
     }
 }
+#endif

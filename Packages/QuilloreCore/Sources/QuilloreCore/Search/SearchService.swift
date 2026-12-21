@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import GRDB
 
@@ -694,3 +695,4 @@ private struct IdleEmbedder: TextEmbedder {
         throw EmbedderError.predictionFailed("no embedding model was loaded")
     }
 }
+#endif

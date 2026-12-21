@@ -5,7 +5,8 @@ import PackageDescription
 let package = Package(
     name: "QuilloreCore",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v26),
+        .iOS(.v18),
     ],
     products: [
         .library(name: "QuilloreCore", targets: ["QuilloreCore"]),
@@ -21,7 +22,7 @@ let package = Package(
             name: "QuilloreCore",
             dependencies: [
                 .product(name: "GRDB", package: "GRDB.swift"),
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers", condition: .when(platforms: [.macOS])),
             ],
             path: "Sources/QuilloreCore"
         ),

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Tokenizers
 
@@ -98,3 +99,4 @@ enum QwenTokenizerFactory {
         }
     }
 }
+#endif

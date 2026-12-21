@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import GRDB
 
@@ -979,3 +980,4 @@ private extension URL {
         try? resourceValues(forKeys: [.isSymbolicLinkKey])
     }
 }
+#endif

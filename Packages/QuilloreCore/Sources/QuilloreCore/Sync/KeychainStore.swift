@@ -77,7 +77,9 @@ public struct SecurityKeychain: KeychainStore {
     /// when the item was created by a binary with a different cdhash. Only this process-wide
     /// switch makes such reads fail with `errSecAuthFailed` instead of blocking on the prompt.
     private static let disableKeychainUI: Void = {
+        #if os(macOS)
         _ = SecKeychainSetUserInteractionAllowed(false)
+        #endif
     }()
 
     public func copyPassword(service: String, account: String) throws -> String? {

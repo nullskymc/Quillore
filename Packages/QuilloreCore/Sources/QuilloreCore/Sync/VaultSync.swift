@@ -71,6 +71,23 @@ public struct VaultSyncProgress: Sendable, Equatable {
     }
 }
 
+#if !os(macOS)
+public struct IndexReport: Codable, Equatable, Sendable {
+    public var indexedAttachments: Int = 0
+    public var skippedUnchanged: Int = 0
+    public var skippedMissing: Int = 0
+    public var chunksWritten: Int = 0
+    public var failed: [String] = []
+    public var localIndexed: Int = 0
+    public var localSkipped: Int = 0
+    public var localFailed: Int = 0
+    public var remoteIndexed: Int = 0
+    public var remoteSkipped: Int = 0
+    public var remoteFailed: Int = 0
+    public var remoteSkipReason: String? = "macOS only"
+}
+#endif
+
 public struct VaultSyncReport: Codable, Equatable, Sendable {
     public var metadata: BlobMetadataSyncReport?
     public var files: AttachmentFileSyncReport
@@ -302,6 +319,7 @@ public enum VaultSync {
         }
 
         let usesRemoteSearch = dependencies.remoteSearchConfigurationProvider()?.isEnabled == true
+        #if os(macOS)
         let shouldIndex = options.reindex || (!usesRemoteSearch && !options.filesOnly && !options.metaOnly)
         let indexAll = options.reindex
         let changed = files.changedAttachmentKeys
@@ -329,6 +347,9 @@ public enum VaultSync {
         } else if options.dryRun && (indexAll || !changed.isEmpty) {
             warnings.append("dry-run：已跳过索引")
         }
+        #else
+        _ = usesRemoteSearch
+        #endif
 
         let conflicts = notes?.conflicts.count ?? 0
         progress?(VaultSyncProgress(phase: .done, completed: 1, total: 1, message: "done"))

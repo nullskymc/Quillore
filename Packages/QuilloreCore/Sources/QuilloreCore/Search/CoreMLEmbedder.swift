@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreML
 import Foundation
 import Tokenizers
@@ -269,3 +270,4 @@ public final class CoreMLEmbedder: TextEmbedder, @unchecked Sendable {
         return true
     }
 }
+#endif

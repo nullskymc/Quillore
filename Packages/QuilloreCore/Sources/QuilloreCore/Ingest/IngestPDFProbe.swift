@@ -1,4 +1,10 @@
+#if os(macOS)
 import AppKit
+private typealias PlatformFont = NSFont
+#else
+import UIKit
+private typealias PlatformFont = UIFont
+#endif
 import Foundation
 import PDFKit
 
@@ -307,6 +313,6 @@ enum IngestPDFProbeReader {
     }
 
     private static func fontSize(_ value: Any?) -> CGFloat {
-        (value as? NSFont)?.pointSize ?? 0
+        (value as? PlatformFont)?.pointSize ?? 0
     }
 }
