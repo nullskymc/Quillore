@@ -6,7 +6,7 @@ struct SyncCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "sync",
         abstract: "Sync metadata, attachments, notes, and search index with your configured cloud storage.",
-        subcommands: [SyncPipelineCommand.self, SyncLocalCommand.self],
+        subcommands: [SyncPipelineCommand.self, SyncLocalCommand.self, SyncPGStatusCommand.self, SyncPGMigrateCommand.self],
         defaultSubcommand: SyncPipelineCommand.self
     )
 }
@@ -94,6 +94,105 @@ struct SyncLocalCommand: ParsableCommand {
         print("backend: \(report.backend)")
         print("objects: \(report.objectCount)")
         print("path: \(report.path)")
+    }
+}
+
+struct SyncPGStatusCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pg-status",
+        abstract: "Check status of the configured PostgreSQL/PostgREST metadata sync server."
+    )
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() async throws {
+        do {
+            let store = try LibraryCLI.open(library.vault)
+            let config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
+            guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+                throw SyncCommandError.metadataSourceNotConfigured
+            }
+            let keychain = QuilloreCredentials.production()
+            guard let token = try PostgresSyncCredentials.loadToken(from: keychain) else {
+                throw PostgresSyncError.missingToken
+            }
+            let client = try PostgresSyncClient(
+                endpoint: endpoint,
+                token: token,
+                transport: URLSessionHTTPTransport()
+            )
+            let status = try await client.status()
+            let localSeq = try PostgresMetadataSync.loadLastSeq(store: store)
+            if library.json {
+                let obj: [String: Any] = [
+                    "endpoint": endpoint,
+                    "schemaVersion": status.schemaVersion,
+                    "serverLatestSeq": status.latestSeq,
+                    "localSeq": localSeq,
+                    "serverTimeMs": status.serverTimeMs,
+                ]
+                try FileHandle.standardOutput.write(contentsOf: StableJSON.data(from: obj, pretty: true))
+            } else {
+                print("endpoint: \(endpoint)")
+                print("schema_version: \(status.schemaVersion)")
+                print("server_latest_seq: \(status.latestSeq)")
+                print("local_seq: \(localSeq)")
+            }
+        } catch let code as ExitCode {
+            throw code
+        } catch {
+            throw fail(error, json: library.json)
+        }
+    }
+}
+
+struct SyncPGMigrateCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pg-migrate",
+        abstract: "Push all local vault metadata rows to PostgreSQL/PostgREST."
+    )
+
+    @Flag(name: .customLong("dry-run"), help: "Print the plan without pushing rows.")
+    var dryRun: Bool = false
+
+    @OptionGroup var library: LibraryGlobalOptions
+
+    func run() async throws {
+        do {
+            let store = try LibraryCLI.open(library.vault)
+            let config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
+            guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+                throw SyncCommandError.metadataSourceNotConfigured
+            }
+            let keychain = QuilloreCredentials.production()
+            guard let token = try PostgresSyncCredentials.loadToken(from: keychain) else {
+                throw PostgresSyncError.missingToken
+            }
+            let client = try PostgresSyncClient(
+                endpoint: endpoint,
+                token: token,
+                transport: URLSessionHTTPTransport()
+            )
+            let report = try await PostgresMetadataSync.push(
+                vaultRoot: store.vaultRoot,
+                client: client,
+                dryRun: dryRun,
+                forceAll: true
+            )
+            if library.json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                var data = try encoder.encode(report)
+                data.append(0x0A)
+                try FileHandle.standardOutput.write(contentsOf: data)
+            } else {
+                print(report.textSummary())
+            }
+        } catch let code as ExitCode {
+            throw code
+        } catch {
+            throw fail(error, json: library.json)
+        }
     }
 }
 

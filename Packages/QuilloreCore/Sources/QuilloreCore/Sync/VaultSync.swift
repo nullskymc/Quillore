@@ -173,8 +173,64 @@ public enum VaultSync {
 
         let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let resolvedBlob = try await resolveBlob(vaultRoot: vaultRoot, config: config, dependencies: dependencies)
+        let pgClient = try resolvePostgresClient(config: config, dependencies: dependencies)
 
-        if let blob = resolvedBlob {
+        if let pgClient {
+            if !options.filesOnly {
+                progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
+                let pulled = try await PostgresMetadataSync.pull(
+                    vaultRoot: vaultRoot,
+                    client: pgClient,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                metadata = pulled
+                progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 1, total: 1, message: "pull"))
+                if !options.dryRun && pulled.didMutate {
+                    didWrite = true
+                }
+            }
+
+            if !options.metaOnly, let blob = resolvedBlob {
+                progress?(VaultSyncProgress(phase: .transferringFiles, completed: 0, total: 1, message: "files"))
+                files = try await AttachmentFileSync.run(
+                    vaultRoot: vaultRoot,
+                    store: blob,
+                    cachePolicy: config.cachePolicy,
+                    maxCacheGB: config.maxCacheGB,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                if !options.dryRun && fileMutated(files) {
+                    didWrite = true
+                }
+                progress?(VaultSyncProgress(phase: .transferringFiles, completed: 1, total: 1, message: "files"))
+            }
+
+            if !options.filesOnly {
+                progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 0, total: 1, message: "push"))
+                let pushed = try await PostgresMetadataSync.push(
+                    vaultRoot: vaultRoot,
+                    client: pgClient,
+                    dryRun: options.dryRun,
+                    clock: dependencies.clock
+                )
+                if var existing = metadata {
+                    existing.pushed = pushed.pushed
+                    existing.localSeq = pushed.localSeq
+                    if existing.deviceID.isEmpty {
+                        existing.deviceID = pushed.deviceID
+                    }
+                    metadata = existing
+                } else {
+                    metadata = pushed
+                }
+                progress?(VaultSyncProgress(phase: .pushingMetadata, completed: 1, total: 1, message: "push"))
+                if !options.dryRun && pushed.pushed > 0 {
+                    didWrite = true
+                }
+            }
+        } else if let blob = resolvedBlob {
             if !options.filesOnly {
                 progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
                 let pulled = try await BlobMetadataSync.pull(
@@ -300,6 +356,24 @@ public enum VaultSync {
             config: config,
             transport: dependencies.transport,
             keychain: dependencies.keychain
+        )
+    }
+
+    private static func resolvePostgresClient(
+        config: VaultBlobConfig,
+        dependencies: VaultSyncDependencies
+    ) throws -> PostgresSyncClient? {
+        guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+            return nil
+        }
+        guard let token = try PostgresSyncCredentials.loadToken(from: dependencies.keychain) else {
+            return nil
+        }
+        return try PostgresSyncClient(
+            endpoint: endpoint,
+            token: token,
+            transport: dependencies.transport,
+            sleeper: dependencies.sleeper
         )
     }
 
