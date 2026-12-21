@@ -17,12 +17,16 @@ npm run build
 Pop-Location
 
 Write-Host "2. Publishing Quillore.Windows (in-process C# Core, no Rust)..."
-dotnet publish (Join-Path $PSScriptRoot "Quillore.Windows\Quillore.Windows.csproj") `
+Push-Location $PSScriptRoot
+dotnet publish "Quillore.Windows\Quillore.Windows.csproj" `
   -c $Configuration `
   -p:Platform=$Platform `
   -r "win-$($Platform.ToLower())" `
   --self-contained true `
-  -o $OutDir
+  -o "dist\win-$($Platform.ToLower())"
+$publishExit = $LASTEXITCODE
+Pop-Location
+if ($publishExit -ne 0) { exit $publishExit }
 
 Write-Host "3. Bundling WebApp/dist..."
 $WebDest = Join-Path $OutDir "WebDist"
