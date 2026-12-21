@@ -35,7 +35,7 @@ public sealed partial class MainWindow : Window
     private PostgresSyncClient _pg;
     private bool _isReady;
 
-    public MainWindow() : this(DefaultVaultDir(), null) { }
+    public MainWindow() : this(VaultConfigStore.ResolveVaultRoot(null), null) { }
 
     public MainWindow(string vaultDir, string? startQuery = null)
     {
@@ -415,6 +415,17 @@ public sealed partial class MainWindow : Window
                     Process.Start(new ProcessStartInfo(uri.ToString()) { UseShellExecute = true });
                 return new { ok = true };
             }
+            case "cli.status":
+                return CliPathInstaller.GetStatus();
+            case "cli.install":
+            {
+                var force = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("force", out var f)
+                    && f.ValueKind == JsonValueKind.True;
+                return CliPathInstaller.Install(force);
+            }
+            case "cli.uninstall":
+                return CliPathInstaller.Uninstall();
             case "items.reveal":
             {
                 var rel = p.TryGetProperty("relPath", out var rp) ? rp.GetString() : null;
@@ -466,6 +477,7 @@ public sealed partial class MainWindow : Window
         _db.Dispose();
         _db = new VaultDatabase(newVaultDir);
         _pg = new PostgresSyncClient(_db);
+        try { VaultConfigStore.SaveVaultRoot(newVaultDir); } catch { }
         EmitEvent("vaultDidChange", new { });
     }
 

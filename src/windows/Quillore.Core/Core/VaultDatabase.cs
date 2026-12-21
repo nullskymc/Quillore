@@ -753,7 +753,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
         }
     }
 
-    public object CreateCollection(string name, string? parentKey)
+    public (string Key, string Name, string? ParentKey) CreateCollectionTuple(string name, string? parentKey)
     {
         var key = NewZoteroKey();
         var now = NowMs();
@@ -767,7 +767,13 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
             cmd.Parameters.AddWithValue("$t", now);
             cmd.ExecuteNonQuery();
         }
-        return new { key, name, parentKey };
+        return (key, name, parentKey);
+    }
+
+    public object CreateCollection(string name, string? parentKey)
+    {
+        var (key, n, p) = CreateCollectionTuple(name, parentKey);
+        return new { key, name = n, parentKey = p };
     }
 
     public void RenameCollection(string key, string name)

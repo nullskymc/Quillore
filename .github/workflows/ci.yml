@@ -127,10 +127,20 @@ jobs:
             --self-contained true `
             -o dist/win-x64
           $publishExit = $LASTEXITCODE
+          if ($publishExit -eq 0) {
+            dotnet publish Quillore.Cli/Quillore.Cli.csproj `
+              -c Release `
+              -p:Platform=x64 `
+              -r win-x64 `
+              --self-contained true `
+              -o dist/win-x64/cli
+            $publishExit = $LASTEXITCODE
+          }
           Pop-Location
           if ($publishExit -ne 0) { exit $publishExit }
           Copy-Item -Recurse src/web/dist "$OutDir/WebDist"
           if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
+          if (-not (Test-Path "$OutDir/cli/quillore.exe")) { throw "Missing cli/quillore.exe" }
           if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
 
       - name: Package zip

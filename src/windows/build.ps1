@@ -25,8 +25,19 @@ dotnet publish "Quillore.Windows\Quillore.Windows.csproj" `
   --self-contained true `
   -o "dist\win-$($Platform.ToLower())"
 $publishExit = $LASTEXITCODE
+if ($publishExit -eq 0) {
+  Write-Host "2b. Publishing Quillore.Cli (quillore.exe)..."
+  dotnet publish "Quillore.Cli\Quillore.Cli.csproj" `
+    -c $Configuration `
+    -p:Platform=$Platform `
+    -r "win-$($Platform.ToLower())" `
+    --self-contained true `
+    -o "dist\win-$($Platform.ToLower())\cli"
+  $publishExit = $LASTEXITCODE
+}
 Pop-Location
 if ($publishExit -ne 0) { exit $publishExit }
+if (-not (Test-Path (Join-Path $OutDir "cli\quillore.exe"))) { throw "Missing cli\quillore.exe" }
 
 Write-Host "3. Bundling WebApp/dist..."
 $WebDest = Join-Path $OutDir "WebDist"

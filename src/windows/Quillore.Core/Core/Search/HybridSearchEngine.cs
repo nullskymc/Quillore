@@ -25,7 +25,9 @@ public sealed record SearchHitDto(
     string snippet,
     string? attachmentKey,
     List<SearchPassageDto> passages,
-    string source);
+    string source,
+    double denseScore = 0.0,
+    double lexicalScore = 0.0);
 
 public sealed record SearchResponseDto(
     List<SearchHitDto> results,
@@ -411,7 +413,9 @@ public static class HybridSearchEngine
                 snippet: topSnippet,
                 attachmentKey: attachmentKey,
                 passages: passages,
-                source: source));
+                source: source,
+                denseScore: Round4(paper.DenseScore),
+                lexicalScore: Round4(paper.LexicalScore)));
         }
 
         return new SearchResponseDto(hits, mode, sw.ElapsedMilliseconds, warning);

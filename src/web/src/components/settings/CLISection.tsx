@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks"
 import { BridgeCallError, callBridge } from "../../bridge"
 import { t, type MessageKey } from "../../i18n"
+import { detectPlatform } from "../../lib/platform"
 import type { CLIStatus } from "../../types"
 import {
   ConfirmBox,
@@ -76,6 +77,10 @@ export function CLISection({
   }, [inApp])
 
   const view = status ?? previewCLI
+  const isWindows =
+    detectPlatform() === "windows" ||
+    (typeof document !== "undefined" && document.documentElement.dataset.platform === "windows")
+  const pathHint = isWindows ? `$env:Path += ";${view.linkPath}"` : PATH_HINT
   const alreadyLinked = view.installed === "linked"
   const isOtherLink = view.installed === "otherLink"
   const stateMeta = cliStateMeta(view)
@@ -151,12 +156,12 @@ export function CLISection({
           </div>
 
           <div className="s-card-body">
-            <p className="settings-copy">{t("cliIntro")}</p>
+            <p className="settings-copy">{isWindows ? t("cliIntroWin") : t("cliIntro")}</p>
           </div>
 
           <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
             <FactRow
-              label={t("linkLabel")}
+              label={isWindows ? t("linkLabelWin") : t("linkLabel")}
               value={view.linkPath}
               mono
               action={<CopyIconButton value={view.linkPath} onError={setError} />}
@@ -196,8 +201,8 @@ export function CLISection({
 
         {!view.pathContainsBin ? (
           <InlineBanner tone="warn">
-            <p style={{ margin: "0 0 8px" }}>{t("cliPathMissing")}</p>
-            <CopyField value={PATH_HINT} onError={setError} />
+            <p style={{ margin: "0 0 8px" }}>{isWindows ? t("cliPathMissingWin") : t("cliPathMissing")}</p>
+            <CopyField value={pathHint} onError={setError} />
           </InlineBanner>
         ) : null}
 
