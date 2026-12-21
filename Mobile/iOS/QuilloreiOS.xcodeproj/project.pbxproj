@@ -1,0 +1,252 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+/* Begin PBXBuildFile section */
+		AB1000010000000000000001 /* QuilloreiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000001 /* QuilloreiOSApp.swift */; };
+		AB1000010000000000000002 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000002 /* LibraryView.swift */; };
+		AB1000010000000000000003 /* PaperDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000003 /* PaperDetailView.swift */; };
+		AB1000010000000000000004 /* PDFReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000004 /* PDFReaderView.swift */; };
+		AB1000010000000000000005 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000005 /* SettingsView.swift */; };
+		AB100001000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = AP1000010000000000000002 /* QuilloreCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AF1000010000000000000000 /* QuilloreiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuilloreiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF1000010000000000000001 /* QuilloreiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuilloreiOSApp.swift; sourceTree = "<group>"; };
+		AF1000010000000000000002 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		AF1000010000000000000003 /* PaperDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaperDetailView.swift; sourceTree = "<group>"; };
+		AF1000010000000000000004 /* PDFReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFReaderView.swift; sourceTree = "<group>"; };
+		AF1000010000000000000005 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		AF1000010000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AFW000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AB100001000000000000000A /* QuilloreCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AG1000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AG1000010000000000000002 /* Sources */,
+				AG1000010000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AG1000010000000000000002 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				AF1000010000000000000001 /* QuilloreiOSApp.swift */,
+				AF1000010000000000000002 /* LibraryView.swift */,
+				AF1000010000000000000003 /* PaperDetailView.swift */,
+				AF1000010000000000000004 /* PDFReaderView.swift */,
+				AF1000010000000000000005 /* SettingsView.swift */,
+				AF1000010000000000000006 /* Info.plist */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AG1000010000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AF1000010000000000000000 /* QuilloreiOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AT1000010000000000000001 /* QuilloreiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AC1000010000000000000001 /* Build configuration list for PBXNativeTarget AT1000010000000000000001 */;
+			buildPhases = (
+				AS1000010000000000000001 /* Sources */,
+				AFW000010000000000000001 /* Frameworks */,
+				AR1000010000000000000001 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = QuilloreiOS;
+			packageProductDependencies = (
+				AP1000010000000000000002 /* QuilloreCore */,
+			);
+			productName = QuilloreiOS;
+			productReference = AF1000010000000000000000 /* QuilloreiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		APJ000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					AT1000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = AC1000010000000000000000 /* Build configuration list for PBXProject APJ000010000000000000001 */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				zh-Hans,
+			);
+			mainGroup = AG1000010000000000000001;
+			packageReferences = (
+				AP1000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/QuilloreCore" */,
+			);
+			productRefGroup = AG1000010000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AT1000010000000000000001 /* QuilloreiOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AR1000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AS1000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AB1000010000000000000001 /* QuilloreiOSApp.swift in Sources */,
+				AB1000010000000000000002 /* LibraryView.swift in Sources */,
+				AB1000010000000000000003 /* PaperDetailView.swift in Sources */,
+				AB1000010000000000000004 /* PDFReaderView.swift in Sources */,
+				AB1000010000000000000005 /* SettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		ABCFG00001000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		ABCFG00001000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		ABCFG00001000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/Info.plist;
+				LD_RUNPATH_PATH_COMMITTED = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.8.0;
+				PRODUCT_BUNDLE_IDENTIFIER = site.nullskymc.quillore.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		ABCFG00001000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/Info.plist;
+				LD_RUNPATH_PATH_COMMITTED = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.8.0;
+				PRODUCT_BUNDLE_IDENTIFIER = site.nullskymc.quillore.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AC1000010000000000000000 /* Build configuration list for PBXProject APJ000010000000000000001 */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				ABCFG00001000000000000001 /* Debug */,
+				ABCFG00001000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AC1000010000000000000001 /* Build configuration list for PBXNativeTarget AT1000010000000000000001 */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				ABCFG00001000000000000003 /* Debug */,
+				ABCFG00001000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AP1000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/QuilloreCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../Packages/QuilloreCore";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AP1000010000000000000002 /* QuilloreCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AP1000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/QuilloreCore" */;
+			productName = QuilloreCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = APJ000010000000000000001 /* Project object */;
+}
