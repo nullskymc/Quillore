@@ -214,63 +214,229 @@
 }
 
 .pdf-js-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
   padding: 6px 10px;
+  background: var(--surface, var(--list));
   border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.18));
   font-size: 12px;
   color: var(--text-2, inherit);
   user-select: none;
 }
 
-.pdf-js-toolbar button {
+.pdf-js-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pdf-js-btn {
   appearance: none;
   border: 0;
   border-radius: 6px;
-  padding: 3px 10px;
+  padding: 3px 9px;
   font: inherit;
   color: inherit;
   background: var(--raised, rgba(127, 127, 127, 0.12));
   cursor: pointer;
+  white-space: nowrap;
 }
 
-.pdf-js-toolbar button:disabled {
+.pdf-js-btn:hover:not(:disabled) {
+  background: var(--raised-hover, rgba(127, 127, 127, 0.22));
+}
+
+.pdf-js-btn.is-active {
+  background: var(--accent, #2563eb);
+  color: #fff;
+}
+
+.pdf-js-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
-.pdf-js-toolbar span {
-  min-width: 56px;
+.pdf-js-page-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-js-page-input {
+  width: 42px;
+  padding: 2px 5px;
+  border: 1px solid var(--line, rgba(127, 127, 127, 0.25));
+  border-radius: 5px;
+  background: var(--canvas, transparent);
+  color: var(--text, inherit);
+  font: inherit;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
-.pdf-js-stage > .pdf-status-inline {
+.pdf-js-page-total,
+.pdf-js-zoom-readout,
+.pdf-js-find-count {
+  min-width: 38px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-js-find-input {
+  width: 150px;
+  padding: 3px 8px;
+  border: 1px solid var(--line, rgba(127, 127, 127, 0.25));
+  border-radius: 6px;
+  background: var(--canvas, transparent);
+  color: var(--text, inherit);
+  font: inherit;
+}
+
+.pdf-js-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(0, 0, 0, 0.22);
+  padding: 0;
+  cursor: pointer;
+}
+
+.pdf-js-swatch.is-selected {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
+}
+
+.pdf-js-body {
+  flex: 1 1 auto;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pdf-js-outline-drawer {
+  flex: none;
+  width: 240px;
+  min-height: 0;
+  overflow: auto;
+  border-right: 1px solid var(--line, rgba(127, 127, 127, 0.18));
+  background: var(--surface, var(--list));
+  padding: 8px;
+  font-size: 12px;
+}
+
+.pdf-js-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 8px;
+  padding: 0 4px;
+}
+
+.pdf-js-outline-empty {
+  padding: 8px 4px;
+  opacity: 0.65;
+}
+
+.pdf-js-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pdf-js-outline-item {
+  margin: 1px 0;
+}
+
+.pdf-js-outline-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  border: 0;
+  border-radius: 5px;
+  padding: 4px 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.pdf-js-outline-btn:hover:not(:disabled) {
+  background: var(--raised, rgba(127, 127, 127, 0.14));
+}
+
+.pdf-js-outline-btn.is-active {
+  background: var(--raised, rgba(127, 127, 127, 0.2));
+  font-weight: 600;
+}
+
+.pdf-js-outline-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-js-outline-page {
+  flex: none;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-js-viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.pdf-js-stage > .pdf-status-inline,
+.pdf-js-viewport > .pdf-status-inline {
   padding: 18px;
 }
 
-/* Scroll container: the page wrapper is centered and never spills into the
-   neighbouring Reading Notes pane. */
-.pdf-js-stage {
-  overflow: auto;
+.pdf-js-page-slot {
+  position: relative;
+  flex: none;
+  background: #fff;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.18);
+}
+
+.pdf-js-page-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(127, 127, 127, 0.45);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
 }
 
 .pdf-js-page-wrap {
   position: relative;
   display: block;
-  width: fit-content;
-  max-width: 100%;
-  margin: 12px auto;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
 }
 
 .pdf-js-canvas {
   display: block;
-  max-width: 100%;
-  height: auto;
 }
 
 .pdf-js-annotation-layer {
@@ -281,13 +447,41 @@
 }
 
 .pdf-js-highlight {
+  opacity: 0.34;
   mix-blend-mode: multiply;
+  border-radius: 2px;
 }
 
 .pdf-js-text-layer {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  color: transparent;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
   user-select: text;
+}
+
+.pdf-js-text-layer span,
+.pdf-js-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.pdf-js-text-layer ::selection {
+  background: rgba(37, 99, 235, 0.28);
+}
+
+.pdf-js-text-layer .pdf-js-find-match {
+  background: rgba(255, 212, 0, 0.42);
+  border-radius: 2px;
+}
+
+.pdf-js-text-layer .pdf-js-find-match-active {
+  background: rgba(255, 138, 0, 0.65);
+  outline: 1.5px solid rgba(217, 92, 0, 0.9);
 }

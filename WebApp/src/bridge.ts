@@ -153,6 +153,11 @@ function formatVersion(result: unknown): string {
   return ""
 }
 
+/** Calls an app-server core RPC method not listed in the macOS-only BridgeMethod union (e.g. annotations.create). */
+export function callCoreRpc(method: string, params?: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
+  return callBridge(method as BridgeMethod, params, timeoutMs)
+}
+
 export function callBridge(method: BridgeMethod, params?: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
   const transport = getBridgeTransport()
   if (!transport.isAvailable()) return Promise.reject(new BridgeCallError("quillore bridge is not available"))

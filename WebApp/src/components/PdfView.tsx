@@ -739,10 +739,12 @@ export function PdfView({
         {usePdfJs ? (
           <PdfJsStage
             attachmentKey={attachment.key}
+            parentItemKey={item.key}
             initialPage={initialPage ?? readerPage.value ?? 1}
             scale={studioPdfState.value.scale}
             findQuery={findText}
             annotations={annotations.value}
+            highlightColor={color}
             onStateChange={(next) => {
               studioPdfState.value = { ...next, phase: "ready" }
             }}

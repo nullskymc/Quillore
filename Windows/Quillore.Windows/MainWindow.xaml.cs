@@ -2,9 +2,13 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 using Quillore.Windows.Bridge;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
+using Windows.Storage.Pickers;
 using Windows.Storage.Streams;
+using WinRT.Interop;
 
 namespace Quillore.Windows;
 
@@ -12,14 +16,25 @@ public sealed partial class MainWindow : Window
 {
     private const string VirtualHost = "quillore.local";
     private const string AssetHost = "quillore-asset.local";
+    private const int RangeStreamBufferSize = 65536;
+
     private AppServerClient? _appServer;
+    private Action<string, JsonElement>? _feedHandler;
     private string _vaultDir = "";
     private readonly AppServerClient? _sharedAppServer;
     private readonly string? _readerQuery;
-    private readonly bool _ownsAppServer;
-    private static readonly List<MainWindow> ReaderWindows = new();
 
-    public MainWindow() : this(null, null)
+    // Shared AppServerClient reference counting across main & standalone reader windows
+    private static readonly object LifecycleLock = new();
+    private static readonly HashSet<MainWindow> ActiveWindows = new();
+    private static readonly Dictionary<AppServerClient, int> AppServerRefCounts = new();
+
+    // In-memory attachmentKey -> full local PDF path cache (invalidated on vault switch or miss)
+    private static readonly object CacheLock = new();
+    private static readonly ConcurrentDictionary<string, string> AttachmentPathCache = new(StringComparer.Ordinal);
+    private static string _cachedVaultRoot = "";
+
+    public MainWindow() : this(null, null, null)
     {
     }
 
@@ -27,15 +42,70 @@ public sealed partial class MainWindow : Window
     /// Standalone reader window. Shares the library window's app-server connection and vault,
     /// and loads index.html with the standalone reader query.
     /// </summary>
-    private MainWindow(AppServerClient? sharedAppServer, string? readerQuery)
+    private MainWindow(AppServerClient? sharedAppServer, string? vaultDir, string? readerQuery)
     {
         _sharedAppServer = sharedAppServer;
+        _vaultDir = vaultDir ?? "";
         _readerQuery = readerQuery;
-        _ownsAppServer = sharedAppServer is null;
+
+        lock (LifecycleLock)
+        {
+            ActiveWindows.Add(this);
+            if (sharedAppServer is not null)
+            {
+                AcquireAppServerRefLocked(sharedAppServer);
+            }
+        }
+
         InitializeComponent();
         ConfigureWindowChrome();
         Closed += OnWindowClosed;
         _ = InitializeWebViewAndCoreAsync();
+    }
+
+    private static void AcquireAppServerRefLocked(AppServerClient client)
+    {
+        if (AppServerRefCounts.TryGetValue(client, out var count))
+        {
+            AppServerRefCounts[client] = count + 1;
+        }
+        else
+        {
+            AppServerRefCounts[client] = 1;
+        }
+    }
+
+    private static bool ReleaseAppServerRefLocked(AppServerClient client)
+    {
+        if (!AppServerRefCounts.TryGetValue(client, out var count)) return false;
+        if (count <= 1)
+        {
+            AppServerRefCounts.Remove(client);
+            return true;
+        }
+        AppServerRefCounts[client] = count - 1;
+        return false;
+    }
+
+    private static void InvalidateAttachmentCacheIfVaultChanged(string vaultRoot)
+    {
+        var normalized = string.IsNullOrWhiteSpace(vaultRoot) ? "" : Path.GetFullPath(vaultRoot);
+        lock (CacheLock)
+        {
+            if (!string.Equals(_cachedVaultRoot, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                AttachmentPathCache.Clear();
+                _cachedVaultRoot = normalized;
+            }
+        }
+    }
+
+    private static void ClearAttachmentCache()
+    {
+        lock (CacheLock)
+        {
+            AttachmentPathCache.Clear();
+        }
     }
 
     private void ConfigureWindowChrome()
@@ -82,34 +152,52 @@ public sealed partial class MainWindow : Window
 
         core.WebMessageReceived += OnWebMessageReceived;
 
-        var vaultDir = Environment.GetEnvironmentVariable("QUILLORE_VAULT")
-            ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Quillore",
-                "Vault");
+        var vaultDir = !string.IsNullOrWhiteSpace(_vaultDir)
+            ? _vaultDir
+            : (Environment.GetEnvironmentVariable("QUILLORE_VAULT")
+                ?? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Quillore",
+                    "Vault"));
         Directory.CreateDirectory(vaultDir);
         _vaultDir = vaultDir;
+        InvalidateAttachmentCacheIfVaultChanged(vaultDir);
+
+        _feedHandler = (eventName, payload) =>
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                try
+                {
+                    var envelope = JsonSerializer.Serialize(new { type = "event", name = eventName, payload });
+                    core.PostWebMessageAsJson(envelope);
+                }
+                catch
+                {
+                    // Window/WebView may already be closing
+                }
+            });
+        };
 
         if (_sharedAppServer is not null)
         {
             _appServer = _sharedAppServer;
+            _appServer.OnFeedEvent += _feedHandler;
         }
         else
         {
-        var quilloreExe = ResolveQuilloreExePath();
-        if (File.Exists(quilloreExe))
-        {
-            _appServer = new AppServerClient(quilloreExe, vaultDir);
-            _appServer.OnFeedEvent += (eventName, payload) =>
+            var quilloreExe = ResolveQuilloreExePath();
+            if (File.Exists(quilloreExe))
             {
-                DispatcherQueue.TryEnqueue(() =>
+                var client = new AppServerClient(quilloreExe, vaultDir);
+                client.OnFeedEvent += _feedHandler;
+                lock (LifecycleLock)
                 {
-                    var envelope = JsonSerializer.Serialize(new { type = "event", name = eventName, payload });
-                    core.PostWebMessageAsJson(envelope);
-                });
-            };
-            await _appServer.StartAsync();
-        }
+                    AcquireAppServerRefLocked(client);
+                }
+                _appServer = client;
+                await client.StartAsync();
+            }
         }
 
         var query = string.IsNullOrEmpty(_readerQuery) ? "" : "?" + _readerQuery;
@@ -154,7 +242,7 @@ public sealed partial class MainWindow : Window
 
             if (method.StartsWith("onboarding.", StringComparison.Ordinal))
             {
-                HandleOnboarding(sender, id, method, paramsEl, vaultDir: _vaultDir);
+                await HandleOnboardingAsync(sender, id, method, paramsEl);
                 return;
             }
 
@@ -174,6 +262,11 @@ public sealed partial class MainWindow : Window
                     ReplyToWeb(sender, id, true, shim, null);
                     return;
                 }
+            }
+            if (ok && (method == "attachments.addFile" || method == "attachments.attachPDF" ||
+                       method == "attachments.delete" || method == "attachments.rename"))
+            {
+                ClearAttachmentCache();
             }
             ReplyToWeb(sender, id, ok, result, error);
         }
@@ -399,25 +492,95 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>
-    /// Windows has no native folder picker wired yet, so onboarding answers from the vault the
-    /// shell was started with (QUILLORE_VAULT or %LOCALAPPDATA%\Quillore\Vault).
-    /// </summary>
-    private static void HandleOnboarding(CoreWebView2 sender, string id, string method, JsonElement paramsEl, string vaultDir)
+    private async Task<string?> PickFolderAsync()
+    {
+        var picker = new FolderPicker
+        {
+            SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
+            ViewMode = PickerViewMode.List,
+        };
+        picker.FileTypeFilter.Add("*");
+        var hwnd = WindowNative.GetWindowHandle(this);
+        InitializeWithWindow.Initialize(picker, hwnd);
+        var folder = await picker.PickSingleFolderAsync();
+        return folder?.Path;
+    }
+
+    private static async Task<(bool ok, string? error)> InitializeEmptyVaultAsync(string fullPath)
+    {
+        Directory.CreateDirectory(fullPath);
+        var quilloreExe = ResolveQuilloreExePath();
+        if (!File.Exists(quilloreExe))
+        {
+            return (false, $"quillore core binary not found at {quilloreExe}");
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = quilloreExe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("--vault");
+        psi.ArgumentList.Add(fullPath);
+        psi.ArgumentList.Add("init");
+
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return (false, "failed to start quillore init process");
+        }
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        var stderr = (await stderrTask).Trim();
+        _ = await stdoutTask;
+
+        if (proc.ExitCode != 0)
+        {
+            var reason = string.IsNullOrWhiteSpace(stderr) ? $"quillore init exited with code {proc.ExitCode}" : stderr;
+            return (false, reason);
+        }
+
+        var sqlitePath = Path.Combine(fullPath, ".quillore", "library.sqlite");
+        return File.Exists(sqlitePath)
+            ? (true, null)
+            : (false, "vault initialization completed but library.sqlite was not created");
+    }
+
+    private async Task HandleOnboardingAsync(CoreWebView2 sender, string id, string method, JsonElement paramsEl)
     {
         switch (method)
         {
             case "onboarding.inspect":
                 ReplyToWeb(sender, id, true, new
                 {
-                    defaultPath = vaultDir,
-                    locationEmpty = IsAbsentOrEmpty(vaultDir),
-                    freeBytes = FreeBytes(vaultDir),
+                    defaultPath = _vaultDir,
+                    locationEmpty = IsAbsentOrEmpty(_vaultDir),
+                    freeBytes = FreeBytes(_vaultDir),
                 }, null);
                 return;
+            case "onboarding.pickFolder":
+            {
+                var picked = await PickFolderAsync();
+                if (string.IsNullOrWhiteSpace(picked))
+                {
+                    ReplyToWeb(sender, id, true, new { cancelled = true, path = (string?)null, empty = true, freeBytes = (long?)null }, null);
+                    return;
+                }
+                var full = Path.GetFullPath(picked);
+                ReplyToWeb(sender, id, true, new { cancelled = false, path = full, empty = IsAbsentOrEmpty(full), freeBytes = FreeBytes(full) }, null);
+                return;
+            }
             case "onboarding.chooseLocation":
             {
                 var path = Str(paramsEl, "path");
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    path = await PickFolderAsync();
+                }
                 if (string.IsNullOrWhiteSpace(path))
                 {
                     ReplyToWeb(sender, id, true, new { cancelled = true, path = (string?)null, empty = true, freeBytes = (long?)null }, null);
@@ -438,10 +601,15 @@ public sealed partial class MainWindow : Window
                 try
                 {
                     var full = Path.GetFullPath(path);
-                    Directory.CreateDirectory(Path.Combine(full, ".quillore"));
-                    Directory.CreateDirectory(Path.Combine(full, "library"));
-                    var isVault = File.Exists(Path.Combine(full, ".quillore", "library.sqlite"));
-                    ReplyToWeb(sender, id, true, new { cancelled = false, path = full, exists = true, isVault }, null);
+                    var (initOk, initErr) = await InitializeEmptyVaultAsync(full);
+                    if (!initOk)
+                    {
+                        ReplyToWeb(sender, id, false, null, new { message = initErr ?? "failed to initialize vault", category = "vault" });
+                        return;
+                    }
+                    _vaultDir = full;
+                    InvalidateAttachmentCacheIfVaultChanged(full);
+                    ReplyToWeb(sender, id, true, new { cancelled = false, path = full, exists = true, isVault = true }, null);
                 }
                 catch (Exception ex)
                 {
@@ -452,13 +620,24 @@ public sealed partial class MainWindow : Window
             case "onboarding.openExisting":
             {
                 var path = Str(paramsEl, "path");
-                var full = string.IsNullOrWhiteSpace(path) ? vaultDir : Path.GetFullPath(path);
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    path = await PickFolderAsync();
+                    if (string.IsNullOrWhiteSpace(path))
+                    {
+                        ReplyToWeb(sender, id, true, new { cancelled = true, path = (string?)null, exists = false, isVault = false }, null);
+                        return;
+                    }
+                }
+                var full = Path.GetFullPath(path);
                 var isVault = File.Exists(Path.Combine(full, ".quillore", "library.sqlite"));
                 if (!isVault)
                 {
                     ReplyToWeb(sender, id, false, null, new { message = "not a Quillore vault", category = "vault" });
                     return;
                 }
+                _vaultDir = full;
+                InvalidateAttachmentCacheIfVaultChanged(full);
                 ReplyToWeb(sender, id, true, new { cancelled = false, path = full, exists = true, isVault = true }, null);
                 return;
             }
@@ -470,12 +649,29 @@ public sealed partial class MainWindow : Window
 
     private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
-        ReaderWindows.Remove(this);
-        if (_ownsAppServer && _appServer is not null)
-        {
-            await _appServer.DisposeAsync();
-        }
+        var server = _appServer;
         _appServer = null;
+
+        if (server is not null && _feedHandler is not null)
+        {
+            server.OnFeedEvent -= _feedHandler;
+        }
+        _feedHandler = null;
+
+        var shouldDispose = false;
+        lock (LifecycleLock)
+        {
+            ActiveWindows.Remove(this);
+            if (server is not null)
+            {
+                shouldDispose = ReleaseAppServerRefLocked(server);
+            }
+        }
+
+        if (shouldDispose && server is not null)
+        {
+            await server.DisposeAsync();
+        }
     }
 
     // MARK: - Standalone reader windows
@@ -498,8 +694,7 @@ public sealed partial class MainWindow : Window
         var annotationKey = Str(paramsEl, "annotationKey");
         if (!string.IsNullOrWhiteSpace(annotationKey)) search.Add("annotation=" + Uri.EscapeDataString(annotationKey));
 
-        var reader = new MainWindow(_appServer, string.Join("&", search));
-        ReaderWindows.Add(reader);
+        var reader = new MainWindow(_appServer, _vaultDir, string.Join("&", search));
         reader.Activate();
     }
 
@@ -553,10 +748,22 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>Maps an attachment key to an existing local PDF path inside the vault.</summary>
+    /// <summary>
+    /// Maps an attachment key to an existing local PDF path inside the vault,
+    /// using an in-memory cache that only queries library.snapshot on cache miss or vault switch.
+    /// </summary>
     private async Task<string?> ResolveAttachmentPathAsync(string attachmentKey)
     {
         if (string.IsNullOrWhiteSpace(attachmentKey) || _appServer is null) return null;
+
+        InvalidateAttachmentCacheIfVaultChanged(_vaultDir);
+
+        if (AttachmentPathCache.TryGetValue(attachmentKey, out var cachedPath))
+        {
+            if (File.Exists(cachedPath)) return cachedPath;
+            AttachmentPathCache.TryRemove(attachmentKey, out _);
+        }
+
         try
         {
             using var emptyDoc = JsonDocument.Parse("{}");
@@ -566,21 +773,56 @@ public sealed partial class MainWindow : Window
             {
                 return null;
             }
+
+            var root = Path.GetFullPath(_vaultDir);
+            string? resolved = null;
             foreach (var att in atts.EnumerateArray())
             {
-                if (!string.Equals(Str(att, "key"), attachmentKey, StringComparison.Ordinal)) continue;
+                var key = Str(att, "key");
                 var rel = Str(att, "relPath");
-                if (string.IsNullOrWhiteSpace(rel)) return null;
-                var root = Path.GetFullPath(_vaultDir);
+                if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(rel)) continue;
                 var full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
-                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
-                return File.Exists(full) ? full : null;
+                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!File.Exists(full)) continue;
+
+                AttachmentPathCache[key] = full;
+                if (string.Equals(key, attachmentKey, StringComparison.Ordinal))
+                {
+                    resolved = full;
+                }
             }
+            return resolved;
         }
         catch
         {
         }
         return null;
+    }
+
+    private static async Task<IRandomAccessStream> ReadFileRangeToStreamAsync(string path, long start, long length)
+    {
+        var ms = new MemoryStream((int)Math.Min(length, int.MaxValue));
+        await using var fs = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            bufferSize: RangeStreamBufferSize,
+            useAsync: true);
+        fs.Seek(start, SeekOrigin.Begin);
+
+        var buffer = new byte[Math.Min(RangeStreamBufferSize, (int)Math.Max(1, Math.Min(length, RangeStreamBufferSize)))];
+        var remaining = length;
+        while (remaining > 0)
+        {
+            var toRead = (int)Math.Min(buffer.Length, remaining);
+            var read = await fs.ReadAsync(buffer.AsMemory(0, toRead));
+            if (read <= 0) break;
+            ms.Write(buffer, 0, read);
+            remaining -= read;
+        }
+        ms.Position = 0;
+        return ms.AsRandomAccessStream();
     }
 
     // MARK: - https://quillore-asset.local/pdf/<key>
@@ -590,14 +832,10 @@ public sealed partial class MainWindow : Window
         var deferral = args.GetDeferral();
         try
         {
-            const string cors = "Access-Control-Allow-Origin: *
-" +
-                                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS
-" +
-                                "Access-Control-Allow-Headers: Range, Content-Type
-" +
-                                "Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length
-";
+            const string cors = "Access-Control-Allow-Origin: *\r\n" +
+                                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                                "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
+                                "Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n";
             var method = args.Request.Method?.ToUpperInvariant() ?? "GET";
             if (method == "OPTIONS")
             {
@@ -620,14 +858,14 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            var bytes = await File.ReadAllBytesAsync(path);
+            var totalLength = new FileInfo(path).Length;
             long start = 0;
-            long end = bytes.LongLength - 1;
+            long end = Math.Max(0, totalLength - 1);
             var partial = false;
             if (args.Request.Headers.Contains("Range"))
             {
                 var range = args.Request.Headers.GetHeader("Range") ?? "";
-                if (TryParseRange(range, bytes.LongLength, out var rs, out var re))
+                if (TryParseRange(range, totalLength, out var rs, out var re))
                 {
                     start = rs;
                     end = re;
@@ -637,29 +875,22 @@ public sealed partial class MainWindow : Window
                 {
                     args.Response = sender.Environment.CreateWebResourceResponse(
                         null, 416, "Range Not Satisfiable",
-                        cors + $"Content-Range: bytes */{bytes.LongLength}
-");
+                        cors + $"Content-Range: bytes */{totalLength}\r\n");
                     return;
                 }
             }
 
-            var length = (int)(end - start + 1);
+            var length = totalLength > 0 ? (end - start + 1) : 0;
             IRandomAccessStream? body = null;
             if (method != "HEAD" && length > 0)
             {
-                var slice = new byte[length];
-                System.Buffer.BlockCopy(bytes, (int)start, slice, 0, length);
-                body = slice.AsBuffer().AsStream().AsRandomAccessStream();
+                body = await ReadFileRangeToStreamAsync(path, start, length);
             }
             var headers = cors +
-                          "Content-Type: application/pdf
-" +
-                          "Accept-Ranges: bytes
-" +
-                          $"Content-Length: {Math.Max(0, length)}
-" +
-                          (partial ? $"Content-Range: bytes {start}-{end}/{bytes.LongLength}
-" : "");
+                          "Content-Type: application/pdf\r\n" +
+                          "Accept-Ranges: bytes\r\n" +
+                          $"Content-Length: {Math.Max(0, length)}\r\n" +
+                          (partial ? $"Content-Range: bytes {start}-{end}/{totalLength}\r\n" : "");
             args.Response = sender.Environment.CreateWebResourceResponse(
                 body, partial ? 206 : 200, partial ? "Partial Content" : "OK", headers);
         }
