@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: quillore-postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - max_connections=30
+    environment:
+      POSTGRES_DB: quillore
+      POSTGRES_USER: quillore_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - quillore_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quillore_admin -d quillore"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgrest:
+    image: postgrest/postgrest:v12.2.3
+    container_name: quillore-postgrest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3456:3000"
+    environment:
+      PGRST_DB_URI: postgres://quillore_authenticator:${POSTGRES_PASSWORD}@postgres:5432/quillore
+      PGRST_DB_SCHEMAS: api
+      PGRST_DB_ANON_ROLE: quillore_anon
+      PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
+      PGRST_DB_POOL: "10"
+      PGRST_MAX_ROWS: "1000"
+    networks:
+      - quillore_net
+
+networks:
+  quillore_net:
+    driver: bridge
