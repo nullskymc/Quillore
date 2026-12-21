@@ -111,8 +111,8 @@ enum WebContentLocator {
     private static func distIndex(startingAt seed: URL) -> URL? {
         var url = seed.standardizedFileURL
         while true {
-            let index = url.appendingPathComponent("WebApp/dist/index.html", isDirectory: false)
-            let marker = url.appendingPathComponent("Quillore.xcodeproj", isDirectory: true)
+            let index = url.appendingPathComponent("src/web/dist/index.html", isDirectory: false)
+            let marker = url.appendingPathComponent("src/macos/Quillore.xcodeproj", isDirectory: true)
             if FileManager.default.fileExists(atPath: index.path), FileManager.default.fileExists(atPath: marker.path) {
                 return index
             }

@@ -6,8 +6,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$WebDir = Join-Path $RepoRoot "WebApp"
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$WebDir = Join-Path $RepoRoot "src\web"
 $OutDir = Join-Path $PSScriptRoot "dist\win-$($Platform.ToLower())"
 
 Write-Host "1. Building shared WebApp..."

@@ -34,14 +34,14 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: WebApp/package-lock.json
+          cache-dependency-path: src/web/package-lock.json
 
       - name: Install dependencies
-        working-directory: WebApp
+        working-directory: src/web
         run: npm ci
 
       - name: Typecheck & build WebApp
-        working-directory: WebApp
+        working-directory: src/web
         run: npm run build
 
   oauth-broker:
@@ -57,7 +57,7 @@ jobs:
           python-version: '3.12'
 
       - name: Run unit tests
-        working-directory: Services/oauth-broker
+        working-directory: src/server/oauth-broker
         run: python3 -m unittest test_broker.py -v
 
   native:
@@ -80,8 +80,8 @@ jobs:
       - name: Cache SwiftPM build
         uses: actions/cache@v4
         with:
-          path: Packages/QuilloreCore/.build
-          key: spm-xcode27-${{ hashFiles('Packages/QuilloreCore/Package.swift', 'Packages/QuilloreCore/Package.resolved') }}
+          path: src/core/.build
+          key: spm-xcode27-${{ hashFiles('src/core/Package.swift', 'src/core/Package.resolved') }}
           restore-keys: |
             spm-xcode27-
 
@@ -100,10 +100,10 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: WebApp/package-lock.json
+          cache-dependency-path: src/web/package-lock.json
 
       - name: Build WebApp
-        working-directory: WebApp
+        working-directory: src/web
         run: |
           npm ci
           npm run build
@@ -117,8 +117,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $OutDir = "Windows/dist/win-x64"
-          Push-Location Windows
+          $OutDir = "src/windows/dist/win-x64"
+          Push-Location src/windows
           dotnet --info
           dotnet publish Quillore.Windows/Quillore.Windows.csproj `
             -c Release `
@@ -129,14 +129,14 @@ jobs:
           $publishExit = $LASTEXITCODE
           Pop-Location
           if ($publishExit -ne 0) { exit $publishExit }
-          Copy-Item -Recurse WebApp/dist "$OutDir/WebDist"
+          Copy-Item -Recurse src/web/dist "$OutDir/WebDist"
           if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
           if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
 
       - name: Package zip
         shell: pwsh
         run: |
-          Compress-Archive -Path Windows/dist/win-x64/* -DestinationPath Quillore-win-x64.zip -Force
+          Compress-Archive -Path src/windows/dist/win-x64/* -DestinationPath Quillore-win-x64.zip -Force
 
       - name: Upload Windows CI artifact
         uses: actions/upload-artifact@v4

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/AppIcon.iconset/icon_128x128@2x.png" width="96" height="96" alt="Quillore Icon" />
+  <img src="assets/AppIcon.iconset/icon_128x128@2x.png" width="96" height="96" alt="Quillore Icon" />
 </p>
 
 <h1 align="center">Quillore</h1>
@@ -64,8 +64,8 @@ quillore bib --col "LLM" -o refs.bib
 - **Privacy**: Papers, PDFs, notes, and search embeddings stay locally on your Mac, and semantic search runs 100% offline. Google Drive sync requests only the least-privilege `drive.file` scope (see the [Privacy Policy](https://quillore.nullskymc.site/privacy)).
 - **Build from source** (Xcode / macOS 26 SDK / Swift 6, Node.js 22+):
   ```bash
-  cd WebApp && npm ci && npm run build && cd ..
+  cd src/web && npm ci && npm run build && cd ../..
   make test && make install-cli
-  open Quillore.xcodeproj
+  open src/macos/Quillore.xcodeproj
   ```
 - Architecture & sync documentation: [`docs/README.md`](docs/README.md).

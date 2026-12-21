@@ -11,7 +11,7 @@ import {
 } from "../src/lib/pdfMode.ts"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const repo = path.resolve(here, "..", "..")
+const repo = path.resolve(here, "..", "..", "..")
 
 test("selectPdfRenderMode preserves native PDFKit on macOS and selects PDF.js on Windows/Linux/headless", () => {
   assert.equal(selectPdfRenderMode({ platform: "macos", nativeBridgeAvailable: true }), "native-pdfkit")
@@ -22,7 +22,7 @@ test("selectPdfRenderMode preserves native PDFKit on macOS and selects PDF.js on
 })
 
 test("PDF.js normalized [0,1] annotation overlay matches golden annotations-normalized.json with zero drift", () => {
-  const raw = fs.readFileSync(path.join(repo, "protocol", "fixtures", "annotations-normalized.json"), "utf8")
+  const raw = fs.readFileSync(path.join(repo, "src", "protocol", "fixtures", "annotations-normalized.json"), "utf8")
   const fixture = JSON.parse(raw) as {
     cases: {
       name: string

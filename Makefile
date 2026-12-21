@@ -1,4 +1,4 @@
-PACKAGE_PATH := Packages/QuilloreCore
+PACKAGE_PATH := src/core
 SIGN_IDENTITY ?= -
 
 .PHONY: test build-cli install-cli

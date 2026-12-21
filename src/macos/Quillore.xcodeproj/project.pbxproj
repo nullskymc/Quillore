@@ -170,7 +170,7 @@
 			);
 			mainGroup = QG0000000000000000000000;
 			packageReferences = (
-				QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */,
+				QA0000000000000000000001 /* XCLocalSwiftPackageReference "../core" */,
 			);
 			productRefGroup = QG1000000000000000000009 /* Products */;
 			projectDirPath = "";
@@ -395,16 +395,16 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */ = {
+		QA0000000000000000000001 /* XCLocalSwiftPackageReference "../core" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = Packages/QuilloreCore;
+			relativePath = ../core;
 		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		QA0000000000000000000002 /* QuilloreCore */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = QA0000000000000000000001 /* XCLocalSwiftPackageReference "Packages/QuilloreCore" */;
+			package = QA0000000000000000000001 /* XCLocalSwiftPackageReference "../core" */;
 			productName = QuilloreCore;
 		};
 /* End XCSwiftPackageProductDependency section */

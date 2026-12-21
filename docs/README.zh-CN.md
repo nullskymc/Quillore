@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../Assets/AppIcon.iconset/icon_128x128@2x.png" width="96" height="96" alt="Quillore Icon" />
+  <img src="../assets/AppIcon.iconset/icon_128x128@2x.png" width="96" height="96" alt="Quillore Icon" />
 </p>
 
 <h1 align="center">Quillore</h1>
@@ -64,8 +64,8 @@ quillore bib --col "LLM" -o refs.bib
 - **隐私安全**：文献元数据、PDF、笔记与检索索引全部保存在 Mac 本地，语义检索完全离线运行；Google Drive 同步仅申请最小权限 `drive.file`（详见[隐私政策](https://quillore.nullskymc.site/privacy)）。
 - **从源码构建**（需 Xcode / macOS 26 SDK / Swift 6、Node.js 22+）：
   ```bash
-  cd WebApp && npm ci && npm run build && cd ..
+  cd src/web && npm ci && npm run build && cd ../..
   make test && make install-cli
-  open Quillore.xcodeproj
+  open src/macos/Quillore.xcodeproj
   ```
 - 完整架构与同步设计文档：[`docs/README.md`](README.md)。

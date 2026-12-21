@@ -17,10 +17,15 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# WebApp (Preact / Vite)
-WebApp/node_modules/
-WebApp/dist/
-WebApp/.vite/
+# Web UI (Preact / Vite)
+src/web/node_modules/
+src/web/dist/
+src/web/.vite/
+
+# Windows (.NET / WinUI 3)
+src/windows/dist/
+src/windows/Quillore.Windows/bin/
+src/windows/Quillore.Windows/obj/
 
 # Local test vaults / credentials / logs
 .quillore-test-vault/

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copy the built reader into the app bundle. Finder does not launch with the
-# repo as the working directory, so the shell cannot rely on WebApp/dist on disk.
+# repo as the working directory, so the shell cannot rely on src/web/dist on disk.
 set -eu
 
 if [ -z "${SRCROOT:-}" ] || [ -z "${TARGET_BUILD_DIR:-}" ] || [ -z "${UNLOCALIZED_RESOURCES_FOLDER_PATH:-}" ]; then
@@ -8,11 +8,11 @@ if [ -z "${SRCROOT:-}" ] || [ -z "${TARGET_BUILD_DIR:-}" ] || [ -z "${UNLOCALIZE
   exit 1
 fi
 
-SRC="${SRCROOT}/WebApp/dist"
+SRC="${SRCROOT}/../web/dist"
 DEST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/WebApp"
 
 if [ ! -f "${SRC}/index.html" ]; then
-  echo "error: WebApp/dist/index.html is missing. Build the web UI before building Quillore (cd WebApp && npm run build)." >&2
+  echo "error: src/web/dist/index.html is missing. Build the web UI before building Quillore (cd src/web && npm run build)." >&2
   exit 1
 fi
 

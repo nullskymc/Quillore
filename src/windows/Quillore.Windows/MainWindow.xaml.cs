@@ -561,7 +561,7 @@ public sealed partial class MainWindow : Window
         if (Directory.Exists(bundled)) return bundled;
         while (dir is not null)
         {
-            var candidate = Path.Combine(dir.FullName, "WebApp", "dist");
+            var candidate = Path.Combine(dir.FullName, "src", "web", "dist");
             if (Directory.Exists(candidate)) return candidate;
             dir = dir.Parent;
         }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the quillore CLI from Packages/QuilloreCore and copy it to
+# Build the quillore CLI from src/core and copy it to
 # Quillore.app/Contents/Helpers/quillore.
 #
 # User script sandbox: this phase has to read the package (outside the normal
@@ -24,7 +24,7 @@ case "${CONFIGURATION:-Debug}" in
   *) SWIFT_CONFIG=debug ;;
 esac
 
-PKG="${SRCROOT}/Packages/QuilloreCore"
+PKG="${SRCROOT}/../core"
 SCRATCH="${DERIVED_FILE_DIR}/quillore-cli"
 DEST_DIR="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
 DEST="${DEST_DIR}/quillore"

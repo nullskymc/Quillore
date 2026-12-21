@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: WebApp/package-lock.json
+          cache-dependency-path: src/web/package-lock.json
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -45,13 +45,13 @@ jobs:
           swift --version
 
       - name: Build WebApp
-        working-directory: WebApp
+        working-directory: src/web
         run: |
           npm ci
           npm run build
 
       - name: Run OAuth Broker tests
-        working-directory: Services/oauth-broker
+        working-directory: src/server/oauth-broker
         run: python3 -m unittest test_broker.py -v
 
       - name: Run QuilloreCore tests
@@ -60,7 +60,7 @@ jobs:
       - name: Build Quillore.app (Release)
         run: |
           xcodebuild \
-            -project Quillore.xcodeproj \
+            -project src/macos/Quillore.xcodeproj \
             -scheme Quillore \
             -configuration Release \
             -derivedDataPath .derived \
@@ -113,10 +113,10 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: WebApp/package-lock.json
+          cache-dependency-path: src/web/package-lock.json
 
       - name: Build WebApp
-        working-directory: WebApp
+        working-directory: src/web
         run: |
           npm ci
           npm run build
@@ -130,8 +130,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $OutDir = "Windows/dist/win-x64"
-          Push-Location Windows
+          $OutDir = "src/windows/dist/win-x64"
+          Push-Location src/windows
           dotnet --info
           dotnet publish Quillore.Windows/Quillore.Windows.csproj `
             -c Release `
@@ -142,7 +142,7 @@ jobs:
           $publishExit = $LASTEXITCODE
           Pop-Location
           if ($publishExit -ne 0) { exit $publishExit }
-          Copy-Item -Recurse WebApp/dist "$OutDir/WebDist"
+          Copy-Item -Recurse src/web/dist "$OutDir/WebDist"
           if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
           if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
 
@@ -150,7 +150,7 @@ jobs:
         shell: pwsh
         run: |
           $Zip = "Quillore-${{ github.ref_name }}-win-x64.zip"
-          Compress-Archive -Path Windows/dist/win-x64/* -DestinationPath $Zip -Force
+          Compress-Archive -Path src/windows/dist/win-x64/* -DestinationPath $Zip -Force
           Get-Item $Zip | Format-List Name, Length
 
       - name: Attach Windows zip to GitHub Release
