@@ -20,16 +20,16 @@ public sealed class PostgresSyncClient
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
 
-    public async Task<JsonElement> StatusAsync(string endpoint, string jwt, CancellationToken ct = default)
+    public async Task<JsonElement> StatusAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
     {
-        return await PostRpcAsync(endpoint, jwt, "rpc/sync_status", new { }, ct);
+        return await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_status", new { }, ct);
     }
 
-    public async Task<object> SyncAsync(string endpoint, string jwt, CancellationToken ct = default)
+    public async Task<object> SyncAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
     {
         var deviceId = EnsureDeviceId();
-        var (pulled, nextSeq) = await PullAllAsync(endpoint, jwt, ct);
-        var pushed = await PushDirtyAsync(endpoint, jwt, deviceId, ct);
+        var (pulled, nextSeq) = await PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
+        var pushed = await PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
         return new { ok = true, pulled, pushed, seq = Math.Max(nextSeq, long.Parse(_db.GetSyncState("pg_last_seq", "0"))) };
     }
 
@@ -42,14 +42,14 @@ public sealed class PostgresSyncClient
         return created;
     }
 
-    private async Task<(int pulled, long seq)> PullAllAsync(string endpoint, string jwt, CancellationToken ct)
+    private async Task<(int pulled, long seq)> PullAllAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct)
     {
         long cursor = long.TryParse(_db.GetSyncState("pg_last_seq", "0"), out var c) ? c : 0;
         int total = 0;
 
         while (true)
         {
-            var res = await PostRpcAsync(endpoint, jwt, "rpc/sync_pull", new { p_since_seq = cursor, p_limit = 500 }, ct);
+            var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_pull", new { p_since_seq = cursor, p_limit = 500 }, ct);
             var nextSeq = res.GetProperty("nextSeq").GetInt64();
             var hasMore = res.GetProperty("hasMore").GetBoolean();
             var changes = res.GetProperty("changes");
@@ -239,7 +239,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
         return count;
     }
 
-    private async Task<int> PushDirtyAsync(string endpoint, string jwt, string deviceId, CancellationToken ct)
+    private async Task<int> PushDirtyAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string deviceId, CancellationToken ct)
     {
         var muts = new List<object>();
         var outboxIds = new List<long>();
@@ -317,7 +317,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 
         if (muts.Count == 0) return 0;
 
-        var res = await PostRpcAsync(endpoint, jwt, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = muts }, ct);
+        var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = muts }, ct);
         var serverSeq = res.GetProperty("serverSeq").GetInt64();
         var applied = res.GetProperty("applied");
         int count = 0;
@@ -343,21 +343,29 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
         return count;
     }
 
-    private async Task<JsonElement> PostRpcAsync(string endpoint, string jwt, string path, object body, CancellationToken ct)
+    private async Task<JsonElement> PostRpcAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string path, object body, CancellationToken ct)
     {
         var url = endpoint.TrimEnd('/') + "/" + path;
+        var payloadJson = JsonSerializer.Serialize(body);
+        var (status, text) = await SendAuthorizedAsync(url, await tokenProvider(false), payloadJson, ct);
+        if (status == System.Net.HttpStatusCode.Unauthorized && allowRetryOn401)
+            (status, text) = await SendAuthorizedAsync(url, await tokenProvider(true), payloadJson, ct);
+        if ((int)status < 200 || (int)status > 299)
+            throw new InvalidOperationException($"PostgreSQL sync HTTP {(int)status}: {text}");
+        using var doc = JsonDocument.Parse(text);
+        return doc.RootElement.Clone();
+    }
+
+    private async Task<(System.Net.HttpStatusCode status, string text)> SendAuthorizedAsync(string url, string jwt, string payloadJson, CancellationToken ct)
+    {
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+            Content = new StringContent(payloadJson, Encoding.UTF8, "application/json"),
         };
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt.Trim());
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var resp = await _http.SendAsync(req, ct);
-        var text = await resp.Content.ReadAsStringAsync(ct);
-        if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"PostgreSQL sync HTTP {(int)resp.StatusCode}: {text}");
-        using var doc = JsonDocument.Parse(text);
-        return doc.RootElement.Clone();
+        return (resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
     }
 
     private static void Exec(SqliteTransaction tx, string sql, params (string name, object? value)[] args)

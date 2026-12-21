@@ -664,19 +664,130 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
         }
     }
 
-    public (string? relPath, string? remoteObjectKey, string? sha256) GetAttachmentBlobInfo(string attachmentKey)
+    public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256) GetAttachmentBlobInfo(string attachmentKey)
     {
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT rel_path, remote_object_key, sha256 FROM attachments WHERE zotero_key = $k";
+            cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256 FROM attachments WHERE zotero_key = $k";
             cmd.Parameters.AddWithValue("$k", attachmentKey);
             using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (null, null, null);
+            if (!r.Read()) return (null, null, null, null);
             return (
                 r.IsDBNull(0) ? null : r.GetString(0),
                 r.IsDBNull(1) ? null : r.GetString(1),
-                r.IsDBNull(2) ? null : r.GetString(2));
+                r.IsDBNull(2) ? null : r.GetString(2),
+                r.IsDBNull(3) ? null : r.GetString(3));
+        }
+    }
+
+    public object CreateCollection(string name, string? parentKey)
+    {
+        var key = NewZoteroKey();
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ($k, $p, $n, 0, 'dirty', $t)";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.Parameters.AddWithValue("$p", (object?)parentKey ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$t", now);
+            cmd.ExecuteNonQuery();
+        }
+        return new { key, name, parentKey };
+    }
+
+    public void RenameCollection(string key, string name)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE collections SET name = $n, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$t", NowMs());
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public object CreateItem(JsonElement p)
+    {
+        var key = NewZoteroKey();
+        var title = p.TryGetProperty("title", out var ti) ? ti.GetString() ?? "" : "";
+        var itemType = p.TryGetProperty("kind", out var kd) ? kd.GetString() ?? "journalArticle" : "journalArticle";
+        int? year = p.TryGetProperty("year", out var yr) && yr.ValueKind == JsonValueKind.Number ? yr.GetInt32() : null;
+        var venue = p.TryGetProperty("venue", out var ve) && ve.ValueKind == JsonValueKind.String ? ve.GetString() : null;
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, year, venue, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.Parameters.AddWithValue("$it", itemType);
+            cmd.Parameters.AddWithValue("$ti", title);
+            cmd.Parameters.AddWithValue("$yr", (object?)year ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$ve", (object?)venue ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$fp", $"library/{key}");
+            cmd.Parameters.AddWithValue("$t", now);
+            cmd.ExecuteNonQuery();
+            RefreshFtsItem(null, key);
+        }
+        return new { key, title, kind = itemType, year = year ?? 0, venue = venue ?? "" };
+    }
+
+    public void UpdateItemState(JsonElement p)
+    {
+        var key = p.GetProperty("key").GetString()!;
+        lock (_lock)
+        {
+            if (p.TryGetProperty("starred", out var st) && (st.ValueKind == JsonValueKind.True || st.ValueKind == JsonValueKind.False))
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = "UPDATE items SET starred = $s, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$s", st.GetBoolean() ? 1 : 0);
+                cmd.Parameters.AddWithValue("$t", NowMs());
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+            if (p.TryGetProperty("readStatus", out var rs) && rs.ValueKind == JsonValueKind.String)
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = "UPDATE items SET read_status = $r, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$r", rs.GetString()!);
+                cmd.Parameters.AddWithValue("$t", NowMs());
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+        }
+    }
+
+    public void RestoreItem(string key)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE items SET trashed_at = NULL, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$t", NowMs());
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void UpdateAnnotation(JsonElement p)
+    {
+        var key = p.GetProperty("key").GetString()!;
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE annotations SET color = COALESCE($c, color), comment = COALESCE($m, comment), sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$c", p.TryGetProperty("color", out var cl) && cl.ValueKind == JsonValueKind.String ? cl.GetString()! : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$m", p.TryGetProperty("comment", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString()! : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$t", NowMs());
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.ExecuteNonQuery();
         }
     }
 

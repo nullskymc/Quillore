@@ -12,32 +12,37 @@ using WinRT.Interop;
 namespace Quillore.Windows;
 
 /// <summary>
-/// Native WinUI 3 + WebView2 host backed directly by in-process C# Core
-/// (VaultDatabase SQLite/FTS5 + PostgresSyncClient + S3BlobClient + DPAPI).
-/// Zero Rust dependency, zero Named Pipe child processes.
+/// Native WinUI 3 + WebView2 host backed directly by in-process C# Core:
+/// VaultDatabase (SQLite WAL + FTS5) + GoogleDriveClient (OAuth PKCE + Drive blobs + /auth/google JWT)
+/// + PostgresSyncClient + S3BlobClient + DPAPI. Zero Rust dependency.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
     private const string AppHost = "quillore.local";
     private const string AssetHost = "quillore-asset.local";
+    private const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
     private const string PgService = "com.nullskymc.quillore.postgres-sync";
     private const string S3Service = "com.nullskymc.quillore.s3";
 
     private readonly DpapiCredentialStore _credentials = new();
     private readonly S3BlobClient _blobs = new();
+    private readonly GoogleDriveClient _google;
+    private readonly string? _startQuery;
     private VaultDatabase _db;
     private PostgresSyncClient _pg;
     private bool _isReady;
 
-    public MainWindow() : this(DefaultVaultDir()) { }
+    public MainWindow() : this(DefaultVaultDir(), null) { }
 
-    public MainWindow(string vaultDir)
+    public MainWindow(string vaultDir, string? startQuery = null)
     {
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
         TrySetMicaBackdrop();
 
+        _startQuery = startQuery;
+        _google = new GoogleDriveClient(_credentials);
         _db = new VaultDatabase(vaultDir);
         _pg = new PostgresSyncClient(_db);
 
@@ -45,13 +50,11 @@ public sealed partial class MainWindow : Window
         _ = InitializeWebViewAsync();
     }
 
-    private static string DefaultVaultDir()
-    {
-        return Path.Combine(
+    private static string DefaultVaultDir() =>
+        Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Quillore",
             "Vault");
-    }
 
     private void TrySetMicaBackdrop()
     {
@@ -76,14 +79,16 @@ public sealed partial class MainWindow : Window
         core.WebResourceRequested += OnAssetRequested;
         core.WebMessageReceived += OnWebMessageReceived;
 
-        core.Navigate($"https://{AppHost}/index.html");
+        var url = string.IsNullOrEmpty(_startQuery)
+            ? $"https://{AppHost}/index.html"
+            : $"https://{AppHost}/index.html?{_startQuery}";
+        core.Navigate(url);
         _isReady = true;
     }
 
     private void EmitEvent(string eventName, object? payload)
     {
         if (!_isReady || WebView.CoreWebView2 is null) return;
-        // Exact envelope expected by WebApp/src/lib/transport.ts normalizeInboundMessage()
         var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
         DispatcherQueue.TryEnqueue(() => WebView.CoreWebView2.PostWebMessageAsJson(json));
     }
@@ -120,6 +125,161 @@ public sealed partial class MainWindow : Window
         {
             case "version":
                 return new { version = "0.8.0-win" };
+            case "settings.get":
+                return new
+                {
+                    appVersion = "0.8.0",
+                    appBuild = "win",
+                    vault = new
+                    {
+                        path = _db.VaultRoot,
+                        exists = Directory.Exists(_db.VaultRoot),
+                        isVault = File.Exists(_db.DbPath),
+                        cachePolicy = NullIfEmpty(_db.GetSyncState("cache_policy", "on_demand")),
+                        activeBlobBackend = NullIfEmpty(_db.GetSyncState("blob_backend")),
+                    },
+                };
+            case "settings.getLanguage":
+                return new { language = _db.GetSyncState("language", "zh-CN") };
+            case "settings.setLanguage":
+                _db.SetSyncState("language", p.TryGetProperty("language", out var lg) ? lg.GetString() ?? "zh-CN" : "zh-CN");
+                return new { ok = true };
+            case "settings.chooseVault":
+            {
+                var folder = await PickFolderAsync();
+                if (folder is null) return new { cancelled = true };
+                SwitchVault(folder);
+                return new { cancelled = false, path = folder, exists = true, isVault = File.Exists(_db.DbPath) };
+            }
+            case "settings.chooseBlobDirectory":
+            {
+                var folder = await PickFolderAsync();
+                return folder is null ? new { cancelled = true } : new { cancelled = false, path = folder };
+            }
+            case "settings.blobConfig":
+                return BuildBlobConfigReply();
+            case "settings.saveBlobConfig":
+            {
+                if (p.TryGetProperty("activeBlobBackend", out var ab))
+                {
+                    var val = ab.ValueKind == JsonValueKind.String ? ab.GetString() ?? "" : "";
+                    _db.SetSyncState("blob_backend", val == "none" ? "" : val);
+                }
+                if (p.TryGetProperty("cachePolicy", out var cp) && cp.ValueKind == JsonValueKind.String)
+                    _db.SetSyncState("cache_policy", cp.GetString() ?? "on_demand");
+                if (p.TryGetProperty("maxCacheGB", out var mc))
+                    _db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
+                if (p.TryGetProperty("localBlobPath", out var lp))
+                    _db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
+                    _db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
+                if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
+                    _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
+                if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
+                    _credentials.Delete(PgService, "jwt");
+                return BuildBlobConfigReply();
+            }
+            case "settings.testPostgresSync":
+            {
+                var url = p.TryGetProperty("postgresSyncURL", out var u) && u.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(u.GetString())
+                    ? u.GetString()!.Trim()
+                    : FirstNonEmpty(_db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                var manualTok = p.TryGetProperty("postgresSyncToken", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString())
+                    ? t.GetString()!.Trim()
+                    : null;
+                var (provider, mode) = ResolveSyncTokenProvider(url, manualTok);
+                var el = await _pg.StatusAsync(url, provider, mode == "google");
+                return new
+                {
+                    ok = true,
+                    schemaVersion = el.TryGetProperty("schemaVersion", out var sv) ? sv.GetInt32() : 2,
+                    latestSeq = el.TryGetProperty("latestSeq", out var ls) ? ls.GetInt64() : 0,
+                    serverTimeMs = el.TryGetProperty("serverTimeMs", out var st) ? st.GetInt64() : 0,
+                    userId = el.TryGetProperty("userId", out var uid) && uid.ValueKind == JsonValueKind.String ? uid.GetString() : null,
+                    authMode = mode,
+                };
+            }
+            case "settings.googleDriveStatus":
+            {
+                if (_google.HasRefreshToken && string.IsNullOrEmpty(_credentials.Get(GoogleDriveClient.Service, "accountEmail")))
+                    await _google.RefreshUserProfileAsync();
+                return _google.GetStatus();
+            }
+            case "settings.saveGoogleDriveClient":
+                return _google.SaveCustomClient(
+                    p.GetProperty("clientId").GetString() ?? "",
+                    p.TryGetProperty("clientSecret", out var cs) ? cs.GetString() : null);
+            case "settings.clearGoogleDriveClient":
+                return _google.ClearCustomClient();
+            case "sync.googleDriveLogin":
+            {
+                var status = await _google.LoginAsync();
+                if (string.IsNullOrEmpty(_db.GetSyncState("pg_sync_url")))
+                    _db.SetSyncState("pg_sync_url", DefaultPgSyncUrl);
+                if (string.IsNullOrEmpty(_db.GetSyncState("blob_backend")))
+                {
+                    _db.SetSyncState("blob_backend", "gdrive");
+                    _db.SetSyncState("cache_policy", "on_demand");
+                }
+                return status;
+            }
+            case "sync.googleDriveCancel":
+                _google.CancelLogin();
+                return new { cancelled = true };
+            case "sync.googleDriveLogout":
+                _google.Logout();
+                return _google.GetStatus();
+            case "sync.status":
+                return new { state = "idle", conflicts = 0, pending = 0, localSeq = _db.GetSyncState("pg_last_seq", "0") };
+            case "sync.runNow":
+            {
+                var url = FirstNonEmpty(_db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                var (provider, mode) = ResolveSyncTokenProvider(url, null);
+                EmitEvent("sync.status", new { state = "syncing" });
+                try
+                {
+                    var res = await _pg.SyncAsync(url, provider, mode == "google");
+                    EmitEvent("sync.status", new { state = "idle", conflicts = 0, pending = 0, lastSyncedAt = VaultDatabase.NowMs() });
+                    EmitEvent("vaultDidChange", new { });
+                    return res;
+                }
+                catch (Exception ex)
+                {
+                    EmitEvent("sync.status", new { state = "error", message = ex.Message });
+                    throw;
+                }
+            }
+            case "onboarding.inspect":
+            {
+                var def = DefaultVaultDir();
+                var empty = !Directory.Exists(def) || !Directory.EnumerateFileSystemEntries(def).Any();
+                long? free = null;
+                try { free = new DriveInfo(Path.GetPathRoot(def)!).AvailableFreeSpace; } catch { }
+                return new { defaultPath = def, locationEmpty = empty, freeBytes = free };
+            }
+            case "onboarding.chooseLocation":
+            {
+                var folder = await PickFolderAsync();
+                if (folder is null) return new { cancelled = true };
+                var empty = !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
+                return new { cancelled = false, path = folder, empty };
+            }
+            case "onboarding.createEmpty":
+            {
+                var target = p.TryGetProperty("path", out var pt) && !string.IsNullOrWhiteSpace(pt.GetString())
+                    ? pt.GetString()!
+                    : DefaultVaultDir();
+                SwitchVault(target);
+                return new { ok = true, path = target };
+            }
+            case "onboarding.openExisting":
+            {
+                var folder = await PickFolderAsync();
+                if (folder is null) return new { cancelled = true };
+                var isVault = File.Exists(Path.Combine(folder, ".quillore", "library.sqlite"));
+                if (isVault) SwitchVault(folder);
+                return new { cancelled = false, path = folder, exists = true, isVault };
+            }
             case "library.snapshot":
                 return _db.GetLibrarySnapshot();
             case "search.query":
@@ -128,54 +288,39 @@ public sealed partial class MainWindow : Window
                 return new { annotations = _db.ListAnnotations(p.GetProperty("attachmentKey").GetString()!) };
             case "annotations.create":
                 return _db.CreateAnnotation(p);
+            case "annotations.update":
+                _db.UpdateAnnotation(p);
+                return new { ok = true };
+            case "annotations.delete":
+                _db.DeleteEntity("annotations", "annotation", p.GetProperty("key").GetString()!);
+                return new { ok = true };
             case "notes.save":
                 return _db.SaveNote(p);
             case "notes.delete":
                 _db.DeleteEntity("notes", "note", p.GetProperty("key").GetString()!);
                 return new { ok = true };
+            case "collections.create":
+                return _db.CreateCollection(
+                    p.GetProperty("name").GetString() ?? "Collection",
+                    p.TryGetProperty("parentKey", out var pk) && pk.ValueKind == JsonValueKind.String ? pk.GetString() : null);
+            case "collections.rename":
+                _db.RenameCollection(p.GetProperty("key").GetString()!, p.GetProperty("name").GetString() ?? "");
+                return new { ok = true };
+            case "collections.delete":
+                _db.DeleteEntity("collections", "collection", p.GetProperty("key").GetString()!);
+                return new { ok = true };
+            case "items.create":
+                return _db.CreateItem(p);
+            case "items.updateState":
+                _db.UpdateItemState(p);
+                return new { ok = true };
+            case "items.restore":
+                _db.RestoreItem(p.GetProperty("key").GetString()!);
+                return new { ok = true };
             case "items.trash":
             case "items.purge":
                 _db.DeleteEntity("items", "item", p.GetProperty("key").GetString()!);
                 return new { ok = true };
-            case "settings.blobConfig":
-                return new
-                {
-                    activeBlobBackend = _db.GetSyncState("blob_backend"),
-                    postgresSyncURL = _db.GetSyncState("pg_sync_url"),
-                    postgresTokenConfigured = !string.IsNullOrEmpty(_credentials.Get(PgService, "jwt")),
-                };
-            case "settings.saveBlobConfig":
-                if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
-                    _db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
-                if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
-                    _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
-                if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
-                    _credentials.Delete(PgService, "jwt");
-                return new { ok = true };
-            case "settings.testPostgresSync":
-            {
-                var url = p.TryGetProperty("postgresSyncURL", out var u) && u.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(u.GetString())
-                    ? u.GetString()!
-                    : _db.GetSyncState("pg_sync_url");
-                var jwt = p.TryGetProperty("postgresSyncToken", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString())
-                    ? t.GetString()!
-                    : _credentials.Get(PgService, "jwt") ?? "";
-                return await _pg.StatusAsync(url, jwt);
-            }
-            case "sync.status":
-                return new { state = "idle", localSeq = _db.GetSyncState("pg_last_seq", "0") };
-            case "sync.runNow":
-            {
-                var url = _db.GetSyncState("pg_sync_url");
-                var jwt = _credentials.Get(PgService, "jwt") ?? "";
-                if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(jwt))
-                    throw new InvalidOperationException("PostgreSQL sync is not configured.");
-                EmitEvent("sync.status", new { state = "syncing" });
-                var res = await _pg.SyncAsync(url, jwt);
-                EmitEvent("sync.status", new { state = "idle" });
-                EmitEvent("vaultDidChange", new { });
-                return res;
-            }
             case "attachments.materialize":
             {
                 var key = p.GetProperty("attachmentKey").GetString()!;
@@ -190,6 +335,25 @@ public sealed partial class MainWindow : Window
                 var attKey = _db.ImportLocalPdf(itemKey, picked);
                 return new { cancelled = false, attachmentKey = attKey };
             }
+            case "window.openReader":
+            {
+                var itemKey = p.TryGetProperty("itemKey", out var ik) ? ik.GetString() ?? "" : "";
+                var query = $"standalone=1&item={Uri.EscapeDataString(itemKey)}";
+                if (p.TryGetProperty("page", out var pg) && pg.ValueKind == JsonValueKind.Number)
+                    query += $"&page={pg.GetInt32()}";
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    var reader = new MainWindow(_db.VaultRoot, query);
+                    reader.Activate();
+                });
+                return new { opened = true };
+            }
+            case "window.setTitle":
+                Title = p.TryGetProperty("title", out var tt) ? tt.GetString() ?? "Quillore" : "Quillore";
+                return new { ok = true };
+            case "window.close":
+                Close();
+                return new { ok = true };
             case "system.openExternal":
             {
                 var target = p.GetProperty("url").GetString()!;
@@ -208,20 +372,51 @@ public sealed partial class MainWindow : Window
                 }
                 return new { ok = true };
             }
-            case "window.setTitle":
-                Title = p.TryGetProperty("title", out var tt) ? tt.GetString() ?? "Quillore" : "Quillore";
-                return new { ok = true };
-            case "window.close":
-                Close();
-                return new { ok = true };
             default:
                 throw new NotSupportedException($"Method not implemented on Windows: {method}");
         }
     }
 
+    private object BuildBlobConfigReply()
+    {
+        var tokenSet = !string.IsNullOrEmpty(_credentials.Get(PgService, "jwt"));
+        var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
+        double? maxGb = double.TryParse(_db.GetSyncState("max_cache_gb"), out var g) ? g : null;
+        return new
+        {
+            activeBlobBackend = NullIfEmpty(_db.GetSyncState("blob_backend")) ?? "none",
+            cachePolicy = NullIfEmpty(_db.GetSyncState("cache_policy")) ?? "on_demand",
+            maxCacheGB = maxGb,
+            localBlobPath = NullIfEmpty(_db.GetSyncState("local_blob_path")),
+            postgresSyncURL = NullIfEmpty(_db.GetSyncState("pg_sync_url")),
+            postgresTokenConfigured = tokenSet,
+            postgresAuthMode = authMode,
+        };
+    }
+
+    private (Func<bool, Task<string>> provider, string mode) ResolveSyncTokenProvider(string endpoint, string? manualOverride)
+    {
+        if (!string.IsNullOrWhiteSpace(manualOverride))
+            return (_ => Task.FromResult(manualOverride.Trim()), "token");
+        if (_google.HasRefreshToken)
+            return (force => _google.ExchangeForSyncJwtAsync(endpoint, force), "google");
+        var saved = _credentials.Get(PgService, "jwt");
+        if (!string.IsNullOrWhiteSpace(saved))
+            return (_ => Task.FromResult(saved.Trim()), "token");
+        throw new InvalidOperationException("Please sign in with Google under Account & Sync first.");
+    }
+
+    private void SwitchVault(string newVaultDir)
+    {
+        _db.Dispose();
+        _db = new VaultDatabase(newVaultDir);
+        _pg = new PostgresSyncClient(_db);
+        EmitEvent("vaultDidChange", new { });
+    }
+
     private async Task EnsureAttachmentDownloadedAsync(string attachmentKey)
     {
-        var (rel, remoteKey, _) = _db.GetAttachmentBlobInfo(attachmentKey);
+        var (rel, remoteKey, providerId, _) = _db.GetAttachmentBlobInfo(attachmentKey);
         if (string.IsNullOrEmpty(rel)) throw new FileNotFoundException($"Attachment not found: {attachmentKey}");
         var localPath = _db.ResolveSafePath(rel);
         if (File.Exists(localPath))
@@ -229,15 +424,35 @@ public sealed partial class MainWindow : Window
             _db.MarkAttachmentLocal(attachmentKey);
             return;
         }
-        if (string.IsNullOrEmpty(remoteKey)) throw new FileNotFoundException($"Attachment has no remote blob key: {attachmentKey}");
 
-        var endpoint = _credentials.Get(S3Service, "endpoint") ?? throw new InvalidOperationException("S3 endpoint missing");
-        var region = _credentials.Get(S3Service, "region") ?? "auto";
-        var bucket = _credentials.Get(S3Service, "bucket") ?? throw new InvalidOperationException("S3 bucket missing");
-        var accessKey = _credentials.Get(S3Service, "accessKeyId") ?? throw new InvalidOperationException("S3 access key missing");
-        var secretKey = _credentials.Get(S3Service, "secretAccessKey") ?? throw new InvalidOperationException("S3 secret key missing");
+        var backend = _db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "");
+        byte[] bytes;
+        if (backend == "gdrive")
+        {
+            bytes = await _google.DownloadFileAsync(providerId, remoteKey);
+        }
+        else if (backend == "local")
+        {
+            var localRoot = _db.GetSyncState("local_blob_path");
+            if (string.IsNullOrEmpty(localRoot) || string.IsNullOrEmpty(remoteKey))
+                throw new FileNotFoundException($"Local blob missing for {attachmentKey}");
+            bytes = await _blobs.GetFromLocalAsync(localRoot, remoteKey);
+        }
+        else if (backend == "s3")
+        {
+            if (string.IsNullOrEmpty(remoteKey)) throw new FileNotFoundException($"Missing remote object key for {attachmentKey}");
+            var endpoint = _credentials.Get(S3Service, "endpoint") ?? throw new InvalidOperationException("S3 endpoint missing");
+            var region = _credentials.Get(S3Service, "region") ?? "auto";
+            var bucket = _credentials.Get(S3Service, "bucket") ?? throw new InvalidOperationException("S3 bucket missing");
+            var accessKey = _credentials.Get(S3Service, "accessKeyId") ?? throw new InvalidOperationException("S3 access key missing");
+            var secretKey = _credentials.Get(S3Service, "secretAccessKey") ?? throw new InvalidOperationException("S3 secret key missing");
+            bytes = await _blobs.GetObjectAsync(endpoint, region, bucket, remoteKey, accessKey, secretKey);
+        }
+        else
+        {
+            throw new InvalidOperationException("No cloud storage backend configured for attachment downloads.");
+        }
 
-        var bytes = await _blobs.GetObjectAsync(endpoint, region, bucket, remoteKey, accessKey, secretKey);
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
         await File.WriteAllBytesAsync(localPath, bytes);
         _db.MarkAttachmentLocal(attachmentKey);
@@ -325,9 +540,19 @@ public sealed partial class MainWindow : Window
         var picker = new FileOpenPicker();
         picker.FileTypeFilter.Add(".pdf");
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        var file = await picker.PickSingleFileAsync();
-        return file?.Path;
+        return (await picker.PickSingleFileAsync())?.Path;
     }
+
+    private async Task<string?> PickFolderAsync()
+    {
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        return (await picker.PickSingleFolderAsync())?.Path;
+    }
+
+    private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    private static string FirstNonEmpty(string? a, string b) => !string.IsNullOrWhiteSpace(a) ? a.Trim() : b;
 
     private static string FindWebDist()
     {

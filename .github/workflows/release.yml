@@ -100,3 +100,64 @@ jobs:
           name: Quillore-${{ github.ref_name }}
           path: Quillore-${{ github.ref_name }}.dmg
           if-no-files-found: error
+
+  build-windows:
+    name: Build and publish (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: WebApp/package-lock.json
+
+      - name: Build WebApp
+        working-directory: WebApp
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish Quillore.Windows (win-x64)
+        shell: pwsh
+        run: |
+          $OutDir = "Windows/dist/win-x64"
+          dotnet publish Windows/Quillore.Windows/Quillore.Windows.csproj `
+            -c Release `
+            -p:Platform=x64 `
+            -r win-x64 `
+            --self-contained true `
+            -o $OutDir
+          Copy-Item -Recurse WebApp/dist "$OutDir/WebDist"
+          if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
+          if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          $Zip = "Quillore-${{ github.ref_name }}-win-x64.zip"
+          Compress-Archive -Path Windows/dist/win-x64/* -DestinationPath $Zip -Force
+          Get-Item $Zip | Format-List Name, Length
+
+      - name: Attach Windows zip to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Quillore-${{ github.ref_name }}-win-x64.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quillore-${{ github.ref_name }}-win-x64
+          path: Quillore-${{ github.ref_name }}-win-x64.zip
+          if-no-files-found: error
