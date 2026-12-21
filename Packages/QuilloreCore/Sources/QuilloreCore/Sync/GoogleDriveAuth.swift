@@ -154,6 +154,8 @@ public enum GoogleDriveOAuth {
         try keychain.deletePassword(service: service, account: GoogleDriveKeychainAccount.refreshToken)
         try keychain.deletePassword(service: service, account: GoogleDriveKeychainAccount.accessTokenExpiresAt)
         try keychain.deletePassword(service: service, account: GoogleDriveKeychainAccount.rootFolderId)
+        try keychain.deletePassword(service: service, account: GoogleDriveKeychainAccount.accountEmail)
+        try keychain.deletePassword(service: service, account: GoogleDriveKeychainAccount.accountName)
     }
 }
 
@@ -210,6 +212,8 @@ public enum GoogleDriveKeychainAccount {
     public static let accessTokenExpiresAt = "accessTokenExpiresAt"
     public static let clientId = "clientId"
     public static let clientSecret = "clientSecret"
+    public static let accountEmail = "accountEmail"
+    public static let accountName = "accountName"
 }
 
 public struct GoogleDriveOAuthConfiguration: Sendable, Equatable {
@@ -810,6 +814,36 @@ public actor GoogleDriveAuthenticator {
         )
     }
 
+    /// Fetches the signed-in Google account email and display name from Drive's `about` endpoint
+    /// and caches them in the credential store. Non-fatal when offline.
+    public func fetchUserProfile() async -> (email: String?, displayName: String?) {
+        let tokenProvider = makeTokenProvider()
+        guard let token = try? await tokenProvider.accessToken(),
+              let url = URL(string: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)") else {
+            return (nil, nil)
+        }
+        guard let response = try? await transport.send(HTTPRequest(
+            method: "GET",
+            url: url,
+            headers: ["Authorization": "Bearer \(token)", "Accept": "application/json"]
+        )), response.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+              let user = root["user"] as? [String: Any] else {
+            return (nil, nil)
+        }
+        let email = (user["emailAddress"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (user["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEmail = email.flatMap { $0.isEmpty ? nil : $0 }
+        let cleanName = name.flatMap { $0.isEmpty ? nil : $0 }
+        if let cleanEmail {
+            try? keychain.setPassword(service: service, account: GoogleDriveKeychainAccount.accountEmail, value: cleanEmail)
+        }
+        if let cleanName {
+            try? keychain.setPassword(service: service, account: GoogleDriveKeychainAccount.accountName, value: cleanName)
+        }
+        return (cleanEmail, cleanName)
+    }
+
     /// Deletes saved Drive credentials. Remote revoke is off unless `revokeRemoteToken` is true.
     public func logout(revokeRemoteToken: Bool = false) async throws {
         let refresh = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.refreshToken)
@@ -952,6 +986,8 @@ public actor GoogleDriveAuthenticator {
             GoogleDriveKeychainAccount.clientId,
             GoogleDriveKeychainAccount.clientSecret,
             GoogleDriveKeychainAccount.rootFolderId,
+            GoogleDriveKeychainAccount.accountEmail,
+            GoogleDriveKeychainAccount.accountName,
         ] {
             try keychain.deletePassword(service: service, account: account)
         }

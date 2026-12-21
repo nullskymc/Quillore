@@ -137,7 +137,35 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
     setError("")
     try {
       await callBridge("sync.googleDriveLogin", {}, 0)
-      await callBridge("settings.saveBlobConfig", { activeBlobBackend: "gdrive", cachePolicy: "full" }, 15_000)
+      await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: "gdrive",
+        cachePolicy: "on_demand",
+        postgresSyncURL: "https://quillore-sync.nullskymc.site",
+      }, 15_000)
+      void callBridge("sync.runNow", {}, 0).catch(() => undefined)
+      onDone()
+    } catch (reason) {
+      setError(present(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function signInAndRestore() {
+    if (busy || preview) return
+    setBusy(true)
+    setError("")
+    try {
+      const targetPath = path.trim()
+      if (targetPath && locationEmpty) {
+        await callBridge("onboarding.createEmpty", { path: targetPath }, 60_000)
+      }
+      await callBridge("sync.googleDriveLogin", {}, 0)
+      await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: "gdrive",
+        cachePolicy: "on_demand",
+        postgresSyncURL: "https://quillore-sync.nullskymc.site",
+      }, 15_000)
       void callBridge("sync.runNow", {}, 0).catch(() => undefined)
       onDone()
     } catch (reason) {
@@ -156,7 +184,10 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
             <p className="ob-sub">{t("onboardingWelcomeSub")}</p>
             {error ? <p className="ob-error">{error}</p> : null}
             <div className="ob-actions">
-              <button type="button" className="settings-primary" onClick={() => go("location")} disabled={busy}>
+              <button type="button" className="settings-primary" onClick={() => void signInAndRestore()} disabled={busy}>
+                {busy ? t("connecting") : t("onboardingSignInRestore")}
+              </button>
+              <button type="button" className="tool-btn" onClick={() => go("location")} disabled={busy}>
                 {t("createNewLibrary")}
               </button>
               <button type="button" className="tool-btn" onClick={() => void openExistingVault()} disabled={busy}>

@@ -493,3 +493,12 @@ export function PanelRightIcon(props: IconProps) {
     </Svg>
   )
 }
+
+export function UserIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="9" cy="6.25" r="2.9" />
+      <path d="M3.75 14.75 C4.25 11.75 6.35 10.25 9 10.25 C11.65 10.25 13.75 11.75 14.25 14.75" />
+    </Svg>
+  )
+}

@@ -1,5 +1,11 @@
 import Foundation
 
+// MARK: - Defaults
+
+public enum PostgresSyncDefaults {
+    public static let defaultEndpoint = "https://quillore-sync.nullskymc.site"
+}
+
 // MARK: - Errors
 
 public enum PostgresSyncError: Error, Equatable, Sendable, LocalizedError, CustomStringConvertible {

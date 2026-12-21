@@ -3,7 +3,7 @@ import { bridgeAvailable, callBridge, setSyncStatusListener } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollections } from "./library"
 import type { SortBy, SortDir } from "./library"
 import { libraryPhase } from "./library-data"
-import type { DeepLinkPayload, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
+import type { DeepLinkPayload, GoogleDriveStatus, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
 
 export { includeSubcollections, toggleIncludeSubcollections }
 export type { SortBy }
@@ -326,14 +326,18 @@ function parseSyncStatus(payload: unknown): SyncStatus | null {
 
 export const focusMode = signal(false)
 export const settingsOpen = signal(false)
+export const settingsInitialSection = signal<string | null>(null)
+export const accountStatus = signal<GoogleDriveStatus | null>(null)
 export const conflictsModalOpen = signal(false)
 
-export function openSettings(): void {
+export function openSettings(section?: string): void {
+  settingsInitialSection.value = section ?? null
   settingsOpen.value = true
 }
 
 export function closeSettings(): void {
   settingsOpen.value = false
+  settingsInitialSection.value = null
 }
 
 /** The paper this reader window shows. Always null in the main browse window. */

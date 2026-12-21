@@ -2,7 +2,7 @@ import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t, type MessageKey } from "../i18n"
-import { closeSettings } from "../state"
+import { closeSettings, accountStatus, settingsInitialSection } from "../state"
 import type {
   BlobSettings,
   CLIStatus,
@@ -21,8 +21,10 @@ import {
   SparklesIcon,
   StorageIcon,
   TerminalIcon,
+  UserIcon,
 } from "./Icons"
 import { AboutSection } from "./settings/AboutSection"
+import { AccountSection } from "./settings/AccountSection"
 import { CLISection } from "./settings/CLISection"
 import { GeneralSection } from "./settings/GeneralSection"
 import { LibrarySection } from "./settings/LibrarySection"
@@ -31,7 +33,7 @@ import { presentError } from "./settings/SettingsPrimitives"
 import { StorageSection } from "./settings/StorageSection"
 import "./settings/settings.css"
 
-type SettingsSectionId = "general" | "library" | "storage" | "search" | "cli" | "about"
+type SettingsSectionId = "account" | "general" | "library" | "storage" | "search" | "cli" | "about"
 
 type SectionMeta = {
   id: SettingsSectionId
@@ -41,6 +43,12 @@ type SectionMeta = {
 }
 
 const sectionGroups: { groupKey: MessageKey; items: SectionMeta[] }[] = [
+  {
+    groupKey: "settingsGroupAccount",
+    items: [
+      { id: "account", labelKey: "settingsAccount", descKey: "settingsAccountDesc", icon: () => <UserIcon size={15} /> },
+    ],
+  },
   {
     groupKey: "settingsGroupPreferences",
     items: [
@@ -87,7 +95,10 @@ function vaultFromChoice(result: VaultChoiceResult): VaultStatus {
 export function SettingsPanel() {
   const inApp = bridgeAvailable()
   const dialog = useRef<HTMLDivElement>(null)
-  const [section, setSection] = useState<SettingsSectionId>("general")
+  const initial = settingsInitialSection.value as SettingsSectionId | null
+  const [section, setSection] = useState<SettingsSectionId>(
+    initial && allSections.some((item) => item.id === initial) ? initial : "account",
+  )
   const [appVersion, setAppVersion] = useState<string | null>(null)
   const [appBuild, setAppBuild] = useState<string | null>(null)
   const [gitCommit, setGitCommit] = useState<string | null>(null)
@@ -146,7 +157,10 @@ export function SettingsPanel() {
       })
     void callBridge("settings.googleDriveStatus")
       .then((result) => {
-        if (!cancelled) setDrive(result as GoogleDriveStatus)
+        if (cancelled) return
+        const typed = result as GoogleDriveStatus
+        setDrive(typed)
+        accountStatus.value = typed
       })
       .catch(() => undefined)
     void callBridge("settings.blobConfig")
@@ -204,6 +218,9 @@ export function SettingsPanel() {
   function navDotTone(id: SettingsSectionId): "ok" | "warn" | "accent" | null {
     if (!inApp || !loaded) return null
     switch (id) {
+      case "account":
+        if (drive.state !== "signedIn" || drive.reloginRequired) return "warn"
+        return null
       case "library":
         if (vault.path && (!vault.exists || !vault.isVault)) return "warn"
         return null
@@ -303,6 +320,30 @@ export function SettingsPanel() {
               <p className="settings-copy">{t("loadingSettings")}</p>
             ) : null}
 
+            {section === "account" ? (
+              <AccountSection
+                locked={locked}
+                drive={drive}
+                blob={blob}
+                onDriveChange={(next) => {
+                  setDrive(next)
+                  accountStatus.value = next
+                }}
+                onBlobReload={(next) => {
+                  setBlob(next)
+                  setSavedBlob(next)
+                  setVault((prev) => ({
+                    ...prev,
+                    activeBlobBackend: next.activeBlobBackend ?? null,
+                    cachePolicy: next.cachePolicy ?? null,
+                  }))
+                }}
+                onNavigate={selectSection}
+                onError={setFormError}
+                error={formError}
+              />
+            ) : null}
+
             {section === "general" ? <GeneralSection /> : null}
 
             {loaded && section === "library" ? (
@@ -334,6 +375,7 @@ export function SettingsPanel() {
                   }))
                 }}
                 onDriveChange={setDrive}
+                onNavigate={selectSection}
                 onError={setFormError}
                 error={formError}
               />

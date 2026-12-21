@@ -247,12 +247,28 @@ struct GoogleDriveSettingsStatus: Encodable, Equatable {
     var relayHost: String?
     var clientSecretSet: Bool
     var reloginRequired: Bool
+    var email: String?
+    var displayName: String?
 }
 
 enum GoogleDriveSettingsBridge {
-    static func status() -> SettingsReply {
+    static func status() async -> SettingsReply {
         do {
-            return .success(try current())
+            let keychain = QuilloreCredentials.production()
+            var reply = try current(keychain: keychain)
+            if reply.state == "signedIn" && (reply.email == nil || reply.email?.isEmpty == true) {
+                if let resolved = try? GoogleDriveOAuth.resolve(keychain: keychain, service: service) {
+                    let authenticator = GoogleDriveAuthenticator.production(
+                        configuration: resolved.oauthConfiguration(),
+                        transport: URLSessionHTTPTransport(),
+                        openURL: { _ in }
+                    )
+                    let profile = await authenticator.fetchUserProfile()
+                    reply.email = profile.email ?? reply.email
+                    reply.displayName = profile.displayName ?? reply.displayName
+                }
+            }
+            return .success(reply)
         } catch {
             return .failure(error)
         }
@@ -292,7 +308,37 @@ enum GoogleDriveSettingsBridge {
     static func login() async -> SettingsReply {
         do {
             _ = try await GoogleDriveLoginSession.shared.login()
-            return .success(try current())
+            let keychain = QuilloreCredentials.production()
+            // Best-effort profile cache
+            if let resolved = try? GoogleDriveOAuth.resolve(keychain: keychain, service: service) {
+                let authenticator = GoogleDriveAuthenticator.production(
+                    configuration: resolved.oauthConfiguration(),
+                    transport: URLSessionHTTPTransport(),
+                    openURL: { _ in }
+                )
+                _ = await authenticator.fetchUserProfile()
+            }
+            // Auto-enable default cloud metadata sync + Google Drive attachments when not yet configured
+            if let path = QuilloreVaultRoot.currentPath() {
+                let root = URL(fileURLWithPath: path, isDirectory: true)
+                let inspected = VaultInspector.inspect(path)
+                if inspected.isVault, var cfg = try? VaultBlobConfig.load(vaultRoot: root) {
+                    var changed = false
+                    if cfg.postgresSyncURL == nil || cfg.postgresSyncURL?.isEmpty == true {
+                        cfg.postgresSyncURL = PostgresSyncDefaults.defaultEndpoint
+                        changed = true
+                    }
+                    if cfg.activeBlobBackend == nil || cfg.activeBlobBackend?.isEmpty == true {
+                        cfg.activeBlobBackend = "gdrive"
+                        cfg.cachePolicy = "on_demand"
+                        changed = true
+                    }
+                    if changed {
+                        try? cfg.save(vaultRoot: root)
+                    }
+                }
+            }
+            return .success(try current(keychain: keychain))
         } catch {
             return .failure(error)
         }
@@ -336,6 +382,8 @@ enum GoogleDriveSettingsBridge {
         let secret = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.clientSecret) ?? ""
         let refresh = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.refreshToken) ?? ""
         let root = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.rootFolderId) ?? ""
+        let email = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.accountEmail)
+        let displayName = try keychain.copyPassword(service: service, account: GoogleDriveKeychainAccount.accountName)
         let resolved = GoogleDriveOAuth.resolve(storedClientId: clientID, storedClientSecret: secret, explicit: .builtIn)
         let state = refresh.isEmpty ? "signedOut" : "signedIn"
         let relayHost = resolved.mode == .builtIn ? (resolved.tokenEndpoint.host ?? GoogleDriveOAuth.relayHost) : nil
@@ -347,7 +395,9 @@ enum GoogleDriveSettingsBridge {
             clientMode: resolved.mode.rawValue,
             relayHost: relayHost,
             clientSecretSet: resolved.mode == .custom && !secret.isEmpty,
-            reloginRequired: false
+            reloginRequired: false,
+            email: email.flatMap { $0.isEmpty ? nil : $0 },
+            displayName: displayName.flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 

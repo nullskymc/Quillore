@@ -333,6 +333,8 @@ export type GoogleDriveStatus = {
   relayHost?: string | null
   clientSecretSet?: boolean
   reloginRequired?: boolean
+  email?: string | null
+  displayName?: string | null
 }
 
 export type BlobSettings = {

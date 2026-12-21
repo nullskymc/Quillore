@@ -31,6 +31,7 @@ import {
 } from "../library"
 import { itemsSignal, libraryPhase, vaultName } from "../library-data"
 import {
+  accountStatus,
   clearTagFilters,
   conflictsModalOpen,
   focusMode,
@@ -41,7 +42,7 @@ import {
   syncStatus,
   toggleTagFilter,
 } from "../state"
-import type { Collection, SyncStatus } from "../types"
+import type { Collection, GoogleDriveStatus, SyncStatus } from "../types"
 import { isIdentifierTag } from "../venue-tags"
 import { openContextMenu } from "./ContextMenu"
 import {
@@ -59,6 +60,7 @@ import {
   SyncIcon,
   TrashIcon,
   TrayIcon,
+  UserIcon,
 } from "./Icons"
 
 const openCollections = signal<Record<string, boolean>>({})
@@ -528,10 +530,24 @@ export function Collections() {
         if (row.state) syncStatus.value = { ...syncStatus.value, ...row, conflicts: row.conflicts ?? 0, pending: row.pending ?? 0 }
       })
       .catch(() => undefined)
+    void callBridge("settings.googleDriveStatus")
+      .then((result) => {
+        if (!cancelled && result && typeof result === "object") {
+          accountStatus.value = result as GoogleDriveStatus
+        }
+      })
+      .catch(() => undefined)
     return () => {
       cancelled = true
     }
   }, [])
+
+  const account = accountStatus.value
+  const accountSignedIn = account?.state === "signedIn"
+  const accountLabel = accountSignedIn
+    ? (account?.displayName?.trim() || account?.email?.trim() || t("accountConnectedFallback"))
+    : t("sidebarSignInBtn")
+  const accountInitial = (accountLabel[0] || "G").toUpperCase()
 
   return (
     <nav className="pane sidebar" aria-label={t("collections")}>
@@ -589,6 +605,22 @@ export function Collections() {
         <CollectionTree parentKey={null} depth={0} />
       </div>
       <SidebarTagPanel />
+      <button
+        type="button"
+        className={accountSignedIn ? "sidebar-account signed-in" : "sidebar-account"}
+        onClick={() => openSettings("account")}
+        title={accountSignedIn ? (account?.email || accountLabel) : t("sidebarSignInTitle")}
+      >
+        <span className="sidebar-account-avatar" aria-hidden="true">
+          {accountSignedIn ? accountInitial : <UserIcon size={13} />}
+        </span>
+        <span className="sidebar-account-copy">
+          <span className="sidebar-account-name">{accountLabel}</span>
+          {accountSignedIn && account?.displayName?.trim() && account?.email?.trim() ? (
+            <span className="sidebar-account-sub">{account.email.trim()}</span>
+          ) : null}
+        </span>
+      </button>
       <footer className="sidebar-foot">
         <SyncStatusBlock phase={phase} count={count} version={version} />
         <button type="button" className="icon-btn settings-launch" title={t("settingsTitleShortcut")} aria-label={t("settings")} onClick={() => openSettings()}>

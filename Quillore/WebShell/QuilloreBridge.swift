@@ -137,7 +137,7 @@ final class QuilloreBridge: NSObject {
                 self.deliver(.success(BlobDirectoryChoice(cancelled: false, path: path)), id: requestID)
             }
         case "settings.googleDriveStatus":
-            finish(id) { GoogleDriveSettingsBridge.status() }
+            finish(id) { await GoogleDriveSettingsBridge.status() }
         case "settings.saveGoogleDriveClient":
             let request = GoogleClientRequest(params)
             finish(id) { GoogleDriveSettingsBridge.saveClient(request) }
