@@ -258,6 +258,12 @@
   color: #fff;
 }
 
+@media (prefers-color-scheme: dark) {
+  .pdf-js-btn.is-active {
+    color: #101012;
+  }
+}
+
 .pdf-js-btn:disabled {
   opacity: 0.45;
   cursor: default;
@@ -303,20 +309,35 @@
 .pdf-js-swatch-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
 }
 
 .pdf-js-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pdf-js-swatch-dot {
+  display: block;
   width: 14px;
   height: 14px;
   border-radius: 999px;
   border: 1.5px solid rgba(0, 0, 0, 0.22);
-  padding: 0;
-  cursor: pointer;
+  background-color: var(--swatch-color, transparent);
 }
 
-.pdf-js-swatch.is-selected {
-  outline: 2px solid var(--accent, #2563eb);
+.pdf-js-swatch.is-selected .pdf-js-swatch-dot {
+  outline: 2px solid var(--focus-ring, #2f55c4);
   outline-offset: 1px;
 }
 
