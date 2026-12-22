@@ -113,6 +113,15 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Run Windows tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet test src/windows/Quillore.Core.Tests/Quillore.Core.Tests.csproj -c Release --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test src/windows/Quillore.Cli.Tests/Quillore.Cli.Tests.csproj -c Release --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish Quillore.Windows (win-x64)
         shell: pwsh
         run: |
@@ -120,6 +129,7 @@ jobs:
           $OutDir = "src/windows/dist/win-x64"
           Push-Location src/windows
           dotnet --info
+          if (Test-Path "dist/cli-stage-x64") { Remove-Item -Recurse -Force "dist/cli-stage-x64" }
           dotnet publish Quillore.Windows/Quillore.Windows.csproj `
             -c Release `
             -p:Platform=x64 `
@@ -133,6 +143,18 @@ jobs:
               -p:Platform=x64 `
               -r win-x64 `
               --self-contained true `
+              -o dist/cli-stage-x64
+            $publishExit = $LASTEXITCODE
+          }
+          if ($publishExit -eq 0) {
+            foreach ($f in @("quillore-cli.exe", "quillore-cli.dll", "quillore-cli.deps.json", "quillore-cli.runtimeconfig.json")) {
+              Copy-Item -Force "dist/cli-stage-x64/$f" "dist/win-x64/$f"
+            }
+            Remove-Item -Recurse -Force "dist/cli-stage-x64"
+            if (Test-Path "dist/win-x64/cli") { Remove-Item -Recurse -Force "dist/win-x64/cli" }
+            dotnet build Quillore.Cli.Launcher/Quillore.Cli.Launcher.csproj `
+              -c Release `
+              -p:Platform=x64 `
               -o dist/win-x64/cli
             $publishExit = $LASTEXITCODE
           }
@@ -140,13 +162,63 @@ jobs:
           if ($publishExit -ne 0) { exit $publishExit }
           Copy-Item -Recurse src/web/dist "$OutDir/WebDist"
           if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
+          if (-not (Test-Path "$OutDir/quillore-cli.exe")) { throw "Missing quillore-cli.exe" }
           if (-not (Test-Path "$OutDir/cli/quillore.exe")) { throw "Missing cli/quillore.exe" }
           if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
+
+      - name: Smoke-test packaged CLI and verify runtime deduplication
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $OutDir = Resolve-Path "src/windows/dist/win-x64"
+          $CliExe = Join-Path $OutDir "cli\quillore.exe"
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $CliExe
+          $psi.Arguments = "--version --json"
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.UseShellExecute = $false
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $ms = [System.IO.MemoryStream]::new()
+          $proc.StandardOutput.BaseStream.CopyTo($ms)
+          $stderr = $proc.StandardError.ReadToEnd()
+          $proc.WaitForExit()
+          if ($proc.ExitCode -ne 0) { throw "cli/quillore.exe --version --json failed with exit $($proc.ExitCode): $stderr" }
+
+          $bytes = $ms.ToArray()
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw "cli/quillore.exe emitted a UTF-8 BOM"
+          }
+          $doc = [System.Text.Json.JsonDocument]::Parse([System.Text.Encoding]::UTF8.GetString($bytes))
+          $version = $doc.RootElement.GetProperty("version").GetString()
+          if ([string]::IsNullOrWhiteSpace($version)) { throw "Empty version in JSON output" }
+          Write-Host "Packaged CLI smoke check passed: version=$version"
+
+          foreach ($dll in @("coreclr.dll", "hostfxr.dll", "onnxruntime.dll")) {
+            $matches = @(Get-ChildItem -Path $OutDir -Recurse -Filter $dll)
+            if ($matches.Count -ne 1) {
+              throw "Expected exactly 1 copy of $dll in $OutDir, found $($matches.Count): $($matches.FullName -join ', ')"
+            }
+          }
 
       - name: Package zip
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           Compress-Archive -Path src/windows/dist/win-x64/* -DestinationPath Quillore-win-x64.zip -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "Quillore-win-x64.zip"))
+          try {
+            foreach ($dll in @("coreclr.dll", "hostfxr.dll", "onnxruntime.dll")) {
+              $entries = @($zip.Entries | Where-Object { $_.Name -ieq $dll })
+              if ($entries.Count -ne 1) {
+                throw "Expected exactly 1 copy of $dll in Quillore-win-x64.zip, found $($entries.Count): $($entries.FullName -join ', ')"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
 
       - name: Upload Windows CI artifact
         uses: actions/upload-artifact@v4
