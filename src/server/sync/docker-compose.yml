@@ -58,7 +58,7 @@ services:
       - "127.0.0.1:3457:3457"
     environment:
       PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
-      ALLOWED_GOOGLE_CLIENT_IDS: ${ALLOWED_GOOGLE_CLIENT_IDS:-}
+      ALLOWED_GOOGLE_CLIENT_IDS: ${ALLOWED_GOOGLE_CLIENT_IDS:?ALLOWED_GOOGLE_CLIENT_IDS is required}
     volumes:
       - ./auth:/app:ro
     networks:
