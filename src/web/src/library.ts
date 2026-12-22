@@ -1,4 +1,4 @@
-import { signal } from "@preact/signals"
+import { computed, signal } from "@preact/signals"
 import { intlLocale, t, type MessageKey } from "./i18n"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
@@ -79,12 +79,158 @@ const virtualCollections: { key: string; labelKey: MessageKey }[] = [
   { key: "trash", labelKey: "queueTrash" },
 ]
 
+const EMPTY_COLLECTIONS: Collection[] = []
+const EMPTY_ITEM_INDICES: ReadonlySet<number> = new Set<number>()
+
+const childrenByParent = computed<Map<string | null, Collection[]>>(() => {
+  const map = new Map<string | null, Collection[]>()
+  for (const collection of collectionsSignal.value) {
+    const parentKey = collection.parentKey
+    let list = map.get(parentKey)
+    if (!list) {
+      list = []
+      map.set(parentKey, list)
+    }
+    list.push(collection)
+  }
+  return map
+})
+
+function descendantKeysFromMap(byParent: Map<string | null, Collection[]>, key: string): Set<string> {
+  const visited = new Set<string>([key])
+  const stack = [key]
+  while (stack.length > 0) {
+    const current = stack.pop()!
+    if (!current) continue
+    const children = byParent.get(current)
+    if (!children) continue
+    for (const child of children) {
+      if (!visited.has(child.key)) {
+        visited.add(child.key)
+        stack.push(child.key)
+      }
+    }
+  }
+  return visited
+}
+
+const collectionCounts = computed<Map<string, number>>(() => {
+  const items = itemsSignal.value
+  const collections = collectionsSignal.value
+  const recursive = includeSubcollections.value
+  const byParent = childrenByParent.value
+
+  let all = 0
+  let recent = 0
+  let starred = 0
+  let unfiled = 0
+  let trash = 0
+  const directItems = new Map<string, Set<number>>()
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item.trashedAt != null) {
+      trash += 1
+      continue
+    }
+    all += 1
+    if (item.starred === true) starred += 1
+    if (item.recent || item.attachments.some((att) => (att.lastReadPage ?? 0) > 0)) recent += 1
+    if (item.collectionKeys.length === 0) {
+      unfiled += 1
+    } else {
+      for (const key of item.collectionKeys) {
+        let set = directItems.get(key)
+        if (!set) {
+          set = new Set<number>()
+          directItems.set(key, set)
+        }
+        set.add(i)
+      }
+    }
+  }
+
+  const counts = new Map<string, number>()
+
+  if (!recursive) {
+    for (const collection of collections) {
+      counts.set(collection.key, directItems.get(collection.key)?.size ?? 0)
+    }
+    for (const [key, set] of directItems) {
+      if (!counts.has(key)) counts.set(key, set.size)
+    }
+  } else {
+    const resolved = new Map<string, ReadonlySet<number>>()
+    const visiting = new Set<string>()
+
+    const resolveAcyclic = (key: string): { items: ReadonlySet<number>; cycle: boolean } => {
+      const cached = resolved.get(key)
+      if (cached) return { items: cached, cycle: false }
+      if (visiting.has(key)) return { items: EMPTY_ITEM_INDICES, cycle: true }
+
+      const direct = directItems.get(key)
+      const children = key ? byParent.get(key) : undefined
+      if (!children || children.length === 0) {
+        const leaf = direct ?? EMPTY_ITEM_INDICES
+        resolved.set(key, leaf)
+        return { items: leaf, cycle: false }
+      }
+
+      visiting.add(key)
+      const merged = new Set<number>(direct)
+      let cycle = false
+      for (const child of children) {
+        const childRes = resolveAcyclic(child.key)
+        if (childRes.cycle) cycle = true
+        for (const index of childRes.items) merged.add(index)
+      }
+      visiting.delete(key)
+
+      if (!cycle) {
+        resolved.set(key, merged)
+      }
+      return { items: merged, cycle }
+    }
+
+    const countForKey = (key: string): number => {
+      const res = resolveAcyclic(key)
+      if (!res.cycle) return res.items.size
+      const merged = new Set<number>()
+      for (const descKey of descendantKeysFromMap(byParent, key)) {
+        const direct = directItems.get(descKey)
+        if (direct) {
+          for (const index of direct) merged.add(index)
+        }
+      }
+      return merged.size
+    }
+
+    for (const collection of collections) {
+      if (!counts.has(collection.key)) {
+        counts.set(collection.key, countForKey(collection.key))
+      }
+    }
+    for (const key of directItems.keys()) {
+      if (!counts.has(key)) {
+        counts.set(key, countForKey(key))
+      }
+    }
+  }
+
+  counts.set("all", all)
+  counts.set("recent", recent)
+  counts.set("starred", starred)
+  counts.set("unfiled", unfiled)
+  counts.set("trash", trash)
+  return counts
+})
+
 export function trashedCount(): number {
-  return itemsSignal.value.filter((item) => item.trashedAt != null).length
+  return collectionCounts.value.get("trash") ?? 0
 }
 
 export function childCollections(parentKey: string | null): Collection[] {
-  return collectionsSignal.value.filter((collection) => collection.parentKey === parentKey)
+  return childrenByParent.value.get(parentKey) ?? EMPTY_COLLECTIONS
 }
 
 export function collectionName(key: string): string {
@@ -95,18 +241,7 @@ export function collectionName(key: string): string {
 }
 
 function descendantKeys(key: string): Set<string> {
-  const keys = new Set<string>([key])
-  let grew = true
-  while (grew) {
-    grew = false
-    for (const collection of collectionsSignal.value) {
-      if (collection.parentKey && keys.has(collection.parentKey) && !keys.has(collection.key)) {
-        keys.add(collection.key)
-        grew = true
-      }
-    }
-  }
-  return keys
+  return descendantKeysFromMap(childrenByParent.value, key)
 }
 
 function scope(collectionKey: string): LibraryItem[] {
@@ -204,7 +339,7 @@ export function itemsFor(collectionKey: string, rawQuery: string): LibraryItem[]
 }
 
 export function collectionCount(key: string): number {
-  return itemsFor(key, "").length
+  return collectionCounts.value.get(key) ?? 0
 }
 
 export function findItem(key: string): LibraryItem | null {

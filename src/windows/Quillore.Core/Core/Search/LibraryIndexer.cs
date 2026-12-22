@@ -49,9 +49,9 @@ public static class LibraryIndexer
         var indexedByAtt = new Dictionary<string, string>(StringComparer.Ordinal);
         int totalChunks = 0;
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
         {
-            using (var cmd = db.Connection.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = @"
 SELECT a.zotero_key, a.rel_path
@@ -68,7 +68,7 @@ WHERE i.trashed_at IS NULL
                 }
             }
 
-            using (var cmd = db.Connection.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = "SELECT attachment_key, embedder_id FROM attachment_index";
                 using var r = cmd.ExecuteReader();
@@ -78,7 +78,7 @@ WHERE i.trashed_at IS NULL
                 }
             }
 
-            using (var cmd = db.Connection.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = "SELECT COUNT(*) FROM chunks";
                 totalChunks = Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
@@ -125,12 +125,10 @@ WHERE i.trashed_at IS NULL
 
     public static bool HasChunks(VaultDatabase db)
     {
-        lock (db.SyncRoot)
-        {
-            using var cmd = db.Connection.CreateCommand();
-            cmd.CommandText = "SELECT 1 FROM chunks LIMIT 1";
-            return cmd.ExecuteScalar() is not null;
-        }
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM chunks LIMIT 1";
+        return cmd.ExecuteScalar() is not null;
     }
 
     public static Task<IndexSummary> IndexLibraryAsync(

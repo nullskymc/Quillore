@@ -188,10 +188,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func handleDeepLink(_ deepLink: QuilloreDeepLink) {
         if case let .ingest(source, collection, tags) = deepLink {
+            guard QuilloreDeepLink.isAllowedIngestSource(source) else {
+                return
+            }
+            guard confirmDeepLinkIngest(source: source, collection: collection, tags: tags) else {
+                return
+            }
             IngestQueueManager.shared.enqueueSources(
                 [source],
                 collectionKeys: collection.map { [$0] } ?? [],
-                tags: tags
+                tags: tags,
+                fromDeepLink: true
             )
             return
         }
@@ -210,6 +217,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingDeepLink = deepLink
         showMainWindow()
         NotificationCenter.default.post(name: .quilloreDeepLink, object: deepLink)
+    }
+
+    private func confirmDeepLinkIngest(source: String, collection: String?, tags: [String]) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L10n.tr("confirmDeepLinkIngestTitle")
+        var lines: [String] = ["\(L10n.tr("confirmDeepLinkIngestSource")): \(source)"]
+        if let collection, !collection.isEmpty {
+            lines.append("\(L10n.tr("confirmDeepLinkIngestCollection")): \(collection)")
+        }
+        if !tags.isEmpty {
+            lines.append("\(L10n.tr("confirmDeepLinkIngestTags")): \(tags.joined(separator: ", "))")
+        }
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: L10n.tr("confirmDeepLinkIngestConfirm"))
+        alert.addButton(withTitle: L10n.tr("confirmDeepLinkIngestCancel"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func pruneDetachedHosts() {

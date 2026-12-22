@@ -79,8 +79,15 @@ public struct VaultProjector: Sendable {
             }
         }
         let keys = try itemKeys ?? allItemKeys(store)
+        var itemDirectories = keys.isEmpty ? [:] : try indexItemDirectories()
         for key in keys.sorted() {
-            try projectItem(key, store: store, noteConflicts: noteConflicts.filter { $0.itemKey == key }, report: &report)
+            try projectItem(
+                key,
+                store: store,
+                itemDirectories: &itemDirectories,
+                noteConflicts: noteConflicts.filter { $0.itemKey == key },
+                report: &report
+            )
         }
         let links = try reconcileSymlinks(store)
         report.symlinksAdded = links.added
@@ -99,6 +106,7 @@ public struct VaultProjector: Sendable {
     private func projectItem(
         _ key: String,
         store: LibraryStore,
+        itemDirectories: inout [String: URL],
         noteConflicts: [VaultNoteConflictFile],
         report: inout VaultProjectionReport
     ) throws {
@@ -110,18 +118,20 @@ public struct VaultProjector: Sendable {
             zoteroKey: key
         )
         let desiredName = (desiredRelative as NSString).lastPathComponent
-        let disk = try findItemDirectory(key: key)
+        let disk = itemDirectories[key]
         let desiredURL = try layout.url(relativePath: desiredRelative)
         if let disk, disk.standardizedFileURL.storagePath != desiredURL.standardizedFileURL.storagePath {
             try ensureDirectory(desiredURL.deletingLastPathComponent())
             if !fileManager.fileExists(atPath: desiredURL.storagePath) {
                 try fileManager.moveItem(at: disk, to: desiredURL)
+                itemDirectories[key] = desiredURL
                 let from = "library/" + disk.lastPathComponent
                 try updateFolderPaths(store: store, itemKey: key, from: from, to: desiredRelative)
                 report.renamed.append("\(from) -> \(desiredRelative)")
             }
         } else if disk == nil {
             try ensureDirectory(desiredURL)
+            itemDirectories[key] = desiredURL
         }
         if item.folderRelativePath != desiredRelative {
             try updateFolderPaths(store: store, itemKey: key, from: item.folderRelativePath, to: desiredRelative)
@@ -181,13 +191,30 @@ public struct VaultProjector: Sendable {
         }
     }
 
-    private func findItemDirectory(key: String) throws -> URL? {
+    private func indexItemDirectories() throws -> [String: URL] {
         let library = layout.libraryDirectoryURL
-        guard fileManager.fileExists(atPath: library.storagePath) else { return nil }
-        let suffix = " [\(key)]"
-        let names = try fileManager.contentsOfDirectory(atPath: library.storagePath)
-        guard let name = names.filter({ $0.hasSuffix(suffix) }).sorted().first else { return nil }
-        return library.appendingPathComponent(name, isDirectory: true)
+        guard fileManager.fileExists(atPath: library.storagePath) else { return [:] }
+        let names = try fileManager.contentsOfDirectory(atPath: library.storagePath).sorted()
+        var index: [String: URL] = [:]
+        for name in names {
+            guard let key = Self.itemKey(fromFolderName: name) else { continue }
+            if index[key] == nil {
+                index[key] = library.appendingPathComponent(name, isDirectory: true)
+            }
+        }
+        return index
+    }
+
+    static func itemKey(fromFolderName name: String) -> String? {
+        guard name.hasSuffix("]"),
+              let open = name.range(of: " [", options: .backwards) else {
+            return nil
+        }
+        let end = name.index(before: name.endIndex)
+        guard open.upperBound < end else { return nil }
+        let key = String(name[open.upperBound..<end])
+        guard !key.contains("["), !key.contains("]") else { return nil }
+        return key
     }
 
     private func updateFolderPaths(store: LibraryStore, itemKey: String, from oldPath: String, to newPath: String) throws {
@@ -334,6 +361,16 @@ public struct VaultProjector: Sendable {
                 let key: String = row["zotero_key"]
                 pdfsByItem[parent, default: []].append((key, filename, relPath))
             }
+            let membershipRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key"
+            )
+            var membershipsByItem: [String: [String]] = [:]
+            for row in membershipRows {
+                let itemKey: String = row["item_key"]
+                let collectionKey: String = row["collection_key"]
+                membershipsByItem[itemKey, default: []].append(collectionKey)
+            }
             var planned: [String: String] = [:]
             var usedNames: [String: Set<String>] = [:]
             for item in items {
@@ -352,11 +389,7 @@ public struct VaultProjector: Sendable {
                     return lhs.key < rhs.key
                 }
                 guard let pdf = pdfs.first else { continue }
-                let memberships = try String.fetchAll(
-                    db,
-                    sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
-                    arguments: [itemKey]
-                )
+                let memberships = membershipsByItem[itemKey] ?? []
                 let collectionPaths: [[String]]
                 if memberships.isEmpty {
                     collectionPaths = [[]]

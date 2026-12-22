@@ -18,6 +18,7 @@ import {
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { ModalAlert, ModalDialog } from "./ModalDialog"
 
 type QuickAction = {
   id: string
@@ -77,6 +78,14 @@ function parsePaletteDirectives(raw: string): {
   }
   return { queryText: remaining.join(" "), yearSpec }
 }
+
+function paletteOptionId(entry: PaletteEntry): string {
+  return entry.kind === "action"
+    ? `palette-option-action-${entry.action.id}`
+    : `palette-option-paper-${entry.item.key}`
+}
+
+const PALETTE_LISTBOX_ID = "command-palette-results"
 
 export function CommandPalette() {
   const open = commandPaletteOpen.value
@@ -240,10 +249,8 @@ export function CommandPalette() {
   }, [isCommandOnly, commandFilter, trimmed, parsedQuery, activeHits, quickActions])
 
   const safeActiveIndex = Math.min(activeIndex, Math.max(0, entries.length - 1))
-  const listboxId = "command-palette-listbox"
-  const optionId = (entry: PaletteEntry, index: number): string =>
-    entry.kind === "action" ? `palette-option-action-${entry.action.id}` : `palette-option-paper-${entry.item.key}-${index}`
-  const activeOptionId = entries.length > 0 ? optionId(entries[safeActiveIndex]!, safeActiveIndex) : undefined
+  const activeEntry = entries[safeActiveIndex]
+  const activeOptionId = activeEntry ? paletteOptionId(activeEntry) : undefined
 
   useEffect(() => {
     setActiveIndex(0)
@@ -292,12 +299,6 @@ export function CommandPalette() {
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault()
-      event.stopPropagation()
-      close()
-      return
-    }
     if (event.key === "ArrowDown") {
       event.preventDefault()
       event.stopPropagation()
@@ -321,20 +322,16 @@ export function CommandPalette() {
   }
 
   return (
-    <div
-      className="palette-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close()
-      }}
+    <ModalDialog
+      open={open}
+      backdropClassName="palette-backdrop"
+      backdropRole="presentation"
+      dialogClassName="palette-sheet"
+      ariaLabel={t("commandPaletteAria")}
+      initialFocusRef={inputRef}
+      onClose={close}
+      onDialogKeyDown={handleKeyDown}
     >
-      <div
-        className="palette-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("commandPaletteAria")}
-        onKeyDown={handleKeyDown}
-      >
         <div className="palette-input-row">
           <SearchIcon size={16} />
           <input
@@ -342,7 +339,7 @@ export function CommandPalette() {
             type="text"
             role="combobox"
             aria-autocomplete="list"
-            aria-controls={listboxId}
+            aria-controls={PALETTE_LISTBOX_ID}
             aria-expanded={entries.length > 0}
             aria-activedescendant={activeOptionId}
             aria-label={t("commandPaletteAria")}
@@ -374,7 +371,7 @@ export function CommandPalette() {
         </div>
 
         <div
-          id={listboxId}
+          id={PALETTE_LISTBOX_ID}
           className="palette-results scroll"
           role="listbox"
           aria-label={t("commandPaletteAria")}
@@ -383,13 +380,13 @@ export function CommandPalette() {
           {loading && entries.length === 0 ? (
             <div className="palette-empty">{t("commandPaletteSearching")}</div>
           ) : error ? (
-            <div className="palette-empty palette-error">{t("searchFailed", error)}</div>
+            <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (
             <div className="palette-empty">{t("commandPaletteNoResults")}</div>
           ) : (
             entries.map((entry, index) => {
               const isActive = index === safeActiveIndex
-              const rowId = optionId(entry, index)
+              const rowId = paletteOptionId(entry)
               const prevKind = index > 0 ? entries[index - 1]?.kind : null
               const showSection =
                 !trimmed && entry.kind !== prevKind
@@ -502,7 +499,6 @@ export function CommandPalette() {
           </span>
           {loading && entries.length > 0 ? <span className="palette-status">{t("searching")}</span> : null}
         </footer>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }

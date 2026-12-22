@@ -296,6 +296,7 @@ function PaperRow({
     <div
       role="listitem"
       tabIndex={0}
+      aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
         "paper-row",
@@ -540,6 +541,7 @@ function MinimalCard({
   return (
     <article
       tabIndex={0}
+      aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
         "minimal-card",

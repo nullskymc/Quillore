@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
-import { collectionName, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
+import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
+import { collectionsSignal, itemsSignal } from "../library-data"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -175,9 +176,18 @@ export function TopicDesk(): JSX.Element {
     }
   }, [trimmedSearch, searchAllScope])
 
+  const allItems = itemsSignal.value
+  const allCollections = collectionsSignal.value
+  const recursiveCollections = includeSubcollections.value
   const effectiveCollectionKey = searchAllScope && trimmedSearch && !isTrash ? "all" : collectionKey
-  const collectionItems = itemsFor(effectiveCollectionKey, "")
-  const baseItems = useMemo(() => itemsFor(collectionKey, ""), [collectionKey, itemsFor(collectionKey, "").length])
+  const baseItems = useMemo(
+    () => itemsFor(collectionKey, ""),
+    [collectionKey, allItems, allCollections, recursiveCollections],
+  )
+  const collectionItems = useMemo(
+    () => (effectiveCollectionKey === collectionKey ? baseItems : itemsFor(effectiveCollectionKey, "")),
+    [effectiveCollectionKey, collectionKey, baseItems, allItems, allCollections, recursiveCollections],
+  )
   const availableYears = useMemo(
     () =>
       [...new Set(baseItems.map((item) => item.year).filter((y) => y > 0))].sort((a, b) => b - a),

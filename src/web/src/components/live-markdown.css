@@ -26,6 +26,11 @@
   outline: none;
 }
 
+.lm-editor-host .cm-editor.cm-focused:has(:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+  border-radius: 6px;
+}
+
 .lm-editor-host .cm-scroller {
   overflow-y: auto;
   overflow-x: hidden;

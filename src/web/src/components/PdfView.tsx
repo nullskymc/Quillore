@@ -37,6 +37,7 @@ import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult,
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { annotations } from "../annotations-state"
 import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
+import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 import { DownloadPanel } from "./Annotations"
 import { contextMenuOpen } from "./ContextMenu"
 import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
@@ -297,18 +298,29 @@ export function PdfView({
   const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
   const nativePdfActive = nativeAvailable && !usePdfJs
   const [PdfJsStageMod, setPdfJsStageMod] = useState<typeof PdfJsStageComponent | null>(null)
+  const [pdfJsLoadError, setPdfJsLoadError] = useState<unknown | null>(null)
+  const [pdfJsImportAttempt, setPdfJsImportAttempt] = useState(0)
   const current = studioPdfState.value.currentPage
 
   useEffect(() => {
-    if (!usePdfJs || PdfJsStageMod) return
+    if (!usePdfJs || PdfJsStageMod || pdfJsLoadError) return
     let cancelled = false
-    void import("./PdfJsStage").then((m) => {
-      if (!cancelled) setPdfJsStageMod(() => m.PdfJsStage)
-    })
+    void import("./PdfJsStage")
+      .then((m) => {
+        if (!cancelled) {
+          setPdfJsLoadError(null)
+          setPdfJsStageMod(() => m.PdfJsStage)
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        console.error("[Quillore ErrorBoundary:PdfJsStage] Failed to load PdfJsStage", error)
+        setPdfJsLoadError(error)
+      })
     return () => {
       cancelled = true
     }
-  }, [usePdfJs, PdfJsStageMod])
+  }, [usePdfJs, PdfJsStageMod, pdfJsLoadError, pdfJsImportAttempt])
 
   useEffect(() => {
     setPdfStateListener((payload) => {
@@ -754,20 +766,33 @@ export function PdfView({
           />
         ) : null}
         {usePdfJs ? (
-          PdfJsStageMod ? (
-            <PdfJsStageMod
-              attachmentKey={attachment.key}
-              parentItemKey={item.key}
-              initialPage={initialPage ?? readerPage.value ?? 1}
-              scale={studioPdfState.value.scale}
-              findQuery={findText}
-              annotations={annotations.value}
-              highlightColor={color}
-              onStateChange={(next) => {
-                studioPdfState.value = { ...next, phase: "ready" }
+          pdfJsLoadError ? (
+            <PaneErrorFallback
+              paneName="PdfJsStage"
+              title={t("errorBoundaryPdfLoadTitle")}
+              description={t("errorBoundaryPdfLoadMessage")}
+              error={pdfJsLoadError}
+              onRetry={() => {
+                setPdfJsLoadError(null)
+                setPdfJsImportAttempt((attempt) => attempt + 1)
               }}
-              onFindResult={setFindResult}
             />
+          ) : PdfJsStageMod ? (
+            <PaneErrorBoundary key={attachment.key} paneName="PdfJsStage">
+              <PdfJsStageMod
+                attachmentKey={attachment.key}
+                parentItemKey={item.key}
+                initialPage={initialPage ?? readerPage.value ?? 1}
+                scale={studioPdfState.value.scale}
+                findQuery={findText}
+                annotations={annotations.value}
+                highlightColor={color}
+                onStateChange={(next) => {
+                  studioPdfState.value = { ...next, phase: "ready" }
+                }}
+                onFindResult={setFindResult}
+              />
+            </PaneErrorBoundary>
           ) : (
             <div className="pdf-status-inline">{t("openingPdf")}</div>
           )

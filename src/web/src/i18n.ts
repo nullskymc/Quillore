@@ -799,6 +799,15 @@ const zh = {
   bookmarkletTitle: "浏览器一键入库书签（Bookmarklet）",
   bookmarkletDesc: "将下方脚本拖入或保存为浏览器书签，浏览 arXiv / ACL / IEEE / DOI 页面时一键送入 Quillore 后台队列，不打断阅读。",
   bookmarkletHint: "可在 Safari / Chrome 书签栏新建书签，将 URL 替换为以下内容：",
+  errorBoundaryRootTitle: "应用界面遇到错误",
+  errorBoundaryRootMessage: "当前窗口发生意外渲染错误。你可以尝试重试，或重新加载窗口。",
+  errorBoundaryTitle: "此面板发生错误",
+  errorBoundaryMessage: "错误已被隔离在当前区域，其余界面仍可正常使用。",
+  errorBoundaryPdfLoadTitle: "无法加载 PDF 阅读器",
+  errorBoundaryPdfLoadMessage: "PDF 渲染模块加载失败。请点击重试，或切换到其他文献。",
+  errorBoundaryReload: "重新加载窗口",
+  errorBoundaryDetails: "错误详情",
+  errorBoundaryUnknownError: "未知错误",
 } as const
 
 export type MessageKey = keyof typeof zh
@@ -1519,6 +1528,15 @@ const en: Record<MessageKey, string> = {
   bookmarkletTitle: "Browser One-Click Bookmarklet",
   bookmarkletDesc: "Save this snippet as a browser bookmark to queue any arXiv, ACL, IEEE, or DOI page into Quillore without interrupting your reading.",
   bookmarkletHint: "Create a bookmark in Safari or Chrome and set its URL to:",
+  errorBoundaryRootTitle: "Something went wrong",
+  errorBoundaryRootMessage: "An unexpected rendering error occurred in this window. You can retry or reload the window.",
+  errorBoundaryTitle: "This pane ran into an error",
+  errorBoundaryMessage: "The failure was isolated here so the rest of Quillore stays usable.",
+  errorBoundaryPdfLoadTitle: "Unable to load the PDF renderer",
+  errorBoundaryPdfLoadMessage: "The PDF renderer module failed to load. Try again or switch to another item.",
+  errorBoundaryReload: "Reload Window",
+  errorBoundaryDetails: "Error Details",
+  errorBoundaryUnknownError: "Unknown error",
 }
 
 export function t(key: MessageKey, ...args: (string | number)[]): string {

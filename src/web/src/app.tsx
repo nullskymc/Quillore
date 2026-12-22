@@ -17,6 +17,7 @@ import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
 import { PaneResizer } from "./components/a11y/PaneResizer"
+import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
 import { Reader } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
@@ -28,6 +29,7 @@ import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
   clearDeskSelection,
+  closeSettings,
   commandPaletteOpen,
   companionOpen,
   companionTab,
@@ -237,7 +239,12 @@ function onKeyDown(event: KeyboardEvent): void {
         if (nextKey) {
           if (selected.length > 0) clearDeskSelection()
           deskActiveKey.value = nextKey
-          document.querySelector(`[data-paper-key="${nextKey}"]`)?.scrollIntoView({ block: "nearest" })
+          const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(nextKey) : nextKey
+          const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
+          if (nextEl) {
+            nextEl.scrollIntoView({ block: "nearest" })
+            nextEl.focus({ preventScroll: true })
+          }
         }
         return
       }
@@ -245,7 +252,7 @@ function onKeyDown(event: KeyboardEvent): void {
         const target = event.target as HTMLElement | null
         if (
           target?.closest(
-            'button, a, select, summary, [role="separator"], [role="button"], [role="menuitem"], [role="option"], [role="tab"]',
+            'button, a, input, select, textarea, summary, [role="separator"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"]',
           )
         ) {
           return
@@ -477,7 +484,9 @@ export function App() {
     <>
       <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
         <Collections />
-        <TopicDesk />
+        <PaneErrorBoundary paneName="TopicDesk">
+          <TopicDesk />
+        </PaneErrorBoundary>
         <PaneResizer
           className="pane-resizer resizer-sidebar"
           active={resizingPane === "sidebar"}
@@ -494,7 +503,11 @@ export function App() {
           onPointerDown={beginResize}
         />
       </div>
-      {settingsVisible ? <SettingsPanel /> : null}
+      {settingsVisible ? (
+        <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
+          <SettingsPanel />
+        </PaneErrorBoundary>
+      ) : null}
       <AddItemModal />
       <EditItemModal />
       <CollectionModal />
