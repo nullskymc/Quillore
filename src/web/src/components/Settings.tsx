@@ -24,6 +24,7 @@ import {
   TerminalIcon,
   UserIcon,
 } from "./Icons"
+import { ModalDialog } from "./ModalDialog"
 import { AboutSection } from "./settings/AboutSection"
 import { AccountSection } from "./settings/AccountSection"
 import { CLISection } from "./settings/CLISection"
@@ -120,22 +121,6 @@ export function SettingsPanel() {
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null)
   const [remoteSnapshot, setRemoteSnapshot] = useState<RemoteSearchSettingsSnapshot | null>(null)
   const [cliStatus, setCliStatus] = useState<CLIStatus | null>(null)
-
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    dialog.current?.focus()
-    function onKey(event: KeyboardEvent) {
-      if (event.key !== "Escape") return
-      event.preventDefault()
-      event.stopPropagation()
-      closeSettings()
-    }
-    window.addEventListener("keydown", onKey)
-    return () => {
-      window.removeEventListener("keydown", onKey)
-      if (previous?.isConnected) previous.focus()
-    }
-  }, [])
 
   useEffect(() => {
     if (!inApp) return
@@ -255,20 +240,14 @@ export function SettingsPanel() {
   const locked = !inApp
 
   return (
-    <div
-      className="settings-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) closeSettings()
-      }}
+    <ModalDialog
+      open={true}
+      backdropClassName="settings-backdrop"
+      dialogClassName="settings-window"
+      ariaLabelledBy="settings-title"
+      dialogRef={dialog}
+      onClose={closeSettings}
     >
-      <div
-        className="settings-window"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-title"
-        tabIndex={-1}
-        ref={dialog}
-      >
         <nav className="settings-nav" aria-label={t("settingsSectionsAria")}>
           {sectionGroups.map((group) => (
             <div key={group.groupKey} className="settings-nav-group">
@@ -416,7 +395,6 @@ export function SettingsPanel() {
             ) : null}
           </div>
         </section>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }

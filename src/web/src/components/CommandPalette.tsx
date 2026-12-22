@@ -18,6 +18,7 @@ import {
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { ModalAlert, ModalDialog } from "./ModalDialog"
 
 type QuickAction = {
   id: string
@@ -288,12 +289,6 @@ export function CommandPalette() {
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault()
-      event.stopPropagation()
-      close()
-      return
-    }
     if (event.key === "ArrowDown") {
       event.preventDefault()
       event.stopPropagation()
@@ -316,20 +311,16 @@ export function CommandPalette() {
   }
 
   return (
-    <div
-      className="palette-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close()
-      }}
+    <ModalDialog
+      open={open}
+      backdropClassName="palette-backdrop"
+      backdropRole="presentation"
+      dialogClassName="palette-sheet"
+      ariaLabel={t("commandPaletteAria")}
+      initialFocusRef={inputRef}
+      onClose={close}
+      onDialogKeyDown={handleKeyDown}
     >
-      <div
-        className="palette-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("commandPaletteAria")}
-        onKeyDown={handleKeyDown}
-      >
         <div className="palette-input-row">
           <SearchIcon size={16} />
           <input
@@ -366,7 +357,7 @@ export function CommandPalette() {
           {loading && entries.length === 0 ? (
             <div className="palette-empty">{t("commandPaletteSearching")}</div>
           ) : error ? (
-            <div className="palette-empty palette-error">{t("searchFailed", error)}</div>
+            <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (
             <div className="palette-empty">{t("commandPaletteNoResults")}</div>
           ) : (
@@ -468,7 +459,6 @@ export function CommandPalette() {
           </span>
           {loading && entries.length > 0 ? <span className="palette-status">{t("searching")}</span> : null}
         </footer>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
