@@ -328,7 +328,7 @@ export function DeskInspector({
                     <RefreshIcon size={12} />
                     <span>{refreshing ? t("refreshMetaChecking") : t("refreshPublishedMeta")}</span>
                   </Button>
-                  {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
+                  {refreshNote ? <p className="icp-refresh-note" role="status">{refreshNote}</p> : null}
                   {refreshPreview ? (
                     <div className="icp-refresh-preview">
                       <div className="icp-refresh-head">

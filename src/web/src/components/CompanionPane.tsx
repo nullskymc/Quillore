@@ -212,7 +212,7 @@ export function CompanionPane({
             <AttachmentList item={item} mode="studio" activeAttachmentKey={attachmentKey} />
           </section>
 
-          {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
+          {refreshNote ? <p className="icp-refresh-note" role="status">{refreshNote}</p> : null}
           {refreshPreview ? (
             <div className="icp-refresh-preview">
               <div className="icp-refresh-head">

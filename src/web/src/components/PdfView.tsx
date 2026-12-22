@@ -19,6 +19,7 @@ import {
 import { editModalOpen } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../library"
+import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import {
   commandPaletteOpen,
   companionOpen,
@@ -552,6 +553,14 @@ export function PdfView({
     return () => window.clearTimeout(timer)
   }, [findText, findOpen, phase, nativePdfActive])
 
+  useEffect(() => {
+    if (!nativePdfActive || !findOpen) return
+    const q = findText.trim()
+    if (!q || findResult.query !== q) return
+    const message = findResult.total > 0 ? `${findResult.current} / ${findResult.total}` : t("findNoMatches")
+    announcePolite(message, ANNOUNCE_DEBOUNCE_MS)
+  }, [nativePdfActive, findOpen, findText, findResult])
+
   function stepFind(direction: "next" | "prev") {
     if (!nativePdfActive || !findText.trim()) return
     void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
@@ -685,7 +694,7 @@ export function PdfView({
 
   return (
     <div className="pdf-view">
-      {notice ? <div className="pdf-inline-notice">{notice}</div> : null}
+      {notice ? <div className="pdf-inline-notice" role="alert">{notice}</div> : null}
       {findOpen ? (
         <div className="pdf-find-bar" role="search">
           <TextField.Root

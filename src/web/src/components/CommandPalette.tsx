@@ -378,11 +378,11 @@ export function CommandPalette() {
           ref={listRef}
         >
           {loading && entries.length === 0 ? (
-            <div className="palette-empty">{t("commandPaletteSearching")}</div>
+            <div className="palette-empty" role="status">{t("commandPaletteSearching")}</div>
           ) : error ? (
             <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (
-            <div className="palette-empty">{t("commandPaletteNoResults")}</div>
+            <div className="palette-empty" role="status">{t("commandPaletteNoResults")}</div>
           ) : (
             entries.map((entry, index) => {
               const isActive = index === safeActiveIndex
