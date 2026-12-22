@@ -19,6 +19,29 @@ public sealed class CliErrorException : Exception
     }
 }
 
+public sealed record DoctorAttachmentsDto(
+    int total,
+    int local_pdfs,
+    int indexed,
+    int stale,
+    int total_chunks);
+
+public sealed record DoctorModelDto(
+    bool installed,
+    string embedder_id,
+    string accelerator,
+    string path);
+
+public sealed record DoctorReportDto(
+    bool ok,
+    string vault_root,
+    string db_path,
+    string sqlite_integrity,
+    int item_count,
+    DoctorAttachmentsDto attachments,
+    DoctorModelDto model,
+    List<string> issues);
+
 public sealed record ItemDetailDto(
     string item_key,
     string? cite_key,
@@ -546,19 +569,28 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
         string? pdfPath = null;
         string? attKey = null;
 
+        var expandedPath = VaultConfigStore.ExpandHome(idOrPath);
         bool looksLikePath = idOrPath.Contains('/') || idOrPath.Contains('\\')
             || idOrPath.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
-        if (looksLikePath && File.Exists(VaultConfigStore.ExpandHome(idOrPath)))
+        if (looksLikePath && File.Exists(expandedPath))
         {
-            pdfPath = Path.GetFullPath(VaultConfigStore.ExpandHome(idOrPath));
+            pdfPath = Path.GetFullPath(expandedPath);
         }
-        else if (looksLikePath)
+        else if (idOrPath.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
         {
             throw new CliErrorException(4, $"PDF not found: {idOrPath}");
         }
         else
         {
-            itemKey = ResolveItemKey(db, idOrPath);
+            try
+            {
+                itemKey = ResolveItemKey(db, idOrPath);
+            }
+            catch (CliErrorException) when (looksLikePath && NormalizeArxivId(idOrPath) is null)
+            {
+                throw new CliErrorException(4, $"PDF not found: {idOrPath}");
+            }
+
             attKey = db.GetPrimaryAttachmentKey(itemKey);
             if (!string.IsNullOrEmpty(attKey))
             {
@@ -1244,7 +1276,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         throw new CliErrorException(2, $"Unrecognized ingest source (expected arXiv ID, DOI, or local .pdf path): {trimmed}");
     }
 
-    public static object Doctor(VaultDatabase db, OnnxSearchService searchService)
+    public static DoctorReportDto Doctor(VaultDatabase db, OnnxSearchService searchService)
     {
         var issues = new List<string>();
         string integrity = "unknown";
@@ -1271,30 +1303,24 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         var idxStats = searchService.GetIndexStatus(db);
         var modelStatus = searchService.GetModelStatus();
 
-        return new
-        {
-            ok = issues.Count == 0,
-            vault_root = db.VaultRoot,
-            db_path = db.DbPath,
-            sqlite_integrity = integrity,
-            item_count = itemCount,
-            attachments = new
-            {
-                total = idxStats.totalAttachments,
-                local_pdfs = idxStats.totalLocalPdfs,
-                indexed = idxStats.indexedAttachments,
-                stale = idxStats.staleAttachments,
-                total_chunks = idxStats.totalChunks,
-            },
-            model = new
-            {
-                installed = modelStatus.installed,
-                embedder_id = modelStatus.embedderID,
-                accelerator = modelStatus.acceleratorLabel,
-                path = modelStatus.path,
-            },
-            issues,
-        };
+        return new DoctorReportDto(
+            ok: issues.Count == 0,
+            vault_root: db.VaultRoot,
+            db_path: db.DbPath,
+            sqlite_integrity: integrity,
+            item_count: itemCount,
+            attachments: new DoctorAttachmentsDto(
+                total: idxStats.totalAttachments,
+                local_pdfs: idxStats.totalLocalPdfs,
+                indexed: idxStats.indexedAttachments,
+                stale: idxStats.staleAttachments,
+                total_chunks: idxStats.totalChunks),
+            model: new DoctorModelDto(
+                installed: modelStatus.installed,
+                embedder_id: modelStatus.embedderID,
+                accelerator: modelStatus.acceleratorLabel,
+                path: modelStatus.path),
+            issues: issues);
     }
 
     // ---- Internal helpers ----

@@ -29,7 +29,6 @@ public sealed class CliArgs
     {
         var parsed = new CliArgs();
         bool endOfOptions = false;
-        bool isOpenCmd = rawArgs.Count > 0 && string.Equals(rawArgs[0], "open", StringComparison.OrdinalIgnoreCase);
 
         for (int i = 0; i < rawArgs.Count; i++)
         {
@@ -74,13 +73,15 @@ public sealed class CliArgs
                     continue;
                 }
 
+                bool isOpenCmd = parsed.Positionals.Count > 0 &&
+                    string.Equals(parsed.Positionals[0], "open", StringComparison.OrdinalIgnoreCase);
                 if (KnownFlags.Contains(body) || (isOpenCmd && string.Equals(body, "url", StringComparison.OrdinalIgnoreCase)))
                 {
                     parsed._flags.Add(body);
                     continue;
                 }
 
-                if (i + 1 < rawArgs.Count)
+                if (i + 1 < rawArgs.Count && !rawArgs[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
                     parsed.AddOption(body, rawArgs[++i]);
                 }
