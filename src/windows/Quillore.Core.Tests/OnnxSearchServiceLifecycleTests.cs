@@ -1,0 +1,471 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
+using Xunit;
+
+namespace Quillore.Core.Tests;
+
+public sealed class OnnxSearchServiceLifecycleTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public OnnxSearchServiceLifecycleTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), "quillore-onnx-lifecycle-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+    }
+
+    private sealed class FakeTextEmbedder : ITextEmbedder
+    {
+        private readonly Action? _onEmbed;
+        private readonly ConcurrentBag<Exception>? _disposalErrors;
+        private int _disposed;
+
+        public FakeTextEmbedder(int dimension = 4, Action? onEmbed = null, ConcurrentBag<Exception>? disposalErrors = null)
+        {
+            Dimension = dimension;
+            _onEmbed = onEmbed;
+            _disposalErrors = disposalErrors;
+        }
+
+        public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
+        public string ExecutionProvider => "FakeCPU";
+        public int Dimension { get; }
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+        public int EmbedCallCount;
+
+        public int TokenCount(string text)
+        {
+            CheckNotDisposed();
+            return Math.Max(1, text.Length / 4);
+        }
+
+        public float[] Embed(string text, EmbeddingPurpose purpose)
+        {
+            CheckNotDisposed();
+            Interlocked.Increment(ref EmbedCallCount);
+            _onEmbed?.Invoke();
+            CheckNotDisposed();
+            var vec = new float[Dimension];
+            vec[0] = 1.0f;
+            return vec;
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _disposed, 1);
+        }
+
+        private void CheckNotDisposed()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                var ex = new ObjectDisposedException(nameof(FakeTextEmbedder));
+                _disposalErrors?.Add(ex);
+                throw ex;
+            }
+        }
+    }
+
+    private static (string ItemKey, string AttachmentKey) SeedItemWithChunk(
+        VaultDatabase db,
+        string title,
+        string chunkId,
+        string chunkText,
+        float[] embedding)
+    {
+        using var itemDoc = JsonDocument.Parse(
+            $$"""{"title":{{JsonSerializer.Serialize(title)}},"kind":"journalArticle","year":2024}""");
+        var itemObj = db.CreateItem(itemDoc.RootElement);
+        var itemKey = itemObj.GetType().GetProperty("key")!.GetValue(itemObj)!.ToString()!;
+
+        var pdfPath = Path.Combine(db.VaultRoot, $"{chunkId}.pdf");
+        File.WriteAllBytes(pdfPath, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"u8.ToArray());
+        var attKey = db.ImportLocalPdf(itemKey, pdfPath);
+
+        InsertChunk(db, itemKey, attKey, chunkId, chunkText, embedding);
+        return (itemKey, attKey);
+    }
+
+    private static void InsertChunk(
+        VaultDatabase db,
+        string itemKey,
+        string attKey,
+        string chunkId,
+        string chunkText,
+        float[] embedding)
+    {
+        lock (db.SyncRoot)
+        {
+            var vecBytes = new byte[embedding.Length * sizeof(float)];
+            Buffer.BlockCopy(embedding, 0, vecBytes, 0, vecBytes.Length);
+            using var cmd = db.Connection.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO chunks (chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding)
+VALUES ($cid, $ik, $ak, 'sha', 1, 0, $txt, $emb)";
+            cmd.Parameters.AddWithValue("$cid", chunkId);
+            cmd.Parameters.AddWithValue("$ik", itemKey);
+            cmd.Parameters.AddWithValue("$ak", attKey);
+            cmd.Parameters.AddWithValue("$txt", chunkText);
+            cmd.Parameters.AddWithValue("$emb", vecBytes);
+            cmd.ExecuteNonQuery();
+
+            using var fts = db.Connection.CreateCommand();
+            fts.CommandText = @"
+INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented)
+VALUES (last_insert_rowid(), $cid, $ik, $txt)";
+            fts.Parameters.AddWithValue("$cid", chunkId);
+            fts.Parameters.AddWithValue("$ik", itemKey);
+            fts.Parameters.AddWithValue("$txt", SearchTextTokenizer.TokenizeForIndex(chunkText));
+            fts.ExecuteNonQuery();
+        }
+    }
+
+    [Fact]
+    public async Task LeaseDefersEmbedderDisposal_UntilActiveQueryCompletes()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Neural Scaling Laws", "c1", "scaling laws for neural language models", new[] { 1f, 0f, 0f, 0f });
+
+        using var embedEntered = new ManualResetEventSlim(false);
+        using var allowEmbedFinish = new ManualResetEventSlim(false);
+        var disposalErrors = new ConcurrentBag<Exception>();
+        FakeTextEmbedder? createdEmbedder = null;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                createdEmbedder = new FakeTextEmbedder(
+                    dimension: 4,
+                    onEmbed: () =>
+                    {
+                        embedEntered.Set();
+                        allowEmbedFinish.Wait(TimeSpan.FromSeconds(5));
+                    },
+                    disposalErrors: disposalErrors);
+                return createdEmbedder;
+            });
+
+        var queryTask = service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.True(embedEntered.Wait(TimeSpan.FromSeconds(5)), "Query did not reach Embed()");
+        Assert.NotNull(createdEmbedder);
+        Assert.Equal(1, service.ActiveLeaseCount);
+
+        // Trigger both idle unload and explicit embedder invalidation while query holds its lease.
+        service.OnIdleTick();
+        await service.InvalidateEmbedderAsync();
+
+        // Embedder MUST NOT be disposed while the active query lease is still held.
+        Assert.False(createdEmbedder!.IsDisposed);
+
+        allowEmbedFinish.Set();
+        var response = await queryTask;
+
+        Assert.Null(response.warning);
+        Assert.NotEmpty(response.results);
+        Assert.Empty(disposalErrors);
+        Assert.Equal(0, service.ActiveLeaseCount);
+        // Once the lease is released, the invalidated embedder must be disposed.
+        Assert.True(createdEmbedder.IsDisposed);
+    }
+
+    [Fact]
+    public async Task OverlappingIndexLibraryAsync_DoesNotClearIsIndexing_WhenEarlierRunCancelled()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var run1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run1AllowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run2AllowFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int runCount = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexLibraryAsync: async (database, embedder, rebuild, onProgress, ct) =>
+            {
+                int id = Interlocked.Increment(ref runCount);
+                if (id == 1)
+                {
+                    run1Entered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Wait until Run 2 is active before exiting Run 1's finally block.
+                        await run1AllowExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        throw;
+                    }
+                }
+                else
+                {
+                    run2Entered.TrySetResult();
+                    await run2AllowFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                return new IndexSummary(0, 0, 0, 0, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        var run1 = service.IndexLibraryAsync(db, rebuild: false, onProgress: null);
+        await run1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(service.IsIndexing);
+
+        var run2 = service.IndexLibraryAsync(db, rebuild: false, onProgress: null);
+        await run2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Let Run 1 exit its finally block while Run 2 is still running.
+        run1AllowExit.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run1);
+
+        // Run 2 is still active, so IsIndexing MUST still be true!
+        Assert.True(service.IsIndexing);
+
+        run2AllowFinish.TrySetResult();
+        await run2;
+        Assert.False(service.IsIndexing);
+    }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_DoesNotClearIsIndexing_WhenSupersededByExplicitIndex()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bgAllowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bgLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var explicitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var explicitAllowFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int runCount = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexLibraryAsync: async (database, embedder, rebuild, onProgress, ct) =>
+            {
+                int id = Interlocked.Increment(ref runCount);
+                if (id == 1)
+                {
+                    bgEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        await bgAllowExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        throw;
+                    }
+                }
+                else
+                {
+                    explicitEntered.TrySetResult();
+                    await explicitAllowFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                return new IndexSummary(0, 0, 0, 0, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        service.TriggerBackgroundIndexIfReady(
+            db,
+            singleAttachmentKey: null,
+            onProgress: null,
+            vaultLease: new CallbackDisposable(() => bgLeaseDisposed.TrySetResult()));
+
+        await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(service.IsIndexing);
+
+        // Explicit IndexLibraryAsync cancels background indexing and installs a new CTS.
+        var explicitRun = service.IndexLibraryAsync(db, rebuild: true, onProgress: null);
+        await explicitEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Let the cancelled background run finish its finally block (disposing its vaultLease).
+        bgAllowExit.TrySetResult();
+        await bgLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Explicit run is still active, so IsIndexing MUST remain true.
+        Assert.True(service.IsIndexing);
+
+        explicitAllowFinish.TrySetResult();
+        await explicitRun;
+        Assert.False(service.IsIndexing);
+    }
+
+    private sealed class CallbackDisposable(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
+    }
+
+    [Fact]
+    public async Task StressTest_ConcurrentQueriesIndexingInvalidationIdleTicksAndDispose_ZeroDisposalRaces()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Attention Mechanisms", "c1", "scaled dot product attention transformer", new[] { 1f, 0f, 0f, 0f });
+
+        var disposalErrors = new ConcurrentBag<Exception>();
+        var unexpectedErrors = new ConcurrentBag<Exception>();
+        var createdEmbedders = new ConcurrentBag<FakeTextEmbedder>();
+
+        var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                var emb = new FakeTextEmbedder(
+                    dimension: 4,
+                    onEmbed: () => Thread.SpinWait(200),
+                    disposalErrors: disposalErrors);
+                createdEmbedders.Add(emb);
+                return emb;
+            },
+            idleTimeout: TimeSpan.FromMilliseconds(5),
+            indexLibraryAsync: async (database, embedder, rebuild, onProgress, ct) =>
+            {
+                embedder.Embed("index chunk", EmbeddingPurpose.Passage);
+                await Task.Delay(2, ct);
+                embedder.Embed("index chunk 2", EmbeddingPurpose.Passage);
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(1.5));
+        var tasks = new List<Task>();
+
+        // 4 concurrent query loops
+        for (int i = 0; i < 4; i++)
+        {
+            tasks.Add(Task.Run(async () =>
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await service.QueryAsync(db, new SearchRequest("attention", Mode: "hybrid"), stopCts.Token);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex) { unexpectedErrors.Add(ex); }
+                }
+            }));
+        }
+
+        // 2 concurrent indexing loops
+        for (int i = 0; i < 2; i++)
+        {
+            tasks.Add(Task.Run(async () =>
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await service.IndexLibraryAsync(db, rebuild: false, onProgress: null, stopCts.Token);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { unexpectedErrors.Add(ex); }
+                }
+            }));
+        }
+
+        // Concurrent invalidation + idle tick + background index loop
+        tasks.Add(Task.Run(async () =>
+        {
+            while (!stopCts.IsCancellationRequested)
+            {
+                try
+                {
+                    service.OnIdleTick();
+                    service.TriggerBackgroundIndexIfReady(db, null, null);
+                    await Task.Delay(3, stopCts.Token);
+                    await service.InvalidateEmbedderAsync();
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { unexpectedErrors.Add(ex); }
+            }
+        }));
+
+        // Let stress run for ~800ms, then dispose concurrently while workers are still active!
+        await Task.Delay(800);
+        service.Dispose();
+        service.OnIdleTick(); // Must not throw ObjectDisposedException after Dispose().
+        service.InvalidateVault();
+
+        await Task.WhenAll(tasks);
+
+        Assert.Empty(disposalErrors);
+        Assert.Empty(unexpectedErrors);
+        Assert.Equal(0, service.ActiveLeaseCount);
+        Assert.All(createdEmbedders, e => Assert.True(e.IsDisposed));
+    }
+
+    [Fact]
+    public async Task SameConnectionChunkWrite_InvalidatesMatrixCache_OnNextEnsureLoadedAsync()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var (itemKey, attKey) = SeedItemWithChunk(
+            db,
+            "Initial Paper",
+            "c1",
+            "initial quantum mechanics chunk",
+            new[] { 1f, 0f, 0f, 0f });
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4));
+
+        // First load caches a 1-row matrix.
+        VectorMatrix matrix1;
+        {
+            var (lease1, m1) = await service.EnsureLoadedAsync(db);
+            using (lease1)
+            {
+                matrix1 = m1;
+                Assert.Equal(1, matrix1.RowCount);
+            }
+        }
+
+        // Without any writes, EnsureLoadedAsync reuses the exact cached VectorMatrix instance.
+        {
+            var (lease2, m2) = await service.EnsureLoadedAsync(db);
+            using (lease2)
+            {
+                Assert.Same(matrix1, m2);
+            }
+        }
+
+        // Insert a second chunk on the SAME VaultDatabase connection.
+        InsertChunk(db, itemKey, attKey, "c2", "second tensor network chunk", new[] { 0f, 1f, 0f, 0f });
+
+        // Next EnsureLoadedAsync MUST detect the same-connection write and reload the matrix.
+        {
+            var (lease3, m3) = await service.EnsureLoadedAsync(db);
+            using (lease3)
+            {
+                Assert.NotSame(matrix1, m3);
+                Assert.Equal(2, m3.RowCount);
+            }
+        }
+
+        // Trashing the item on the SAME connection MUST also invalidate the cache and exclude its rows.
+        lock (db.SyncRoot)
+        {
+            using var cmd = db.Connection.CreateCommand();
+            cmd.CommandText = "UPDATE items SET trashed_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$t", VaultDatabase.NowMs());
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            cmd.ExecuteNonQuery();
+        }
+
+        {
+            var (lease4, m4) = await service.EnsureLoadedAsync(db);
+            using (lease4)
+            {
+                Assert.Equal(0, m4.RowCount);
+            }
+        }
+    }
+}

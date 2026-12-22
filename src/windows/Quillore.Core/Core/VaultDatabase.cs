@@ -18,6 +18,7 @@ public sealed class VaultDatabase : IDisposable
     private readonly object _lock = new();
     private readonly object _versionLock = new();
     private SqliteConnection? _versionConn;
+    private long _localWriteGeneration;
     private volatile bool _disposed;
 
     public VaultDatabase(string vaultRoot)
@@ -43,8 +44,21 @@ public sealed class VaultDatabase : IDisposable
 
         _conn = new SqliteConnection(writeCs);
         _conn.Open();
+        if (_conn.Handle is not null)
+        {
+            SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, OnSqliteCommit, null);
+        }
         ApplySchema();
     }
+
+    private int OnSqliteCommit(object userData)
+    {
+        Interlocked.Increment(ref _localWriteGeneration);
+        return 0;
+    }
+
+    internal void IncrementWriteGeneration() =>
+        Interlocked.Increment(ref _localWriteGeneration);
 
     public SqliteConnection OpenReadConnection()
     {
@@ -81,6 +95,10 @@ public sealed class VaultDatabase : IDisposable
 
         lock (_lock)
         {
+            if (_conn.Handle is not null)
+            {
+                SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, null, null);
+            }
             _conn.Dispose();
             SqliteConnection.ClearPool(_conn);
         }
@@ -401,6 +419,7 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
     public long GetDataVersion()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        long pragmaVersion;
         lock (_versionLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -408,8 +427,10 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
             using var cmd = _versionConn.CreateCommand();
             cmd.CommandText = "PRAGMA data_version";
             var val = cmd.ExecuteScalar();
-            return val is long l ? l : Convert.ToInt64(val ?? 0L);
+            pragmaVersion = val is long l ? l : Convert.ToInt64(val ?? 0L);
         }
+        long localGen = Interlocked.Read(ref _localWriteGeneration);
+        return ((pragmaVersion & 0x7FFFFFFFL) << 32) | (localGen & 0xFFFFFFFFL);
     }
 
     public string? GetPrimaryAttachmentKey(string itemKey)
