@@ -14,9 +14,15 @@ public struct IngestService: Sendable {
         sleeper: any RetrySleeper = TaskRetrySleeper(),
         clock: any SyncClock = SystemSyncClock(),
         keys: any IngestKeyGenerator = ZoteroKeyGenerator(),
-        options: IngestOptions = IngestOptions()
+        options: IngestOptions = IngestOptions(),
+        hostValidator: IngestPublicHostValidator = .live
     ) {
-        self.http = IngestHTTPClient(transport: transport, sleeper: sleeper, options: options)
+        self.http = IngestHTTPClient(
+            transport: transport,
+            sleeper: sleeper,
+            options: options,
+            hostValidator: hostValidator
+        )
         self.clock = clock
         self.keys = keys
         self.options = options
@@ -205,6 +211,7 @@ public struct IngestService: Sendable {
         if IngestPathGuard.refusesWrite(destination) {
             throw IngestError.refusedPath(VaultGuard.standardized(url: destination))
         }
+        try http.hostValidator.validate(remote)
         let directory = destination.deletingLastPathComponent()
         var isDirectory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -545,12 +552,23 @@ public struct IngestService: Sendable {
         try response.body.write(to: temp, options: .atomic)
     }
 
-    private func absoluteURL(_ raw: String?, base: URL) -> URL? {
+    func absoluteURL(_ raw: String?, base: URL) -> URL? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let absolute = URL(string: trimmed), absolute.scheme != nil { return absolute }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        let resolved: URL?
+        if let absolute = URL(string: trimmed), absolute.scheme != nil {
+            resolved = absolute
+        } else {
+            resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL
+        }
+        guard let resolved,
+              let scheme = resolved.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              (try? http.hostValidator.validate(resolved)) != nil else {
+            return nil
+        }
+        return resolved
     }
 
     private func isPDF(_ response: HTTPResponse) -> Bool {
@@ -618,6 +636,7 @@ extension IngestHTTPClient {
         to destination: URL,
         maximumBytes: Int
     ) async throws {
+        try hostValidator.validate(request.url)
         var attempt = 0
         while true {
             attempt += 1

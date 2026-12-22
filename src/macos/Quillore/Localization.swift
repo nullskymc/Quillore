@@ -49,6 +49,12 @@ public enum L10n {
         "pdfPageN": ("第 %d 页", "Page %d"),
         "pdfUntitled": ("无标题", "Untitled"),
         "cannotOpenPdf": ("无法打开 PDF", "Could not open PDF"),
+        "confirmDeepLinkIngestTitle": ("确认从外部链接导入文献？", "Import Paper from External Link?"),
+        "confirmDeepLinkIngestSource": ("来源", "Source"),
+        "confirmDeepLinkIngestCollection": ("分类", "Collection"),
+        "confirmDeepLinkIngestTags": ("标签", "Tags"),
+        "confirmDeepLinkIngestConfirm": ("导入", "Import"),
+        "confirmDeepLinkIngestCancel": ("取消", "Cancel"),
     ]
 
     public static func tr(_ key: String) -> String {

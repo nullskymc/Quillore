@@ -10,6 +10,7 @@ public enum IngestError: Error, Equatable, Sendable, LocalizedError, CustomStrin
     case notPDFContent(String)
     case timedOut(String)
     case refusedPath(String)
+    case disallowedURL(String)
 
     public var errorDescription: String? { description }
 
@@ -34,6 +35,8 @@ public enum IngestError: Error, Equatable, Sendable, LocalizedError, CustomStrin
             return "Timed out requesting \(url)"
         case .refusedPath(let path):
             return "Refusing to write \(path)"
+        case .disallowedURL(let detail):
+            return "Disallowed ingest URL: \(detail)"
         }
     }
 }

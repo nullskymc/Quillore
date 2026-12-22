@@ -18,7 +18,7 @@ export async function resolve(specifier, context, next) {
       try {
         return await next(specifier + ".ts", context)
       } catch {
-        return next(specifier + ".tsx", context)
+        return await next(specifier + ".tsx", context)
       }
     }
     throw error
