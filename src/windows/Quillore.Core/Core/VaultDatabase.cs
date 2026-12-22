@@ -140,6 +140,8 @@ public sealed class VaultDatabase : IDisposable
     public string ResolveSafeFigurePath(string? annKey) =>
         WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
 
+    private const int CurrentSchemaVersion = 1;
+
     private void ApplySchema()
     {
         lock (_lock)
@@ -147,6 +149,7 @@ public sealed class VaultDatabase : IDisposable
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = @"
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -326,6 +329,38 @@ BEGIN
 END;
 ";
             cmd.ExecuteNonQuery();
+            MigrateSchema();
+        }
+    }
+
+    private void MigrateSchema()
+    {
+        long version;
+        using (var verCmd = _conn.CreateCommand())
+        {
+            verCmd.CommandText = "PRAGMA user_version;";
+            version = Convert.ToInt64(verCmd.ExecuteScalar() ?? 0L);
+        }
+
+        if (version < 1)
+        {
+            using var tx = _conn.BeginTransaction();
+            using (var mig = _conn.CreateCommand())
+            {
+                mig.Transaction = tx;
+                mig.CommandText = $@"
+CREATE INDEX IF NOT EXISTS idx_attachments_parent ON attachments(parent_item_key);
+CREATE INDEX IF NOT EXISTS idx_notes_parent ON notes(parent_item_key);
+CREATE INDEX IF NOT EXISTS idx_annotations_attachment ON annotations(attachment_key);
+CREATE INDEX IF NOT EXISTS idx_annotations_parent ON annotations(parent_item_key);
+CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_key);
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_name);
+CREATE INDEX IF NOT EXISTS idx_items_trashed_sync ON items(trashed_at, sync_state);
+PRAGMA user_version = {CurrentSchemaVersion};
+";
+                mig.ExecuteNonQuery();
+            }
+            tx.Commit();
         }
     }
 
@@ -737,23 +772,28 @@ FROM annotations WHERE attachment_key = $ak ORDER BY page_index, sort_index, zot
 
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+            using var transaction = _conn.BeginTransaction();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = @"
 INSERT INTO annotations (zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, sync_state, updated_at)
 VALUES ($k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)";
-            cmd.Parameters.AddWithValue("$k", key);
-            cmd.Parameters.AddWithValue("$ak", attKey);
-            cmd.Parameters.AddWithValue("$pk", itemKey);
-            cmd.Parameters.AddWithValue("$ty", type);
-            cmd.Parameters.AddWithValue("$co", color);
-            cmd.Parameters.AddWithValue("$pi", pageIndex);
-            cmd.Parameters.AddWithValue("$tx", (object?)text ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$cm", (object?)comment ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$po", posJson);
-            cmd.Parameters.AddWithValue("$si", sortIndex);
-            cmd.Parameters.AddWithValue("$t", now);
-            cmd.ExecuteNonQuery();
-            RefreshFtsItem(null, itemKey);
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.Parameters.AddWithValue("$ak", attKey);
+                cmd.Parameters.AddWithValue("$pk", itemKey);
+                cmd.Parameters.AddWithValue("$ty", type);
+                cmd.Parameters.AddWithValue("$co", color);
+                cmd.Parameters.AddWithValue("$pi", pageIndex);
+                cmd.Parameters.AddWithValue("$tx", (object?)text ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$cm", (object?)comment ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$po", posJson);
+                cmd.Parameters.AddWithValue("$si", sortIndex);
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.ExecuteNonQuery();
+            }
+            RefreshFtsItem(transaction, itemKey);
+            transaction.Commit();
         }
         return new { key, type, color, pageIndex, pageLabel, text = text ?? "", comment = comment ?? "", rects = JsonDocument.Parse(rectsJson).RootElement, sortIndex, syncState = "dirty", updatedAt = now };
     }
@@ -770,35 +810,75 @@ VALUES ($k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)";
         var now = NowMs();
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+            using var tx = _conn.BeginTransaction();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
 INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at)
 VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)
 ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = excluded.markdown, sync_state = 'dirty', updated_at = excluded.updated_at";
-            cmd.Parameters.AddWithValue("$k", noteKey);
-            cmd.Parameters.AddWithValue("$pk", itemKey);
-            cmd.Parameters.AddWithValue("$ti", title);
-            cmd.Parameters.AddWithValue("$md", markdown);
-            cmd.Parameters.AddWithValue("$t", now);
-            cmd.ExecuteNonQuery();
-            RefreshFtsItem(null, itemKey);
+                cmd.Parameters.AddWithValue("$k", noteKey);
+                cmd.Parameters.AddWithValue("$pk", itemKey);
+                cmd.Parameters.AddWithValue("$ti", title);
+                cmd.Parameters.AddWithValue("$md", markdown);
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.ExecuteNonQuery();
+            }
+            RefreshFtsItem(tx, itemKey);
+            tx.Commit();
         }
         return new { key = noteKey, itemKey, title, markdown, updatedAt = DateTimeOffset.FromUnixTimeMilliseconds(now).ToString("O") };
     }
 
     public void DeleteEntity(string table, string outboxType, string key)
     {
+        var (deleteSql, parentLookupSql) = table switch
+        {
+            "items" => ("DELETE FROM items WHERE zotero_key = $k", (string?)null),
+            "collections" => ("DELETE FROM collections WHERE zotero_key = $k", (string?)null),
+            "attachments" => ("DELETE FROM attachments WHERE zotero_key = $k", "SELECT parent_item_key FROM attachments WHERE zotero_key = $k"),
+            "notes" => ("DELETE FROM notes WHERE zotero_key = $k", "SELECT parent_item_key FROM notes WHERE zotero_key = $k"),
+            "annotations" => ("DELETE FROM annotations WHERE zotero_key = $k", "SELECT parent_item_key FROM annotations WHERE zotero_key = $k"),
+            _ => throw new ArgumentException($"Unsupported entity table: '{table}'.", nameof(table)),
+        };
+
         var now = NowMs();
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
+
+            string? parentItemKey = null;
+            if (parentLookupSql is not null)
+            {
+                using var sel = _conn.CreateCommand();
+                sel.Transaction = tx;
+                sel.CommandText = parentLookupSql;
+                sel.Parameters.AddWithValue("$k", key);
+                parentItemKey = sel.ExecuteScalar() as string;
+            }
+
             using (var cmd = _conn.CreateCommand())
             {
                 cmd.Transaction = tx;
-                cmd.CommandText = $"DELETE FROM {table} WHERE zotero_key = $k";
+                cmd.CommandText = deleteSql;
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
+
+            if (table == "items")
+            {
+                using var ftsDel = _conn.CreateCommand();
+                ftsDel.Transaction = tx;
+                ftsDel.CommandText = "DELETE FROM fts_items WHERE item_key = $k";
+                ftsDel.Parameters.AddWithValue("$k", key);
+                ftsDel.ExecuteNonQuery();
+            }
+            else if (!string.IsNullOrEmpty(parentItemKey))
+            {
+                RefreshFtsItem(tx, parentItemKey);
+            }
+
             using (var ob = _conn.CreateCommand())
             {
                 ob.Transaction = tx;
@@ -883,19 +963,24 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
         var now = NowMs();
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+            using var tx = _conn.BeginTransaction();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
 INSERT INTO items (zotero_key, item_type, title, creators_json, year, venue, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
 VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
-            cmd.Parameters.AddWithValue("$k", key);
-            cmd.Parameters.AddWithValue("$it", itemType);
-            cmd.Parameters.AddWithValue("$ti", title);
-            cmd.Parameters.AddWithValue("$yr", (object?)year ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ve", (object?)venue ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$fp", $"library/{key}");
-            cmd.Parameters.AddWithValue("$t", now);
-            cmd.ExecuteNonQuery();
-            RefreshFtsItem(null, key);
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.Parameters.AddWithValue("$it", itemType);
+                cmd.Parameters.AddWithValue("$ti", title);
+                cmd.Parameters.AddWithValue("$yr", (object?)year ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ve", (object?)venue ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$fp", $"library/{key}");
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.ExecuteNonQuery();
+            }
+            RefreshFtsItem(tx, key);
+            tx.Commit();
         }
         return new { key, title, kind = itemType, year = year ?? 0, venue = venue ?? "" };
     }
@@ -905,9 +990,11 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
         var key = p.GetProperty("key").GetString()!;
         lock (_lock)
         {
+            using var tx = _conn.BeginTransaction();
             if (p.TryGetProperty("starred", out var st) && (st.ValueKind == JsonValueKind.True || st.ValueKind == JsonValueKind.False))
             {
                 using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
                 cmd.CommandText = "UPDATE items SET starred = $s, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
                 cmd.Parameters.AddWithValue("$s", st.GetBoolean() ? 1 : 0);
                 cmd.Parameters.AddWithValue("$t", NowMs());
@@ -917,12 +1004,14 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
             if (p.TryGetProperty("readStatus", out var rs) && rs.ValueKind == JsonValueKind.String)
             {
                 using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
                 cmd.CommandText = "UPDATE items SET read_status = $r, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
                 cmd.Parameters.AddWithValue("$r", rs.GetString()!);
                 cmd.Parameters.AddWithValue("$t", NowMs());
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
+            tx.Commit();
         }
     }
 
@@ -943,13 +1032,31 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
         var key = p.GetProperty("key").GetString()!;
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "UPDATE annotations SET color = COALESCE($c, color), comment = COALESCE($m, comment), sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$c", p.TryGetProperty("color", out var cl) && cl.ValueKind == JsonValueKind.String ? cl.GetString()! : (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("$m", p.TryGetProperty("comment", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString()! : (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("$t", NowMs());
-            cmd.Parameters.AddWithValue("$k", key);
-            cmd.ExecuteNonQuery();
+            using var tx = _conn.BeginTransaction();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE annotations SET color = COALESCE($c, color), comment = COALESCE($m, comment), sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$c", p.TryGetProperty("color", out var cl) && cl.ValueKind == JsonValueKind.String ? cl.GetString()! : (object)DBNull.Value);
+                cmd.Parameters.AddWithValue("$m", p.TryGetProperty("comment", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString()! : (object)DBNull.Value);
+                cmd.Parameters.AddWithValue("$t", NowMs());
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+
+            string? parentItemKey;
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT parent_item_key FROM annotations WHERE zotero_key = $k";
+                sel.Parameters.AddWithValue("$k", key);
+                parentItemKey = sel.ExecuteScalar() as string;
+            }
+            if (!string.IsNullOrEmpty(parentItemKey))
+            {
+                RefreshFtsItem(tx, parentItemKey);
+            }
+            tx.Commit();
         }
     }
 
