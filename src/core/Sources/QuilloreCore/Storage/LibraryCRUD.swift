@@ -1321,12 +1321,8 @@ extension LibraryStore {
     /// Attaches an external web URL (`linked_url`) to an item and queues metadata sync.
     public func addLinkAttachment(itemKey: String, url rawURL: String, title: String? = nil) throws -> String {
         try guardProductionVault()
-        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmedURL),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host,
-              !host.isEmpty else {
+        guard let parsed = ExternalURLPolicy.webURL(rawURL),
+              let host = parsed.host else {
             throw LibraryError.invalidArgument("请输入有效的 http:// 或 https:// 链接")
         }
         let normalizedURL = parsed.absoluteString

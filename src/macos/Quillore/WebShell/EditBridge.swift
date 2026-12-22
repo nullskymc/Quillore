@@ -363,9 +363,9 @@ enum EditBridge {
                     return .failure(.failure(LocalizedBridgeError(message: "找不到这个附件", category: "notFound")))
                 }
                 if row.linkMode == "linked_url" {
-                    guard let rawURL = row.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          let parsed = URL(string: rawURL) else {
-                        return .failure(.failure(LocalizedBridgeError(message: "链接地址无效", category: "invalidFormat")))
+                    guard let rawURL = row.url,
+                          let parsed = ExternalURLPolicy.webURL(rawURL) else {
+                        return .failure(.failure(LocalizedBridgeError(message: "链接地址无效，仅支持 http:// 或 https:// 链接", category: "invalidFormat")))
                     }
                     return .success(.url(parsed))
                 }

@@ -607,16 +607,12 @@ final class QuilloreNavigationGuard: NSObject, WKNavigationDelegate, WKUIDelegat
         guard let url = navigationAction.request.url else { return .cancel }
         if url.scheme?.lowercased() == QuilloreSchemeHandler.scheme { return .allow }
         if url.isFileURL {
-            if navigationAction.navigationType == .linkActivated {
-                NSWorkspace.shared.open(url)
-            }
             return .cancel
         }
         if let allowedRemote, sameOrigin(url, allowedRemote) { return .allow }
         if navigationAction.navigationType == .linkActivated,
-           let scheme = url.scheme?.lowercased(),
-           ["http", "https", "mailto"].contains(scheme) {
-            NSWorkspace.shared.open(url)
+           let safeURL = ExternalURLPolicy.linkActivatedURL(url) {
+            NSWorkspace.shared.open(safeURL)
             return .cancel
         }
         if url.scheme?.lowercased() == "about" { return .allow }
