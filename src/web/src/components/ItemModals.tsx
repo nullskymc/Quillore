@@ -253,8 +253,8 @@ export function AddItemModal(): JSX.Element | null {
   }
 
   const targetMetaFields = (
-    <div className="modal-grid modal-grid-2" style={{ marginTop: "12px" }}>
-      <label className="modal-field" style={{ marginTop: 0 }}>
+    <div className="modal-grid modal-grid-2 modal-grid-spaced">
+      <label className="modal-field">
         <span className="modal-label">{t("targetCollection")}</span>
         <select
           className="modal-select"
@@ -270,7 +270,7 @@ export function AddItemModal(): JSX.Element | null {
           ))}
         </select>
       </label>
-      <label className="modal-field" style={{ marginTop: 0 }}>
+      <label className="modal-field">
         <span className="modal-label">{t("tagsCommaSeparated")}</span>
         <input
           type="text"
@@ -413,7 +413,7 @@ export function AddItemModal(): JSX.Element | null {
               </label>
 
               <div className="modal-grid modal-grid-2">
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">{t("fieldItemType")}</span>
                   <select
                     className="modal-select"
@@ -428,7 +428,7 @@ export function AddItemModal(): JSX.Element | null {
                     ))}
                   </select>
                 </label>
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">{t("fieldYearDate")}</span>
                   <input
                     type="text"
@@ -455,7 +455,7 @@ export function AddItemModal(): JSX.Element | null {
               </label>
 
               <div className="modal-grid modal-grid-2">
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">{t("fieldVenueFull")}</span>
                   <input
                     type="text"
@@ -466,7 +466,7 @@ export function AddItemModal(): JSX.Element | null {
                     onInput={(event) => setVenue(event.currentTarget.value)}
                   />
                 </label>
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">{t("publisher")}</span>
                   <input
                     type="text"
@@ -480,7 +480,7 @@ export function AddItemModal(): JSX.Element | null {
               </div>
 
               <div className="modal-grid modal-grid-2">
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">DOI</span>
                   <input
                     type="text"
@@ -491,7 +491,7 @@ export function AddItemModal(): JSX.Element | null {
                     onInput={(event) => setDoi(event.currentTarget.value)}
                   />
                 </label>
-                <label className="modal-field" style={{ marginTop: 0 }}>
+                <label className="modal-field">
                   <span className="modal-label">arXiv ID</span>
                   <input
                     type="text"
@@ -674,7 +674,7 @@ export function EditItemModal(): JSX.Element | null {
             </label>
 
             <div className="modal-grid modal-grid-2">
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("fieldItemType")}</span>
                 <select
                   className="modal-select"
@@ -689,7 +689,7 @@ export function EditItemModal(): JSX.Element | null {
                   ))}
                 </select>
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("dateYearLabel")}</span>
                 <input
                   type="text"
@@ -715,7 +715,7 @@ export function EditItemModal(): JSX.Element | null {
             </label>
 
             <div className="modal-grid modal-grid-2">
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("venue")}</span>
                 <input
                   type="text"
@@ -725,7 +725,7 @@ export function EditItemModal(): JSX.Element | null {
                   onInput={(event) => setVenue(event.currentTarget.value)}
                 />
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("publisher")}</span>
                 <input
                   type="text"
@@ -738,7 +738,7 @@ export function EditItemModal(): JSX.Element | null {
             </div>
 
             <div className="modal-grid modal-grid-3">
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("fieldVolume")}</span>
                 <input
                   type="text"
@@ -748,7 +748,7 @@ export function EditItemModal(): JSX.Element | null {
                   onInput={(event) => setVolume(event.currentTarget.value)}
                 />
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("fieldIssue")}</span>
                 <input
                   type="text"
@@ -758,7 +758,7 @@ export function EditItemModal(): JSX.Element | null {
                   onInput={(event) => setIssue(event.currentTarget.value)}
                 />
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("pages")}</span>
                 <input
                   type="text"
@@ -772,7 +772,7 @@ export function EditItemModal(): JSX.Element | null {
             </div>
 
             <div className="modal-grid modal-grid-3">
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">{t("place")}</span>
                 <input
                   type="text"
@@ -782,7 +782,7 @@ export function EditItemModal(): JSX.Element | null {
                   onInput={(event) => setPlace(event.currentTarget.value)}
                 />
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">DOI</span>
                 <input
                   type="text"
@@ -792,7 +792,7 @@ export function EditItemModal(): JSX.Element | null {
                   onInput={(event) => setDoi(event.currentTarget.value)}
                 />
               </label>
-              <label className="modal-field" style={{ marginTop: 0 }}>
+              <label className="modal-field">
                 <span className="modal-label">arXiv</span>
                 <input
                   type="text"

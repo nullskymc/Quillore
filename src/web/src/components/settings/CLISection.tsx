@@ -159,7 +159,7 @@ export function CLISection({
             <p className="settings-copy">{isWindows ? t("cliIntroWin") : t("cliIntro")}</p>
           </div>
 
-          <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+          <dl className="s-facts s-hairline-top">
             <FactRow
               label={isWindows ? t("linkLabelWin") : t("linkLabel")}
               value={view.linkPath}
@@ -185,7 +185,7 @@ export function CLISection({
           </dl>
 
           {confirmReplace ? (
-            <div className="s-card-body" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+            <div className="s-card-body s-hairline-top">
               <ConfirmBox
                 message={t("cliReplaceConfirm")}
                 confirmLabel={t("replace")}
@@ -201,7 +201,7 @@ export function CLISection({
 
         {!view.pathContainsBin ? (
           <InlineBanner tone="warn">
-            <p style={{ margin: "0 0 8px" }}>{isWindows ? t("cliPathMissingWin") : t("cliPathMissing")}</p>
+            <p className="s-mt-0 s-mb-sm">{isWindows ? t("cliPathMissingWin") : t("cliPathMissing")}</p>
             <CopyField value={pathHint} onError={setError} />
           </InlineBanner>
         ) : null}
@@ -225,10 +225,10 @@ export function CLISection({
         <div className="s-card">
           <div className="s-card-body">
             <p className="settings-copy">{t("bookmarkletDesc")}</p>
-            <p className="settings-copy" style={{ marginTop: "6px", color: "var(--text-3)" }}>
+            <p className="settings-copy s-mt-xs s-text-muted">
               {t("bookmarkletHint")}
             </p>
-            <div style={{ marginTop: "8px" }}>
+            <div className="s-mt-sm">
               <CopyField value={BOOKMARKLET_URL} onError={setError} />
             </div>
           </div>

@@ -73,8 +73,9 @@ function getVar(block: string, name: string): string {
 }
 
 test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
-  const lightRoot = extractBlock(stylesCss, ":root {")
-  const darkMedia = extractBlock(stylesCss, "@media (prefers-color-scheme: dark)")
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  const darkMedia = extractBlock(tokensCss, "@media (prefers-color-scheme: dark)")
   const darkRoot = extractBlock(darkMedia, ":root {")
 
   const lightSurfaces = [

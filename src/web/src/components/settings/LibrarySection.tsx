@@ -103,12 +103,12 @@ export function LibrarySection({
           </div>
 
           {vault.path ? (
-            <div className="s-card-body" style={{ paddingBottom: "10px" }}>
+            <div className="s-card-body s-pb-md">
               <CopyField value={vault.path} />
             </div>
           ) : null}
 
-          <dl className="s-facts" style={vault.path ? { borderTop: "0.5px solid var(--hairline)" } : undefined}>
+          <dl className={vault.path ? "s-facts s-hairline-top" : "s-facts"}>
             <FactRow
               label={t("folderLabel")}
               value={vault.path ? (vault.exists ? t("folderExists") : t("folderMissing")) : "—"}

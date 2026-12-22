@@ -39,12 +39,12 @@
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  z-index: 40;
+  z-index: var(--z-popover);
   width: 248px;
   max-height: 320px;
   display: flex;
   flex-direction: column;
-  border-radius: 10px;
+  border-radius: var(--radius-4);
   background: var(--raised-strong);
   box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.18);
   overflow: hidden;
@@ -62,7 +62,7 @@
   width: 100%;
   text-align: left;
   padding: 5px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   font-size: 12px;
   line-height: 1.35;
   color: var(--text-2);
@@ -112,7 +112,7 @@
   height: 24px;
   min-width: 24px;
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-1);
   font-size: 11.5px;
   font-weight: 550;
   line-height: 1;
@@ -197,7 +197,7 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--reader);
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   border-bottom-color: var(--focus-ring);
 }
 .notion-workspace .notion-title-input::placeholder {
@@ -223,10 +223,10 @@
   bottom: 12px;
   max-width: 340px;
   max-height: 260px;
-  z-index: 35;
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
-  border-radius: 10px;
+  border-radius: var(--radius-4);
   background: var(--raised-strong);
   box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.22);
   overflow: hidden;
@@ -260,7 +260,7 @@
   align-items: center;
   gap: 9px;
   padding: 6px 8px;
-  border-radius: 7px;
+  border-radius: var(--radius-2);
   text-align: left;
 }
 .notion-workspace .notion-popover-item.active,
@@ -272,7 +272,7 @@
   min-width: 28px;
   height: 24px;
   padding: 0 5px;
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   background: var(--well);
   box-shadow: inset 0 0 0 0.5px var(--hairline);
   color: var(--text-2);
@@ -336,7 +336,7 @@
   width: min(360px, calc(100% - 32px));
   margin: 40px auto 24px;
   padding: 20px 22px;
-  border-radius: 12px;
+  border-radius: var(--radius-5);
   background: var(--well);
   box-shadow: inset 0 0 0 0.5px var(--hairline);
   display: flex;
@@ -408,7 +408,7 @@
   gap: 4px;
   height: 20px;
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-1);
   font-size: 11px;
   color: var(--text-2);
 }
