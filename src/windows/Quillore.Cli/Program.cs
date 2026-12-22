@@ -10,7 +10,7 @@ namespace Quillore.Cli;
 
 internal static class Program
 {
-    private const string AppVersion = "0.9.1-win";
+    private const string AppVersion = "0.9.2-win";
     private const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
     private const string PgService = "com.nullskymc.quillore.postgres-sync";
 

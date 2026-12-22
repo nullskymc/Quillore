@@ -63,7 +63,7 @@ public sealed class OnnxModelInstaller
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromHours(1));
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.9.1");
+            _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.9.2");
         }
         _expectedModelSha256 = expectedModelSha256;
         _expectedTokenizerSha256 = expectedTokenizerSha256;
