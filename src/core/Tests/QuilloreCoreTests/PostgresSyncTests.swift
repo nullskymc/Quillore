@@ -387,4 +387,65 @@ struct PostgresSyncTests {
         _ = try await client.status()
         #expect(transport.exchangeCount == 2)
     }
+
+    @Test("GoogleOAuthPostgresTokenProvider does not retry on client_id_not_allowed (403 or 401)")
+    func googleOAuthDoesNotRetryOnUnauthorizedClient() async throws {
+        for statusCode in [403, 401] {
+            actor CountingGoogleTokens: GoogleDriveAccessTokenProviding {
+                var accessCalls = 0
+                var forceRefreshCalls = 0
+                func accessToken() async throws -> String {
+                    accessCalls += 1
+                    return "ya29.custom-client-token"
+                }
+                func forceRefresh() async throws -> String {
+                    forceRefreshCalls += 1
+                    return "ya29.refreshed-token"
+                }
+            }
+
+            final class RejectClientTransport: HTTPTransport, @unchecked Sendable {
+                private let lock = NSLock()
+                let statusCode: Int
+                var exchangeCount = 0
+
+                init(statusCode: Int) {
+                    self.statusCode = statusCode
+                }
+
+                func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                    lock.withLock {
+                        exchangeCount += 1
+                        return HTTPResponse(
+                            statusCode: statusCode,
+                            headers: ["Content-Type": "application/json"],
+                            body: Data("{\"error\":\"client_id_not_allowed\"}".utf8)
+                        )
+                    }
+                }
+            }
+
+            let transport = RejectClientTransport(statusCode: statusCode)
+            let google = CountingGoogleTokens()
+            let provider = GoogleOAuthPostgresTokenProvider(
+                endpoint: URL(string: "https://quillore-sync.nullskymc.site")!,
+                googleTokenProvider: google,
+                transport: transport
+            )
+
+            do {
+                _ = try await provider.bearerToken(forceRefresh: false)
+                Issue.record("Expected PostgresSyncError.unauthorizedOAuthClient for HTTP \(statusCode)")
+            } catch let error as PostgresSyncError {
+                #expect(error == .unauthorizedOAuthClient)
+                #expect(error.description.contains("built-in"))
+                #expect(error.description.contains("ALLOWED_GOOGLE_CLIENT_IDS"))
+                #expect(error.description.contains("static sync token"))
+            }
+
+            #expect(await google.accessCalls == 1)
+            #expect(await google.forceRefreshCalls == 0)
+            #expect(transport.exchangeCount == 1)
+        }
+    }
 }
