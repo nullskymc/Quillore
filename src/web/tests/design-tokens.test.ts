@@ -192,13 +192,23 @@ test("tokens.css defines required semantic tokens and main.tsx imports it before
   const mainTsx = fs.readFileSync(MAIN_TSX_PATH, "utf8")
   const tokensImportIdx = mainTsx.indexOf('import "./tokens.css"')
   const stylesImportIdx = mainTsx.indexOf('import "./styles.css"')
-  const markdownImportIdx = mainTsx.indexOf('import "./markdown/markdown.css"')
   const radixThemeImportIdx = mainTsx.indexOf('import "./ui/radix-theme.css"')
 
   assert.notEqual(tokensImportIdx, -1, 'main.tsx must import "./tokens.css"')
-  assert.ok(tokensImportIdx < stylesImportIdx, "tokens.css must be imported before styles.css")
-  assert.ok(tokensImportIdx < markdownImportIdx, "tokens.css must be imported before markdown.css")
-  assert.ok(tokensImportIdx < radixThemeImportIdx, "tokens.css must be imported before radix-theme.css")
+  assert.ok(stylesImportIdx !== -1 && tokensImportIdx < stylesImportIdx, "tokens.css must be imported before styles.css")
+  assert.ok(
+    radixThemeImportIdx !== -1 && tokensImportIdx < radixThemeImportIdx,
+    "tokens.css must be imported before radix-theme.css",
+  )
+
+  for (const match of mainTsx.matchAll(/import\s+["'](\.[^"']+\.css)["']/g)) {
+    const specifier = match[1]
+    if (specifier === "./tokens.css") continue
+    assert.ok(
+      tokensImportIdx < (match.index ?? -1),
+      `tokens.css must be imported before local stylesheet ${specifier}`,
+    )
+  }
 })
 
 test("all CSS var(--*) references resolve to defined project or external theme tokens", () => {

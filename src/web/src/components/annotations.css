@@ -491,3 +491,29 @@
   background: rgba(255, 138, 0, 0.65);
   outline: 1.5px solid rgba(217, 92, 0, 0.9);
 }
+
+.pdf-js-stage[data-display-mode="twoUp"] .pdf-js-viewport {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  align-content: flex-start;
+}
+
+.pdf-js-stage[data-paper-tone="warmMatte"] .pdf-js-canvas {
+  filter: sepia(0.08) brightness(0.98);
+}
+
+.pdf-js-stage[data-paper-tone="smartDark"] .pdf-js-canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
+
+.pdf-js-stage[data-area-select="true"] .pdf-js-viewport {
+  cursor: crosshair;
+}
+
+.pdf-js-highlight.is-focused {
+  opacity: 0.6;
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

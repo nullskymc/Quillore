@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
+import { invokePdfController } from "../lib/pdfController"
 import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
@@ -22,6 +23,8 @@ import {
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
+import { compactNoteLabel } from "./note-label"
+import "../markdown/markdown.css"
 import "./notion-note.css"
 
 type SlashCommand = {
@@ -39,10 +42,6 @@ type SlashCommand = {
 type ActiveTrigger =
   | { kind: "slash"; query: string; start: number }
   | { kind: "wiki"; query: string; start: number }
-
-export function compactNoteLabel(note: Note, paperTitle: string): string {
-  return MarkdownNoteDocument.compactLabel(note, paperTitle, t("notes"))
-}
 
 export function NotionNoteEditor({
   item,
@@ -705,10 +704,8 @@ export function NotionNoteEditor({
               onFocusAnnotation(match)
               return
             }
-            if (bridgeAvailable()) {
-              void callBridge("pdf.focusAnnotation", { key: annKey }).catch(() => {})
-              return
-            }
+            void invokePdfController("focusAnnotation", (ctrl) => ctrl.focusAnnotation(annKey))
+            return
           }
           if (Number.isFinite(page) && page >= 1) {
             onJumpPage(page)

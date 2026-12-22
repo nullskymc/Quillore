@@ -136,6 +136,14 @@ WHERE i.trashed_at IS NULL
         OnnxEmbedder embedder,
         bool rebuild,
         Action<IndexProgress>? onProgress,
+        CancellationToken ct) =>
+        IndexLibraryAsync(db, (ITextEmbedder)embedder, rebuild, onProgress, ct);
+
+    internal static Task<IndexSummary> IndexLibraryAsync(
+        VaultDatabase db,
+        ITextEmbedder embedder,
+        bool rebuild,
+        Action<IndexProgress>? onProgress,
         CancellationToken ct)
     {
         return Task.Run(() =>
@@ -150,6 +158,14 @@ WHERE i.trashed_at IS NULL
         OnnxEmbedder embedder,
         string attachmentKey,
         Action<IndexProgress>? onProgress,
+        CancellationToken ct) =>
+        IndexSingleAttachmentAsync(db, (ITextEmbedder)embedder, attachmentKey, onProgress, ct);
+
+    internal static Task<IndexSummary> IndexSingleAttachmentAsync(
+        VaultDatabase db,
+        ITextEmbedder embedder,
+        string attachmentKey,
+        Action<IndexProgress>? onProgress,
         CancellationToken ct)
     {
         return Task.Run(() =>
@@ -161,7 +177,7 @@ WHERE i.trashed_at IS NULL
 
     private static IndexSummary RunCandidates(
         VaultDatabase db,
-        OnnxEmbedder embedder,
+        ITextEmbedder embedder,
         List<PdfCandidate> candidates,
         bool rebuild,
         Action<IndexProgress>? onProgress,
