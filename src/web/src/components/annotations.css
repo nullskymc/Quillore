@@ -258,6 +258,12 @@
   color: #fff;
 }
 
+@media (prefers-color-scheme: dark) {
+  .pdf-js-btn.is-active {
+    color: #101012;
+  }
+}
+
 .pdf-js-btn:disabled {
   opacity: 0.45;
   cursor: default;
@@ -303,20 +309,35 @@
 .pdf-js-swatch-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
 }
 
 .pdf-js-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pdf-js-swatch-dot {
+  display: block;
   width: 14px;
   height: 14px;
   border-radius: 999px;
   border: 1.5px solid rgba(0, 0, 0, 0.22);
-  padding: 0;
-  cursor: pointer;
+  background-color: var(--swatch-color, transparent);
 }
 
-.pdf-js-swatch.is-selected {
-  outline: 2px solid var(--accent, #2563eb);
+.pdf-js-swatch.is-selected .pdf-js-swatch-dot {
+  outline: 2px solid var(--focus-ring, #2f55c4);
   outline-offset: 1px;
 }
 
@@ -490,4 +511,30 @@
 .pdf-js-text-layer .pdf-js-find-match-active {
   background: rgba(255, 138, 0, 0.65);
   outline: 1.5px solid rgba(217, 92, 0, 0.9);
+}
+
+.pdf-js-stage[data-display-mode="twoUp"] .pdf-js-viewport {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  align-content: flex-start;
+}
+
+.pdf-js-stage[data-paper-tone="warmMatte"] .pdf-js-canvas {
+  filter: sepia(0.08) brightness(0.98);
+}
+
+.pdf-js-stage[data-paper-tone="smartDark"] .pdf-js-canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
+
+.pdf-js-stage[data-area-select="true"] .pdf-js-viewport {
+  cursor: crosshair;
+}
+
+.pdf-js-highlight.is-focused {
+  opacity: 0.6;
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
 }

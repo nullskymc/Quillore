@@ -45,6 +45,80 @@ export function computeFitWidthScale(
   return clampScale(available / pdfPageWidth)
 }
 
+export function computeFitPageScale(
+  containerWidth: number,
+  containerHeight: number,
+  pdfPageWidth: number,
+  pdfPageHeight: number,
+  padding = 48,
+): number {
+  if (
+    !Number.isFinite(containerWidth) ||
+    !Number.isFinite(containerHeight) ||
+    !Number.isFinite(pdfPageWidth) ||
+    !Number.isFinite(pdfPageHeight) ||
+    pdfPageWidth <= 0 ||
+    pdfPageHeight <= 0
+  ) {
+    return 1
+  }
+  const availableW = Math.max(120, containerWidth - padding)
+  const availableH = Math.max(120, containerHeight - padding)
+  return clampScale(Math.min(availableW / pdfPageWidth, availableH / pdfPageHeight))
+}
+
+export function normalizeRotation(degrees: number): 0 | 90 | 180 | 270 {
+  if (!Number.isFinite(degrees)) return 0
+  const snapped = Math.round(degrees / 90) * 90
+  const mod = ((snapped % 360) + 360) % 360
+  if (mod === 90 || mod === 180 || mod === 270) return mod
+  return 0
+}
+
+export type PdfNavigationHistory = {
+  back: number[]
+  forward: number[]
+}
+
+const MAX_NAV_HISTORY = 100
+
+export function createNavigationHistory(): PdfNavigationHistory {
+  return { back: [], forward: [] }
+}
+
+export function recordHistoryJump(
+  history: PdfNavigationHistory,
+  fromPage: number,
+  toPage: number,
+): PdfNavigationHistory {
+  if (fromPage === toPage || fromPage < 1 || toPage < 1) return history
+  const nextBack = [...history.back, fromPage]
+  if (nextBack.length > MAX_NAV_HISTORY) nextBack.splice(0, nextBack.length - MAX_NAV_HISTORY)
+  return { back: nextBack, forward: [] }
+}
+
+export function stepHistoryBack(
+  history: PdfNavigationHistory,
+  currentPage: number,
+): { targetPage: number | null; history: PdfNavigationHistory } {
+  if (history.back.length === 0) return { targetPage: null, history }
+  const nextBack = history.back.slice(0, -1)
+  const targetPage = history.back[history.back.length - 1]!
+  const nextForward = [...history.forward, currentPage]
+  return { targetPage, history: { back: nextBack, forward: nextForward } }
+}
+
+export function stepHistoryForward(
+  history: PdfNavigationHistory,
+  currentPage: number,
+): { targetPage: number | null; history: PdfNavigationHistory } {
+  if (history.forward.length === 0) return { targetPage: null, history }
+  const nextForward = history.forward.slice(0, -1)
+  const targetPage = history.forward[history.forward.length - 1]!
+  const nextBack = [...history.back, currentPage]
+  return { targetPage, history: { back: nextBack, forward: nextForward } }
+}
+
 export function formatZoomPercent(scale: number): string {
   return `${Math.round(clampScale(scale) * 100)}%`
 }
