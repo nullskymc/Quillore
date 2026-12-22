@@ -5,7 +5,7 @@ import { intlLocale, t } from "./i18n"
 import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { announcePolite } from "./live-announcer"
-import { refreshLibrary } from "./load-library"
+import { applyLibraryDelta, loadNoteBody, notePreviewFromMarkdown } from "./load-library"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
@@ -130,14 +130,28 @@ export async function appendExcerptToNote(
   if (!item) return null
 
   const existing = targetNoteKey ? item.notes.find((note) => note.key === targetNoteKey) ?? null : null
-  const baseBody = baseMarkdown ?? existing?.markdown ?? ""
-  const nextMarkdown = baseBody.trimEnd() ? `${baseBody.trimEnd()}\n\n${clean}` : `${clean}\n`
+  let baseBody = baseMarkdown ?? existing?.markdown
+  if (baseBody === undefined && existing && bridgeAvailable()) {
+    try {
+      const loaded = await loadNoteBody(itemKey, existing.key)
+      if (!loaded || typeof loaded.markdown !== "string") {
+        throw new BridgeCallError(t("operationFailed"))
+      }
+      baseBody = loaded.markdown
+    } catch (error) {
+      showEditToast(errorText(error), undefined, 3600)
+      return null
+    }
+  }
+  const resolvedBase = baseBody ?? ""
+  const nextMarkdown = resolvedBase.trimEnd() ? `${resolvedBase.trimEnd()}\n\n${clean}` : `${clean}\n`
 
   if (!bridgeAvailable()) {
     const nextNote: Note = {
       key: existing?.key ?? localNoteKey(),
       title: noteTitle(nextMarkdown),
       markdown: nextMarkdown,
+      preview: notePreviewFromMarkdown(nextMarkdown),
       updatedAt: today(),
     }
     writeNote(item, existing?.key ?? null, nextNote)
@@ -147,15 +161,27 @@ export async function appendExcerptToNote(
   try {
     const params: Record<string, unknown> = { itemKey, markdown: nextMarkdown }
     if (existing?.key) params.noteKey = existing.key
-    const result = (await callBridge("notes.save", params, 20000)) as { noteKey?: unknown; updatedAt?: unknown }
-    const key = typeof result.noteKey === "string" && result.noteKey ? result.noteKey : existing?.key
+    const result = (await callBridge("notes.save", params, 20000)) as {
+      noteKey?: unknown
+      key?: unknown
+      title?: unknown
+      preview?: unknown
+      updatedAt?: unknown
+    }
+    const key =
+      typeof result?.noteKey === "string" && result.noteKey
+        ? result.noteKey
+        : typeof result?.key === "string" && result.key
+          ? result.key
+          : existing?.key
     if (!key) throw new BridgeCallError(t("noteMissingKey"))
     const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
     const nextNote: Note = {
       key,
-      title: noteTitle(nextMarkdown),
+      title: typeof result?.title === "string" && result.title.trim() ? result.title.trim() : noteTitle(nextMarkdown),
       markdown: nextMarkdown,
-      updatedAt: typeof result.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
+      preview: typeof result?.preview === "string" ? result.preview : notePreviewFromMarkdown(nextMarkdown),
+      updatedAt: typeof result?.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
     }
     writeNote(fresh, existing?.key ?? null, nextNote)
     return nextNote
@@ -309,7 +335,11 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
     return key
   }
   try {
-    const result = (await callBridge("items.create", payload, 20000)) as { itemKey?: unknown; key?: unknown }
+    const result = (await callBridge("items.create", payload, 20000)) as {
+      itemKey?: unknown
+      key?: unknown
+      delta?: unknown
+    }
     const itemKey =
       typeof result?.itemKey === "string" && result.itemKey
         ? result.itemKey
@@ -317,7 +347,7 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
           ? result.key
           : null
     if (!itemKey) throw new BridgeCallError(t("itemMissingKey"))
-    await refreshLibrary()
+    applyLibraryDelta(result?.delta)
     deskActiveKey.value = itemKey
     showEditToast(t("itemAdded"))
     return itemKey
@@ -369,8 +399,8 @@ export async function updateItem(itemKey: string, payload: Record<string, unknow
     return true
   }
   try {
-    await callBridge("items.update", { itemKey, ...payload }, 20000)
-    await refreshLibrary()
+    const result = (await callBridge("items.update", { itemKey, ...payload }, 20000)) as { delta?: unknown }
+    applyLibraryDelta(result?.delta)
     showEditToast(t("itemUpdated"))
     return true
   } catch (error) {
@@ -411,8 +441,8 @@ export async function updateItemState(
     if (patch.starred !== undefined) params.starred = patch.starred
     if (patch.readStatus !== undefined) params.readStatus = patch.readStatus
     if (patch.coverAnnotationKey !== undefined) params.coverAnnotationKey = patch.coverAnnotationKey
-    await callBridge("items.updateState", params, 20000)
-    await refreshLibrary()
+    const result = (await callBridge("items.updateState", params, 20000)) as { delta?: unknown }
+    applyLibraryDelta(result?.delta)
     return true
   } catch (error) {
     replaceItem(itemKey, existing)
@@ -432,9 +462,11 @@ export async function trashItems(itemKeys: string[]): Promise<void> {
     return
   }
   try {
-    await callBridge("items.trash", { itemKeys: keys }, 20000)
+    const result = (await callBridge("items.trash", { itemKeys: keys }, 20000)) as { delta?: unknown }
     clearDeskSelection()
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
+    }
     showEditToast(t("movedToTrashCount", keys.length), () => {
       void restoreItems(keys)
     })
@@ -453,9 +485,11 @@ export async function restoreItems(itemKeys: string[]): Promise<void> {
     return
   }
   try {
-    await callBridge("items.restore", { itemKeys: keys }, 20000)
+    const result = (await callBridge("items.restore", { itemKeys: keys }, 20000)) as { delta?: unknown }
     clearDeskSelection()
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: null } : item))
+    }
     showEditToast(t("restoredCount", keys.length))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -473,9 +507,11 @@ export async function purgeItems(itemKeys: string[], skipConfirm = false): Promi
     return
   }
   try {
-    await callBridge("items.purge", { itemKeys: keys }, 30000)
+    const result = (await callBridge("items.purge", { itemKeys: keys }, 30000)) as { delta?: unknown }
     clearDeskSelection()
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.filter((entry) => !keys.includes(entry.key))
+    }
     showEditToast(t("purgedCount", keys.length))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -495,7 +531,7 @@ export async function batchOrganizeItems(
     return
   }
   try {
-    await callBridge(
+    const result = (await callBridge(
       "items.batchOrganize",
       {
         itemKeys: keys,
@@ -505,8 +541,10 @@ export async function batchOrganizeItems(
         removeTags: patch.removeTags ?? [],
       },
       30000,
-    )
-    await refreshLibrary()
+    )) as { delta?: unknown }
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? applyMembership(item, patch) : item))
+    }
     if (successMessage) showEditToast(successMessage)
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -534,9 +572,20 @@ export async function renameTagGlobal(fromTag: string, toTag: string): Promise<b
     return true
   }
   try {
-    await callBridge("tags.rename", { from, to }, 20000)
+    const result = (await callBridge("tags.rename", { from, to }, 20000)) as { delta?: unknown }
     selectedTags.value = [...new Set(selectedTags.value.map((entry) => (entry === from ? to : entry)))]
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) =>
+        item.tags.includes(from)
+          ? {
+              ...item,
+              tags: [...new Set(item.tags.map((entry) => (entry === from ? to : entry)))].sort((a, b) =>
+                a.localeCompare(b, intlLocale()),
+              ),
+            }
+          : item,
+      )
+    }
     showEditToast(t("tagRenamed"))
     return true
   } catch (error) {
@@ -560,9 +609,13 @@ export async function deleteTagGlobal(tag: string): Promise<void> {
     return
   }
   try {
-    await callBridge("tags.delete", { tag: trimmed }, 20000)
+    const result = (await callBridge("tags.delete", { tag: trimmed }, 20000)) as { delta?: unknown }
     selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) =>
+        item.tags.includes(trimmed) ? { ...item, tags: item.tags.filter((entry) => entry !== trimmed) } : item,
+      )
+    }
     showEditToast(t("tagDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -593,12 +646,12 @@ export async function ingestItem(
       "items.ingest",
       { source: trimmed, collectionKeys, tags },
       120000,
-    )) as { itemKey?: unknown; title?: unknown; duplicate?: unknown }
+    )) as { itemKey?: unknown; title?: unknown; duplicate?: unknown; delta?: unknown }
     const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
     if (!itemKey) throw new BridgeCallError(t("ingestMissingKey"))
     const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : t("paperFallback")
     const duplicate = result?.duplicate === true
-    await refreshLibrary()
+    applyLibraryDelta(result?.delta)
     deskActiveKey.value = itemKey
     showEditToast(duplicate ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
     return { itemKey, title, duplicate }
@@ -624,11 +677,12 @@ export async function importLocalPdf(collectionKeys: string[] = [], tags: string
       itemKey?: unknown
       title?: unknown
       duplicate?: unknown
+      delta?: unknown
     }
     if (result?.cancelled === true) return null
     const itemKey = typeof result?.itemKey === "string" ? result.itemKey : ""
     if (!itemKey) throw new BridgeCallError(t("ingestMissingKey"))
-    await refreshLibrary()
+    applyLibraryDelta(result?.delta)
     deskActiveKey.value = itemKey
     const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : "PDF"
     showEditToast(result?.duplicate === true ? t("itemAlreadyInLibrary", title) : t("itemImported", title), undefined, 2600)
@@ -650,9 +704,10 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
     const result = (await callBridge("attachments.attachPDF", { itemKey }, 0)) as {
       cancelled?: unknown
       attachmentKey?: unknown
+      delta?: unknown
     }
     if (result?.cancelled === true) return
-    await refreshLibrary()
+    applyLibraryDelta(result?.delta)
     if (typeof result?.attachmentKey === "string" && result.attachmentKey && studioItemKey.value === itemKey) {
       focusChild(result.attachmentKey)
     }
@@ -672,9 +727,10 @@ export async function attachFileToItem(itemKey: string): Promise<void> {
       cancelled?: unknown
       attachmentKey?: unknown
       attachmentKeys?: unknown
+      delta?: unknown
     }
     if (result?.cancelled === true) return
-    await refreshLibrary()
+    applyLibraryDelta(result?.delta)
     const count = Array.isArray(result?.attachmentKeys) ? result.attachmentKeys.length : 1
     showEditToast(t("attachedFilesCount", count))
   } catch (error) {
@@ -693,12 +749,12 @@ export async function addLinkAttachmentToItem(itemKey: string, url: string, titl
     return false
   }
   try {
-    await callBridge("attachments.addLink", {
+    const result = (await callBridge("attachments.addLink", {
       itemKey,
       url: trimmedUrl,
       title: title?.trim() || undefined,
-    })
-    await refreshLibrary()
+    })) as { delta?: unknown }
+    applyLibraryDelta(result?.delta)
     showEditToast(t("attachLinkAdded"))
     return true
   } catch (error) {
@@ -715,8 +771,17 @@ export async function renameAttachmentItem(attachmentKey: string, title: string)
     return false
   }
   try {
-    await callBridge("attachments.rename", { attachmentKey, title: trimmed })
-    await refreshLibrary()
+    const result = (await callBridge("attachments.rename", { attachmentKey, title: trimmed })) as { delta?: unknown }
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) =>
+        item.attachments.some((att) => att.key === attachmentKey)
+          ? {
+              ...item,
+              attachments: item.attachments.map((att) => (att.key === attachmentKey ? { ...att, title: trimmed } : att)),
+            }
+          : item,
+      )
+    }
     showEditToast(t("attachRenamed"))
     return true
   } catch (error) {
@@ -731,8 +796,11 @@ export async function setPrimaryAttachmentItem(itemKey: string, attachmentKey: s
     return
   }
   try {
-    await callBridge("attachments.setPrimary", { itemKey, attachmentKey })
-    await refreshLibrary()
+    const result = (await callBridge("attachments.setPrimary", { itemKey, attachmentKey })) as { delta?: unknown }
+    if (!applyLibraryDelta(result?.delta)) {
+      const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
+      if (existing) replaceItem(itemKey, { ...existing, primaryAttachmentKey: attachmentKey })
+    }
     if (studioItemKey.value === itemKey) {
       focusChild(attachmentKey)
     }
@@ -748,8 +816,18 @@ export async function deleteAttachmentItem(attachmentKey: string): Promise<void>
     return
   }
   try {
-    await callBridge("attachments.delete", { attachmentKey })
-    await refreshLibrary()
+    const result = (await callBridge("attachments.delete", { attachmentKey })) as { delta?: unknown }
+    if (!applyLibraryDelta(result?.delta)) {
+      itemsSignal.value = itemsSignal.value.map((item) =>
+        item.attachments.some((att) => att.key === attachmentKey)
+          ? {
+              ...item,
+              attachments: item.attachments.filter((att) => att.key !== attachmentKey),
+              primaryAttachmentKey: item.primaryAttachmentKey === attachmentKey ? null : item.primaryAttachmentKey,
+            }
+          : item,
+      )
+    }
     showEditToast(t("attachDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -802,7 +880,7 @@ export async function createCollection(name: string, parentKey: string | null): 
       "collections.create",
       { name: trimmed, parentKey: normalizedParent },
       20000,
-    )) as { key?: unknown; collectionKey?: unknown }
+    )) as { key?: unknown; collectionKey?: unknown; delta?: unknown }
     const key =
       typeof result?.key === "string" && result.key
         ? result.key
@@ -810,7 +888,9 @@ export async function createCollection(name: string, parentKey: string | null): 
           ? result.collectionKey
           : null
     if (!key) throw new BridgeCallError(t("collectionMissingKey"))
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      applyLibraryDelta({ upsertCollections: [{ key, name: trimmed, parentKey: normalizedParent }] })
+    }
     selectCollection(key)
     showEditToast(t("collectionCreated", trimmed))
     return key
@@ -839,8 +919,14 @@ export async function renameCollection(collectionKey: string, name: string): Pro
     return true
   }
   try {
-    await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)
-    await refreshLibrary()
+    const result = (await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)) as {
+      delta?: unknown
+    }
+    if (!applyLibraryDelta(result?.delta)) {
+      collectionsSignal.value = collectionsSignal.value.map((entry) =>
+        entry.key === collectionKey ? { ...entry, name: trimmed } : entry,
+      )
+    }
     showEditToast(t("collectionRenamed"))
     return true
   } catch (error) {
@@ -872,9 +958,11 @@ export async function deleteCollection(collectionKey: string): Promise<void> {
   }
 
   try {
-    await callBridge("collections.delete", { collectionKey }, 20000)
+    const result = (await callBridge("collections.delete", { collectionKey }, 20000)) as { delta?: unknown }
     if (shouldResetSelection) selectCollection("all")
-    await refreshLibrary()
+    if (!applyLibraryDelta(result?.delta)) {
+      applyLibraryDelta({ removeCollectionKeys: [...removedKeys] })
+    }
     showEditToast(t("collectionDeleted"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
@@ -915,11 +1003,12 @@ async function changeMembership(itemKey: string, patch: OrganizePatch, undo: Org
     return
   }
   try {
-    await callBridge(
+    const result = (await callBridge(
       "items.organize",
       { itemKey, addCollections, removeCollections, addTags, removeTags },
       20000,
-    )
+    )) as { delta?: unknown }
+    if (result?.delta) applyLibraryDelta(result.delta)
     if (success) {
       showEditToast(success, () => {
         void changeMembership(itemKey, undo, patch, t("undone"))

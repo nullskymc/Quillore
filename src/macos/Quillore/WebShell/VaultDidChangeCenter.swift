@@ -27,7 +27,7 @@ final class VaultDidChangeCenter: @unchecked Sendable {
         let bridge = bridge
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                bridge?.notifyVaultDidChange()
+                bridge?.notifyVaultDidChangeFromDarwin()
             }
         }
     }

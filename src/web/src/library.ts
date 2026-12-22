@@ -356,7 +356,7 @@ function haystack(item: LibraryItem): string {
     item.tags.join(" "),
     String(item.year),
     ...item.attachments.map((attachment) => `${attachment.title} ${attachment.filename ?? ""}`),
-    ...item.notes.map((note) => `${note.title} ${note.markdown}`),
+    ...item.notes.map((note) => `${note.title} ${note.preview ?? note.markdown ?? ""}`),
   ]
     .join("\n")
     .toLowerCase()

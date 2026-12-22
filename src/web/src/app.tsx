@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
   callBridge,
+  lastVaultChange,
   setDeepLinkListener,
   setExternalFileDragListener,
   setIngestProgressListener,
@@ -378,6 +379,7 @@ export function App() {
   const revision = vaultRevision.value
   useEffect(() => {
     if (!bridgeAvailable() && !__QUILLORE_DEV_PDF__) return
+    if (revision > 0 && lastVaultChange.value.source === "local") return
     void refreshLibrary()
   }, [revision])
 

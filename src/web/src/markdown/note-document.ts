@@ -109,7 +109,8 @@ export class MarkdownNoteDocument {
   }
 
   static compactLabel(note: Note, paperTitle: string, fallback: string): string {
-    const firstLine = note.markdown
+    const sourceText = note.markdown ?? note.preview ?? ""
+    const firstLine = sourceText
       .split("\n")
       .map((line) => line.replace(/^#+\s*/, "").replace(/[*_`]/g, "").trim())
       .find(Boolean)

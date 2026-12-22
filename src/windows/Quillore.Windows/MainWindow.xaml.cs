@@ -192,10 +192,11 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private void SendReplyEnvelope(RpcReplyEnvelope reply)
+    private async Task SendReplyEnvelopeAsync(RpcReplyEnvelope reply)
     {
         if (_isClosing) return;
-        var json = JsonSerializer.Serialize(reply);
+        var json = await Task.Run(() => JsonSerializer.Serialize(reply)).ConfigureAwait(false);
+        if (_isClosing) return;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_isClosing) return;
@@ -213,7 +214,7 @@ public sealed partial class MainWindow : Window
         }
 
         var reply = await _rpc.HandleMessageAsync(args.WebMessageAsJson);
-        SendReplyEnvelope(reply);
+        await SendReplyEnvelopeAsync(reply);
     }
 
     private async void OnAssetRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)

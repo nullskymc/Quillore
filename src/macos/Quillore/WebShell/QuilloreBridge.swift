@@ -159,8 +159,7 @@ final class QuilloreBridge: NSObject {
                 let box = await Task.detached { LibraryBridge.snapshot() }.value
                 switch box {
                 case .success(let data):
-                    let object = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-                    self.deliver(id: requestID, ok: true, result: object, error: nil)
+                    self.deliverPreEncoded(id: requestID, ok: true, rawJSON: data)
                 case .failure(let message):
                     self.deliver(id: requestID, ok: false, result: nil, error: ["message": message, "category": "vault"])
                 }
@@ -338,7 +337,9 @@ final class QuilloreBridge: NSObject {
                         )
                     }.value
                     self.deliver(reply, id: importID)
-                    if reply.ok { self.notifyVaultDidChange() }
+                    if reply.ok {
+                        self.notifyLocalMutation()
+                    }
                 }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
@@ -356,7 +357,7 @@ final class QuilloreBridge: NSObject {
                         EditBridge.attachPDF(itemKey: itemKey, sourceURL: fileURL)
                     }.value
                     self.deliver(reply, id: attachID)
-                    if reply.ok { self.notifyVaultDidChange() }
+                    if reply.ok { self.notifyLocalMutation() }
                 }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
@@ -385,7 +386,7 @@ final class QuilloreBridge: NSObject {
                         return EditBridge.attachFiles(itemKey: itemKey, sourceURLs: urls)
                     }.value
                     self.deliver(reply, id: attachID)
-                    if reply.ok { self.notifyVaultDidChange() }
+                    if reply.ok { self.notifyLocalMutation() }
                 }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
@@ -558,6 +559,14 @@ final class QuilloreBridge: NSObject {
             do {
                 let collectionKey = try EditBridge.requiredString(params, key: "collectionKey", message: "请指定分类")
                 mutate(deleteCollectionID) { EditBridge.deleteCollection(collectionKey: collectionKey) }
+            } catch {
+                deliver(EditBridge.reply(for: error), id: id)
+            }
+        case "notes.get":
+            let getNoteID = id
+            do {
+                let noteKey = try LibraryEditRequest.noteGetKey(from: params)
+                finish(getNoteID) { EditBridge.getNote(noteKey: noteKey) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -765,6 +774,9 @@ final class QuilloreBridge: NSObject {
     }
 
     private var vaultNotify: DispatchWorkItem?
+    private var pendingVaultChangeSource: String = "external"
+    private var pendingVaultChangeToken: String?
+    private var lastLocalDarwinPostTime: Date?
 
     /// Pushes `{type:"vaultDidChange"}` after 300ms, collapsing bursts into one event.
     private func showNativeContextMenu(x: Double, y: Double, rawItems: [[String: Any]], requestID: Any) {
@@ -860,17 +872,45 @@ final class QuilloreBridge: NSObject {
         }
     }
 
-    func notifyVaultDidChange() {
+    func notifyVaultDidChange(source: String = "external", mutationToken: String? = nil) {
+        if vaultNotify != nil && pendingVaultChangeSource == "external" && source == "local" {
+            // Never downgrade a pending external refresh to local.
+            return
+        }
+        pendingVaultChangeSource = source
+        pendingVaultChangeToken = source == "local" ? mutationToken : nil
         vaultNotify?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                self?.evaluate(
-                    "window.quillore&&typeof window.quillore.__event===\"function\"&&window.quillore.__event({type:\"vaultDidChange\"})"
-                )
+                guard let self else { return }
+                let resolvedSource = self.pendingVaultChangeSource
+                let resolvedToken = self.pendingVaultChangeToken
+                self.vaultNotify = nil
+                self.pendingVaultChangeSource = "external"
+                self.pendingVaultChangeToken = nil
+                var payload: [String: Any] = ["type": "vaultDidChange", "source": resolvedSource]
+                if let resolvedToken {
+                    payload["mutationToken"] = resolvedToken
+                }
+                self.emit(name: "vaultDidChange", payload: payload)
             }
         }
         vaultNotify = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    func notifyVaultDidChangeFromDarwin() {
+        if let lastLocal = lastLocalDarwinPostTime, Date().timeIntervalSince(lastLocal) < 0.5 {
+            return
+        }
+        notifyVaultDidChange(source: "external", mutationToken: nil)
+    }
+
+    private func notifyLocalMutation() {
+        let token = UUID().uuidString
+        lastLocalDarwinPostTime = Date()
+        notifyVaultDidChange(source: "local", mutationToken: token)
+        DarwinVaultChangeNotifier().vaultDidChange()
     }
 
     static func installScripts(on controller: WKUserContentController, bridge: QuilloreBridge) {
@@ -899,8 +939,7 @@ final class QuilloreBridge: NSObject {
             let reply = await Task.detached(operation: work).value
             self.deliver(reply, id: id)
             if reply.ok {
-                self.notifyVaultDidChange()
-                DarwinVaultChangeNotifier().vaultDidChange()
+                self.notifyLocalMutation()
                 Task.detached(priority: .utility) {
                     if let vault = QuilloreVaultRoot.currentPath() {
                         _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
@@ -911,10 +950,10 @@ final class QuilloreBridge: NSObject {
     }
 
     private func deliver(_ reply: SettingsReply, id: Any) {
-        let object = (try? JSONSerialization.jsonObject(with: reply.json)) as? [String: Any]
         if reply.ok {
-            deliver(id: id, ok: true, result: object ?? [:], error: nil)
+            deliverPreEncoded(id: id, ok: true, rawJSON: reply.json)
         } else {
+            let object = (try? JSONSerialization.jsonObject(with: reply.json)) as? [String: Any]
             deliver(id: id, ok: false, result: nil, error: object ?? ["message": "操作失败", "category": "unexpected"])
         }
     }
@@ -1008,6 +1047,32 @@ final class QuilloreBridge: NSObject {
         if let flag = value as? Bool { return flag }
         if let number = value as? NSNumber { return number.boolValue }
         return false
+    }
+
+    private static func jsonLiteral(_ value: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject([value]),
+              let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let wrapped = String(data: data, encoding: .utf8),
+              wrapped.count >= 2
+        else { return nil }
+        return String(wrapped.dropFirst().dropLast())
+    }
+
+    /// Forwards pre-encoded JSON bytes directly to WKWebView without decoding/re-encoding on @MainActor.
+    private func deliverPreEncoded(id: Any, ok: Bool, rawJSON: Data) {
+        guard let idLiteral = Self.jsonLiteral(id),
+              var payloadJSON = String(data: rawJSON, encoding: .utf8)
+        else { return }
+        if payloadJSON.contains("\u{2028}") {
+            payloadJSON = payloadJSON.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+        }
+        if payloadJSON.contains("\u{2029}") {
+            payloadJSON = payloadJSON.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }
+        let envelope = ok
+            ? "{\"id\":\(idLiteral),\"ok\":true,\"result\":\(payloadJSON),\"error\":null}"
+            : "{\"id\":\(idLiteral),\"ok\":false,\"result\":null,\"error\":\(payloadJSON)}"
+        evaluate("window.quillore&&typeof window.quillore.__reply===\"function\"&&window.quillore.__reply(\(envelope))")
     }
 
     private func deliver(id: Any, ok: Bool, result: [String: Any]?, error: [String: Any]?) {

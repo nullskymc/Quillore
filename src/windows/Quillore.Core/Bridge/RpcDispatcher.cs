@@ -449,6 +449,16 @@ public sealed class RpcDispatcher
                 }).ConfigureAwait(false);
             }
 
+            case "notes.get":
+            {
+                var noteKey = RequireFirstString(p, "Missing noteKey.", "noteKey", "key");
+                return await RunWithVaultAsync(lease =>
+                {
+                    var note = lease.Db.GetNote(noteKey);
+                    return note ?? throw new RpcException($"Note not found: {noteKey}", "notFound");
+                }).ConfigureAwait(false);
+            }
+
             case "notes.save":
                 return await RunWithVaultAsync(lease => lease.Db.SaveNote(p)).ConfigureAwait(false);
 
@@ -457,8 +467,10 @@ public sealed class RpcDispatcher
                 var noteKey = RequireFirstString(p, "Missing noteKey.", "noteKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var parentItemKey = lease.Db.GetNoteParentItemKey(noteKey);
                     lease.Db.DeleteEntity("notes", "note", noteKey);
-                    return (object)new { ok = true, noteKey };
+                    var delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null;
+                    return (object)new { ok = true, noteKey, delta };
                 }).ConfigureAwait(false);
             }
 
