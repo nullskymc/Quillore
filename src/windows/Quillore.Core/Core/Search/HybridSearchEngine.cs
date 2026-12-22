@@ -451,13 +451,13 @@ public static class HybridSearchEngine
         HashSet<string>? allowedByCollection = null;
         HashSet<string>? allowedByTag = null;
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
         {
             if (!string.IsNullOrWhiteSpace(collectionKey))
             {
-                var subtree = CollectSubtree(db.Connection, collectionKey.Trim());
+                var subtree = CollectSubtree(conn, collectionKey.Trim());
                 allowedByCollection = new HashSet<string>(StringComparer.Ordinal);
-                using var cmd = db.Connection.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = "SELECT collection_key, item_key FROM collection_items";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
@@ -469,14 +469,14 @@ public static class HybridSearchEngine
             if (!string.IsNullOrWhiteSpace(tag))
             {
                 allowedByTag = new HashSet<string>(StringComparer.Ordinal);
-                using var cmd = db.Connection.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = "SELECT item_key FROM item_tags WHERE tag_name = $t COLLATE NOCASE";
                 cmd.Parameters.AddWithValue("$t", tag.Trim());
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) allowedByTag.Add(r.GetString(0));
             }
 
-            using (var cmd = db.Connection.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
                 var sql = @"
 SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, ''), IFNULL(abstract, ''), primary_attachment_key
@@ -548,13 +548,11 @@ WHERE trashed_at IS NULL";
 
     private static bool TableExists(VaultDatabase db, string name)
     {
-        lock (db.SyncRoot)
-        {
-            using var cmd = db.Connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $n";
-            cmd.Parameters.AddWithValue("$n", name);
-            return Convert.ToInt32(cmd.ExecuteScalar() ?? 0) > 0;
-        }
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $n";
+        cmd.Parameters.AddWithValue("$n", name);
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0) > 0;
     }
 
     private static List<BodyChunkMatch> FetchBodyBm25Chunks(
@@ -573,9 +571,9 @@ WHERE trashed_at IS NULL";
         int scanned = 0;
         int maxScan = Math.Max(paperLimit * maxPassagesPerPaper * 40, 10_000);
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = @"
 SELECT chunk_id, item_key, bm25(fts_chunks) AS rank
 FROM fts_chunks
@@ -615,9 +613,9 @@ ORDER BY rank, chunk_id";
         var best = new Dictionary<string, double>(StringComparer.Ordinal);
         if (limit <= 0 || allowedItemKeys.Count == 0) return new List<(string, double)>();
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = @"
 SELECT item_key, bm25(fts_items) AS rank
 FROM fts_items
@@ -652,12 +650,12 @@ ORDER BY rank, item_key";
         var sorted = chunkIds.OrderBy(x => x, StringComparer.Ordinal).ToList();
         const int batchSize = 400;
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
         {
             for (int i = 0; i < sorted.Count; i += batchSize)
             {
                 var batch = sorted.Skip(i).Take(batchSize).ToList();
-                using var cmd = db.Connection.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 var placeholders = new string[batch.Count];
                 for (int j = 0; j < batch.Count; j++)
                 {
@@ -687,12 +685,12 @@ WHERE chunk_id IN ({string.Join(", ", placeholders)})";
         var result = new Dictionary<string, HydratedChunk>(StringComparer.Ordinal);
         if (itemKeys.Count == 0) return result;
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
         {
             foreach (var itemKey in itemKeys)
             {
                 var list = new List<HydratedChunk>();
-                using var cmd = db.Connection.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"
 SELECT chunk_id, attachment_key, page_num, chunk_index, text_content
 FROM chunks

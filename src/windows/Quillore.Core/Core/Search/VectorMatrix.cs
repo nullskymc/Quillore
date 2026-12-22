@@ -45,9 +45,9 @@ public sealed class VectorMatrix
         var itemKeys = new List<string>();
         var storageList = new List<float[]>();
 
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = "SELECT chunk_id, item_key, embedding FROM chunks ORDER BY rowid";
             using var r = cmd.ExecuteReader();
             while (r.Read())
