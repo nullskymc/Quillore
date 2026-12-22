@@ -84,6 +84,8 @@ public sealed partial class MainWindow : Window
 
         core.AddWebResourceRequestedFilter($"https://{AssetHost}/*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += OnAssetRequested;
+        core.NavigationStarting += OnNavigationStarting;
+        core.NewWindowRequested += OnNewWindowRequested;
         core.WebMessageReceived += OnWebMessageReceived;
 
         var url = string.IsNullOrEmpty(_startQuery)
@@ -93,14 +95,52 @@ public sealed partial class MainWindow : Window
         _isReady = true;
     }
 
+    private void OnNavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
+    {
+        var decision = WebViewOriginPolicy.EvaluateNavigation(args.Uri, args.IsUserInitiated, out var externalUri, AppHost);
+        if (decision == WebViewNavigationDecision.Allow)
+        {
+            return;
+        }
+
+        args.Cancel = true;
+        if (decision == WebViewNavigationDecision.CancelAndOpenExternal && externalUri is not null)
+        {
+            TryOpenExternalBrowser(externalUri);
+        }
+    }
+
+    private void OnNewWindowRequested(CoreWebView2 sender, CoreWebView2NewWindowRequestedEventArgs args)
+    {
+        args.Handled = true;
+        if (WebViewOriginPolicy.TryEvaluateNewWindow(args.Uri, out var externalUri, AppHost) && externalUri is not null)
+        {
+            TryOpenExternalBrowser(externalUri);
+        }
+    }
+
+    private static void TryOpenExternalBrowser(Uri uri)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch
+        {
+            // Ignore OS shell launch failures for external links.
+        }
+    }
+
     private void EmitEvent(string eventName, object? payload)
     {
         if (_isClosing || !_isReady || WebView.CoreWebView2 is null) return;
         var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_isClosing || WebView.CoreWebView2 is null) return;
-            WebView.CoreWebView2.PostWebMessageAsJson(json);
+            if (_isClosing) return;
+            var core = WebView.CoreWebView2;
+            if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
+            core.PostWebMessageAsJson(json);
         });
     }
 
@@ -110,13 +150,20 @@ public sealed partial class MainWindow : Window
         var json = JsonSerializer.Serialize(new { kind = "reply", response = new { id, ok, result, error } });
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_isClosing || WebView.CoreWebView2 is null) return;
-            WebView.CoreWebView2.PostWebMessageAsJson(json);
+            if (_isClosing) return;
+            var core = WebView.CoreWebView2;
+            if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
+            core.PostWebMessageAsJson(json);
         });
     }
 
     private async void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
+        if (!WebViewOriginPolicy.IsTrustedAppOrigin(args.Source, AppHost))
+        {
+            return;
+        }
+
         string id = "";
         try
         {
@@ -521,9 +568,9 @@ public sealed partial class MainWindow : Window
                 return new { ok = true };
             case "system.openExternal":
             {
-                var target = p.GetProperty("url").GetString()!;
-                if (Uri.TryCreate(target, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
-                    Process.Start(new ProcessStartInfo(uri.ToString()) { UseShellExecute = true });
+                var target = p.GetProperty("url").GetString();
+                if (WebViewOriginPolicy.TryGetExternalBrowserUri(target, out var uri, AppHost) && uri is not null)
+                    TryOpenExternalBrowser(uri);
                 return new { ok = true };
             }
             case "cli.status":
