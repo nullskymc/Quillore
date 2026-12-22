@@ -18,6 +18,10 @@
   user-select: none;
 }
 
+.ctx-menu:focus {
+  outline: none;
+}
+
 .ctx-submenu {
   z-index: 1210;
   max-height: min(320px, calc(100vh - 24px));
@@ -58,13 +62,15 @@
 }
 
 .ctx-item:hover:not(:disabled),
-.ctx-item.active:not(:disabled) {
+.ctx-item.active:not(:disabled),
+.ctx-item:focus-visible:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
 
 .ctx-item:hover:not(:disabled) .ctx-item-right,
-.ctx-item.active:not(:disabled) .ctx-item-right {
+.ctx-item.active:not(:disabled) .ctx-item-right,
+.ctx-item:focus-visible:not(:disabled) .ctx-item-right {
   color: var(--accent-text);
 }
 
@@ -73,7 +79,8 @@
 }
 
 .ctx-item.danger:hover:not(:disabled),
-.ctx-item.danger.active:not(:disabled) {
+.ctx-item.danger.active:not(:disabled),
+.ctx-item.danger:focus-visible:not(:disabled) {
   background: color-mix(in srgb, #d1382c 14%, transparent);
   color: color-mix(in srgb, #c9362b 92%, var(--text));
 }
@@ -279,11 +286,10 @@
 .modal-input:focus,
 .modal-select:focus,
 .modal-textarea:focus {
-  outline: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
   background: var(--raised);
-  box-shadow:
-    0 0 0 3px var(--accent-soft),
-    inset 0 0 0 1px var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--reader);
 }
 
 .modal-input:disabled,
@@ -444,7 +450,8 @@
     color: #ff7a70;
   }
   .ctx-item.danger:hover:not(:disabled),
-  .ctx-item.danger.active:not(:disabled) {
+  .ctx-item.danger.active:not(:disabled),
+  .ctx-item.danger:focus-visible:not(:disabled) {
     background: rgba(255, 105, 97, 0.16);
     color: #ff8e85;
   }

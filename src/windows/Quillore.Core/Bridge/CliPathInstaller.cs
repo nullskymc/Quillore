@@ -126,7 +126,7 @@ public static class CliPathInstaller
         try
         {
             var expanded = (expandEnvironmentVariables ?? Environment.ExpandEnvironmentVariables)(trimmed);
-            if (string.IsNullOrWhiteSpace(expanded)) return null;
+            if (string.IsNullOrWhiteSpace(expanded) || expanded.IndexOf('\0') >= 0) return null;
             return Path.GetFullPath(expanded).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
         catch
