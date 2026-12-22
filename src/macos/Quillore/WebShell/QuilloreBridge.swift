@@ -446,7 +446,11 @@ final class QuilloreBridge: NSObject {
                     case .failure(let reply):
                         self.deliver(reply, id: openID)
                     case .success(.url(let url)):
-                        NSWorkspace.shared.open(url)
+                        guard let safeURL = ExternalURLPolicy.webURL(url) else {
+                            self.deliver(id: openID, ok: false, result: nil, error: ["message": "链接地址无效，仅支持 http:// 或 https:// 链接", "category": "invalidFormat"])
+                            return
+                        }
+                        NSWorkspace.shared.open(safeURL)
                         self.deliver(id: openID, ok: true, result: ["opened": true, "kind": "url"], error: nil)
                     case .success(.file(let fileURL, let localState, _)):
                         if localState == "missing" || !FileManager.default.fileExists(atPath: fileURL.path) {
@@ -460,8 +464,13 @@ final class QuilloreBridge: NSObject {
                             self.deliver(id: openID, ok: false, result: nil, error: ["message": "找不到该附件的本地文件", "category": "notFound"])
                             return
                         }
-                        NSWorkspace.shared.open(fileURL)
-                        self.deliver(id: openID, ok: true, result: ["opened": true, "kind": "file"], error: nil)
+                        if SafeFileOpenPolicy.shouldRevealInsteadOfOpen(fileURL) {
+                            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                            self.deliver(id: openID, ok: true, result: ["opened": false, "revealed": true, "kind": "file"], error: nil)
+                        } else {
+                            NSWorkspace.shared.open(fileURL)
+                            self.deliver(id: openID, ok: true, result: ["opened": true, "kind": "file"], error: nil)
+                        }
                     }
                 }
             } catch {
