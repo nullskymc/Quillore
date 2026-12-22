@@ -3,11 +3,20 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace Quillore.Windows.Core.Search;
 
+internal interface ITextEmbedder : IDisposable
+{
+    string EmbedderId { get; }
+    string ExecutionProvider { get; }
+    int Dimension { get; }
+    int TokenCount(string text);
+    float[] Embed(string text, EmbeddingPurpose purpose);
+}
+
 /// <summary>
 /// On-demand Qwen3-Embedding ONNX Runtime runner with DirectML GPU acceleration and automatic CPU fallback.
 /// Serializes <see cref="InferenceSession.Run"/> calls for DirectML thread safety.
 /// </summary>
-public sealed class OnnxEmbedder : IDisposable
+public sealed class OnnxEmbedder : ITextEmbedder
 {
     public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
     public string ExecutionProvider { get; }

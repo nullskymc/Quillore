@@ -128,7 +128,7 @@ public sealed class QwenBpeTokenizer
     public int TokenCount(string text)
     {
         if (string.IsNullOrEmpty(text)) return 0;
-        var normalized = text.Normalize(NormalizationForm.FormC);
+        var normalized = NormalizeSafe(text);
         int count = 0;
         foreach (Match match in PreTokenizerRegex.Matches(normalized))
         {
@@ -144,7 +144,7 @@ public sealed class QwenBpeTokenizer
         var ids = new List<int>();
         if (string.IsNullOrEmpty(text)) return ids;
 
-        var normalized = text.Normalize(NormalizationForm.FormC);
+        var normalized = NormalizeSafe(text);
         foreach (Match match in PreTokenizerRegex.Matches(normalized))
         {
             var piece = match.Value;
@@ -152,6 +152,51 @@ public sealed class QwenBpeTokenizer
             ids.AddRange(EncodePiece(piece));
         }
         return ids;
+    }
+
+    internal static string NormalizeSafe(string text)
+    {
+        var sanitized = SanitizeLoneSurrogates(text);
+        return sanitized.Normalize(NormalizationForm.FormC);
+    }
+
+    private static string SanitizeLoneSurrogates(string text)
+    {
+        int len = text.Length;
+        for (int i = 0; i < len; i++)
+        {
+            char c = text[i];
+            if (!char.IsSurrogate(c)) continue;
+            if (char.IsHighSurrogate(c) && i + 1 < len && char.IsLowSurrogate(text[i + 1]))
+            {
+                i++;
+                continue;
+            }
+
+            // Slow path: found at least one unpaired surrogate; replace lone surrogates with U+FFFD.
+            var sb = new StringBuilder(len);
+            sb.Append(text, 0, i);
+            for (int j = i; j < len; j++)
+            {
+                char ch = text[j];
+                if (!char.IsSurrogate(ch))
+                {
+                    sb.Append(ch);
+                }
+                else if (char.IsHighSurrogate(ch) && j + 1 < len && char.IsLowSurrogate(text[j + 1]))
+                {
+                    sb.Append(ch);
+                    sb.Append(text[j + 1]);
+                    j++;
+                }
+                else
+                {
+                    sb.Append('\uFFFD');
+                }
+            }
+            return sb.ToString();
+        }
+        return text;
     }
 
     public PreparedTokens Prepare(string text, EmbeddingPurpose purpose, int? fixedSequenceLength = null)

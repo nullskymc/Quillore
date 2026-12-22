@@ -6,26 +6,137 @@ namespace Quillore.Windows.Core.Search;
 /// </summary>
 public sealed class OnnxSearchService : IDisposable
 {
-    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromSeconds(60);
+
+    internal sealed class RefCountedEmbedder
+    {
+        private readonly object _lock = new();
+        private int _refCount = 1; // 1 = owned by OnnxSearchService._embedderHolder
+        private bool _disposed;
+
+        public ITextEmbedder Embedder { get; }
+
+        public RefCountedEmbedder(ITextEmbedder embedder)
+        {
+            Embedder = embedder;
+        }
+
+        public bool TryAddRef()
+        {
+            lock (_lock)
+            {
+                if (_disposed || _refCount <= 0) return false;
+                _refCount++;
+                return true;
+            }
+        }
+
+        public void Release()
+        {
+            bool shouldDispose = false;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _refCount--;
+                if (_refCount <= 0)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                Embedder.Dispose();
+            }
+        }
+    }
+
+    internal sealed class EmbedderLease : IDisposable
+    {
+        private readonly OnnxSearchService _owner;
+        private RefCountedEmbedder? _holder;
+
+        internal EmbedderLease(OnnxSearchService owner, RefCountedEmbedder holder)
+        {
+            _owner = owner;
+            _holder = holder;
+        }
+
+        public ITextEmbedder Embedder =>
+            _holder?.Embedder ?? throw new ObjectDisposedException(nameof(EmbedderLease));
+
+        public void Dispose()
+        {
+            var holder = Interlocked.Exchange(ref _holder, null);
+            if (holder is null) return;
+            Interlocked.Decrement(ref _owner._activeLeaseCount);
+            holder.Release();
+        }
+    }
 
     private readonly OnnxModelInstaller _installer = new();
     private readonly SemaphoreSlim _stateLock = new(1, 1);
     private readonly object _installCtsLock = new();
     private readonly object _indexCtsLock = new();
+    private readonly object _idleTimerLock = new();
+    private readonly Func<bool> _isInstalled;
+    private readonly Func<ITextEmbedder> _embedderFactory;
+    private readonly Func<VaultDatabase, ITextEmbedder, bool, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>> _indexLibraryAsync;
+    private readonly Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>> _indexSingleAttachmentAsync;
+    private readonly TimeSpan _idleTimeout;
 
-    private OnnxEmbedder? _embedder;
+    private RefCountedEmbedder? _embedderHolder;
     private (string VaultRoot, long DataVersion, VectorMatrix Matrix)? _matrixCache;
     private Timer? _idleTimer;
     private CancellationTokenSource? _installCts;
     private CancellationTokenSource? _indexCts;
     private bool _isIndexing;
-    private bool _disposed;
+    private int _activeLeaseCount;
+    private int _disposed;
+
+    public OnnxSearchService()
+        : this(
+            isInstalled: null,
+            embedderFactory: null,
+            idleTimeout: null,
+            indexLibraryAsync: null,
+            indexSingleAttachmentAsync: null)
+    {
+    }
+
+    internal OnnxSearchService(
+        Func<bool>? isInstalled = null,
+        Func<ITextEmbedder>? embedderFactory = null,
+        TimeSpan? idleTimeout = null,
+        Func<VaultDatabase, ITextEmbedder, bool, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexLibraryAsync = null,
+        Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexSingleAttachmentAsync = null)
+    {
+        _isInstalled = isInstalled ?? (() => _installer.IsInstalled());
+        _embedderFactory = embedderFactory ?? (() => OnnxEmbedder.Load(OnnxEmbeddingContract.ResolvedModelDirectory()));
+        _idleTimeout = idleTimeout ?? DefaultIdleTimeout;
+        _indexLibraryAsync = indexLibraryAsync ?? LibraryIndexer.IndexLibraryAsync;
+        _indexSingleAttachmentAsync = indexSingleAttachmentAsync ?? LibraryIndexer.IndexSingleAttachmentAsync;
+    }
+
+    internal bool IsIndexing
+    {
+        get
+        {
+            lock (_indexCtsLock)
+            {
+                return _isIndexing;
+            }
+        }
+    }
+
+    internal int ActiveLeaseCount => Volatile.Read(ref _activeLeaseCount);
 
     public ModelStatusDto GetModelStatus() =>
-        _installer.GetStatus(_embedder?.ExecutionProvider);
+        _installer.GetStatus(Volatile.Read(ref _embedderHolder)?.Embedder.ExecutionProvider);
 
     public IndexStats GetIndexStatus(VaultDatabase db) =>
-        LibraryIndexer.GetStats(db, _isIndexing);
+        LibraryIndexer.GetStats(db, IsIndexing);
 
     public async Task<SearchResponseDto> QueryAsync(
         VaultDatabase db,
@@ -35,15 +146,15 @@ public sealed class OnnxSearchService : IDisposable
         var normalizedMode = (request.Mode ?? "hybrid").Trim().ToLowerInvariant();
         if (normalizedMode is "lexical" or "fts" or "fts5")
         {
-            return await Task.Run(() => HybridSearchEngine.Search(db, request with { Mode = "lexical" }, null, null), ct);
+            return await Task.Run(() => HybridSearchEngine.Search(db, request with { Mode = "lexical" }, (ITextEmbedder?)null, null), ct);
         }
 
-        if (!_installer.IsInstalled())
+        if (!_isInstalled())
         {
             return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
-                null,
+                (ITextEmbedder?)null,
                 null,
                 warning: "未安装本地 ONNX 语义模型，已自动使用关键词检索（可在「设置 → 语义检索」中下载）"), ct);
         }
@@ -53,18 +164,27 @@ public sealed class OnnxSearchService : IDisposable
             return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
-                null,
+                (ITextEmbedder?)null,
                 null,
                 warning: "当前文献库尚未建立向量索引，已自动使用关键词检索（可在「设置 → 语义检索」中更新索引）"), ct);
         }
 
         try
         {
-            var (embedder, matrix) = await EnsureLoadedAsync(db, ct);
-            TouchIdleTimer();
-            return await Task.Run(
-                () => HybridSearchEngine.Search(db, request, embedder, matrix),
-                ct);
+            var (lease, matrix) = await EnsureLoadedAsync(db, ct);
+            try
+            {
+                using (lease)
+                {
+                    return await Task.Run(
+                        () => HybridSearchEngine.Search(db, request, lease.Embedder, matrix),
+                        ct);
+                }
+            }
+            finally
+            {
+                TouchIdleTimer();
+            }
         }
         catch (OperationCanceledException)
         {
@@ -75,7 +195,7 @@ public sealed class OnnxSearchService : IDisposable
             return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
-                null,
+                (ITextEmbedder?)null,
                 null,
                 warning: $"本地 ONNX 推理失败，已降级为关键词检索：{ex.Message}"), ct);
         }
@@ -134,26 +254,32 @@ public sealed class OnnxSearchService : IDisposable
         Action<IndexProgress>? onProgress,
         CancellationToken ct = default)
     {
-        if (!_installer.IsInstalled())
+        if (!_isInstalled())
         {
             throw new InvalidOperationException("请先在「设置 → 语义检索」中下载本地 ONNX 模型。");
         }
+
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         CancelIndexing();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_indexCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                cts.Dispose();
+                throw new ObjectDisposedException(nameof(OnnxSearchService));
+            }
             _indexCts = cts;
             _isIndexing = true;
         }
 
         try
         {
-            var embedder = await EnsureEmbedderAsync(cts.Token);
+            using var lease = await EnsureEmbedderAsync(cts.Token);
             StopIdleTimer();
-            var summary = await LibraryIndexer.IndexLibraryAsync(db, embedder, rebuild, onProgress, cts.Token);
+            var summary = await _indexLibraryAsync(db, lease.Embedder, rebuild, onProgress, cts.Token);
             await InvalidateMatrixOnlyAsync();
-            TouchIdleTimer();
             return summary;
         }
         finally
@@ -163,8 +289,8 @@ public sealed class OnnxSearchService : IDisposable
                 if (ReferenceEquals(_indexCts, cts))
                 {
                     _indexCts = null;
+                    _isIndexing = false;
                 }
-                _isIndexing = false;
             }
             cts.Dispose();
             TouchIdleTimer();
@@ -177,7 +303,7 @@ public sealed class OnnxSearchService : IDisposable
         Action<IndexProgress>? onProgress,
         IDisposable? vaultLease = null)
     {
-        if (_disposed || !_installer.IsInstalled())
+        if (Volatile.Read(ref _disposed) != 0 || !_isInstalled())
         {
             vaultLease?.Dispose();
             return;
@@ -186,7 +312,7 @@ public sealed class OnnxSearchService : IDisposable
         CancellationTokenSource cts;
         lock (_indexCtsLock)
         {
-            if (_isIndexing)
+            if (Volatile.Read(ref _disposed) != 0 || _isIndexing)
             {
                 vaultLease?.Dispose();
                 return;
@@ -200,15 +326,15 @@ public sealed class OnnxSearchService : IDisposable
         {
             try
             {
-                var embedder = await EnsureEmbedderAsync(cts.Token);
+                using var lease = await EnsureEmbedderAsync(cts.Token);
                 StopIdleTimer();
                 if (!string.IsNullOrEmpty(singleAttachmentKey))
                 {
-                    await LibraryIndexer.IndexSingleAttachmentAsync(db, embedder, singleAttachmentKey, onProgress, cts.Token);
+                    await _indexSingleAttachmentAsync(db, lease.Embedder, singleAttachmentKey, onProgress, cts.Token);
                 }
                 else
                 {
-                    await LibraryIndexer.IndexLibraryAsync(db, embedder, rebuild: false, onProgress, cts.Token);
+                    await _indexLibraryAsync(db, lease.Embedder, false, onProgress, cts.Token);
                 }
                 await InvalidateMatrixOnlyAsync();
             }
@@ -223,8 +349,8 @@ public sealed class OnnxSearchService : IDisposable
                     if (ReferenceEquals(_indexCts, cts))
                     {
                         _indexCts = null;
+                        _isIndexing = false;
                     }
-                    _isIndexing = false;
                 }
                 cts.Dispose();
                 vaultLease?.Dispose();
@@ -251,33 +377,54 @@ public sealed class OnnxSearchService : IDisposable
     {
         CancelIndexing();
         StopIdleTimer();
-        await _stateLock.WaitAsync();
+        if (Volatile.Read(ref _disposed) != 0) return;
+
+        RefCountedEmbedder? toRelease = null;
+        bool acquired = false;
         try
         {
-            _embedder?.Dispose();
-            _embedder = null;
+            await _stateLock.WaitAsync();
+            acquired = true;
+            if (Volatile.Read(ref _disposed) != 0) return;
+            toRelease = _embedderHolder;
+            _embedderHolder = null;
             _matrixCache = null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
         finally
         {
-            _stateLock.Release();
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
         }
+
+        toRelease?.Release();
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         CancelModelInstall();
         CancelIndexing();
-        StopIdleTimer();
-        _idleTimer?.Dispose();
-        _idleTimer = null;
+
+        Timer? timerToDispose;
+        lock (_idleTimerLock)
+        {
+            timerToDispose = _idleTimer;
+            _idleTimer = null;
+        }
+        timerToDispose?.Dispose();
+
+        RefCountedEmbedder? toRelease = null;
         _stateLock.Wait();
         try
         {
-            _embedder?.Dispose();
-            _embedder = null;
+            toRelease = _embedderHolder;
+            _embedderHolder = null;
             _matrixCache = null;
         }
         finally
@@ -285,34 +432,71 @@ public sealed class OnnxSearchService : IDisposable
             _stateLock.Release();
             _stateLock.Dispose();
         }
+
+        toRelease?.Release();
     }
 
-    private async Task<OnnxEmbedder> EnsureEmbedderAsync(CancellationToken ct)
+    private EmbedderLease AcquireLeaseLocked(RefCountedEmbedder holder)
     {
-        await _stateLock.WaitAsync(ct);
+        if (!holder.TryAddRef())
+        {
+            throw new ObjectDisposedException(nameof(OnnxSearchService));
+        }
+        Interlocked.Increment(ref _activeLeaseCount);
+        return new EmbedderLease(this, holder);
+    }
+
+    private async Task<EmbedderLease> EnsureEmbedderAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        bool acquired = false;
         try
         {
-            if (_embedder is not null) return _embedder;
-            var modelDir = OnnxEmbeddingContract.ResolvedModelDirectory();
-            var loaded = await Task.Run(() => OnnxEmbedder.Load(modelDir), ct);
-            _embedder = loaded;
-            return loaded;
+            await _stateLock.WaitAsync(ct);
+            acquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            if (_embedderHolder is null)
+            {
+                var loaded = await Task.Run(_embedderFactory, ct);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    loaded.Dispose();
+                    throw new ObjectDisposedException(nameof(OnnxSearchService));
+                }
+                _embedderHolder = new RefCountedEmbedder(loaded);
+            }
+
+            return AcquireLeaseLocked(_embedderHolder);
         }
         finally
         {
-            _stateLock.Release();
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
         }
     }
 
-    private async Task<(OnnxEmbedder Embedder, VectorMatrix Matrix)> EnsureLoadedAsync(VaultDatabase db, CancellationToken ct)
+    internal async Task<(EmbedderLease Lease, VectorMatrix Matrix)> EnsureLoadedAsync(VaultDatabase db, CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        bool acquired = false;
         try
         {
-            if (_embedder is null)
+            await _stateLock.WaitAsync(ct);
+            acquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            if (_embedderHolder is null)
             {
-                var modelDir = OnnxEmbeddingContract.ResolvedModelDirectory();
-                _embedder = await Task.Run(() => OnnxEmbedder.Load(modelDir), ct);
+                var loaded = await Task.Run(_embedderFactory, ct);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    loaded.Dispose();
+                    throw new ObjectDisposedException(nameof(OnnxSearchService));
+                }
+                _embedderHolder = new RefCountedEmbedder(loaded);
             }
 
             var dataVersion = db.GetDataVersion();
@@ -320,78 +504,157 @@ public sealed class OnnxSearchService : IDisposable
                 && string.Equals(cached.VaultRoot, db.VaultRoot, StringComparison.OrdinalIgnoreCase)
                 && cached.DataVersion == dataVersion)
             {
-                return (_embedder, cached.Matrix);
+                return (AcquireLeaseLocked(_embedderHolder), cached.Matrix);
             }
 
-            var matrix = await Task.Run(() => VectorMatrix.Load(db, _embedder.Dimension), ct);
+            var dim = _embedderHolder.Embedder.Dimension;
+            var matrix = await Task.Run(() => VectorMatrix.Load(db, dim), ct);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(OnnxSearchService));
+            }
             _matrixCache = (db.VaultRoot, dataVersion, matrix);
-            return (_embedder, matrix);
+            return (AcquireLeaseLocked(_embedderHolder), matrix);
         }
         finally
         {
-            _stateLock.Release();
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
         }
     }
 
     private async Task InvalidateMatrixOnlyAsync()
     {
-        await _stateLock.WaitAsync();
-        try { _matrixCache = null; }
-        finally { _stateLock.Release(); }
+        if (Volatile.Read(ref _disposed) != 0) return;
+        bool acquired = false;
+        try
+        {
+            await _stateLock.WaitAsync();
+            acquired = true;
+            _matrixCache = null;
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
+        }
     }
 
     private void InvalidateMatrixOnly()
     {
-        if (_stateLock.Wait(0))
+        if (Volatile.Read(ref _disposed) != 0) return;
+        bool acquired = false;
+        try
         {
-            try { _matrixCache = null; }
-            finally { _stateLock.Release(); }
+            acquired = _stateLock.Wait(0);
+            if (acquired)
+            {
+                _matrixCache = null;
+                return;
+            }
         }
-        else
+        catch (ObjectDisposedException)
         {
-            _ = InvalidateMatrixOnlyAsync();
+            return;
         }
+        finally
+        {
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
+        }
+
+        _ = InvalidateMatrixOnlyAsync();
     }
 
     private void TouchIdleTimer()
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         lock (_indexCtsLock)
         {
             if (_isIndexing) return;
         }
-        if (_idleTimer is null)
+        lock (_idleTimerLock)
         {
-            _idleTimer = new Timer(_ => OnIdleTick(), null, IdleTimeout, Timeout.InfiniteTimeSpan);
-        }
-        else
-        {
-            try { _idleTimer.Change(IdleTimeout, Timeout.InfiniteTimeSpan); } catch { }
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (_idleTimer is null)
+            {
+                _idleTimer = new Timer(_ => OnIdleTick(), null, _idleTimeout, Timeout.InfiniteTimeSpan);
+            }
+            else
+            {
+                try { _idleTimer.Change(_idleTimeout, Timeout.InfiniteTimeSpan); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
     private void StopIdleTimer()
     {
-        try { _idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); } catch { }
+        lock (_idleTimerLock)
+        {
+            try { _idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
-    private void OnIdleTick()
+    internal void OnIdleTick()
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Volatile.Read(ref _activeLeaseCount) > 0) return;
         lock (_indexCtsLock)
         {
             if (_isIndexing) return;
         }
-        if (!_stateLock.Wait(0)) return;
+
+        RefCountedEmbedder? toRelease = null;
+        bool acquired = false;
         try
         {
-            _embedder?.Dispose();
-            _embedder = null;
+            acquired = _stateLock.Wait(0);
+            if (!acquired) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (Volatile.Read(ref _activeLeaseCount) > 0) return;
+            lock (_indexCtsLock)
+            {
+                if (_isIndexing) return;
+            }
+
+            toRelease = _embedderHolder;
+            _embedderHolder = null;
             _matrixCache = null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
         finally
         {
+            if (acquired)
+            {
+                SafeReleaseStateLock();
+            }
+        }
+
+        toRelease?.Release();
+    }
+
+    private void SafeReleaseStateLock()
+    {
+        try
+        {
             _stateLock.Release();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 }
