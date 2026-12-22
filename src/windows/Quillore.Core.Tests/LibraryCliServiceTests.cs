@@ -1,0 +1,240 @@
+using System.Text.Json;
+using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
+using Xunit;
+
+namespace Quillore.Core.Tests;
+
+public sealed class LibraryCliServiceTests : IDisposable
+{
+    private readonly string _vaultRoot;
+
+    public LibraryCliServiceTests()
+    {
+        _vaultRoot = Path.Combine(Path.GetTempPath(), $"quillore-core-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_vaultRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_vaultRoot))
+            {
+                Directory.Delete(_vaultRoot, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [Theory]
+    [InlineData("1706.03762", "1706.03762")]
+    [InlineData("arXiv:1706.03762v7", "1706.03762")]
+    [InlineData("https://arxiv.org/abs/2301.12345v2", "2301.12345")]
+    [InlineData("hep-th/9901001", "hep-th/9901001")]
+    [InlineData("arXiv:hep-th/9901001v2", "hep-th/9901001")]
+    [InlineData("cs.LG/0102003", "cs.LG/0102003")]
+    [InlineData("not-an-arxiv-id", null)]
+    [InlineData("", null)]
+    public void NormalizeArxivId_HandlesModernAndLegacyFormats(string raw, string? expected)
+    {
+        Assert.Equal(expected, LibraryCliService.NormalizeArxivId(raw));
+    }
+
+    [Theory]
+    [InlineData("10.1145/3292500.3330701", "10.1145/3292500.3330701")]
+    [InlineData("https://doi.org/10.1038/NATURE14539.", "10.1038/nature14539")]
+    [InlineData("invalid", null)]
+    public void NormalizeDoi_NormalizesValidDois(string raw, string? expected)
+    {
+        Assert.Equal(expected, LibraryCliService.NormalizeDoi(raw));
+    }
+
+    [Fact]
+    public void MakeDeepLink_EncodesParameters()
+    {
+        var link = LibraryCliService.MakeDeepLink("ABC12345", page: 12, tab: "notes", noteKey: "NOTE1", annotationKey: "ANN1");
+        Assert.Equal("quillore://open?item=ABC12345&page=12&tab=notes&note=NOTE1&annotation=ANN1", link);
+    }
+
+    [Fact]
+    public void ResolveItemKey_SupportsKeyCiteKeyAndLegacyArxivId()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db,
+            title: "String Theory Notes",
+            itemType: "preprint",
+            authors: new List<string> { "Edward Witten" },
+            year: 1999,
+            venue: "arXiv",
+            doi: null,
+            arxiv: "hep-th/9901001",
+            url: null,
+            abs: null,
+            citeKey: "Witten1999String",
+            cols: new List<string>(),
+            tags: new List<string>());
+
+        Assert.Equal(created.item_key, LibraryCliService.ResolveItemKey(db, created.item_key));
+        Assert.Equal(created.item_key, LibraryCliService.ResolveItemKey(db, created.item_key.ToLowerInvariant()));
+        Assert.Equal(created.item_key, LibraryCliService.ResolveItemKey(db, "Witten1999String"));
+        Assert.Equal(created.item_key, LibraryCliService.ResolveItemKey(db, "hep-th/9901001"));
+        Assert.Equal(created.item_key, LibraryCliService.ResolveItemKey(db, "arxiv:hep-th/9901001v3"));
+
+        // Cite keys are case-sensitive per SKILL.md contract
+        var wrongCase = Assert.Throws<CliErrorException>(() => LibraryCliService.ResolveItemKey(db, "witten1999string"));
+        Assert.Equal(4, wrongCase.ExitCode);
+    }
+
+    [Fact]
+    public void ReadItem_ResolvesLegacyArxivIdContainingSlash_WhenNoLocalFileExists()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db,
+            title: "Legacy ArXiv Paper",
+            itemType: "preprint",
+            authors: new List<string> { "Ada Lovelace" },
+            year: 1999,
+            venue: "arXiv",
+            doi: null,
+            arxiv: "hep-th/9901001",
+            url: null,
+            abs: null,
+            citeKey: "Lovelace1999Legacy",
+            cols: new List<string>(),
+            tags: new List<string>());
+
+        LibraryCliService.SaveNoteForCli(db, created.item_key, noteKey: null, "# Summary\nKey finding");
+
+        var result = LibraryCliService.ReadItem(
+            db,
+            idOrPath: "hep-th/9901001",
+            pagesSpec: null,
+            includeOutline: false,
+            includeNotes: true,
+            includeAnnotations: false,
+            maxChars: 12000);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.Equal($"quillore://open?item={created.item_key}", doc.RootElement.GetProperty("deep_link").GetString());
+        var notes = doc.RootElement.GetProperty("notes");
+        Assert.Equal(1, notes.GetArrayLength());
+        Assert.Contains("Key finding", notes[0].GetProperty("markdown").GetString());
+    }
+
+    [Fact]
+    public void ReadItem_ResolvesSlashContainingCiteKey_WhenNoLocalFileExists()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db,
+            title: "Slash Cite Key Paper",
+            itemType: "journalArticle",
+            authors: new List<string> { "Grace Hopper" },
+            year: 2024,
+            venue: "Journal",
+            doi: null,
+            arxiv: null,
+            url: null,
+            abs: null,
+            citeKey: "team/paper2024",
+            cols: new List<string>(),
+            tags: new List<string>());
+
+        LibraryCliService.SaveNoteForCli(db, created.item_key, noteKey: null, "Note body");
+
+        var result = LibraryCliService.ReadItem(
+            db,
+            idOrPath: "team/paper2024",
+            pagesSpec: null,
+            includeOutline: false,
+            includeNotes: true,
+            includeAnnotations: false,
+            maxChars: 12000);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.Equal($"quillore://open?item={created.item_key}", doc.RootElement.GetProperty("deep_link").GetString());
+    }
+
+    [Fact]
+    public void ReadItem_MissingPdfPath_ThrowsExitCode4WithPdfNotFound()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var ex = Assert.Throws<CliErrorException>(() =>
+            LibraryCliService.ReadItem(db, "/nonexistent/dir/paper.pdf", null, false, false, false, 12000));
+        Assert.Equal(4, ex.ExitCode);
+        Assert.Contains("PDF not found", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ReadItem_UnknownLegacyArxivId_ThrowsExitCode4WithItemNotFound()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var ex = Assert.Throws<CliErrorException>(() =>
+            LibraryCliService.ReadItem(db, "hep-th/9999999", null, false, true, false, 12000));
+        Assert.Equal(4, ex.ExitCode);
+        Assert.Contains("Item not found", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void VaultQueries_CreateListOrganizeAndExportBibTeX()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var (parentCol, _, _) = db.CreateCollectionTuple("Machine Learning", parentKey: null);
+        var (childCol, _, _) = db.CreateCollectionTuple("Transformers", parentKey: parentCol);
+
+        Assert.Equal(childCol, LibraryCliService.ResolveCollectionKey(db, "Machine Learning/Transformers"));
+        Assert.Equal(childCol, LibraryCliService.ResolveCollectionKey(db, "Transformers"));
+
+        var item = LibraryCliService.CreateItemFull(
+            db,
+            title: "Attention Is All You Need",
+            itemType: "conferencePaper",
+            authors: new List<string> { "Ashish Vaswani" },
+            year: 2017,
+            venue: "NeurIPS",
+            doi: "10.48550/arXiv.1706.03762",
+            arxiv: "1706.03762",
+            url: "https://arxiv.org/abs/1706.03762",
+            abs: "Self-attention architecture.",
+            citeKey: "vaswani2017attention",
+            cols: new List<string> { "Machine Learning/Transformers" },
+            tags: new List<string> { "nlp", "transformer" });
+
+        var shown = LibraryCliService.ShowItem(db, "1706.03762");
+        Assert.Equal(item.item_key, shown.item_key);
+        Assert.Equal("vaswani2017attention", shown.cite_key);
+        Assert.Contains("nlp", shown.tags);
+
+        using var treeDoc = JsonDocument.Parse(JsonSerializer.Serialize(LibraryCliService.ListTree(db)));
+        Assert.Equal(0, treeDoc.RootElement.GetProperty("unfiled").GetInt32());
+
+        using var listDoc = JsonDocument.Parse(JsonSerializer.Serialize(
+            LibraryCliService.ListItems(db, col: "Machine Learning", unfiled: false, tag: "nlp", recent: 10)));
+        Assert.Equal(1, listDoc.RootElement.GetProperty("count").GetInt32());
+
+        var bib = LibraryCliService.ExportBibTeX(db, col: null, keysCsv: "vaswani2017attention");
+        Assert.Single(bib);
+        Assert.Contains("Attention Is All You Need", bib[0].Bibtex);
+        Assert.Contains("vaswani2017attention", bib[0].Bibtex);
+    }
+
+    [Fact]
+    public void Doctor_HealthyVaultReturnsOkTrue()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        using var search = new OnnxSearchService();
+
+        var report = LibraryCliService.Doctor(db, search);
+
+        Assert.True(report.ok);
+        Assert.Equal("ok", report.sqlite_integrity);
+        Assert.Empty(report.issues);
+        Assert.Equal(db.VaultRoot, report.vault_root);
+        Assert.Equal(db.DbPath, report.db_path);
+    }
+}

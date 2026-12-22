@@ -16,8 +16,8 @@
 
   /* Text & hairlines */
   --text: #1d1d1f;
-  --text-2: rgba(29, 29, 31, 0.68);
-  --text-3: rgba(29, 29, 31, 0.48);
+  --text-2: rgba(29, 29, 31, 0.78);
+  --text-3: #5c5c61;
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
   --hover: rgba(0, 0, 0, 0.045);
@@ -27,14 +27,15 @@
   --accent-text: #2f55c4;
   --accent-soft: rgba(59, 99, 214, 0.1);
   --accent-ring: rgba(59, 99, 214, 0.38);
+  --focus-ring: #2f55c4;
   --on-accent: #ffffff;
   --selected-row: rgba(59, 99, 214, 0.1);
   --selected-nav: rgba(0, 0, 0, 0.075);
 
   /* Semantic status */
-  --ok: #2f8f5b;
+  --ok: #1e7a49;
   --status-bound: #16a34a;
-  --warn: #b5671b;
+  --warn: #9e560e;
   --star: #d99b1e;
   --star-hover: #eab308;
   --danger: #c9362b;
@@ -70,6 +71,7 @@
 
   /* Layout & spacing */
   --bar-h: 52px;
+  --target-min: 24px;
   --space-0: 0;
   --space-1: 4px;
   --space-1-5: 6px;
@@ -116,7 +118,7 @@
 
     --text: #ededf0;
     --text-2: rgba(237, 237, 240, 0.74);
-    --text-3: rgba(237, 237, 240, 0.52);
+    --text-3: rgba(237, 237, 240, 0.65);
     --hairline: rgba(255, 255, 255, 0.08);
     --hairline-strong: rgba(255, 255, 255, 0.14);
     --hover: rgba(255, 255, 255, 0.06);
@@ -125,6 +127,7 @@
     --accent-text: #a1b7ff;
     --accent-soft: rgba(125, 155, 255, 0.14);
     --accent-ring: rgba(125, 155, 255, 0.46);
+    --focus-ring: #7d9bff;
     --on-accent: #0e1320;
     --selected-row: rgba(125, 155, 255, 0.15);
     --selected-nav: rgba(255, 255, 255, 0.10);

@@ -642,11 +642,10 @@ public struct LibraryIndex: Sendable {
                 onProgress: nil
             )
             try Task.checkCancellation()
-            let size = try AttachmentBytes.fileSize(temp)
-            if downloaded.sizeBytes > 0, size != downloaded.sizeBytes {
+            if downloaded.descriptor.sizeBytes > 0, downloaded.sizeBytes != downloaded.descriptor.sizeBytes {
                 throw BlobStoreError.io("size mismatch for \(descriptor.objectKey)")
             }
-            let digest = try ContentHash.sha256Hex(file: temp)
+            let digest = downloaded.sha256
             if let expected, digest.caseInsensitiveCompare(expected) != .orderedSame {
                 throw BlobStoreError.checksumMismatch(objectKey: descriptor.objectKey, expected: expected, actual: digest)
             }

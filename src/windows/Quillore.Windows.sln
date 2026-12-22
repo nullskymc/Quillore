@@ -1,4 +1,4 @@
-﻿Microsoft Visual Studio Solution File, Format Version 12.00
+Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.10.35027.167
 MinimumVisualStudioVersion = 10.0.40219.1
@@ -9,6 +9,10 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Quillore.Cli", "Quillore.Cli\Quillore.Cli.csproj", "{C7D8E9F0-1A2B-4C3D-9E4F-5A6B7C8D9E03}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Quillore.Core.Tests", "Quillore.Core.Tests\Quillore.Core.Tests.csproj", "{E0AAECB5-A626-41FB-8471-4A335E31AB2D}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Quillore.Cli.Tests", "Quillore.Cli.Tests\Quillore.Cli.Tests.csproj", "{F1B2C3D4-E5F6-4789-ABCD-012345678904}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Quillore.Cli.Launcher", "Quillore.Cli.Launcher\Quillore.Cli.Launcher.csproj", "{D2E3F4A5-B6C7-489A-BCDE-123456789005}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -32,5 +36,13 @@ Global
 		{E0AAECB5-A626-41FB-8471-4A335E31AB2D}.Debug|x64.Build.0 = Debug|Any CPU
 		{E0AAECB5-A626-41FB-8471-4A335E31AB2D}.Release|x64.ActiveCfg = Release|Any CPU
 		{E0AAECB5-A626-41FB-8471-4A335E31AB2D}.Release|x64.Build.0 = Release|Any CPU
+		{F1B2C3D4-E5F6-4789-ABCD-012345678904}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{F1B2C3D4-E5F6-4789-ABCD-012345678904}.Debug|x64.Build.0 = Debug|Any CPU
+		{F1B2C3D4-E5F6-4789-ABCD-012345678904}.Release|x64.ActiveCfg = Release|Any CPU
+		{F1B2C3D4-E5F6-4789-ABCD-012345678904}.Release|x64.Build.0 = Release|Any CPU
+		{D2E3F4A5-B6C7-489A-BCDE-123456789005}.Debug|x64.ActiveCfg = Debug|x64
+		{D2E3F4A5-B6C7-489A-BCDE-123456789005}.Debug|x64.Build.0 = Debug|x64
+		{D2E3F4A5-B6C7-489A-BCDE-123456789005}.Release|x64.ActiveCfg = Release|x64
+		{D2E3F4A5-B6C7-489A-BCDE-123456789005}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 EndGlobal

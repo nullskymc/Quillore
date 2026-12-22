@@ -4,6 +4,7 @@ import { closeContextMenu } from "./components/ContextMenu"
 import { intlLocale, t } from "./i18n"
 import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
+import { announcePolite } from "./live-announcer"
 import { refreshLibrary } from "./load-library"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
@@ -164,17 +165,24 @@ export async function appendExcerptToNote(
   }
 }
 
-let toastTimer = 0
+let toastTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 
 export function dismissEditToast(): void {
-  window.clearTimeout(toastTimer)
+  if (toastTimer !== undefined) {
+    globalThis.clearTimeout(toastTimer)
+    toastTimer = undefined
+  }
   editToast.value = null
 }
 
 export function showEditToast(message: string, undo?: () => void, duration = 2000): void {
   editToast.value = undo ? { message, undo } : { message }
-  window.clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => {
+  announcePolite(message)
+  if (toastTimer !== undefined) {
+    globalThis.clearTimeout(toastTimer)
+  }
+  toastTimer = globalThis.setTimeout(() => {
+    toastTimer = undefined
     editToast.value = null
   }, duration)
 }

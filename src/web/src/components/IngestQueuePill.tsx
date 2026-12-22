@@ -1,7 +1,9 @@
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import { t } from "../i18n"
+import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { enterStudio, ingestJobs } from "../state"
 import type { IngestJob } from "../types"
+import { DisclosureButton } from "./AriaPrimitives"
 import { CheckIcon, CloseIcon, SyncIcon } from "./Icons"
 
 function statusLabel(status: IngestJob["status"]): string {
@@ -17,13 +19,52 @@ function statusLabel(status: IngestJob["status"]): string {
   }
 }
 
+export interface IngestAnnouncement {
+  message: string
+  politeness: AnnouncePoliteness
+}
+
+export function collectIngestAnnouncements(
+  prevStatuses: Map<string, IngestJob["status"]>,
+  jobs: readonly IngestJob[],
+): { announcements: IngestAnnouncement[]; nextStatuses: Map<string, IngestJob["status"]> } {
+  const announcements: IngestAnnouncement[] = []
+  const nextStatuses = new Map<string, IngestJob["status"]>()
+
+  for (const job of jobs) {
+    nextStatuses.set(job.jobId, job.status)
+    if (prevStatuses.get(job.jobId) === job.status) continue
+    const subject = (job.title || job.source || t("ingestQueueTitle")).trim()
+    const detail = job.error ? `${statusLabel(job.status)} — ${job.error}` : statusLabel(job.status)
+    announcements.push({
+      message: `${subject}: ${detail}`,
+      politeness: job.status === "failed" ? "assertive" : "polite",
+    })
+  }
+
+  return { announcements, nextStatuses }
+}
+
 export function IngestQueuePill() {
   const jobs = ingestJobs.value
   const [expanded, setExpanded] = useState(false)
+  const prevStatusesRef = useRef<Map<string, IngestJob["status"]>>(new Map())
 
   const activeCount = jobs.filter((j) => j.status === "queued" || j.status === "running").length
   const failedCount = jobs.filter((j) => j.status === "failed").length
   const doneCount = jobs.filter((j) => j.status === "done").length
+
+  useEffect(() => {
+    const { announcements, nextStatuses } = collectIngestAnnouncements(prevStatusesRef.current, jobs)
+    prevStatusesRef.current = nextStatuses
+    for (const entry of announcements) {
+      if (entry.politeness === "assertive") {
+        announceAssertive(entry.message)
+      } else {
+        announcePolite(entry.message)
+      }
+    }
+  }, [jobs])
 
   useEffect(() => {
     if (jobs.length === 0 || activeCount > 0 || expanded) return
@@ -38,9 +79,9 @@ export function IngestQueuePill() {
   const latest = jobs[jobs.length - 1]
 
   return (
-    <div className="ingest-pill-wrap" aria-live="polite">
+    <div className="ingest-pill-wrap">
       {expanded ? (
-        <div className="ingest-drawer" role="region" aria-label={t("ingestQueueTitle")}>
+        <div id="ingest-queue-drawer" className="ingest-drawer" role="region" aria-label={t("ingestQueueTitle")}>
           <header className="ingest-drawer-head">
             <span>{t("ingestQueueTitle")}</span>
             <div className="ingest-drawer-actions">
@@ -92,7 +133,12 @@ export function IngestQueuePill() {
         </div>
       ) : null}
 
-      <button type="button" className="ingest-pill" onClick={() => setExpanded((v) => !v)}>
+      <DisclosureButton
+        className="ingest-pill"
+        expanded={expanded}
+        controls="ingest-queue-drawer"
+        onClick={() => setExpanded((v) => !v)}
+      >
         {activeCount > 0 ? (
           <SyncIcon size={13} className="spin" />
         ) : (
@@ -105,7 +151,7 @@ export function IngestQueuePill() {
               ? `${t("ingestStatusDone")} ${doneCount} / ${t("ingestStatusFailed")} ${failedCount}`
               : latest?.title || `${t("ingestStatusDone")} (${doneCount})`}
         </span>
-      </button>
+      </DisclosureButton>
     </div>
   )
 }

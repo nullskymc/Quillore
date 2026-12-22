@@ -101,13 +101,18 @@ function CollectionChoices({
     <>
       {rows.map((collection) => {
         const added = taken.has(collection.key)
+        const hasVisibleChildren = childCollections(collection.key).some((child) => !query || collectionVisible(child, query))
         return (
           <li key={collection.key}>
             <button type="button" disabled={added} style={{ paddingLeft: `${8 + depth * 14}px` }} onClick={() => onPick(collection.key)}>
               <span>{collection.name}</span>
               {added ? <span className="muted">{t("added")}</span> : null}
             </button>
-            <CollectionChoices parentKey={collection.key} depth={depth + 1} query={query} taken={taken} onPick={onPick} />
+            {hasVisibleChildren ? (
+              <ul className="edit-tree-sub">
+                <CollectionChoices parentKey={collection.key} depth={depth + 1} query={query} taken={taken} onPick={onPick} />
+              </ul>
+            ) : null}
           </li>
         )
       })}

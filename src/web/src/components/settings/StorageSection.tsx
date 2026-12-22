@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
+import { RadioGroup } from "../AriaPrimitives"
 import { BooksIcon, CloudIcon, FolderIcon, StorageIcon } from "../Icons"
 import {
   InlineBanner,
@@ -121,63 +122,64 @@ export function StorageSection({
   return (
     <div className="settings-stack">
       <SettingsGroup title={t("storageBackendTitle")}>
-        <div className="s-option-grid cols-3" role="radiogroup" aria-label={t("storageBackend")}>
-          <button
-            type="button"
-            role="radio"
-            aria-checked={backend === "none"}
-            className={backend === "none" ? "s-option-card active" : "s-option-card"}
-            disabled={locked}
-            onClick={() => patch({ activeBlobBackend: "none" })}
-          >
-            <div className="s-option-top">
-              <span className="s-option-title-wrap">
-                <BooksIcon size={15} />
-                <span className="s-option-title">{t("storageNoneTitle")}</span>
-              </span>
-            </div>
-            <span className="s-option-desc">{t("storageNoneDesc")}</span>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={backend === "gdrive"}
-            className={backend === "gdrive" ? "s-option-card active" : "s-option-card"}
-            disabled={locked}
-            onClick={() => patch({ activeBlobBackend: "gdrive" })}
-          >
-            <div className="s-option-top">
-              <span className="s-option-title-wrap">
-                <CloudIcon size={15} />
-                <span className="s-option-title">Google Drive</span>
-              </span>
-            </div>
-            <span className="s-option-desc">{t("storageGdriveDesc")}</span>
-            <div className="s-option-foot">
-              <StatusPill tone={driveReady ? "ok" : driveSignedIn ? "warn" : "neutral"} dot>
-                {driveReady ? t("signedIn") : driveSignedIn ? t("notReady") : t("signedOut")}
-              </StatusPill>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={backend === "local"}
-            className={backend === "local" ? "s-option-card active" : "s-option-card"}
-            disabled={locked}
-            onClick={() => patch({ activeBlobBackend: "local" })}
-          >
-            <div className="s-option-top">
-              <span className="s-option-title-wrap">
-                <StorageIcon size={15} />
-                <span className="s-option-title">{t("storageLocalDir")}</span>
-              </span>
-            </div>
-            <span className="s-option-desc">{t("storageLocalDesc")}</span>
-          </button>
-        </div>
+        <RadioGroup
+          label={t("storageBackend")}
+          value={backend}
+          disabled={locked}
+          className="s-option-grid cols-3"
+          optionClassName="s-option-card"
+          activeOptionClassName="s-option-card active"
+          options={[
+            {
+              id: "none",
+              content: (
+                <>
+                  <div className="s-option-top">
+                    <span className="s-option-title-wrap">
+                      <BooksIcon size={15} />
+                      <span className="s-option-title">{t("storageNoneTitle")}</span>
+                    </span>
+                  </div>
+                  <span className="s-option-desc">{t("storageNoneDesc")}</span>
+                </>
+              ),
+            },
+            {
+              id: "gdrive",
+              content: (
+                <>
+                  <div className="s-option-top">
+                    <span className="s-option-title-wrap">
+                      <CloudIcon size={15} />
+                      <span className="s-option-title">Google Drive</span>
+                    </span>
+                  </div>
+                  <span className="s-option-desc">{t("storageGdriveDesc")}</span>
+                  <div className="s-option-foot">
+                    <StatusPill tone={driveReady ? "ok" : driveSignedIn ? "warn" : "neutral"} dot>
+                      {driveReady ? t("signedIn") : driveSignedIn ? t("notReady") : t("signedOut")}
+                    </StatusPill>
+                  </div>
+                </>
+              ),
+            },
+            {
+              id: "local",
+              content: (
+                <>
+                  <div className="s-option-top">
+                    <span className="s-option-title-wrap">
+                      <StorageIcon size={15} />
+                      <span className="s-option-title">{t("storageLocalDir")}</span>
+                    </span>
+                  </div>
+                  <span className="s-option-desc">{t("storageLocalDesc")}</span>
+                </>
+              ),
+            },
+          ]}
+          onChange={(next) => patch({ activeBlobBackend: next })}
+        />
       </SettingsGroup>
 
       {backend === "gdrive" ? (
@@ -224,35 +226,39 @@ export function StorageSection({
 
       {backend !== "none" ? (
         <SettingsGroup title={t("storageCacheTitle")}>
-          <div className="s-option-grid cols-2" role="radiogroup" aria-label={t("cachePolicy")}>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={policy === "full"}
-              className={policy === "full" ? "s-option-card active" : "s-option-card"}
-              disabled={locked}
-              onClick={() => patch({ cachePolicy: "full" })}
-            >
-              <div className="s-option-top">
-                <span className="s-option-title">{t("cacheFull")}</span>
-              </div>
-              <span className="s-option-desc">{t("storageCacheFullDesc")}</span>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={policy === "on_demand"}
-              className={policy === "on_demand" ? "s-option-card active" : "s-option-card"}
-              disabled={locked}
-              onClick={() => patch({ cachePolicy: "on_demand" })}
-            >
-              <div className="s-option-top">
-                <span className="s-option-title">{t("cacheOnDemand")}</span>
-              </div>
-              <span className="s-option-desc">{t("storageCacheOnDemandDesc")}</span>
-            </button>
-          </div>
+          <RadioGroup
+            label={t("cachePolicy")}
+            value={policy}
+            disabled={locked}
+            className="s-option-grid cols-2"
+            optionClassName="s-option-card"
+            activeOptionClassName="s-option-card active"
+            options={[
+              {
+                id: "full",
+                content: (
+                  <>
+                    <div className="s-option-top">
+                      <span className="s-option-title">{t("cacheFull")}</span>
+                    </div>
+                    <span className="s-option-desc">{t("storageCacheFullDesc")}</span>
+                  </>
+                ),
+              },
+              {
+                id: "on_demand",
+                content: (
+                  <>
+                    <div className="s-option-top">
+                      <span className="s-option-title">{t("cacheOnDemand")}</span>
+                    </div>
+                    <span className="s-option-desc">{t("storageCacheOnDemandDesc")}</span>
+                  </>
+                ),
+              },
+            ]}
+            onChange={(next) => patch({ cachePolicy: next })}
+          />
 
           {policy === "on_demand" ? (
             <div className="s-card">

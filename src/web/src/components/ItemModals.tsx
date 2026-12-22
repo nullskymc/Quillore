@@ -22,6 +22,7 @@ import {
 import { locale, t, type MessageKey } from "../i18n"
 import { collectionPath } from "../library"
 import { collectionsSignal } from "../library-data"
+import { TabList, TabPanel } from "./AriaPrimitives"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
 import "./menus-modals.css"
@@ -295,50 +296,27 @@ export function AddItemModal(): JSX.Element | null {
     >
         <ModalHeader title={t("addItem")} titleId="add-item-title" onClose={closeAddItemModal} disabled={busy} />
         <div className="modal-tabs-wrap">
-          <div className="modal-segmented" role="tablist" aria-label={t("addItemMethodAria")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "identifier"}
-              className={tab === "identifier" ? "modal-seg-btn active" : "modal-seg-btn"}
-              disabled={busy}
-              onClick={() => {
-                setLocalError("")
-                setTab("identifier")
-              }}
-            >
-              {t("addTabIdentifier")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "pdf"}
-              className={tab === "pdf" ? "modal-seg-btn active" : "modal-seg-btn"}
-              disabled={busy}
-              onClick={() => {
-                setLocalError("")
-                setTab("pdf")
-              }}
-            >
-              {t("addTabPdf")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "manual"}
-              className={tab === "manual" ? "modal-seg-btn active" : "modal-seg-btn"}
-              disabled={busy}
-              onClick={() => {
-                setLocalError("")
-                setTab("manual")
-              }}
-            >
-              {t("addTabManual")}
-            </button>
-          </div>
+          <TabList
+            idPrefix="add-item"
+            label={t("addItemMethodAria")}
+            value={tab}
+            disabled={busy}
+            className="modal-segmented"
+            tabClassName="modal-seg-btn"
+            activeTabClassName="modal-seg-btn active"
+            options={[
+              { id: "identifier", content: t("addTabIdentifier") },
+              { id: "pdf", content: t("addTabPdf") },
+              { id: "manual", content: t("addTabManual") },
+            ]}
+            onChange={(next) => {
+              setLocalError("")
+              setTab(next)
+            }}
+          />
         </div>
 
-        {tab === "identifier" ? (
+        <TabPanel idPrefix="add-item" tabId="identifier" active={tab === "identifier"} className="modal-form">
           <form className="modal-form" onSubmit={(e) => void handleIngestSubmit(e)}>
             <div className="modal-body">
               <label className="modal-field">
@@ -387,10 +365,9 @@ export function AddItemModal(): JSX.Element | null {
               </button>
             </footer>
           </form>
-        ) : null}
+        </TabPanel>
 
-        {tab === "pdf" ? (
-          <div className="modal-form">
+        <TabPanel idPrefix="add-item" tabId="pdf" active={tab === "pdf"} className="modal-form">
             <div className="modal-body">
               <div className="modal-pdf-box">
                 <p className="modal-pdf-title">{t("pickLocalPdfTitle")}</p>
@@ -415,10 +392,9 @@ export function AddItemModal(): JSX.Element | null {
                 {t("close")}
               </button>
             </footer>
-          </div>
-        ) : null}
+        </TabPanel>
 
-        {tab === "manual" ? (
+        <TabPanel idPrefix="add-item" tabId="manual" active={tab === "manual"} className="modal-form">
           <form className="modal-form" onSubmit={(e) => void handleManualSubmit(e)}>
             <div className="modal-body">
               <label className="modal-field">
@@ -567,7 +543,7 @@ export function AddItemModal(): JSX.Element | null {
               </button>
             </footer>
           </form>
-        ) : null}
+        </TabPanel>
     </ModalDialog>
   )
 }

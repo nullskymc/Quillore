@@ -303,24 +303,26 @@ export function AccountSection({
               {t("accountManageStorage")}
             </button>
           </SettingRow>
-          <FactRow
-            label={t("privacyPolicy")}
-            value={
-              <a
-                className="text-btn"
-                href={DRIVE_PRIVACY_URL}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(event) => {
-                  if (locked) return
-                  event.preventDefault()
-                  void openTrusted(DRIVE_PRIVACY_URL)
-                }}
-              >
-                quillore.nullskymc.site/privacy
-              </a>
-            }
-          />
+          <dl className="s-facts">
+            <FactRow
+              label={t("privacyPolicy")}
+              value={
+                <a
+                  className="text-btn"
+                  href={DRIVE_PRIVACY_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(event) => {
+                    if (locked) return
+                    event.preventDefault()
+                    void openTrusted(DRIVE_PRIVACY_URL)
+                  }}
+                >
+                  quillore.nullskymc.site/privacy
+                </a>
+              }
+            />
+          </dl>
         </div>
       </SettingsGroup>
 

@@ -34,7 +34,7 @@ function lineNumberAt(source: string, index: number): number {
 }
 
 function isExternalOrRuntimeCssVar(name: string): boolean {
-  if (name === "--tag-hue" || name === "--ann-color") return true
+  if (name === "--tag-hue" || name === "--ann-color" || name === "--swatch-color") return true
   if (name === "--shiki-light" || name === "--shiki-dark") return true
   if (name === "--color-panel-solid" || name === "--base-button-height") return true
   if (/^--(gray|accent|red|focus)-(a?\d+|9-contrast)$/.test(name)) return true

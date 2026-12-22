@@ -117,10 +117,11 @@ public actor AttachmentMaterializer {
         var providerId = row.remoteProviderId
         let now = Int64(Date().timeIntervalSince1970.rounded())
         let used: any BlobStore
+        let downloaded: DownloadedAttachment
         if let store, !AttachmentCatalog.blank(row.remoteBackend) || !AttachmentCatalog.blank(row.remoteObjectKey) {
             used = store
             objectKey = AttachmentCatalog.blank(row.remoteObjectKey) ? row.relPath : row.remoteObjectKey!
-            _ = try await AttachmentBytes.download(
+            downloaded = try await AttachmentBytes.download(
                 blobStore: store,
                 objectKey: objectKey,
                 providerId: providerId,
@@ -137,7 +138,7 @@ public actor AttachmentMaterializer {
                 destination = try VaultLayout(root: vaultRoot).url(relativePath: descriptor.objectKey)
             }
             try AttachmentCatalog.markDiscovered(library, key: key, descriptor: descriptor, backend: store.backendKind, now: now)
-            _ = try await AttachmentBytes.download(
+            downloaded = try await AttachmentBytes.download(
                 blobStore: store,
                 objectKey: objectKey,
                 providerId: descriptor.providerId,
@@ -148,22 +149,21 @@ public actor AttachmentMaterializer {
         } else {
             throw BlobStoreError.objectNotFound(objectKey: row.relPath)
         }
-        let digest = try ContentHash.sha256Hex(file: destination)
-        let size = try AttachmentBytes.fileSize(destination)
         try AttachmentCatalog.markDownloaded(
             library,
             key: key,
             descriptor: BlobDescriptor(
                 objectKey: objectKey,
-                sizeBytes: size,
-                etag: nil,
-                sha256: digest,
-                providerId: providerId,
-                modifiedAt: nil
+                sizeBytes: downloaded.sizeBytes,
+                etag: downloaded.descriptor.etag,
+                sha256: downloaded.sha256,
+                providerId: downloaded.descriptor.providerId ?? providerId,
+                modifiedAt: downloaded.descriptor.modifiedAt
             ),
             backend: used.backendKind,
-            sha256: digest,
-            size: size,
+            sha256: downloaded.sha256,
+            size: downloaded.sizeBytes,
+            localMtime: downloaded.localMtime,
             now: now
         )
         _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
