@@ -35,27 +35,27 @@ public sealed class OnnxSearchService : IDisposable
         var normalizedMode = (request.Mode ?? "hybrid").Trim().ToLowerInvariant();
         if (normalizedMode is "lexical" or "fts" or "fts5")
         {
-            return HybridSearchEngine.Search(db, request with { Mode = "lexical" }, null, null);
+            return await Task.Run(() => HybridSearchEngine.Search(db, request with { Mode = "lexical" }, null, null), ct);
         }
 
         if (!_installer.IsInstalled())
         {
-            return HybridSearchEngine.Search(
+            return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
                 null,
                 null,
-                warning: "未安装本地 ONNX 语义模型，已自动使用关键词检索（可在「设置 → 语义检索」中下载）");
+                warning: "未安装本地 ONNX 语义模型，已自动使用关键词检索（可在「设置 → 语义检索」中下载）"), ct);
         }
 
-        if (!LibraryIndexer.HasChunks(db))
+        if (!await Task.Run(() => LibraryIndexer.HasChunks(db), ct))
         {
-            return HybridSearchEngine.Search(
+            return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
                 null,
                 null,
-                warning: "当前文献库尚未建立向量索引，已自动使用关键词检索（可在「设置 → 语义检索」中更新索引）");
+                warning: "当前文献库尚未建立向量索引，已自动使用关键词检索（可在「设置 → 语义检索」中更新索引）"), ct);
         }
 
         try
@@ -72,12 +72,12 @@ public sealed class OnnxSearchService : IDisposable
         }
         catch (Exception ex)
         {
-            return HybridSearchEngine.Search(
+            return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
                 null,
                 null,
-                warning: $"本地 ONNX 推理失败，已降级为关键词检索：{ex.Message}");
+                warning: $"本地 ONNX 推理失败，已降级为关键词检索：{ex.Message}"), ct);
         }
     }
 
@@ -174,14 +174,23 @@ public sealed class OnnxSearchService : IDisposable
     public void TriggerBackgroundIndexIfReady(
         VaultDatabase db,
         string? singleAttachmentKey,
-        Action<IndexProgress>? onProgress)
+        Action<IndexProgress>? onProgress,
+        IDisposable? vaultLease = null)
     {
-        if (_disposed || !_installer.IsInstalled()) return;
+        if (_disposed || !_installer.IsInstalled())
+        {
+            vaultLease?.Dispose();
+            return;
+        }
 
         CancellationTokenSource cts;
         lock (_indexCtsLock)
         {
-            if (_isIndexing) return;
+            if (_isIndexing)
+            {
+                vaultLease?.Dispose();
+                return;
+            }
             cts = new CancellationTokenSource();
             _indexCts = cts;
             _isIndexing = true;
@@ -218,6 +227,7 @@ public sealed class OnnxSearchService : IDisposable
                     _isIndexing = false;
                 }
                 cts.Dispose();
+                vaultLease?.Dispose();
                 TouchIdleTimer();
             }
         });
