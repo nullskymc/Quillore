@@ -17,7 +17,30 @@ enum EditBridge {
                     addTags: request.addTags,
                     removeTags: request.removeTags
                 )
-                return .success(try store.itemMembership(id: request.itemKey))
+                let membership = try store.itemMembership(id: request.itemKey)
+                let updated = try store.appItem(key: membership.itemKey)
+                return .success(OrganizeItemResult(
+                    itemKey: membership.itemKey,
+                    tags: membership.tags,
+                    collectionKeys: membership.collectionKeys,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
+            } catch {
+                return reply(for: error)
+            }
+        }
+    }
+
+    static func getNote(noteKey: String) -> SettingsReply {
+        switch validatedVaultURL() {
+        case .failure(let reply):
+            return reply
+        case .success(let vaultRoot):
+            do {
+                guard let note = try LibraryStore.note(vaultRoot: vaultRoot, key: noteKey) else {
+                    return .failure(LocalizedBridgeError(message: "找不到这条笔记", category: "notFound"))
+                }
+                return .success(note)
             } catch {
                 return reply(for: error)
             }
@@ -30,7 +53,16 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
-                return .success(try store.saveNote(itemKey: request.itemKey, noteKey: request.noteKey, markdown: request.markdown))
+                let saved = try store.saveNote(itemKey: request.itemKey, noteKey: request.noteKey, markdown: request.markdown)
+                let updated = try store.appItem(key: saved.itemKey)
+                return .success(SavedNoteResult(
+                    noteKey: saved.noteKey,
+                    itemKey: saved.itemKey,
+                    title: saved.title,
+                    preview: saved.preview,
+                    updatedAt: saved.updatedAt,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -43,8 +75,15 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let parentKey = try store.database.read { db in
+                    try String.fetchOne(db, sql: "SELECT parent_item_key FROM notes WHERE zotero_key = ?", arguments: [noteKey])
+                }
                 try store.deleteNote(noteKey: noteKey)
-                return .success(DeletedNote(noteKey: noteKey))
+                let updated = try parentKey.flatMap { try store.appItem(key: $0) }
+                return .success(DeletedNote(
+                    noteKey: noteKey,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -58,7 +97,11 @@ enum EditBridge {
         case .store(let store):
             do {
                 let itemKey = try store.createItem(input)
-                return .success(ItemKeyResult(itemKey: itemKey))
+                let created = try store.appItem(key: itemKey)
+                return .success(ItemKeyResult(
+                    itemKey: itemKey,
+                    delta: created.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -72,7 +115,11 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.updateItem(key: key, patch: patch)
-                return .success(ItemKeyResult(itemKey: key))
+                let updated = try store.appItem(key: key)
+                return .success(ItemKeyResult(
+                    itemKey: key,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -96,7 +143,11 @@ enum EditBridge {
                     readStatus: readStatus,
                     coverAnnotationKey: coverAnnotationKey
                 )
-                return .success(ItemKeyResult(itemKey: key))
+                let updated = try store.appItem(key: key)
+                return .success(ItemKeyResult(
+                    itemKey: key,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -110,7 +161,11 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.trashItems(keys: keys)
-                return .success(ItemKeysResult(itemKeys: keys))
+                let updated = try store.appItems(keys: keys)
+                return .success(ItemKeysResult(
+                    itemKeys: keys,
+                    delta: AppLibraryDelta(upsertItems: updated)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -124,7 +179,11 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.restoreItems(keys: keys)
-                return .success(ItemKeysResult(itemKeys: keys))
+                let updated = try store.appItems(keys: keys)
+                return .success(ItemKeysResult(
+                    itemKeys: keys,
+                    delta: AppLibraryDelta(upsertItems: updated)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -138,7 +197,10 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.purgeItems(keys: keys)
-                return .success(ItemKeysResult(itemKeys: keys))
+                return .success(ItemKeysResult(
+                    itemKeys: keys,
+                    delta: AppLibraryDelta(removeItemKeys: keys)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -158,7 +220,11 @@ enum EditBridge {
                     addTags: request.addTags,
                     removeTags: request.removeTags
                 )
-                return .success(ItemKeysResult(itemKeys: request.itemKeys))
+                let updated = try store.appItems(keys: request.itemKeys)
+                return .success(ItemKeysResult(
+                    itemKeys: request.itemKeys,
+                    delta: AppLibraryDelta(upsertItems: updated)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -171,8 +237,20 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let affectedKeys = try store.database.read { db in
+                    try String.fetchAll(
+                        db,
+                        sql: "SELECT DISTINCT item_key FROM item_tags WHERE tag_name = ?",
+                        arguments: [from]
+                    )
+                }
                 try store.renameTag(from: from, to: to)
-                return .success(TagRenameResult(from: from, to: to))
+                let updated = try store.appItems(keys: affectedKeys)
+                return .success(TagRenameResult(
+                    from: from,
+                    to: to,
+                    delta: AppLibraryDelta(upsertItems: updated)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -185,8 +263,19 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let affectedKeys = try store.database.read { db in
+                    try String.fetchAll(
+                        db,
+                        sql: "SELECT DISTINCT item_key FROM item_tags WHERE tag_name = ?",
+                        arguments: [tag]
+                    )
+                }
                 try store.deleteTag(tag)
-                return .success(TagDeleteResult(tag: tag))
+                let updated = try store.appItems(keys: affectedKeys)
+                return .success(TagDeleteResult(
+                    tag: tag,
+                    delta: AppLibraryDelta(upsertItems: updated)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -205,7 +294,14 @@ enum EditBridge {
                     collectionKeys: collectionKeys,
                     tags: tags
                 )
-                return .success(summary)
+                let store = try? LibraryStore(vaultRoot: vaultRoot)
+                let item = try? store?.appItem(key: summary.itemKey)
+                return .success(IngestItemResult(
+                    itemKey: summary.itemKey,
+                    title: summary.title,
+                    duplicate: summary.duplicate,
+                    delta: item.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -224,12 +320,15 @@ enum EditBridge {
                     collectionKeys: collectionKeys,
                     tags: tags
                 )
+                let store = try? LibraryStore(vaultRoot: vaultRoot)
+                let item = try? store?.appItem(key: summary.itemKey)
                 return .success(
                     ImportedPDFResult(
                         cancelled: false,
                         itemKey: summary.itemKey,
                         title: summary.title,
-                        duplicate: summary.duplicate
+                        duplicate: summary.duplicate,
+                        delta: item.map { AppLibraryDelta(upsertItems: [$0]) }
                     )
                 )
             } catch {
@@ -249,7 +348,12 @@ enum EditBridge {
         case .store(let store):
             do {
                 let attachmentKey = try store.attachLocalFile(itemKey: itemKey, sourceURL: sourceURL, title: title)
-                return .success(AttachedPDFResult(cancelled: false, attachmentKey: attachmentKey))
+                let updated = try store.appItem(key: itemKey)
+                return .success(AttachedPDFResult(
+                    cancelled: false,
+                    attachmentKey: attachmentKey,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -273,7 +377,13 @@ enum EditBridge {
             if keys.isEmpty, let firstError {
                 return reply(for: firstError)
             }
-            return .success(AttachedFilesResult(cancelled: false, attachmentKey: keys.first ?? "", attachmentKeys: keys))
+            let updated = try? store.appItem(key: itemKey)
+            return .success(AttachedFilesResult(
+                cancelled: false,
+                attachmentKey: keys.first ?? "",
+                attachmentKeys: keys,
+                delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+            ))
         }
     }
 
@@ -284,7 +394,12 @@ enum EditBridge {
         case .store(let store):
             do {
                 let attachmentKey = try store.addLinkAttachment(itemKey: itemKey, url: url, title: title)
-                return .success(AttachedPDFResult(cancelled: false, attachmentKey: attachmentKey))
+                let updated = try store.appItem(key: itemKey)
+                return .success(AttachedPDFResult(
+                    cancelled: false,
+                    attachmentKey: attachmentKey,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -297,8 +412,16 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let parentKey = try store.database.read { db in
+                    try String.fetchOne(db, sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?", arguments: [attachmentKey])
+                }
                 try store.renameAttachment(attachmentKey: attachmentKey, title: title)
-                return .success(RenamedAttachmentResult(attachmentKey: attachmentKey, title: title.trimmingCharacters(in: .whitespacesAndNewlines)))
+                let updated = try parentKey.flatMap { try store.appItem(key: $0) }
+                return .success(RenamedAttachmentResult(
+                    attachmentKey: attachmentKey,
+                    title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -312,7 +435,12 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.setPrimaryAttachment(itemKey: itemKey, attachmentKey: attachmentKey)
-                return .success(PrimaryAttachmentResult(itemKey: itemKey, primaryAttachmentKey: attachmentKey))
+                let updated = try store.appItem(key: itemKey)
+                return .success(PrimaryAttachmentResult(
+                    itemKey: itemKey,
+                    primaryAttachmentKey: attachmentKey,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -325,8 +453,15 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let parentKey = try store.database.read { db in
+                    try String.fetchOne(db, sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?", arguments: [attachmentKey])
+                }
                 try store.deleteAttachment(attachmentKey: attachmentKey)
-                return .success(DeletedAttachmentResult(attachmentKey: attachmentKey))
+                let updated = try parentKey.flatMap { try store.appItem(key: $0) }
+                return .success(DeletedAttachmentResult(
+                    attachmentKey: attachmentKey,
+                    delta: updated.map { AppLibraryDelta(upsertItems: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -404,7 +539,13 @@ enum EditBridge {
         case .store(let store):
             do {
                 let created = try store.createCollection(name: name, parentKey: parentKey)
-                return .success(created)
+                let col = AppCollection(key: created.key, name: created.name, parentKey: created.parentKey)
+                return .success(CreatedCollectionResult(
+                    key: created.key,
+                    name: created.name,
+                    parentKey: created.parentKey,
+                    delta: AppLibraryDelta(upsertCollections: [col])
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -418,7 +559,12 @@ enum EditBridge {
         case .store(let store):
             do {
                 try store.renameCollection(key: collectionKey, name: name)
-                return .success(RenamedCollectionResult(key: collectionKey, name: name))
+                let updated = try store.appCollection(key: collectionKey)
+                return .success(RenamedCollectionResult(
+                    key: collectionKey,
+                    name: name,
+                    delta: updated.map { AppLibraryDelta(upsertCollections: [$0]) }
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -431,8 +577,12 @@ enum EditBridge {
             return reply
         case .store(let store):
             do {
+                let removedKeys = try store.descendantCollectionKeys(rootKey: collectionKey)
                 try store.deleteCollection(key: collectionKey)
-                return .success(DeletedCollectionResult(collectionKey: collectionKey))
+                return .success(DeletedCollectionResult(
+                    collectionKey: collectionKey,
+                    delta: AppLibraryDelta(removeCollectionKeys: removedKeys)
+                ))
             } catch {
                 return reply(for: error)
             }
@@ -718,12 +868,37 @@ private enum OpenedLibrary {
     case reply(SettingsReply)
 }
 
+private struct OrganizeItemResult: Encodable {
+    var itemKey: String
+    var tags: [String]
+    var collectionKeys: [String]
+    var delta: AppLibraryDelta?
+}
+
+private struct SavedNoteResult: Encodable {
+    var noteKey: String
+    var itemKey: String
+    var title: String
+    var preview: String
+    var updatedAt: String
+    var delta: AppLibraryDelta?
+}
+
 private struct DeletedNote: Encodable {
     var noteKey: String
+    var delta: AppLibraryDelta?
 }
 
 private struct ItemKeyResult: Encodable {
     var itemKey: String
+    var delta: AppLibraryDelta?
+}
+
+private struct IngestItemResult: Encodable {
+    var itemKey: String
+    var title: String
+    var duplicate: Bool
+    var delta: AppLibraryDelta?
 }
 
 private struct ImportedPDFResult: Encodable {
@@ -731,44 +906,60 @@ private struct ImportedPDFResult: Encodable {
     var itemKey: String
     var title: String
     var duplicate: Bool
+    var delta: AppLibraryDelta?
 }
 
 private struct AttachedPDFResult: Encodable {
     var cancelled: Bool
     var attachmentKey: String
+    var delta: AppLibraryDelta?
 }
 
 private struct AttachedFilesResult: Encodable {
     var cancelled: Bool
     var attachmentKey: String
     var attachmentKeys: [String]
+    var delta: AppLibraryDelta?
 }
 
 private struct RenamedAttachmentResult: Encodable {
     var attachmentKey: String
     var title: String
+    var delta: AppLibraryDelta?
 }
 
 private struct PrimaryAttachmentResult: Encodable {
     var itemKey: String
     var primaryAttachmentKey: String
+    var delta: AppLibraryDelta?
 }
 
 private struct DeletedAttachmentResult: Encodable {
     var attachmentKey: String
+    var delta: AppLibraryDelta?
+}
+
+private struct CreatedCollectionResult: Encodable {
+    var key: String
+    var name: String
+    var parentKey: String?
+    var delta: AppLibraryDelta?
 }
 
 private struct RenamedCollectionResult: Encodable {
     var key: String
     var name: String
+    var delta: AppLibraryDelta?
 }
 
 private struct DeletedCollectionResult: Encodable {
     var collectionKey: String
+    var delta: AppLibraryDelta?
 }
 
 private struct ItemKeysResult: Encodable {
     var itemKeys: [String]
+    var delta: AppLibraryDelta?
 }
 
 struct BatchOrganizeRequest: Sendable {
@@ -782,10 +973,12 @@ struct BatchOrganizeRequest: Sendable {
 private struct TagRenameResult: Encodable {
     var from: String
     var to: String
+    var delta: AppLibraryDelta?
 }
 
 private struct TagDeleteResult: Encodable {
     var tag: String
+    var delta: AppLibraryDelta?
 }
 
 extension EditBridge {
@@ -797,15 +990,20 @@ extension EditBridge {
             do {
                 let service = IngestService(transport: URLSessionHTTPTransport(hostValidator: .live))
                 let proposal = try await service.proposeMetadataRefresh(vaultRoot: vaultRoot, itemKey: itemKey)
+                var delta: AppLibraryDelta?
                 if apply, !proposal.changes.isEmpty {
                     let store = try LibraryStore(vaultRoot: vaultRoot)
                     try store.updateItem(key: itemKey, patch: proposal.patch)
+                    if let updated = try store.appItem(key: itemKey) {
+                        delta = AppLibraryDelta(upsertItems: [updated])
+                    }
                     _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
                 }
                 return .success(MetadataRefreshReply(
                     source: proposal.source,
                     changes: proposal.changes,
-                    applied: apply && !proposal.changes.isEmpty
+                    applied: apply && !proposal.changes.isEmpty,
+                    delta: delta
                 ))
             } catch {
                 return reply(for: error)
@@ -878,6 +1076,7 @@ private struct MetadataRefreshReply: Encodable {
     var source: String
     var changes: [MetadataFieldDiff]
     var applied: Bool
+    var delta: AppLibraryDelta?
 }
 
 private struct AutoExportBibSetReply: Encodable {

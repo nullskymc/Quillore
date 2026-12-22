@@ -119,20 +119,32 @@ function parseAttachment(value: unknown): Attachment | null {
   }
 }
 
-function parseNote(value: unknown): Note | null {
+export function parseNote(value: unknown): Note | null {
   if (!value || typeof value !== "object") return null
   const row = value as Record<string, unknown>
   const key = text(row.key)
   if (!key) return null
+  const markdown = typeof row.markdown === "string" ? row.markdown : undefined
+  const preview = typeof row.preview === "string" ? row.preview : undefined
   return {
     key,
     title: text(row.title, t("noteFallback")),
-    markdown: text(row.markdown),
+    ...(markdown !== undefined ? { markdown } : {}),
+    ...(preview !== undefined ? { preview } : {}),
     updatedAt: text(row.updatedAt),
   }
 }
 
-function parseItem(value: unknown): LibraryItem | null {
+export function parseCollection(value: unknown): Collection | null {
+  if (!value || typeof value !== "object") return null
+  const collection = value as Record<string, unknown>
+  const key = text(collection.key)
+  if (!key) return null
+  const parent = collection.parentKey
+  return { key, name: text(collection.name), parentKey: typeof parent === "string" && parent ? parent : null }
+}
+
+export function parseItem(value: unknown): LibraryItem | null {
   if (!value || typeof value !== "object") return null
   const row = value as Record<string, unknown>
   const key = text(row.key)
@@ -185,14 +197,7 @@ function parseItem(value: unknown): LibraryItem | null {
 export function parseLibrarySnapshot(value: unknown): LibrarySnapshot {
   const row = value && typeof value === "object" ? (value as Record<string, unknown>) : {}
   const collections = Array.isArray(row.collections)
-    ? row.collections.flatMap((item) => {
-        if (!item || typeof item !== "object") return []
-        const collection = item as Record<string, unknown>
-        const key = text(collection.key)
-        if (!key) return []
-        const parent = collection.parentKey
-        return [{ key, name: text(collection.name), parentKey: typeof parent === "string" && parent ? parent : null }]
-      })
+    ? row.collections.map(parseCollection).filter((item): item is Collection => item !== null)
     : []
   const items = Array.isArray(row.items) ? row.items.map(parseItem).filter((item): item is LibraryItem => item !== null) : []
   return { vaultRoot: text(row.vaultRoot), collections, items }

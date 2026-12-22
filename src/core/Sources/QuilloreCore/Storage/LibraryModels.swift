@@ -341,10 +341,16 @@ public struct NoteDocument: Sendable, Equatable {
 }
 
 /// One collection in the app snapshot. `parentKey` is null for a root.
-public struct AppCollection: Sendable, Equatable {
+public struct AppCollection: Encodable, Sendable, Equatable {
     public var key: String
     public var name: String
     public var parentKey: String?
+
+    public init(key: String, name: String, parentKey: String?) {
+        self.key = key
+        self.name = name
+        self.parentKey = parentKey
+    }
 
     public func jsonObject() -> [String: Any] {
         [
@@ -356,7 +362,7 @@ public struct AppCollection: Sendable, Equatable {
 }
 
 /// One attachment in the app snapshot. Field names match `WebApp/src/types.ts`.
-public struct AppAttachment: Sendable, Equatable {
+public struct AppAttachment: Encodable, Sendable, Equatable {
     public var key: String
     public var title: String
     public var filename: String?
@@ -397,26 +403,92 @@ public struct AppAttachment: Sendable, Equatable {
 }
 
 /// One note in the app snapshot. `updatedAt` is a UTC `yyyy-MM-dd` date.
-public struct AppNote: Sendable, Equatable {
+/// Full `markdown` is omitted from initial snapshots (nil) and fetched on demand via `notes.get`.
+public struct AppNote: Encodable, Sendable, Equatable {
     public var key: String
     public var title: String
-    public var markdown: String
+    public var markdown: String? = nil
+    public var preview: String = ""
     public var updatedAt: String
 
+    public init(
+        key: String,
+        title: String,
+        markdown: String? = nil,
+        preview: String = "",
+        updatedAt: String
+    ) {
+        self.key = key
+        self.title = title
+        self.markdown = markdown
+        self.preview = preview
+        self.updatedAt = updatedAt
+    }
+
     public func jsonObject() -> [String: Any] {
-        [
+        var object: [String: Any] = [
             "key": key,
-            "markdown": markdown,
+            "preview": preview,
             "title": title,
             "updatedAt": updatedAt,
         ]
+        if let markdown {
+            object["markdown"] = markdown
+        }
+        return object
+    }
+}
+
+/// Full note payload returned by `notes.get`.
+public struct AppNoteDetail: Codable, Sendable, Equatable {
+    public var key: String
+    public var itemKey: String
+    public var title: String
+    public var markdown: String
+    public var preview: String
+    public var updatedAt: String
+
+    public init(
+        key: String,
+        itemKey: String,
+        title: String,
+        markdown: String,
+        preview: String,
+        updatedAt: String
+    ) {
+        self.key = key
+        self.itemKey = itemKey
+        self.title = title
+        self.markdown = markdown
+        self.preview = preview
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Targeted incremental delta returned by mutation endpoints.
+public struct AppLibraryDelta: Encodable, Sendable, Equatable {
+    public var upsertItems: [AppLibraryItem]?
+    public var removeItemKeys: [String]?
+    public var upsertCollections: [AppCollection]?
+    public var removeCollectionKeys: [String]?
+
+    public init(
+        upsertItems: [AppLibraryItem]? = nil,
+        removeItemKeys: [String]? = nil,
+        upsertCollections: [AppCollection]? = nil,
+        removeCollectionKeys: [String]? = nil
+    ) {
+        self.upsertItems = upsertItems
+        self.removeItemKeys = removeItemKeys
+        self.upsertCollections = upsertCollections
+        self.removeCollectionKeys = removeCollectionKeys
     }
 }
 
 /// One top-level item in the app snapshot.
 /// `recent` is true when an attachment was opened in the last 30 days.
 /// `lastOpenedAt`, `createdAt`, and `updatedAt` are Unix timestamps in milliseconds, or nil.
-public struct AppLibraryItem: Sendable, Equatable {
+public struct AppLibraryItem: Encodable, Sendable, Equatable {
     public var key: String
     public var title: String
     public var authors: [String]

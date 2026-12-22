@@ -112,7 +112,8 @@ struct AppSnapshotTests {
         #expect(alpha.attachments[1].url == "https://example.com/slide")
         #expect(alpha.notes.count == 1)
         #expect(alpha.notes[0].title == "笔记")
-        #expect(alpha.notes[0].markdown == "hello")
+        #expect(alpha.notes[0].markdown == nil)
+        #expect(alpha.notes[0].preview == "hello")
         #expect(alpha.notes[0].updatedAt == "2023-11-14")
         #expect(snapshot.collections.map(\.key) == ["COLCHILD1", "COLROOT01"])
         #expect(snapshot.collections[0].parentKey == "COLROOT01")
@@ -132,6 +133,10 @@ struct AppSnapshotTests {
         #expect(pdf["annotationCount"] as? Int == 1)
         #expect(pdf["filename"] as? String == "paper.pdf")
         #expect(pdf["url"] is NSNull)
+        let notes = try #require(first["notes"] as? [[String: Any]])
+        let noteJSON = try #require(notes.first)
+        #expect(noteJSON["markdown"] == nil)
+        #expect(noteJSON["preview"] as? String == "hello")
         let collections = try #require(object["collections"] as? [[String: Any]])
         #expect(collections[1]["parentKey"] is NSNull)
 
@@ -313,5 +318,77 @@ struct AppSnapshotTests {
         #expect(duetJSON["place"] as? String == "Bangkok, Thailand")
         #expect(duetJSON["createdAt"] as? Int64 == createdSec * 1000)
         #expect(duetJSON["updatedAt"] as? Int64 == updatedSec * 1000)
+    }
+
+    @Test func lazyNoteLoadingItemDeltasAndAnnotationCountsWorkAccurately() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-app-deltas-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(vaultRoot: root)
+        let now: Int64 = 1_700_000_500
+        let longBody = "# Detailed Reading Notes\n\n" + String(repeating: "Important finding about incremental deltas. ", count: 20)
+
+        try store.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, venue, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0001', 'journalArticle', 'Delta Paper', '[]', 2025, 'NeurIPS', 'library/item1', '{}', ?, ?)
+                """,
+                arguments: [now, now]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, updated_at
+                ) VALUES
+                    ('ATT00001', 'ITEM0001', 'a.pdf', 'application/pdf', 'library/item1/a.pdf', 'present', 'imported_file', ?),
+                    ('ATT00002', 'ITEM0001', 'b.pdf', 'application/pdf', 'library/item1/b.pdf', 'present', 'imported_file', ?)
+                """,
+                arguments: [now, now]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO annotations (
+                    zotero_key, attachment_key, parent_item_key, annotation_type, page_index, position_json, updated_at
+                ) VALUES
+                    ('ANN00001', 'ATT00001', 'ITEM0001', 'highlight', 0, '{}', ?),
+                    ('ANN00002', 'ATT00001', 'ITEM0001', 'highlight', 1, '{}', ?),
+                    ('ANN00003', 'ATT00002', 'ITEM0001', 'note', 0, '{}', ?)
+                """,
+                arguments: [now, now, now]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                VALUES ('NOTE0001', 'ITEM0001', 'Detailed Reading Notes', ?, ?)
+                """,
+                arguments: [longBody, now]
+            )
+        }
+
+        let snapshot1 = try LibraryStore.appSnapshot(vaultRoot: root)
+        let item1 = try #require(snapshot1.items.first { $0.key == "ITEM0001" })
+        #expect(item1.attachments.first { $0.key == "ATT00001" }?.annotationCount == 2)
+        #expect(item1.attachments.first { $0.key == "ATT00002" }?.annotationCount == 1)
+        #expect(item1.notes.count == 1)
+        #expect(item1.notes[0].markdown == nil)
+        #expect(!item1.notes[0].preview.isEmpty)
+        #expect(item1.notes[0].preview.count < longBody.count)
+
+        let fullNote = try #require(try LibraryStore.note(vaultRoot: root, key: "NOTE0001"))
+        #expect(fullNote.key == "NOTE0001")
+        #expect(fullNote.itemKey == "ITEM0001")
+        #expect(fullNote.markdown == longBody)
+
+        let singleItem = try #require(try store.appItem(key: "ITEM0001"))
+        #expect(singleItem == item1)
+
+        // Write after initial read-only snapshot and confirm cached read-only queue sees the update.
+        try store.database.write { db in
+            try db.execute(sql: "UPDATE items SET title = 'Delta Paper Updated' WHERE zotero_key = 'ITEM0001'")
+        }
+        let snapshot2 = try LibraryStore.appSnapshot(vaultRoot: root)
+        #expect(snapshot2.items.first { $0.key == "ITEM0001" }?.title == "Delta Paper Updated")
     }
 }

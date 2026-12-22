@@ -6,7 +6,7 @@ import {
   onBridgeTransportChange,
 } from "./lib/transport"
 import type { BridgeTransport } from "./lib/transport"
-import type { BridgeMethod, BridgeRequest, BridgeResponse } from "./types"
+import type { BridgeMethod, BridgeRequest, BridgeResponse, VaultDidChangePayload } from "./types"
 
 export { detectBridgeTransport, getBridgeTransport, setBridgeTransport } from "./lib/transport"
 export type { BridgeTransport, BridgeTransportKind } from "./lib/transport"
@@ -105,14 +105,36 @@ export class BridgeCallError extends Error {
 const pending = new Map<string, Pending>()
 
 export const vaultRevision = signal(0)
+export const lastVaultChange = signal<{ source: "external" | "local"; mutationToken: string | null }>({
+  source: "external",
+  mutationToken: null,
+})
 export const shellVersion = signal<string | null>(null)
+
+export function isLocalVaultChange(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false
+  const record = payload as VaultDidChangePayload
+  if (record.source === "local") return true
+  return typeof record.mutationToken === "string" && record.mutationToken.trim().length > 0
+}
+
+function handleVaultDidChange(payload?: unknown): void {
+  const record = payload && typeof payload === "object" ? (payload as VaultDidChangePayload) : null
+  const token = typeof record?.mutationToken === "string" && record.mutationToken.trim() ? record.mutationToken.trim() : null
+  if (isLocalVaultChange(record)) {
+    lastVaultChange.value = { source: "local", mutationToken: token }
+    return
+  }
+  lastVaultChange.value = { source: "external", mutationToken: null }
+  vaultRevision.value += 1
+}
 
 declare global {
   interface Window {
     quillore: {
       __reply(response: BridgeResponse): void
-      __event(event: { type?: string } | string, payload?: unknown): void
-      onVaultDidChange(): void
+      __event(event: VaultDidChangePayload | string, payload?: unknown): void
+      onVaultDidChange(payload?: VaultDidChangePayload): void
       openSettings(): void
     }
   }
@@ -226,7 +248,7 @@ window.quillore = {
   __event(event, payload) {
     if (typeof event === "string") {
       if (event === "vaultDidChange") {
-        vaultRevision.value += 1
+        handleVaultDidChange(payload)
         return
       }
       if (event === "sync.status") syncStatusImpl(payload)
@@ -256,10 +278,10 @@ window.quillore = {
       }
       return
     }
-    if (event?.type === "vaultDidChange") vaultRevision.value += 1
+    if (event?.type === "vaultDidChange") handleVaultDidChange(event)
   },
-  onVaultDidChange() {
-    vaultRevision.value += 1
+  onVaultDidChange(payload?: VaultDidChangePayload) {
+    handleVaultDidChange(payload)
   },
   openSettings() {
     openSettingsImpl()

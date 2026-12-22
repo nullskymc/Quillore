@@ -5,6 +5,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
+import { applyLibraryDelta } from "../load-library"
 import {
   deskInspectorTab,
   enterStudio,
@@ -160,7 +161,10 @@ export function DeskInspector({
     if (!item || !bridgeAvailable()) return
     setApplying(true)
     try {
-      await callBridge("items.refreshMetadata", { itemKey: item.key, apply: true }, 25000)
+      const applied = (await callBridge("items.refreshMetadata", { itemKey: item.key, apply: true }, 25000)) as {
+        delta?: unknown
+      }
+      if (applied?.delta) applyLibraryDelta(applied.delta)
       setRefreshPreview(null)
       setRefreshNote(t("refreshMetaApplied"))
       showEditToast(t("refreshMetaApplied"))
@@ -364,7 +368,7 @@ export function DeskInspector({
               {item.notes.length > 0 ? (
                 <div className="desk-insp-note-list">
                   {item.notes.map((note) => {
-                    const snippet = noteSnippet(note.markdown)
+                    const snippet = note.preview ?? (note.markdown ? noteSnippet(note.markdown) : "")
                     return (
                       <button
                         key={note.key}

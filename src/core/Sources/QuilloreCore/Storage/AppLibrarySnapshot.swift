@@ -1,11 +1,131 @@
 import Foundation
 import GRDB
 
+private final class ReadOnlyDatabaseQueueCache: @unchecked Sendable {
+    static let shared = ReadOnlyDatabaseQueueCache()
+
+    private struct Entry {
+        let fileNumber: NSNumber?
+        let queue: DatabaseQueue
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func queue(for databaseURL: URL) throws -> DatabaseQueue {
+        let path = databaseURL.storagePath
+        guard FileManager.default.fileExists(atPath: path) else {
+            invalidate(path: path)
+            throw LibraryError.databaseNotFound(path)
+        }
+        let fileNumber = (try? FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber]) as? NSNumber
+
+        lock.lock()
+        if let existing = entries[path], existing.fileNumber == fileNumber {
+            lock.unlock()
+            return existing.queue
+        }
+        lock.unlock()
+
+        var configuration = Configuration()
+        configuration.readonly = true
+        configuration.foreignKeysEnabled = true
+        configuration.busyMode = .timeout(5)
+        configuration.prepareDatabase { database in
+            try database.execute(sql: "PRAGMA query_only = ON")
+            try database.execute(sql: "PRAGMA busy_timeout = 5000")
+        }
+        let created = try DatabaseQueue(path: path, configuration: configuration)
+
+        lock.lock()
+        entries[path] = Entry(fileNumber: fileNumber, queue: created)
+        lock.unlock()
+        return created
+    }
+
+    func invalidate(path: String) {
+        lock.lock()
+        entries.removeValue(forKey: path)
+        lock.unlock()
+    }
+}
+
 extension LibraryStore {
-    /// Every collection and top-level item, including attachment and note bodies.
+    /// Every collection and top-level item, with note previews instead of full markdown bodies.
     public func appSnapshot() throws -> AppLibrarySnapshot {
         try database.read { db in
             try Self.makeAppSnapshot(db, vaultRoot: Self.normalizedRoot(vaultRoot))
+        }
+    }
+
+    /// Loads one full note body on demand for `notes.get`.
+    public func note(key: String) throws -> AppNoteDetail? {
+        try database.read { db in
+            try Self.fetchNoteDetail(db, key: key)
+        }
+    }
+
+    /// Loads one full note body read-only using the cached read-only `DatabaseQueue`.
+    public static func note(vaultRoot: URL, key: String) throws -> AppNoteDetail? {
+        let root = URL(fileURLWithPath: normalizedRoot(vaultRoot), isDirectory: true)
+        let databaseURL = root
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        let queue = try ReadOnlyDatabaseQueueCache.shared.queue(for: databaseURL)
+        return try queue.read { db in
+            try fetchNoteDetail(db, key: key)
+        }
+    }
+
+    /// Loads one top-level item in O(1) for mutation delta responses.
+    public func appItem(key: String) throws -> AppLibraryItem? {
+        try appItems(keys: [key]).first
+    }
+
+    /// Loads a specific set of top-level items in O(K) for mutation delta responses.
+    public func appItems(keys: [String]) throws -> [AppLibraryItem] {
+        let uniqueKeys = Array(Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+        guard !uniqueKeys.isEmpty else { return [] }
+        return try database.read { db in
+            try Self.makeAppItems(db, keys: uniqueKeys)
+        }
+    }
+
+    /// Loads a single collection for delta responses.
+    public func appCollection(key: String) throws -> AppCollection? {
+        try database.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT zotero_key, parent_key, name FROM collections WHERE zotero_key = ?",
+                arguments: [key]
+            ) else { return nil }
+            return AppCollection(key: row["zotero_key"], name: row["name"], parentKey: row["parent_key"])
+        }
+    }
+
+    /// Returns `rootKey` and all descendant collection keys in the collection tree.
+    public func descendantCollectionKeys(rootKey: String) throws -> [String] {
+        try database.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT zotero_key, parent_key FROM collections")
+            var byParent: [String: [String]] = [:]
+            for row in rows {
+                if let parent: String = row["parent_key"] {
+                    let key: String = row["zotero_key"]
+                    byParent[parent, default: []].append(key)
+                }
+            }
+            var visited: Set<String> = [rootKey]
+            var result: [String] = [rootKey]
+            var stack: [String] = [rootKey]
+            while let current = stack.popLast() {
+                for child in byParent[current] ?? [] {
+                    if visited.insert(child).inserted {
+                        result.append(child)
+                        stack.append(child)
+                    }
+                }
+            }
+            return result
         }
     }
 
@@ -17,11 +137,7 @@ extension LibraryStore {
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
         guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else { return nil }
-        var configuration = Configuration()
-        configuration.readonly = true
-        configuration.foreignKeysEnabled = true
-        configuration.busyMode = .timeout(5)
-        let queue = try DatabaseQueue(path: databaseURL.storagePath, configuration: configuration)
+        let queue = try ReadOnlyDatabaseQueueCache.shared.queue(for: databaseURL)
         return try queue.read { db in
             guard let row = try Row.fetchOne(
                 db,
@@ -42,11 +158,7 @@ extension LibraryStore {
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
         guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else { return nil }
-        var configuration = Configuration()
-        configuration.readonly = true
-        configuration.foreignKeysEnabled = true
-        configuration.busyMode = .timeout(5)
-        guard let queue = try? DatabaseQueue(path: databaseURL.storagePath, configuration: configuration) else {
+        guard let queue = try? ReadOnlyDatabaseQueueCache.shared.queue(for: databaseURL) else {
             return nil
         }
         return try? queue.read { db in
@@ -58,24 +170,13 @@ extension LibraryStore {
         }
     }
 
-    /// Opens `.quillore/library.sqlite` read-only. Does not create the file or apply schema.
+    /// Opens `.quillore/library.sqlite` read-only, reusing a cached `DatabaseQueue` across calls.
     public static func appSnapshot(vaultRoot: URL) throws -> AppLibrarySnapshot {
         let root = URL(fileURLWithPath: normalizedRoot(vaultRoot), isDirectory: true)
         let databaseURL = root
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
-        guard FileManager.default.fileExists(atPath: databaseURL.storagePath) else {
-            throw LibraryError.databaseNotFound(databaseURL.storagePath)
-        }
-        var configuration = Configuration()
-        configuration.readonly = true
-        configuration.foreignKeysEnabled = true
-        configuration.busyMode = .timeout(5)
-        configuration.prepareDatabase { database in
-            try database.execute(sql: "PRAGMA query_only = ON")
-            try database.execute(sql: "PRAGMA busy_timeout = 5000")
-        }
-        let queue = try DatabaseQueue(path: databaseURL.storagePath, configuration: configuration)
+        let queue = try ReadOnlyDatabaseQueueCache.shared.queue(for: databaseURL)
         return try queue.read { db in
             try makeAppSnapshot(db, vaultRoot: normalizedRoot(root))
         }
@@ -127,6 +228,16 @@ extension LibraryStore {
             tags[item, default: []].append(tag)
         }
 
+        var annotationCounts: [String: Int] = [:]
+        for row in try Row.fetchAll(
+            db,
+            sql: "SELECT attachment_key, COUNT(*) AS cnt FROM annotations GROUP BY attachment_key"
+        ) {
+            let attachmentKey: String = row["attachment_key"]
+            let count: Int64 = row["cnt"]
+            annotationCounts[attachmentKey] = Int(count)
+        }
+
         var attachments: [String: [AppAttachment]] = [:]
         let attachmentSQL = """
         SELECT a.parent_item_key, a.zotero_key, a.filename, a.content_type, a.local_state,
@@ -134,13 +245,13 @@ extension LibraryStore {
                \(titleSQL) AS title, \(urlSQL) AS url,
                \(lastReadPageSQL) AS last_read_page, \(lastReadScaleSQL) AS last_read_scale,
                \(lastReadZoomSQL) AS last_read_zoom_mode, \(lastReadDestYSQL) AS last_read_dest_y,
-               \(autoCropSQL) AS auto_crop,
-               (SELECT COUNT(*) FROM annotations an WHERE an.attachment_key = a.zotero_key) AS annotation_count
+               \(autoCropSQL) AS auto_crop
         FROM attachments a
         ORDER BY a.parent_item_key, a.zotero_key
         """
         for row in try Row.fetchAll(db, sql: attachmentSQL) {
             let parent: String = row["parent_item_key"]
+            let attKey: String = row["zotero_key"]
             let filename: String = row["filename"]
             let storedTitle: String? = row["title"]
             let size: Int64? = row["size_bytes"]
@@ -152,11 +263,11 @@ extension LibraryStore {
             let lastReadZoomMode: String? = row["last_read_zoom_mode"]
             let lastReadDestY: Double? = row["last_read_dest_y"]
             let autoCropInt: Int? = row["auto_crop"]
-            let annotations: Int64 = row["annotation_count"]
+            let annotations = annotationCounts[attKey] ?? 0
             let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
             let linkMode: String = row["zotero_link_mode"]
             attachments[parent, default: []].append(AppAttachment(
-                key: row["zotero_key"],
+                key: attKey,
                 title: displayTitle(storedTitle, filename: trimmedName),
                 filename: trimmedName.isEmpty ? nil : trimmedName,
                 contentType: row["content_type"],
@@ -166,7 +277,7 @@ extension LibraryStore {
                 url: linkMode == "imported_url" || linkMode == "linked_url" ? nonEmpty(url) : nil,
                 sizeBytes: size,
                 pageCount: pages,
-                annotationCount: Int(annotations),
+                annotationCount: annotations,
                 lastReadPage: lastReadPage,
                 lastReadScale: lastReadScale,
                 lastReadZoomMode: nonEmpty(lastReadZoomMode),
@@ -191,7 +302,8 @@ extension LibraryStore {
             notes[parent, default: []].append(AppNote(
                 key: row["zotero_key"],
                 title: nonEmpty(storedTitle) ?? "笔记",
-                markdown: markdown,
+                markdown: nil,
+                preview: notePreviewSnippet(markdown),
                 updatedAt: isoDate(updated)
             ))
         }
@@ -272,6 +384,281 @@ extension LibraryStore {
         }
 
         return AppLibrarySnapshot(vaultRoot: vaultRoot, collections: collections, items: items)
+    }
+
+    static func makeAppItems(_ db: Database, keys: [String]) throws -> [AppLibraryItem] {
+        guard !keys.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+        let keyArgs = StatementArguments(keys)
+
+        let attachmentColumns = Set(try db.columns(in: "attachments").map(\.name))
+        let itemColumns = Set(try db.columns(in: "items").map(\.name))
+        let readSQL = attachmentColumns.contains("last_accessed_at")
+            ? "(SELECT MAX(ax.last_accessed_at) FROM attachments ax WHERE ax.parent_item_key = i.zotero_key)"
+            : "NULL"
+        let titleSQL = attachmentColumns.contains("title") ? "a.title" : "NULL"
+        let urlSQL = attachmentColumns.contains("url") ? "a.url" : "NULL"
+        let lastReadPageSQL = attachmentColumns.contains("last_read_page") ? "a.last_read_page" : "NULL"
+        let lastReadScaleSQL = attachmentColumns.contains("last_read_scale") ? "a.last_read_scale" : "NULL"
+        let lastReadZoomSQL = attachmentColumns.contains("last_read_zoom_mode") ? "a.last_read_zoom_mode" : "NULL"
+        let lastReadDestYSQL = attachmentColumns.contains("last_read_dest_y") ? "a.last_read_dest_y" : "NULL"
+        let autoCropSQL = attachmentColumns.contains("auto_crop") ? "a.auto_crop" : "NULL"
+
+        let starredSQL = itemColumns.contains("starred") ? "i.starred" : "0"
+        let readStatusSQL = itemColumns.contains("read_status") ? "i.read_status" : "NULL"
+        let trashedAtSQL = itemColumns.contains("trashed_at") ? "i.trashed_at" : "NULL"
+        let coverAnnSQL = itemColumns.contains("cover_annotation_key") ? "i.cover_annotation_key" : "NULL"
+        let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "i.primary_attachment_key" : "NULL"
+
+        var collectionKeys: [String: [String]] = [:]
+        for row in try Row.fetchAll(
+            db,
+            sql: """
+            SELECT ci.item_key, ci.collection_key
+            FROM collection_items ci
+            INNER JOIN collections c ON c.zotero_key = ci.collection_key
+            WHERE ci.item_key IN (\(placeholders))
+            ORDER BY ci.item_key, ci.collection_key
+            """,
+            arguments: keyArgs
+        ) {
+            let item: String = row["item_key"]
+            let collection: String = row["collection_key"]
+            collectionKeys[item, default: []].append(collection)
+        }
+
+        var tags: [String: [String]] = [:]
+        for row in try Row.fetchAll(
+            db,
+            sql: "SELECT item_key, tag_name FROM item_tags WHERE item_key IN (\(placeholders)) ORDER BY item_key, tag_name",
+            arguments: keyArgs
+        ) {
+            let item: String = row["item_key"]
+            let tag: String = row["tag_name"]
+            tags[item, default: []].append(tag)
+        }
+
+        var annotationCounts: [String: Int] = [:]
+        for row in try Row.fetchAll(
+            db,
+            sql: """
+            SELECT an.attachment_key, COUNT(*) AS cnt
+            FROM annotations an
+            INNER JOIN attachments a ON a.zotero_key = an.attachment_key
+            WHERE a.parent_item_key IN (\(placeholders))
+            GROUP BY an.attachment_key
+            """,
+            arguments: keyArgs
+        ) {
+            let attachmentKey: String = row["attachment_key"]
+            let count: Int64 = row["cnt"]
+            annotationCounts[attachmentKey] = Int(count)
+        }
+
+        var attachments: [String: [AppAttachment]] = [:]
+        let attachmentSQL = """
+        SELECT a.parent_item_key, a.zotero_key, a.filename, a.content_type, a.local_state,
+               a.size_bytes, a.page_count, a.zotero_link_mode, a.remote_backend,
+               \(titleSQL) AS title, \(urlSQL) AS url,
+               \(lastReadPageSQL) AS last_read_page, \(lastReadScaleSQL) AS last_read_scale,
+               \(lastReadZoomSQL) AS last_read_zoom_mode, \(lastReadDestYSQL) AS last_read_dest_y,
+               \(autoCropSQL) AS auto_crop
+        FROM attachments a
+        WHERE a.parent_item_key IN (\(placeholders))
+        ORDER BY a.parent_item_key, a.zotero_key
+        """
+        for row in try Row.fetchAll(db, sql: attachmentSQL, arguments: keyArgs) {
+            let parent: String = row["parent_item_key"]
+            let attKey: String = row["zotero_key"]
+            let filename: String = row["filename"]
+            let storedTitle: String? = row["title"]
+            let size: Int64? = row["size_bytes"]
+            let pages: Int? = row["page_count"]
+            let remote: String? = row["remote_backend"]
+            let url: String? = row["url"]
+            let lastReadPage: Int? = row["last_read_page"]
+            let lastReadScale: Double? = row["last_read_scale"]
+            let lastReadZoomMode: String? = row["last_read_zoom_mode"]
+            let lastReadDestY: Double? = row["last_read_dest_y"]
+            let autoCropInt: Int? = row["auto_crop"]
+            let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+            let linkMode: String = row["zotero_link_mode"]
+            attachments[parent, default: []].append(AppAttachment(
+                key: attKey,
+                title: displayTitle(storedTitle, filename: trimmedName),
+                filename: trimmedName.isEmpty ? nil : trimmedName,
+                contentType: row["content_type"],
+                linkMode: linkMode,
+                localState: row["local_state"],
+                remoteBackend: nonEmpty(remote),
+                url: linkMode == "imported_url" || linkMode == "linked_url" ? nonEmpty(url) : nil,
+                sizeBytes: size,
+                pageCount: pages,
+                annotationCount: annotationCounts[attKey] ?? 0,
+                lastReadPage: lastReadPage,
+                lastReadScale: lastReadScale,
+                lastReadZoomMode: nonEmpty(lastReadZoomMode),
+                lastReadDestY: lastReadDestY,
+                autoCrop: autoCropInt.map { $0 != 0 }
+            ))
+        }
+
+        var notes: [String: [AppNote]] = [:]
+        for row in try Row.fetchAll(
+            db,
+            sql: """
+            SELECT parent_item_key, zotero_key, title, markdown, updated_at
+            FROM notes
+            WHERE parent_item_key IN (\(placeholders))
+            ORDER BY parent_item_key, updated_at, zotero_key
+            """,
+            arguments: keyArgs
+        ) {
+            let parent: String = row["parent_item_key"]
+            let updated: Int64 = row["updated_at"]
+            let storedTitle: String? = row["title"]
+            let markdown: String = row["markdown"]
+            notes[parent, default: []].append(AppNote(
+                key: row["zotero_key"],
+                title: nonEmpty(storedTitle) ?? "笔记",
+                markdown: nil,
+                preview: notePreviewSnippet(markdown),
+                updatedAt: isoDate(updated)
+            ))
+        }
+
+        let itemSQL = """
+        SELECT i.zotero_key, i.item_type, i.title, i.creators_json, i.year, i.date_raw, i.venue,
+               i.doi, i.arxiv_id, i.url, i.abstract, i.raw_zotero_json, i.created_at, i.updated_at,
+               \(starredSQL) AS starred, \(readStatusSQL) AS read_status,
+               \(trashedAtSQL) AS trashed_at, \(coverAnnSQL) AS cover_annotation_key,
+               \(primaryAttSQL) AS primary_attachment_key,
+               \(readSQL) AS last_read_at
+        FROM items i
+        WHERE i.zotero_key IN (\(placeholders))
+        ORDER BY CASE WHEN i.year IS NULL THEN 1 ELSE 0 END, i.year DESC, i.title ASC, i.zotero_key ASC
+        """
+        let recentAfter = Int64(Date().timeIntervalSince1970) - 30 * 24 * 60 * 60
+        return try Row.fetchAll(db, sql: itemSQL, arguments: keyArgs).map { row -> AppLibraryItem in
+            let key: String = row["zotero_key"]
+            let rawTitle: String = row["title"]
+            let year: Int? = row["year"]
+            let dateRaw: String? = row["date_raw"]
+            let venue: String? = row["venue"]
+            let doi: String? = row["doi"]
+            let arxiv: String? = row["arxiv_id"]
+            let itemURL: String? = row["url"]
+            let abstract: String? = row["abstract"]
+            let rawJSON: String = row["raw_zotero_json"]
+            let created: Int64? = row["created_at"]
+            let updated: Int64? = row["updated_at"]
+            let creators: String = row["creators_json"]
+            let opened: Int64? = row["last_read_at"]
+            let starredValue: Int = (row["starred"] as Int?) ?? 0
+            let explicitReadStatus = nonEmpty(row["read_status"] as String?)
+            let trashedAtSec: Int64? = row["trashed_at"]
+            let coverAnnotationKey = nonEmpty(row["cover_annotation_key"] as String?)
+            let primaryAttachmentKey = nonEmpty(row["primary_attachment_key"] as String?)
+            let itemAttachments = attachments[key] ?? []
+            let itemNotes = notes[key] ?? []
+            let effectiveStatus = inferEffectiveReadStatus(
+                explicit: explicitReadStatus,
+                attachments: itemAttachments
+            )
+            let rawFields = rawZoteroFields(rawJSON)
+            let resolvedVenue = HTMLEntities.nonEmptyDecoded(venue) ?? ZoteroVenue.extract(from: rawFields) ?? ""
+            return AppLibraryItem(
+                key: key,
+                title: HTMLEntities.decode(rawTitle),
+                authors: LibraryCreator.parse(creators).map(\.displayName).filter { !$0.isEmpty },
+                year: year ?? 0,
+                venue: resolvedVenue,
+                kind: row["item_type"],
+                doi: nonEmpty(doi),
+                arxiv: nonEmpty(arxiv),
+                abstract: abstract.map(HTMLEntities.decode) ?? "",
+                tags: tags[key] ?? [],
+                collectionKeys: collectionKeys[key] ?? [],
+                attachments: itemAttachments,
+                notes: itemNotes,
+                recent: opened.map { $0 >= recentAfter } ?? false,
+                lastOpenedAt: opened.map { $0 * 1000 },
+                url: nonEmpty(itemURL) ?? nonEmpty(rawFields["url"] as? String),
+                dateRaw: HTMLEntities.nonEmptyDecoded(dateRaw) ?? rawField(rawFields, "date"),
+                publisher: rawField(rawFields, "publisher"),
+                pages: rawField(rawFields, "pages"),
+                volume: rawField(rawFields, "volume"),
+                issue: rawField(rawFields, "issue"),
+                proceedingsTitle: rawField(rawFields, "proceedingsTitle"),
+                conferenceName: rawField(rawFields, "conferenceName"),
+                place: rawField(rawFields, "place"),
+                createdAt: created.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                updatedAt: updated.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                starred: starredValue != 0,
+                readStatus: explicitReadStatus,
+                effectiveReadStatus: effectiveStatus,
+                trashedAt: trashedAtSec.flatMap { $0 > 0 ? $0 * 1000 : nil },
+                coverAnnotationKey: coverAnnotationKey,
+                primaryAttachmentKey: primaryAttachmentKey
+            )
+        }
+    }
+
+    private static func fetchNoteDetail(_ db: Database, key: String) throws -> AppNoteDetail? {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes WHERE zotero_key = ?",
+            arguments: [trimmed]
+        ) else { return nil }
+        let parent: String = row["parent_item_key"]
+        let updated: Int64 = row["updated_at"]
+        let storedTitle: String? = row["title"]
+        let markdown: String = row["markdown"]
+        return AppNoteDetail(
+            key: row["zotero_key"],
+            itemKey: parent,
+            title: nonEmpty(storedTitle) ?? "笔记",
+            markdown: markdown,
+            preview: notePreviewSnippet(markdown),
+            updatedAt: isoDate(updated)
+        )
+    }
+
+    /// Computes a short plain-text preview snippet from markdown for snapshot metadata.
+    public static func notePreviewSnippet(_ markdown: String, maxLength: Int = 200) -> String {
+        var text = markdown
+        if text.hasPrefix("---\n") || text.hasPrefix("---\r\n") {
+            let lines = text.components(separatedBy: .newlines)
+            if lines.count > 1, let closingIdx = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {
+                text = lines[(closingIdx + 1)...].joined(separator: "\n")
+            }
+        }
+        var plainParts: [String] = []
+        plainParts.reserveCapacity(16)
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("<!--") {
+                continue
+            }
+            var cleaned = trimmed
+            // Replace markdown images ![alt](url) with space and links [label](url) with label
+            cleaned = cleaned.replacingOccurrences(of: #"!\[[^\]]*\]\([^)]+\)"#, with: " ", options: .regularExpression)
+            cleaned = cleaned.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+            cleaned = cleaned.replacingOccurrences(of: #"[`*_>#|]"#, with: "", options: .regularExpression)
+            let collapsed = cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if !collapsed.isEmpty {
+                plainParts.append(collapsed)
+                if plainParts.reduce(0, { $0 + $1.count + 1 }) > maxLength + 32 {
+                    break
+                }
+            }
+        }
+        let joined = plainParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard joined.count > maxLength else { return joined }
+        let endIdx = joined.index(joined.startIndex, offsetBy: max(1, maxLength - 1))
+        return String(joined[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     private static func inferEffectiveReadStatus(

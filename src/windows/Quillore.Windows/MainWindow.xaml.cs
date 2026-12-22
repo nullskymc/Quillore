@@ -134,20 +134,27 @@ public sealed partial class MainWindow : Window
     private void EmitEvent(string eventName, object? payload)
     {
         if (_isClosing || !_isReady || WebView.CoreWebView2 is null) return;
-        var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
-        DispatcherQueue.TryEnqueue(() =>
+        _ = Task.Run(() =>
         {
             if (_isClosing) return;
-            var core = WebView.CoreWebView2;
-            if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
-            core.PostWebMessageAsJson(json);
+            var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosing) return;
+                var core = WebView.CoreWebView2;
+                if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
+                core.PostWebMessageAsJson(json);
+            });
         });
     }
 
-    private void SendReply(string id, bool ok, object? result = null, object? error = null)
+    private async Task SendReplyAsync(string id, bool ok, object? result = null, object? error = null)
     {
         if (_isClosing) return;
-        var json = JsonSerializer.Serialize(new { kind = "reply", response = new { id, ok, result, error } });
+        var json = await Task.Run(() =>
+            JsonSerializer.Serialize(new { kind = "reply", response = new { id, ok, result, error } })
+        ).ConfigureAwait(false);
+        if (_isClosing) return;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_isClosing) return;
@@ -177,12 +184,12 @@ public sealed partial class MainWindow : Window
                 @params = root.TryGetProperty("params", out var pEl) ? pEl.Clone() : default;
             }
 
-            var result = await DispatchAsync(method, @params);
-            SendReply(id, true, result);
+            var result = await DispatchAsync(method, @params).ConfigureAwait(false);
+            await SendReplyAsync(id, true, result).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            SendReply(id, false, null, new { message = ex.Message, category = "unexpected" });
+            await SendReplyAsync(id, false, null, new { message = ex.Message, category = "unexpected" }).ConfigureAwait(false);
         }
     }
 
@@ -463,15 +470,30 @@ public sealed partial class MainWindow : Window
                     return (object)new { ok = true };
                 });
             }
+            case "notes.get":
+            {
+                var noteKey = ReadRequiredKey(p, "noteKey", "key");
+                return await RunWithVaultAsync(lease =>
+                    lease.Db.GetNote(noteKey) ?? throw new KeyNotFoundException($"Note not found: {noteKey}"));
+            }
             case "notes.save":
                 return await RunWithVaultAsync(lease => lease.Db.SaveNote(p));
             case "notes.delete":
             {
-                var key = p.GetProperty("key").GetString()!;
+                var key = ReadRequiredKey(p, "noteKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var parentItemKey = lease.Db.GetNoteParentItemKey(key);
                     lease.Db.DeleteEntity("notes", "note", key);
-                    return (object)new { ok = true };
+                    if (!string.IsNullOrEmpty(parentItemKey))
+                    {
+                        lock (lease.Db.SyncRoot) { lease.Db.RefreshFtsItem(null, parentItemKey); }
+                    }
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null,
+                    };
                 });
             }
             case "collections.create":
@@ -482,48 +504,97 @@ public sealed partial class MainWindow : Window
             }
             case "collections.rename":
             {
-                var key = p.GetProperty("key").GetString()!;
+                var key = ReadRequiredKey(p, "collectionKey", "key");
                 var name = p.GetProperty("name").GetString() ?? "";
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameCollection(key, name);
-                    return (object)new { ok = true };
+                    var updated = lease.Db.GetCollection(key);
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = new
+                        {
+                            upsertCollections = updated is not null ? new[] { updated } : Array.Empty<object>(),
+                        },
+                    };
                 });
             }
             case "collections.delete":
             {
-                var key = p.GetProperty("key").GetString()!;
+                var key = ReadRequiredKey(p, "collectionKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var childKeys = lease.Db.GetChildCollectionKeys(key);
                     lease.Db.DeleteEntity("collections", "collection", key);
-                    return (object)new { ok = true };
+                    var updatedChildren = childKeys
+                        .Select(k => lease.Db.GetCollection(k))
+                        .Where(c => c is not null)
+                        .Cast<object>()
+                        .ToList();
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = new
+                        {
+                            removeCollectionKeys = new[] { key },
+                            upsertCollections = updatedChildren,
+                        },
+                    };
                 });
             }
             case "items.create":
                 return await RunWithVaultAsync(lease => lease.Db.CreateItem(p));
             case "items.updateState":
+            {
+                var itemKey = ReadRequiredKey(p, "itemKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.UpdateItemState(p);
-                    return (object)new { ok = true };
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = lease.Db.BuildItemUpsertDelta(itemKey),
+                    };
                 });
+            }
             case "items.restore":
             {
-                var key = p.GetProperty("key").GetString()!;
+                var keys = ReadKeyList(p, "itemKeys", "itemKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
-                    lease.Db.RestoreItem(key);
-                    return (object)new { ok = true };
+                    foreach (var k in keys) lease.Db.RestoreItem(k);
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = lease.Db.BuildItemsUpsertDelta(keys),
+                    };
                 });
             }
             case "items.trash":
-            case "items.purge":
             {
-                var key = p.GetProperty("key").GetString()!;
+                var keys = ReadKeyList(p, "itemKeys", "itemKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
-                    lease.Db.DeleteEntity("items", "item", key);
-                    return (object)new { ok = true };
+                    foreach (var k in keys) lease.Db.TrashItem(k);
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = lease.Db.BuildItemsUpsertDelta(keys),
+                    };
+                });
+            }
+            case "items.purge":
+            {
+                var keys = ReadKeyList(p, "itemKeys", "itemKey", "key");
+                return await RunWithVaultAsync(lease =>
+                {
+                    foreach (var k in keys) lease.Db.DeleteEntity("items", "item", k);
+                    return (object)new
+                    {
+                        ok = true,
+                        delta = new { removeItemKeys = keys },
+                    };
                 });
             }
             case "attachments.materialize":
@@ -542,9 +613,13 @@ public sealed partial class MainWindow : Window
                 var itemKey = p.GetProperty("itemKey").GetString()!;
                 var picked = await PickPdfAsync();
                 if (picked is null) return new { cancelled = true };
-                var attKey = await RunWithVaultAsync(lease => lease.Db.ImportLocalPdf(itemKey, picked));
+                var (attKey, delta) = await RunWithVaultAsync(lease =>
+                {
+                    var key = lease.Db.ImportLocalPdf(itemKey, picked);
+                    return (key, lease.Db.BuildItemUpsertDelta(itemKey));
+                });
                 TriggerBackgroundIndexIfReady(attKey);
-                return new { cancelled = false, attachmentKey = attKey };
+                return new { cancelled = false, attachmentKey = attKey, delta };
             }
             case "window.openReader":
             {
@@ -646,6 +721,45 @@ public sealed partial class MainWindow : Window
 
     private void EmitIndexProgress(IndexProgress progress) =>
         EmitEvent("search.indexProgress", progress);
+
+    private static string ReadRequiredKey(JsonElement p, string primaryProp, string legacyProp)
+    {
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            if (p.TryGetProperty(primaryProp, out var el) && el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                return el.GetString()!;
+            if (p.TryGetProperty(legacyProp, out var leg) && leg.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(leg.GetString()))
+                return leg.GetString()!;
+        }
+        throw new ArgumentException($"Missing required property '{primaryProp}'.");
+    }
+
+    private static List<string> ReadKeyList(JsonElement p, string arrayProp, string singleProp, string legacyProp)
+    {
+        var keys = new List<string>();
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            if (p.TryGetProperty(arrayProp, out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                        keys.Add(el.GetString()!);
+                }
+            }
+            else if (p.TryGetProperty(singleProp, out var single) && single.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(single.GetString()))
+            {
+                keys.Add(single.GetString()!);
+            }
+            else if (p.TryGetProperty(legacyProp, out var leg) && leg.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(leg.GetString()))
+            {
+                keys.Add(leg.GetString()!);
+            }
+        }
+        if (keys.Count == 0)
+            throw new ArgumentException($"Missing required property '{arrayProp}' or '{singleProp}'.");
+        return keys;
+    }
 
     private static string? ReadOptionalString(JsonElement p, string name) =>
         p.ValueKind == JsonValueKind.Object

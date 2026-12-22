@@ -17,10 +17,14 @@ public struct ItemMembership: Codable, Sendable, Equatable {
 /// `notes.save` result. `updatedAt` is a UTC `yyyy-MM-dd` date, matching the app snapshot.
 public struct SavedNote: Codable, Sendable, Equatable {
     public var noteKey: String
+    public var title: String
+    public var preview: String
     public var updatedAt: String
 
-    public init(noteKey: String, updatedAt: String) {
+    public init(noteKey: String, title: String = "", preview: String = "", updatedAt: String) {
         self.noteKey = noteKey
+        self.title = title
+        self.preview = preview
         self.updatedAt = updatedAt
     }
 }
@@ -89,6 +93,10 @@ public enum LibraryEditRequest {
 
     public static func noteDeleteKey(from params: [String: Any]) throws -> String {
         try requiredText(params["noteKey"], message: "请指定笔记")
+    }
+
+    public static func noteGetKey(from params: [String: Any]) throws -> String {
+        try requiredText(params["noteKey"] ?? params["key"], message: "请指定笔记")
     }
 
     private static func requiredText(_ value: Any?, message: String) throws -> String {
@@ -210,7 +218,12 @@ extension LibraryStore {
             return (key, updated, parent)
         }
         try writeNotesFile(itemKey: saved.parent)
-        return SavedNote(noteKey: saved.key, updatedAt: editingISODate(saved.updated))
+        return SavedNote(
+            noteKey: saved.key,
+            title: NoteText.title(from: markdown),
+            preview: Self.notePreviewSnippet(markdown),
+            updatedAt: editingISODate(saved.updated)
+        )
     }
 
     /// Deletes one child note and rewrites `notes.md`.

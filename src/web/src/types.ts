@@ -41,7 +41,10 @@ export type Attachment = {
 export type Note = {
   key: string
   title: string
-  markdown: string
+  /** Full markdown body; omitted from initial snapshots and loaded on demand via `notes.get`. */
+  markdown?: string
+  /** Short plain-text preview snippet computed from markdown for inspector & quick filter. */
+  preview?: string
   updatedAt: string
 }
 
@@ -134,6 +137,7 @@ export type BridgeMethod =
   | "collections.rename"
   | "collections.delete"
   | "collections.setAutoExportBib"
+  | "notes.get"
   | "notes.save"
   | "notes.delete"
   | "sync.listConflicts"
@@ -238,6 +242,20 @@ export type LibrarySnapshot = {
   vaultRoot: string
   collections: Collection[]
   items: LibraryItem[]
+}
+
+/** Targeted delta returned by item, tag, attachment, note, and collection mutation endpoints. */
+export type LibraryDelta = {
+  upsertItems?: LibraryItem[]
+  removeItemKeys?: string[]
+  upsertCollections?: Collection[]
+  removeCollectionKeys?: string[]
+}
+
+export type VaultDidChangePayload = {
+  type?: string
+  source?: string
+  mutationToken?: string | null
 }
 
 export type BridgeRequest = {
