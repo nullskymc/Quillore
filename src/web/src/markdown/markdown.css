@@ -100,6 +100,7 @@
   cursor: pointer;
 }
 .md .code-block:hover .code-copy,
+.md .code-copy:focus-visible,
 .md .code-copy.done { opacity: 1; }
 .md .code-copy:hover { background: var(--hover); color: var(--text); }
 .md .code-copy.done { color: var(--ok); }
@@ -169,6 +170,7 @@
   user-select: none;
 }
 .md .math-display:hover .math-copy,
+.md .math-copy:focus-visible,
 .md .math-copy.done { opacity: 1; pointer-events: auto; }
 .md .math-copy:hover { background: var(--hover); color: var(--text); }
 .md .math-copy-check { display: none; }

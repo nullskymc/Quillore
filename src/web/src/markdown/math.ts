@@ -183,7 +183,6 @@ export function mountMath(root: ParentNode) {
       const button = doc.createElement("button")
       button.type = "button"
       button.className = "math-copy"
-      button.tabIndex = -1
       button.setAttribute("aria-label", t("copy"))
       button.setAttribute("data-copy", source)
       button.innerHTML = `<span class="math-copy-icon">${COPY_ICON}</span><span class="math-copy-check">${CHECK_ICON}</span>`

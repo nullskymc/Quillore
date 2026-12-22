@@ -28,6 +28,7 @@ import {
 import type { LibraryItem } from "../types"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { CompanionPane } from "./CompanionPane"
+import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
 import { EditToast } from "./EditToast"
 import {
@@ -534,19 +535,46 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           )}
         </div>
         {item && companion ? (
-          <div
-            className={resizingCompanion ? "companion-resizer active" : "companion-resizer"}
-            role="separator"
-            aria-orientation="vertical"
+          <PaneResizer
+            className="companion-resizer"
+            active={resizingCompanion}
+            label={t("resizeCompanion")}
+            title={t("resizeTitle")}
+            value={currentCompanionWidth}
+            min={COMPANION_WIDTH_MIN}
+            max={
+              studioBodyRef.current
+                ? Math.max(
+                    COMPANION_WIDTH_MIN,
+                    Math.min(COMPANION_WIDTH_MAX, Math.round(studioBodyRef.current.getBoundingClientRect().width * 0.68)),
+                  )
+                : COMPANION_WIDTH_MAX
+            }
+            getMax={() => {
+              const body = studioBodyRef.current
+              if (!body) return COMPANION_WIDTH_MAX
+              return Math.max(
+                COMPANION_WIDTH_MIN,
+                Math.min(COMPANION_WIDTH_MAX, Math.round(body.getBoundingClientRect().width * 0.68)),
+              )
+            }}
+            step={16}
+            largeStep={64}
+            invertHorizontal
+            onChange={(next) => setCompanionWidth(next)}
+            onReset={resetCompanionWidth}
             onPointerDown={(event) => {
               const body = studioBodyRef.current
               if (!body) return
               event.preventDefault()
-              const target = event.currentTarget
+              const target = event.currentTarget as HTMLElement
               target.setPointerCapture(event.pointerId)
               setResizingCompanion(true)
               const rect = body.getBoundingClientRect()
-              const maxAllowed = Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68))
+              const maxAllowed = Math.max(
+                COMPANION_WIDTH_MIN,
+                Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
+              )
               const onMove = (moveEvent: PointerEvent) => {
                 const next = Math.min(maxAllowed, Math.max(COMPANION_WIDTH_MIN, rect.right - moveEvent.clientX))
                 setCompanionWidth(next)
@@ -561,7 +589,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               window.addEventListener("pointerup", onUp)
               window.addEventListener("pointercancel", onUp)
             }}
-            onDblClick={resetCompanionWidth}
           />
         ) : null}
         {item ? (

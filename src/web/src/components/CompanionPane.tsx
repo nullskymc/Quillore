@@ -8,6 +8,7 @@ import { authorFull, primaryExternalEntry } from "../library"
 import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
+import { CopyableHeading } from "./a11y/CopyableHeading"
 import {
   ExternalIcon,
   InfoIcon,
@@ -152,16 +153,14 @@ export function CompanionPane({
         <div className="overview-pane scroll">
           <div className="overview-header">
             <div className="overview-title-row">
-              <h2
+              <CopyableHeading
                 className="overview-title"
-                title={t("copy")}
-                onClick={() => {
+                text={item.title}
+                onCopy={() => {
                   void copyToClipboard(item.title)
                   showEditToast(t("copied"))
                 }}
-              >
-                {item.title}
-              </h2>
+              />
               <IconButton
                 type="button"
                 size="1"

@@ -179,9 +179,9 @@ export function toggleSortDir(): void {
   writeStorage("quillore.sortDir", next)
 }
 
-const DESK_INSPECTOR_RATIO_DEFAULT = 0.5
-const DESK_INSPECTOR_RATIO_MIN = 0.28
-const DESK_INSPECTOR_RATIO_MAX = 0.68
+export const DESK_INSPECTOR_RATIO_DEFAULT = 0.5
+export const DESK_INSPECTOR_RATIO_MIN = 0.28
+export const DESK_INSPECTOR_RATIO_MAX = 0.68
 
 type DeskView = "list" | "cards"
 export type GroupByMode = "none" | "year" | "tag"

@@ -9,6 +9,8 @@ import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
   clearTagFilters,
+  DESK_INSPECTOR_RATIO_MAX,
+  DESK_INSPECTOR_RATIO_MIN,
   deskActiveKey,
   deskFilterText,
   deskInspectorOpen,
@@ -37,6 +39,7 @@ import {
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { BatchActionBar } from "./BatchActionBar"
+import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
@@ -700,13 +703,20 @@ export function TopicDesk(): JSX.Element {
 
         {inspectorOpen && filteredItems.length > 0 ? (
           <>
-            <div
+            <PaneResizer
               className="desk-inspector-resizer"
-              role="separator"
-              aria-orientation="vertical"
+              label={t("resizeInspector")}
               title={t("resizeTitle")}
+              value={Math.round(inspectorRatio * 100)}
+              min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
+              max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
+              step={2}
+              largeStep={8}
+              invertHorizontal
+              valueText={`${Math.round(inspectorRatio * 100)}%`}
+              onChange={(pct) => setDeskInspectorRatio(pct / 100)}
+              onReset={resetDeskInspectorRatio}
               onPointerDown={startInspectorResize}
-              onDblClick={resetDeskInspectorRatio}
             />
             <DeskInspector
               item={activePreviewItem}
