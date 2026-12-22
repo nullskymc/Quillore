@@ -23,6 +23,7 @@ import { locale, t, type MessageKey } from "../i18n"
 import { collectionPath } from "../library"
 import { collectionsSignal } from "../library-data"
 import { CloseIcon } from "./Icons"
+import { ModalAlert, ModalDialog } from "./ModalDialog"
 import "./menus-modals.css"
 
 const ITEM_TYPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -164,7 +165,6 @@ export function AddItemModal(): JSX.Element | null {
     setArxiv("")
     setUrl("")
     setAbstractText("")
-    requestAnimationFrame(() => sourceInputRef.current?.focus())
   }, [open])
 
   useEffect(() => {
@@ -172,18 +172,6 @@ export function AddItemModal(): JSX.Element | null {
     if (tab === "identifier") requestAnimationFrame(() => sourceInputRef.current?.focus())
     else if (tab === "manual") requestAnimationFrame(() => titleInputRef.current?.focus())
   }, [open, tab])
-
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return
-      event.preventDefault()
-      event.stopPropagation()
-      closeAddItemModal()
-    }
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [open, busy])
 
   if (!open) return null
 
@@ -296,13 +284,15 @@ export function AddItemModal(): JSX.Element | null {
   )
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (!busy && event.target === event.currentTarget) closeAddItemModal()
-      }}
+    <ModalDialog
+      open={open}
+      backdropClassName="modal-backdrop"
+      dialogClassName="modal-window"
+      ariaLabelledBy="add-item-title"
+      initialFocusRef={sourceInputRef}
+      dismissDisabled={busy}
+      onClose={closeAddItemModal}
     >
-      <div className="modal-window" role="dialog" aria-modal="true" aria-labelledby="add-item-title">
         <ModalHeader title={t("addItem")} titleId="add-item-title" onClose={closeAddItemModal} disabled={busy} />
         <div className="modal-tabs-wrap">
           <div className="modal-segmented" role="tablist" aria-label={t("addItemMethodAria")}>
@@ -385,7 +375,7 @@ export function AddItemModal(): JSX.Element | null {
                 </button>
               </div>
               {targetMetaFields}
-              {displayError ? <div className="modal-error">{displayError}</div> : null}
+              <ModalAlert>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -418,7 +408,7 @@ export function AddItemModal(): JSX.Element | null {
                 </button>
               </div>
               {targetMetaFields}
-              {displayError ? <div className="modal-error">{displayError}</div> : null}
+              <ModalAlert>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -565,7 +555,7 @@ export function AddItemModal(): JSX.Element | null {
                 />
               </label>
 
-              {displayError ? <div className="modal-error">{displayError}</div> : null}
+              <ModalAlert>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -578,8 +568,7 @@ export function AddItemModal(): JSX.Element | null {
             </footer>
           </form>
         ) : null}
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
 
@@ -623,20 +612,7 @@ export function EditItemModal(): JSX.Element | null {
     setArxiv(target.arxiv ?? "")
     setUrl(target.url ?? "")
     setAbstractText(target.abstract ?? "")
-    requestAnimationFrame(() => titleRef.current?.focus())
   }, [target])
-
-  useEffect(() => {
-    if (!target) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return
-      event.preventDefault()
-      event.stopPropagation()
-      closeEditItemModal()
-    }
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [target, busy])
 
   if (!target) return null
 
@@ -695,13 +671,15 @@ export function EditItemModal(): JSX.Element | null {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (!busy && event.target === event.currentTarget) closeEditItemModal()
-      }}
+    <ModalDialog
+      open={Boolean(target)}
+      backdropClassName="modal-backdrop"
+      dialogClassName="modal-window wide"
+      ariaLabelledBy="edit-item-title"
+      initialFocusRef={titleRef}
+      dismissDisabled={busy}
+      onClose={closeEditItemModal}
     >
-      <div className="modal-window wide" role="dialog" aria-modal="true" aria-labelledby="edit-item-title">
         <ModalHeader title={t("editItemInfo")} titleId="edit-item-title" onClose={closeEditItemModal} disabled={busy} />
         <form className="modal-form" onSubmit={(e) => void handleSave(e)}>
           <div className="modal-body">
@@ -873,7 +851,7 @@ export function EditItemModal(): JSX.Element | null {
               />
             </label>
 
-            {displayError ? <div className="modal-error">{displayError}</div> : null}
+            <ModalAlert>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeEditItemModal}>
@@ -885,8 +863,7 @@ export function EditItemModal(): JSX.Element | null {
             </button>
           </footer>
         </form>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
 
@@ -902,23 +879,10 @@ export function CollectionModal(): JSX.Element | null {
     setBusy(false)
     setLocalError("")
     setName(state.mode === "rename" ? state.collection.name : "")
-    requestAnimationFrame(() => {
-      inputRef.current?.focus()
-      if (state.mode === "rename") inputRef.current?.select()
-    })
-  }, [state])
-
-  useEffect(() => {
-    if (!state) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return
-      event.preventDefault()
-      event.stopPropagation()
-      closeCollectionModal()
+    if (state.mode === "rename") {
+      requestAnimationFrame(() => inputRef.current?.select())
     }
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [state, busy])
+  }, [state])
 
   if (!state) return null
 
@@ -950,13 +914,15 @@ export function CollectionModal(): JSX.Element | null {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (!busy && event.target === event.currentTarget) closeCollectionModal()
-      }}
+    <ModalDialog
+      open={Boolean(state)}
+      backdropClassName="modal-backdrop"
+      dialogClassName="modal-window compact"
+      ariaLabelledBy="collection-modal-title"
+      initialFocusRef={inputRef}
+      dismissDisabled={busy}
+      onClose={closeCollectionModal}
     >
-      <div className="modal-window compact" role="dialog" aria-modal="true" aria-labelledby="collection-modal-title">
         <ModalHeader title={title} titleId="collection-modal-title" onClose={closeCollectionModal} disabled={busy} />
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
@@ -975,7 +941,7 @@ export function CollectionModal(): JSX.Element | null {
                 onInput={(event) => setName(event.currentTarget.value)}
               />
             </label>
-            {displayError ? <div className="modal-error">{displayError}</div> : null}
+            <ModalAlert>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeCollectionModal}>
@@ -987,8 +953,7 @@ export function CollectionModal(): JSX.Element | null {
             </button>
           </footer>
         </form>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
 
@@ -1004,23 +969,10 @@ export function TagModal(): JSX.Element | null {
     setBusy(false)
     setLocalError("")
     setName(state.mode === "rename" ? state.tag : "")
-    requestAnimationFrame(() => {
-      inputRef.current?.focus()
-      if (state.mode === "rename") inputRef.current?.select()
-    })
-  }, [state])
-
-  useEffect(() => {
-    if (!state) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return
-      event.preventDefault()
-      event.stopPropagation()
-      closeTagModal()
+    if (state.mode === "rename") {
+      requestAnimationFrame(() => inputRef.current?.select())
     }
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [state, busy])
+  }, [state])
 
   if (!state) return null
 
@@ -1047,13 +999,15 @@ export function TagModal(): JSX.Element | null {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (!busy && event.target === event.currentTarget) closeTagModal()
-      }}
+    <ModalDialog
+      open={Boolean(state)}
+      backdropClassName="modal-backdrop"
+      dialogClassName="modal-window compact"
+      ariaLabelledBy="tag-modal-title"
+      initialFocusRef={inputRef}
+      dismissDisabled={busy}
+      onClose={closeTagModal}
     >
-      <div className="modal-window compact" role="dialog" aria-modal="true" aria-labelledby="tag-modal-title">
         <ModalHeader title={title} titleId="tag-modal-title" onClose={closeTagModal} disabled={busy} />
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
@@ -1072,7 +1026,7 @@ export function TagModal(): JSX.Element | null {
                 onInput={(event) => setName(event.currentTarget.value)}
               />
             </label>
-            {displayError ? <div className="modal-error">{displayError}</div> : null}
+            <ModalAlert>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeTagModal}>
@@ -1084,7 +1038,6 @@ export function TagModal(): JSX.Element | null {
             </button>
           </footer>
         </form>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
