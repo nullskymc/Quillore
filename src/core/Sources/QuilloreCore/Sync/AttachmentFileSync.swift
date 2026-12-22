@@ -975,7 +975,9 @@ enum AttachmentBytes {
     }
 
     static func fileMetadata(_ url: URL) throws -> LocalFileMetadata {
-        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        var fresh = url
+        fresh.removeAllCachedResourceValues()
+        let values = try fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = Int64(values.fileSize ?? 0)
         let mtime = values.contentModificationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
         return LocalFileMetadata(sizeBytes: size, mtimeMillis: mtime)
