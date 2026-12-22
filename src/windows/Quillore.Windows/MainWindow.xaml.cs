@@ -30,10 +30,10 @@ public sealed partial class MainWindow : Window
     private readonly S3BlobClient _blobs = new();
     private readonly OnnxSearchService _search = new();
     private readonly GoogleDriveClient _google;
+    private readonly VaultSessionCoordinator _vault;
     private readonly string? _startQuery;
-    private VaultDatabase _db;
-    private PostgresSyncClient _pg;
-    private bool _isReady;
+    private volatile bool _isReady;
+    private volatile bool _isClosing;
 
     public MainWindow() : this(VaultConfigStore.ResolveVaultRoot(null), null) { }
 
@@ -46,13 +46,13 @@ public sealed partial class MainWindow : Window
 
         _startQuery = startQuery;
         _google = new GoogleDriveClient(_credentials);
-        _db = new VaultDatabase(vaultDir);
-        _pg = new PostgresSyncClient(_db);
+        _vault = new VaultSessionCoordinator(vaultDir);
 
         Closed += (_, _) =>
         {
-            _search.Dispose();
-            _db.Dispose();
+            _isClosing = true;
+            var drainTask = _vault.BeginClose(() => _search.InvalidateVault());
+            _ = drainTask.ContinueWith(_ => _search.Dispose(), TaskScheduler.Default);
         };
         _ = InitializeWebViewAsync();
     }
@@ -133,10 +133,11 @@ public sealed partial class MainWindow : Window
 
     private void EmitEvent(string eventName, object? payload)
     {
-        if (!_isReady || WebView.CoreWebView2 is null) return;
+        if (_isClosing || !_isReady || WebView.CoreWebView2 is null) return;
         var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (_isClosing) return;
             var core = WebView.CoreWebView2;
             if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
             core.PostWebMessageAsJson(json);
@@ -145,10 +146,11 @@ public sealed partial class MainWindow : Window
 
     private void SendReply(string id, bool ok, object? result = null, object? error = null)
     {
-        if (WebView.CoreWebView2 is null) return;
+        if (_isClosing) return;
         var json = JsonSerializer.Serialize(new { kind = "reply", response = new { id, ok, result, error } });
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (_isClosing) return;
             var core = WebView.CoreWebView2;
             if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
             core.PostWebMessageAsJson(json);
@@ -165,11 +167,15 @@ public sealed partial class MainWindow : Window
         string id = "";
         try
         {
-            using var doc = JsonDocument.Parse(args.WebMessageAsJson);
-            var root = doc.RootElement;
-            id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
-            var method = root.GetProperty("method").GetString() ?? "";
-            var @params = root.TryGetProperty("params", out var pEl) ? pEl : default;
+            string method;
+            JsonElement @params;
+            using (var doc = JsonDocument.Parse(args.WebMessageAsJson))
+            {
+                var root = doc.RootElement;
+                id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                method = root.GetProperty("method").GetString() ?? "";
+                @params = root.TryGetProperty("params", out var pEl) ? pEl.Clone() : default;
+            }
 
             var result = await DispatchAsync(method, @params);
             SendReply(id, true, result);
@@ -180,6 +186,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private Task<T> RunWithVaultAsync<T>(Func<VaultSessionCoordinator.VaultLease, T> work) =>
+        Task.Run(() =>
+        {
+            using var lease = _vault.AcquireLease();
+            return work(lease);
+        });
+
+    private Task<T> RunWithVaultAsync<T>(Func<VaultSessionCoordinator.VaultLease, Task<T>> work) =>
+        Task.Run(async () =>
+        {
+            using var lease = _vault.AcquireLease();
+            return await work(lease);
+        });
+
+    private void TriggerBackgroundIndexIfReady(string? singleAttachmentKey)
+    {
+        var lease = _vault.TryAcquireLease();
+        if (lease is null) return;
+        _search.TriggerBackgroundIndexIfReady(lease.Db, singleAttachmentKey, EmitIndexProgress, lease);
+    }
+
     private async Task<object?> DispatchAsync(string method, JsonElement p)
     {
         switch (method)
@@ -187,30 +214,37 @@ public sealed partial class MainWindow : Window
             case "version":
                 return new { version = "0.8.0-win" };
             case "settings.get":
-                return new
+                return await RunWithVaultAsync(lease => (object)new
                 {
                     appVersion = "0.8.0",
                     appBuild = "win",
                     vault = new
                     {
-                        path = _db.VaultRoot,
-                        exists = Directory.Exists(_db.VaultRoot),
-                        isVault = File.Exists(_db.DbPath),
-                        cachePolicy = NullIfEmpty(_db.GetSyncState("cache_policy", "on_demand")),
-                        activeBlobBackend = NullIfEmpty(_db.GetSyncState("blob_backend")),
+                        path = lease.Db.VaultRoot,
+                        exists = Directory.Exists(lease.Db.VaultRoot),
+                        isVault = File.Exists(lease.Db.DbPath),
+                        cachePolicy = NullIfEmpty(lease.Db.GetSyncState("cache_policy", "on_demand")),
+                        activeBlobBackend = NullIfEmpty(lease.Db.GetSyncState("blob_backend")),
                     },
-                };
+                });
             case "settings.getLanguage":
-                return new { language = _db.GetSyncState("language", "zh-CN") };
+                return await RunWithVaultAsync(lease => (object)new { language = lease.Db.GetSyncState("language", "zh-CN") });
             case "settings.setLanguage":
-                _db.SetSyncState("language", p.TryGetProperty("language", out var lg) ? lg.GetString() ?? "zh-CN" : "zh-CN");
-                return new { ok = true };
+            {
+                var lang = p.TryGetProperty("language", out var lg) ? lg.GetString() ?? "zh-CN" : "zh-CN";
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.SetSyncState("language", lang);
+                    return (object)new { ok = true };
+                });
+            }
             case "settings.chooseVault":
             {
                 var folder = await PickFolderAsync();
                 if (folder is null) return new { cancelled = true };
-                SwitchVault(folder);
-                return new { cancelled = false, path = folder, exists = true, isVault = File.Exists(_db.DbPath) };
+                var dbPath = await SwitchVaultAsync(folder);
+                var isVault = await Task.Run(() => File.Exists(dbPath));
+                return new { cancelled = false, path = folder, exists = true, isVault };
             }
             case "settings.chooseBlobDirectory":
             {
@@ -218,134 +252,151 @@ public sealed partial class MainWindow : Window
                 return folder is null ? new { cancelled = true } : new { cancelled = false, path = folder };
             }
             case "settings.blobConfig":
-                return BuildBlobConfigReply();
+                return await RunWithVaultAsync(lease => BuildBlobConfigReply(lease.Db));
             case "settings.saveBlobConfig":
-            {
-                if (p.TryGetProperty("activeBlobBackend", out var ab))
+                return await RunWithVaultAsync(lease =>
                 {
-                    var val = ab.ValueKind == JsonValueKind.String ? ab.GetString() ?? "" : "";
-                    _db.SetSyncState("blob_backend", val == "none" ? "" : val);
-                }
-                if (p.TryGetProperty("cachePolicy", out var cp) && cp.ValueKind == JsonValueKind.String)
-                    _db.SetSyncState("cache_policy", cp.GetString() ?? "on_demand");
-                if (p.TryGetProperty("maxCacheGB", out var mc))
-                    _db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
-                if (p.TryGetProperty("localBlobPath", out var lp))
-                    _db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
-                if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
-                    _db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
-                if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
-                    _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
-                if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
-                    _credentials.Delete(PgService, "jwt");
-                return BuildBlobConfigReply();
-            }
+                    if (p.TryGetProperty("activeBlobBackend", out var ab))
+                    {
+                        var val = ab.ValueKind == JsonValueKind.String ? ab.GetString() ?? "" : "";
+                        lease.Db.SetSyncState("blob_backend", val == "none" ? "" : val);
+                    }
+                    if (p.TryGetProperty("cachePolicy", out var cp) && cp.ValueKind == JsonValueKind.String)
+                        lease.Db.SetSyncState("cache_policy", cp.GetString() ?? "on_demand");
+                    if (p.TryGetProperty("maxCacheGB", out var mc))
+                        lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
+                    if (p.TryGetProperty("localBlobPath", out var lp))
+                        lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                    if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
+                        lease.Db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
+                    if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
+                        _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
+                    if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
+                        _credentials.Delete(PgService, "jwt");
+                    return BuildBlobConfigReply(lease.Db);
+                });
             case "settings.testPostgresSync":
-            {
-                var url = p.TryGetProperty("postgresSyncURL", out var u) && u.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(u.GetString())
-                    ? u.GetString()!.Trim()
-                    : FirstNonEmpty(_db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
-                var manualTok = p.TryGetProperty("postgresSyncToken", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString())
-                    ? t.GetString()!.Trim()
-                    : null;
-                var (provider, mode) = ResolveSyncTokenProvider(url, manualTok);
-                var el = await _pg.StatusAsync(url, provider, mode == "google");
-                return new
+                return await RunWithVaultAsync(async lease =>
                 {
-                    ok = true,
-                    schemaVersion = el.TryGetProperty("schemaVersion", out var sv) ? sv.GetInt32() : 2,
-                    latestSeq = el.TryGetProperty("latestSeq", out var ls) ? ls.GetInt64() : 0,
-                    serverTimeMs = el.TryGetProperty("serverTimeMs", out var st) ? st.GetInt64() : 0,
-                    userId = el.TryGetProperty("userId", out var uid) && uid.ValueKind == JsonValueKind.String ? uid.GetString() : null,
-                    authMode = mode,
-                };
-            }
+                    var url = p.TryGetProperty("postgresSyncURL", out var u) && u.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(u.GetString())
+                        ? u.GetString()!.Trim()
+                        : FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                    var manualTok = p.TryGetProperty("postgresSyncToken", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString())
+                        ? t.GetString()!.Trim()
+                        : null;
+                    var (provider, mode) = ResolveSyncTokenProvider(url, manualTok);
+                    var el = await lease.Pg.StatusAsync(url, provider, mode == "google", lease.Token);
+                    return (object)new
+                    {
+                        ok = true,
+                        schemaVersion = el.TryGetProperty("schemaVersion", out var sv) ? sv.GetInt32() : 2,
+                        latestSeq = el.TryGetProperty("latestSeq", out var ls) ? ls.GetInt64() : 0,
+                        serverTimeMs = el.TryGetProperty("serverTimeMs", out var st) ? st.GetInt64() : 0,
+                        userId = el.TryGetProperty("userId", out var uid) && uid.ValueKind == JsonValueKind.String ? uid.GetString() : null,
+                        authMode = mode,
+                    };
+                });
             case "settings.googleDriveStatus":
-            {
-                if (_google.HasRefreshToken && string.IsNullOrEmpty(_credentials.Get(GoogleDriveClient.Service, "accountEmail")))
-                    await _google.RefreshUserProfileAsync();
-                return _google.GetStatus();
-            }
+                return await Task.Run(async () =>
+                {
+                    if (_google.HasRefreshToken && string.IsNullOrEmpty(_credentials.Get(GoogleDriveClient.Service, "accountEmail")))
+                        await _google.RefreshUserProfileAsync();
+                    return (object)_google.GetStatus();
+                });
             case "settings.saveGoogleDriveClient":
-                return _google.SaveCustomClient(
-                    p.GetProperty("clientId").GetString() ?? "",
-                    p.TryGetProperty("clientSecret", out var cs) ? cs.GetString() : null);
+            {
+                var clientId = p.GetProperty("clientId").GetString() ?? "";
+                var clientSecret = p.TryGetProperty("clientSecret", out var cs) ? cs.GetString() : null;
+                return await Task.Run(() => (object)_google.SaveCustomClient(clientId, clientSecret));
+            }
             case "settings.clearGoogleDriveClient":
-                return _google.ClearCustomClient();
+                return await Task.Run(() => (object)_google.ClearCustomClient());
             case "sync.googleDriveLogin":
             {
                 var status = await _google.LoginAsync();
-                if (string.IsNullOrEmpty(_db.GetSyncState("pg_sync_url")))
-                    _db.SetSyncState("pg_sync_url", DefaultPgSyncUrl);
-                if (string.IsNullOrEmpty(_db.GetSyncState("blob_backend")))
+                await RunWithVaultAsync(lease =>
                 {
-                    _db.SetSyncState("blob_backend", "gdrive");
-                    _db.SetSyncState("cache_policy", "on_demand");
-                }
+                    if (string.IsNullOrEmpty(lease.Db.GetSyncState("pg_sync_url")))
+                        lease.Db.SetSyncState("pg_sync_url", DefaultPgSyncUrl);
+                    if (string.IsNullOrEmpty(lease.Db.GetSyncState("blob_backend")))
+                    {
+                        lease.Db.SetSyncState("blob_backend", "gdrive");
+                        lease.Db.SetSyncState("cache_policy", "on_demand");
+                    }
+                    return true;
+                });
                 return status;
             }
             case "sync.googleDriveCancel":
                 _google.CancelLogin();
                 return new { cancelled = true };
             case "sync.googleDriveLogout":
-                _google.Logout();
-                return _google.GetStatus();
+                return await Task.Run(() =>
+                {
+                    _google.Logout();
+                    return (object)_google.GetStatus();
+                });
             case "sync.status":
-                return new { state = "idle", conflicts = 0, pending = 0, localSeq = _db.GetSyncState("pg_last_seq", "0") };
+                return await RunWithVaultAsync(lease => (object)new { state = "idle", conflicts = 0, pending = 0, localSeq = lease.Db.GetSyncState("pg_last_seq", "0") });
             case "sync.runNow":
-            {
-                var url = FirstNonEmpty(_db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
-                var (provider, mode) = ResolveSyncTokenProvider(url, null);
-                EmitEvent("sync.status", new { state = "syncing" });
-                try
+                return await RunWithVaultAsync(async lease =>
                 {
-                    var res = await _pg.SyncAsync(url, provider, mode == "google");
-                    EmitEvent("sync.status", new { state = "idle", conflicts = 0, pending = 0, lastSyncedAt = VaultDatabase.NowMs() });
-                    EmitEvent("vaultDidChange", new { });
-                    _search.TriggerBackgroundIndexIfReady(_db, null, EmitIndexProgress);
-                    return res;
-                }
-                catch (Exception ex)
-                {
-                    EmitEvent("sync.status", new { state = "error", message = ex.Message });
-                    throw;
-                }
-            }
+                    var url = FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                    var (provider, mode) = ResolveSyncTokenProvider(url, null);
+                    EmitEvent("sync.status", new { state = "syncing" });
+                    try
+                    {
+                        var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token);
+                        EmitEvent("sync.status", new { state = "idle", conflicts = 0, pending = 0, lastSyncedAt = VaultDatabase.NowMs() });
+                        EmitEvent("vaultDidChange", new { });
+                        TriggerBackgroundIndexIfReady(null);
+                        return res;
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitEvent("sync.status", new { state = "error", message = ex.Message });
+                        throw;
+                    }
+                });
             case "onboarding.inspect":
-            {
-                var def = DefaultVaultDir();
-                var empty = !Directory.Exists(def) || !Directory.EnumerateFileSystemEntries(def).Any();
-                long? free = null;
-                try { free = new DriveInfo(Path.GetPathRoot(def)!).AvailableFreeSpace; } catch { }
-                return new { defaultPath = def, locationEmpty = empty, freeBytes = free };
-            }
+                return await Task.Run(() =>
+                {
+                    var def = DefaultVaultDir();
+                    var empty = !Directory.Exists(def) || !Directory.EnumerateFileSystemEntries(def).Any();
+                    long? free = null;
+                    try { free = new DriveInfo(Path.GetPathRoot(def)!).AvailableFreeSpace; } catch { }
+                    return (object)new { defaultPath = def, locationEmpty = empty, freeBytes = free };
+                });
             case "onboarding.chooseLocation":
             {
                 var folder = await PickFolderAsync();
                 if (folder is null) return new { cancelled = true };
-                var empty = !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
-                long? free = null;
-                try { free = new DriveInfo(Path.GetPathRoot(folder)!).AvailableFreeSpace; } catch { }
-                return new { cancelled = false, path = folder, empty, freeBytes = free };
+                return await Task.Run(() =>
+                {
+                    var empty = !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
+                    long? free = null;
+                    try { free = new DriveInfo(Path.GetPathRoot(folder)!).AvailableFreeSpace; } catch { }
+                    return (object)new { cancelled = false, path = folder, empty, freeBytes = free };
+                });
             }
             case "onboarding.createEmpty":
             {
                 var target = p.TryGetProperty("path", out var pt) && !string.IsNullOrWhiteSpace(pt.GetString())
                     ? pt.GetString()!
                     : DefaultVaultDir();
-                SwitchVault(target);
+                await SwitchVaultAsync(target);
                 return new { ok = true, path = target };
             }
             case "onboarding.openExisting":
             {
                 var folder = await PickFolderAsync();
                 if (folder is null) return new { cancelled = true };
-                var isVault = File.Exists(Path.Combine(folder, ".quillore", "library.sqlite"));
-                if (isVault) SwitchVault(folder);
+                var isVault = await Task.Run(() => File.Exists(Path.Combine(folder, ".quillore", "library.sqlite")));
+                if (isVault) await SwitchVaultAsync(folder);
                 return new { cancelled = false, path = folder, exists = true, isVault };
             }
             case "library.snapshot":
-                return _db.GetLibrarySnapshot();
+                return await RunWithVaultAsync(lease => lease.Db.GetLibrarySnapshot());
             case "search.query":
             {
                 var req = new SearchRequest(
@@ -356,10 +407,10 @@ public sealed partial class MainWindow : Window
                     Tag: ReadOptionalString(p, "tag"),
                     Year: ReadOptionalInt(p, "year"),
                     YearSpec: ReadOptionalString(p, "yearSpec"));
-                return await _search.QueryAsync(_db, req);
+                return await RunWithVaultAsync(lease => _search.QueryAsync(lease.Db, req, lease.Token));
             }
             case "model.status":
-                return _search.GetModelStatus();
+                return await Task.Run(() => (object)_search.GetModelStatus());
             case "model.install":
             {
                 var customUrl = ReadOptionalString(p, "url");
@@ -370,68 +421,120 @@ public sealed partial class MainWindow : Window
                     customUrl,
                     skipVerify,
                     (phase, done, total) => EmitEvent("model.progress", new { phase, bytesCompleted = done, totalBytes = total }));
-                _search.TriggerBackgroundIndexIfReady(_db, null, EmitIndexProgress);
+                TriggerBackgroundIndexIfReady(null);
                 return status;
             }
             case "model.cancel":
                 _search.CancelModelInstall();
                 return new { cancelled = true };
             case "model.uninstall":
-                return await _search.UninstallModelAsync();
+                return await Task.Run(() => _search.UninstallModelAsync());
             case "search.indexStatus":
-                return _search.GetIndexStatus(_db);
+                return await RunWithVaultAsync(lease => (object)_search.GetIndexStatus(lease.Db));
             case "search.reindex":
             {
                 var rebuild = p.ValueKind == JsonValueKind.Object
                     && p.TryGetProperty("rebuild", out var rb)
                     && rb.ValueKind == JsonValueKind.True;
-                return await _search.IndexLibraryAsync(_db, rebuild, EmitIndexProgress);
+                return await RunWithVaultAsync(lease => _search.IndexLibraryAsync(lease.Db, rebuild, EmitIndexProgress, lease.Token));
             }
             case "search.cancelIndex":
                 _search.CancelIndexing();
                 return new { cancelled = true };
             case "annotations.list":
-                return new { annotations = _db.ListAnnotations(p.GetProperty("attachmentKey").GetString()!) };
+            {
+                var attachmentKey = p.GetProperty("attachmentKey").GetString()!;
+                return await RunWithVaultAsync(lease => (object)new { annotations = lease.Db.ListAnnotations(attachmentKey) });
+            }
             case "annotations.create":
-                return _db.CreateAnnotation(p);
+                return await RunWithVaultAsync(lease => lease.Db.CreateAnnotation(p));
             case "annotations.update":
-                _db.UpdateAnnotation(p);
-                return new { ok = true };
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.UpdateAnnotation(p);
+                    return (object)new { ok = true };
+                });
             case "annotations.delete":
-                _db.DeleteEntity("annotations", "annotation", p.GetProperty("key").GetString()!);
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.DeleteEntity("annotations", "annotation", key);
+                    return (object)new { ok = true };
+                });
+            }
             case "notes.save":
-                return _db.SaveNote(p);
+                return await RunWithVaultAsync(lease => lease.Db.SaveNote(p));
             case "notes.delete":
-                _db.DeleteEntity("notes", "note", p.GetProperty("key").GetString()!);
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.DeleteEntity("notes", "note", key);
+                    return (object)new { ok = true };
+                });
+            }
             case "collections.create":
-                return _db.CreateCollection(
-                    p.GetProperty("name").GetString() ?? "Collection",
-                    p.TryGetProperty("parentKey", out var pk) && pk.ValueKind == JsonValueKind.String ? pk.GetString() : null);
+            {
+                var name = p.GetProperty("name").GetString() ?? "Collection";
+                var parentKey = p.TryGetProperty("parentKey", out var pk) && pk.ValueKind == JsonValueKind.String ? pk.GetString() : null;
+                return await RunWithVaultAsync(lease => lease.Db.CreateCollection(name, parentKey));
+            }
             case "collections.rename":
-                _db.RenameCollection(p.GetProperty("key").GetString()!, p.GetProperty("name").GetString() ?? "");
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                var name = p.GetProperty("name").GetString() ?? "";
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.RenameCollection(key, name);
+                    return (object)new { ok = true };
+                });
+            }
             case "collections.delete":
-                _db.DeleteEntity("collections", "collection", p.GetProperty("key").GetString()!);
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.DeleteEntity("collections", "collection", key);
+                    return (object)new { ok = true };
+                });
+            }
             case "items.create":
-                return _db.CreateItem(p);
+                return await RunWithVaultAsync(lease => lease.Db.CreateItem(p));
             case "items.updateState":
-                _db.UpdateItemState(p);
-                return new { ok = true };
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.UpdateItemState(p);
+                    return (object)new { ok = true };
+                });
             case "items.restore":
-                _db.RestoreItem(p.GetProperty("key").GetString()!);
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.RestoreItem(key);
+                    return (object)new { ok = true };
+                });
+            }
             case "items.trash":
             case "items.purge":
-                _db.DeleteEntity("items", "item", p.GetProperty("key").GetString()!);
-                return new { ok = true };
+            {
+                var key = p.GetProperty("key").GetString()!;
+                return await RunWithVaultAsync(lease =>
+                {
+                    lease.Db.DeleteEntity("items", "item", key);
+                    return (object)new { ok = true };
+                });
+            }
             case "attachments.materialize":
             {
                 var key = p.GetProperty("attachmentKey").GetString()!;
-                await EnsureAttachmentDownloadedAsync(key);
-                _search.TriggerBackgroundIndexIfReady(_db, key, EmitIndexProgress);
+                await RunWithVaultAsync(async lease =>
+                {
+                    await EnsureAttachmentDownloadedAsync(lease.Db, key);
+                    return true;
+                });
+                TriggerBackgroundIndexIfReady(key);
                 return new { attachmentKey = key, localState = "local" };
             }
             case "attachments.attachPDF":
@@ -439,8 +542,8 @@ public sealed partial class MainWindow : Window
                 var itemKey = p.GetProperty("itemKey").GetString()!;
                 var picked = await PickPdfAsync();
                 if (picked is null) return new { cancelled = true };
-                var attKey = _db.ImportLocalPdf(itemKey, picked);
-                _search.TriggerBackgroundIndexIfReady(_db, attKey, EmitIndexProgress);
+                var attKey = await RunWithVaultAsync(lease => lease.Db.ImportLocalPdf(itemKey, picked));
+                TriggerBackgroundIndexIfReady(attKey);
                 return new { cancelled = false, attachmentKey = attKey };
             }
             case "window.openReader":
@@ -449,9 +552,10 @@ public sealed partial class MainWindow : Window
                 var query = $"standalone=1&item={Uri.EscapeDataString(itemKey)}";
                 if (p.TryGetProperty("page", out var pg) && pg.ValueKind == JsonValueKind.Number)
                     query += $"&page={pg.GetInt32()}";
+                var vaultRoot = _vault.CurrentVaultRoot;
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    var reader = new MainWindow(_db.VaultRoot, query);
+                    var reader = new MainWindow(vaultRoot, query);
                     reader.Activate();
                 });
                 return new { opened = true };
@@ -470,24 +574,28 @@ public sealed partial class MainWindow : Window
                 return new { ok = true };
             }
             case "cli.status":
-                return CliPathInstaller.GetStatus();
+                return await Task.Run(() => (object)CliPathInstaller.GetStatus());
             case "cli.install":
             {
                 var force = p.ValueKind == JsonValueKind.Object
                     && p.TryGetProperty("force", out var f)
                     && f.ValueKind == JsonValueKind.True;
-                return CliPathInstaller.Install(force);
+                return await Task.Run(() => (object)CliPathInstaller.Install(force));
             }
             case "cli.uninstall":
-                return CliPathInstaller.Uninstall();
+                return await Task.Run(() => (object)CliPathInstaller.Uninstall());
             case "items.reveal":
             {
                 var rel = p.TryGetProperty("relPath", out var rp) ? rp.GetString() : null;
                 if (!string.IsNullOrEmpty(rel))
                 {
-                    var full = _db.ResolveSafePath(rel);
-                    if (File.Exists(full))
-                        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{full}\"") { UseShellExecute = true });
+                    await RunWithVaultAsync(lease =>
+                    {
+                        var full = lease.Db.ResolveSafePath(rel);
+                        if (File.Exists(full))
+                            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{full}\"") { UseShellExecute = true });
+                        return true;
+                    });
                 }
                 return new { ok = true };
             }
@@ -496,18 +604,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private object BuildBlobConfigReply()
+    private object BuildBlobConfigReply(VaultDatabase db)
     {
         var tokenSet = !string.IsNullOrEmpty(_credentials.Get(PgService, "jwt"));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
-        double? maxGb = double.TryParse(_db.GetSyncState("max_cache_gb"), out var g) ? g : null;
+        double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
         return new
         {
-            activeBlobBackend = NullIfEmpty(_db.GetSyncState("blob_backend")) ?? "none",
-            cachePolicy = NullIfEmpty(_db.GetSyncState("cache_policy")) ?? "on_demand",
+            activeBlobBackend = NullIfEmpty(db.GetSyncState("blob_backend")) ?? "none",
+            cachePolicy = NullIfEmpty(db.GetSyncState("cache_policy")) ?? "on_demand",
             maxCacheGB = maxGb,
-            localBlobPath = NullIfEmpty(_db.GetSyncState("local_blob_path")),
-            postgresSyncURL = NullIfEmpty(_db.GetSyncState("pg_sync_url")),
+            localBlobPath = NullIfEmpty(db.GetSyncState("local_blob_path")),
+            postgresSyncURL = NullIfEmpty(db.GetSyncState("pg_sync_url")),
             postgresTokenConfigured = tokenSet,
             postgresAuthMode = authMode,
         };
@@ -525,14 +633,15 @@ public sealed partial class MainWindow : Window
         throw new InvalidOperationException("Please sign in with Google under Account & Sync first.");
     }
 
-    private void SwitchVault(string newVaultDir)
+    private async Task<string> SwitchVaultAsync(string newVaultDir)
     {
-        _search.InvalidateVault();
-        _db.Dispose();
-        _db = new VaultDatabase(newVaultDir);
-        _pg = new PostgresSyncClient(_db);
-        try { VaultConfigStore.SaveVaultRoot(newVaultDir); } catch { }
+        var dbPath = await _vault.SwitchVaultAsync(newVaultDir, () => _search.InvalidateVault());
+        await Task.Run(() =>
+        {
+            try { VaultConfigStore.SaveVaultRoot(newVaultDir); } catch { }
+        });
         EmitEvent("vaultDidChange", new { });
+        return dbPath;
     }
 
     private void EmitIndexProgress(IndexProgress progress) =>
@@ -554,18 +663,18 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
-    private async Task EnsureAttachmentDownloadedAsync(string attachmentKey)
+    private async Task EnsureAttachmentDownloadedAsync(VaultDatabase db, string attachmentKey)
     {
-        var (rel, remoteKey, providerId, _) = _db.GetAttachmentBlobInfo(attachmentKey);
+        var (rel, remoteKey, providerId, _) = db.GetAttachmentBlobInfo(attachmentKey);
         if (string.IsNullOrEmpty(rel)) throw new FileNotFoundException($"Attachment not found: {attachmentKey}");
-        var localPath = _db.ResolveSafePath(rel);
+        var localPath = db.ResolveSafePath(rel);
         if (File.Exists(localPath))
         {
-            _db.MarkAttachmentLocal(attachmentKey);
+            db.MarkAttachmentLocal(attachmentKey);
             return;
         }
 
-        var backend = _db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "");
+        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "");
         byte[] bytes;
         if (backend == "gdrive")
         {
@@ -573,7 +682,7 @@ public sealed partial class MainWindow : Window
         }
         else if (backend == "local")
         {
-            var localRoot = _db.GetSyncState("local_blob_path");
+            var localRoot = db.GetSyncState("local_blob_path");
             if (string.IsNullOrEmpty(localRoot) || string.IsNullOrEmpty(remoteKey))
                 throw new FileNotFoundException($"Local blob missing for {attachmentKey}");
             bytes = await _blobs.GetFromLocalAsync(localRoot, remoteKey);
@@ -595,15 +704,16 @@ public sealed partial class MainWindow : Window
 
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
         await File.WriteAllBytesAsync(localPath, bytes);
-        _db.MarkAttachmentLocal(attachmentKey);
+        db.MarkAttachmentLocal(attachmentKey);
     }
 
-    private void OnAssetRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
+    private async void OnAssetRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
         if (!Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out var uri)) return;
         var originHeader = $"Access-Control-Allow-Origin: https://{AppHost}\r\n";
 
-        if (args.Request.Method.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase))
+        var method = args.Request.Method;
+        if (method.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase))
         {
             args.Response = sender.Environment.CreateWebResourceResponse(
                 null, 204, "No Content",
@@ -612,64 +722,88 @@ public sealed partial class MainWindow : Window
         }
 
         var path = uri.AbsolutePath;
-        if (path.StartsWith("/pdf/", StringComparison.OrdinalIgnoreCase))
+        bool isPdf = path.StartsWith("/pdf/", StringComparison.OrdinalIgnoreCase);
+        bool isFigure = !isPdf && path.StartsWith("/figure/", StringComparison.OrdinalIgnoreCase);
+        if (!isPdf && !isFigure)
         {
-            var attKey = Uri.UnescapeDataString(path["/pdf/".Length..]);
-            var rel = _db.GetAttachmentRelPath(attKey);
-            if (string.IsNullOrEmpty(rel)) { args.Response = NotFound(sender, originHeader); return; }
-            ServeFileWithRange(sender, args, _db.ResolveSafePath(rel), "application/pdf", originHeader);
+            args.Response = NotFound(sender, originHeader);
             return;
         }
 
-        if (path.StartsWith("/figure/", StringComparison.OrdinalIgnoreCase))
+        var rangeHeader = args.Request.Headers.Contains("Range") ? args.Request.Headers.GetHeader("Range") : null;
+        var deferral = args.GetDeferral();
+        AssetRangeResponse? plan = null;
+        try
         {
-            var annKey = Uri.UnescapeDataString(path["/figure/".Length..]);
-            var figRel = Path.Combine(".quillore", "figures", $"{annKey}.png");
-            ServeFileWithRange(sender, args, _db.ResolveSafePath(figRel), "image/png", originHeader);
-            return;
-        }
+            plan = await Task.Run(() =>
+            {
+                using var lease = _vault.TryAcquireLease();
+                if (lease is null) return AssetRangeResponse.NotFound(originHeader);
 
-        args.Response = NotFound(sender, originHeader);
+                if (isPdf)
+                {
+                    var attKey = Uri.UnescapeDataString(path["/pdf/".Length..]);
+                    var rel = lease.Db.GetAttachmentRelPath(attKey);
+                    if (string.IsNullOrEmpty(rel)) return AssetRangeResponse.NotFound(originHeader);
+                    return AssetRangeResponse.PrepareFileResponse(
+                        lease.Db.ResolveSafePath(rel),
+                        method,
+                        rangeHeader,
+                        "application/pdf",
+                        originHeader);
+                }
+
+                var annKey = Uri.UnescapeDataString(path["/figure/".Length..]);
+                var figRel = Path.Combine(".quillore", "figures", $"{annKey}.png");
+                return AssetRangeResponse.PrepareFileResponse(
+                    lease.Db.ResolveSafePath(figRel),
+                    method,
+                    rangeHeader,
+                    "image/png",
+                    originHeader);
+            });
+
+            if (_isClosing)
+            {
+                plan.Dispose();
+                return;
+            }
+
+            ServeFileWithRange(sender, args, plan);
+        }
+        catch
+        {
+            plan?.Dispose();
+            if (!_isClosing)
+            {
+                try { args.Response = NotFound(sender, originHeader); } catch { }
+            }
+        }
+        finally
+        {
+            deferral.Complete();
+        }
     }
 
     private static void ServeFileWithRange(
         CoreWebView2 sender,
         CoreWebView2WebResourceRequestedEventArgs args,
-        string fullPath,
-        string contentType,
-        string originHeader)
+        AssetRangeResponse plan)
     {
-        if (!File.Exists(fullPath)) { args.Response = NotFound(sender, originHeader); return; }
-        var total = new FileInfo(fullPath).Length;
-        var rangeHeader = args.Request.Headers.Contains("Range") ? args.Request.Headers.GetHeader("Range") : null;
-        long start = 0, end = Math.Max(0, total - 1);
-        int status = 200;
-        string reason = "OK";
-
-        if (!string.IsNullOrEmpty(rangeHeader) && rangeHeader.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        var stream = plan.DetachStream();
+        try
         {
-            var parts = rangeHeader["bytes=".Length..].Split('-', 2);
-            if (long.TryParse(parts[0], out var s)) start = s;
-            if (parts.Length > 1 && long.TryParse(parts[1], out var e)) end = Math.Min(e, total - 1);
-            if (start >= total || start > end)
-            {
-                args.Response = sender.Environment.CreateWebResourceResponse(null, 416, "Range Not Satisfiable", originHeader + $"Content-Range: bytes */{total}");
-                return;
-            }
-            status = 206;
-            reason = "Partial Content";
+            args.Response = sender.Environment.CreateWebResourceResponse(
+                stream?.AsRandomAccessStream(),
+                plan.StatusCode,
+                plan.ReasonPhrase,
+                plan.Headers);
         }
-
-        var len = total == 0 ? 0 : (end - start + 1);
-        var buf = new byte[len];
-        using (var fs = File.OpenRead(fullPath))
+        catch
         {
-            fs.Position = start;
-            if (len > 0) fs.ReadExactly(buf);
+            stream?.Dispose();
+            throw;
         }
-        var headers = originHeader + $"Content-Type: {contentType}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}";
-        if (status == 206) headers += $"\r\nContent-Range: bytes {start}-{end}/{total}";
-        args.Response = sender.Environment.CreateWebResourceResponse(buf.AsBuffer().AsStream().AsRandomAccessStream(), status, reason, headers);
     }
 
     private static CoreWebView2WebResourceResponse NotFound(CoreWebView2 sender, string originHeader)

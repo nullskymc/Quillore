@@ -44,6 +44,7 @@ import {
   SearchIcon,
 } from "./Icons"
 import { PdfView } from "./PdfView"
+import { PaneErrorBoundary } from "./PaneErrorBoundary"
 
 function NoPdfStudioStage({ item }: { item: LibraryItem }) {
   return (
@@ -534,7 +535,9 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           {!item ? (
             <EmptyStudio />
           ) : activePdf ? (
-            <PdfView item={item} initialPage={readerPage.value} />
+            <PaneErrorBoundary key={item.key} paneName="PdfView">
+              <PdfView item={item} initialPage={readerPage.value} />
+            </PaneErrorBoundary>
           ) : (
             <NoPdfStudioStage item={item} />
           )}
@@ -571,14 +574,21 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           />
         ) : null}
         {item ? (
-          <CompanionPane
-            item={item}
-            attachmentKey={activePdf?.key ?? null}
-            currentPage={pdfReady ? pdfState.currentPage : null}
-            width={currentCompanionWidth}
-            onJumpPage={jumpPage}
-            onFocusAnnotation={focusAnnotation}
-          />
+          <PaneErrorBoundary
+            key={item.key}
+            paneName="CompanionPane"
+            className="companion-pane"
+            style={{ width: `${currentCompanionWidth}px` }}
+          >
+            <CompanionPane
+              item={item}
+              attachmentKey={activePdf?.key ?? null}
+              currentPage={pdfReady ? pdfState.currentPage : null}
+              width={currentCompanionWidth}
+              onJumpPage={jumpPage}
+              onFocusAnnotation={focusAnnotation}
+            />
+          </PaneErrorBoundary>
         ) : null}
       </div>
 

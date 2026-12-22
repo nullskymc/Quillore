@@ -10,14 +10,16 @@ func ingestService(
     _ transport: any HTTPTransport,
     sleeper: any RetrySleeper = ImmediateRetrySleeper(),
     clock: any SyncClock = FixedSyncClock(instant: syncFixedDate()),
-    options: IngestOptions = IngestOptions()
+    options: IngestOptions = IngestOptions(),
+    hostValidator: IngestPublicHostValidator = IngestPublicHostValidator(resolveHost: { _ in ["93.184.216.34"] })
 ) -> IngestService {
     IngestService(
         transport: transport,
         sleeper: sleeper,
         clock: clock,
         keys: FixedIngestKeys(),
-        options: options
+        options: options,
+        hostValidator: hostValidator
     )
 }
 

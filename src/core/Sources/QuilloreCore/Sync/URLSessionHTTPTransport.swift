@@ -10,23 +10,33 @@ public struct URLSessionHTTPTransport: HTTPTransport {
     public static let defaultResourceTimeout: TimeInterval = 6 * 60 * 60
 
     public let session: URLSession
+    private let hostValidator: IngestPublicHostValidator?
 
     /// `timeout` is the idle interval between packets, not the total transfer time.
     public init(
         configuration: URLSessionConfiguration? = nil,
         timeout: TimeInterval = URLSessionHTTPTransport.defaultTimeout,
-        resourceTimeout: TimeInterval = URLSessionHTTPTransport.defaultResourceTimeout
+        resourceTimeout: TimeInterval = URLSessionHTTPTransport.defaultResourceTimeout,
+        hostValidator: IngestPublicHostValidator? = nil
     ) {
         let configuration = (configuration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = max(timeout, resourceTimeout)
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
+        self.hostValidator = hostValidator
         // The session retains the delegate for its lifetime.
-        session = URLSession(configuration: configuration, delegate: RedirectGuard(), delegateQueue: nil)
+        session = URLSession(
+            configuration: configuration,
+            delegate: RedirectGuard(hostValidator: hostValidator),
+            delegateQueue: nil
+        )
     }
 
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if let hostValidator {
+            try hostValidator.validate(request.url)
+        }
         var urlRequest = URLRequest(url: request.url, timeoutInterval: session.configuration.timeoutIntervalForRequest)
         urlRequest.httpMethod = request.method
         urlRequest.httpBody = request.body
@@ -46,9 +56,15 @@ public struct URLSessionHTTPTransport: HTTPTransport {
     }
 }
 
-/// Follows redirects, but strips credentials when the redirect leaves the original host.
-private final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// Follows redirects, strips credentials when the redirect leaves the original host,
+/// and optionally blocks redirects to non-public hosts.
+final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let credentialHeaders = ["Authorization"]
+    private let hostValidator: IngestPublicHostValidator?
+
+    init(hostValidator: IngestPublicHostValidator? = nil) {
+        self.hostValidator = hostValidator
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -56,6 +72,11 @@ private final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked 
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest
     ) async -> URLRequest? {
+        if let hostValidator {
+            guard let targetURL = request.url, (try? hostValidator.validate(targetURL)) != nil else {
+                return nil
+            }
+        }
         var forwarded = request
         forwarded.cachePolicy = .reloadIgnoringLocalCacheData
         let original = task.originalRequest?.url?.host?.lowercased()

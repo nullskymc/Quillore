@@ -6,6 +6,7 @@ import { App } from "./app"
 import { initPlatformAttributes } from "./lib/platform"
 import { loadShellVersion, setOpenSettingsHandler } from "./bridge"
 import { copyToClipboard } from "./components/Annotations"
+import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
 import { initLanguageFromBridge } from "./i18n"
 import "./markdown/markdown.css"
 import { openSettings } from "./state"
@@ -34,7 +35,9 @@ function AppTheme() {
       scaling="95%"
       hasBackground={false}
     >
-      <App />
+      <PaneErrorBoundary paneName="App" variant="root" showReload>
+        <App />
+      </PaneErrorBoundary>
     </Theme>
   )
 }

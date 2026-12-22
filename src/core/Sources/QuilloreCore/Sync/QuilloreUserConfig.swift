@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 public enum QuilloreUserConfigError: Error, Equatable, Sendable, CustomStringConvertible {
     case invalidDocument
@@ -293,5 +294,164 @@ public enum ExternalURLPolicy {
               let url = components.url
         else { return nil }
         return url
+    }
+
+    /// General web link policy: `http` or `https` only, non-empty host, no userinfo.
+    public static func webURL(_ string: String) -> URL? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url
+        else { return nil }
+        return url
+    }
+
+    /// General web link policy for an already-parsed URL.
+    public static func webURL(_ url: URL) -> URL? {
+        webURL(url.absoluteString)
+    }
+
+    /// External link activation policy for WebView link clicks: allows validated `http`/`https`
+    /// URLs and non-empty `mailto:` URLs, blocking `file://` and arbitrary custom schemes.
+    public static func linkActivatedURL(_ url: URL) -> URL? {
+        if let safeWebURL = webURL(url) {
+            return safeWebURL
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "mailto" else {
+            return nil
+        }
+        let hasRecipient = !components.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasQuery = !(components.queryItems ?? []).isEmpty
+        guard hasRecipient || hasQuery else { return nil }
+        return components.url
+    }
+}
+
+/// Classifies local attachment files before external launch so executable bundles,
+/// installers, disk images, and scripts are revealed in Finder instead of executed.
+public enum SafeFileOpenPolicy {
+    public static let unsafeExtensions: Set<String> = [
+        "app",
+        "command",
+        "sh",
+        "scpt",
+        "scptd",
+        "applescript",
+        "workflow",
+        "action",
+        "pkg",
+        "mpkg",
+        "terminal",
+        "dmg",
+        "iso",
+        "img",
+        "sparseimage",
+        "sparsebundle",
+        "zsh",
+        "bash",
+        "csh",
+        "tcsh",
+        "fish",
+        "ksh",
+        "py",
+        "rb",
+        "pl",
+        "php",
+        "jar",
+        "jnlp",
+        "tool",
+        "out",
+        "run",
+        "bin",
+        "osax",
+        "prefpane",
+        "qlgenerator",
+        "kext",
+        "plugin",
+        "bundle",
+        "xpc",
+        "appex",
+        "inetloc",
+        "webloc",
+        "fileloc",
+        "exe",
+        "bat",
+        "cmd",
+        "msi",
+        "vbs",
+        "ps1",
+        "scr",
+        "com",
+    ]
+
+    /// Returns `true` when `fileURL` should be revealed in Finder rather than opened directly.
+    public static func shouldRevealInsteadOfOpen(_ fileURL: URL) -> Bool {
+        let resolvedURL = fileURL.resolvingSymlinksInPath()
+        let candidates = resolvedURL.path == fileURL.path ? [fileURL] : [fileURL, resolvedURL]
+
+        for candidate in candidates {
+            let ext = candidate.pathExtension.lowercased()
+            if !ext.isEmpty {
+                if unsafeExtensions.contains(ext) {
+                    return true
+                }
+                if let typeFromExt = UTType(filenameExtension: ext),
+                   isUnsafeType(typeFromExt) {
+                    return true
+                }
+            }
+
+            if isUnsafeOnDisk(candidate, pathExtension: ext) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    public static func isUnsafeType(_ type: UTType) -> Bool {
+        if type.conforms(to: .executable)
+            || type.conforms(to: .application)
+            || type.conforms(to: .script) {
+            return true
+        }
+        if let diskImage = UTType("public.disk-image"), type.conforms(to: diskImage) {
+            return true
+        }
+        if let installerPkg = UTType("com.apple.installer-package-archive"), type.conforms(to: installerPkg) {
+            return true
+        }
+        return false
+    }
+
+    private static func isUnsafeOnDisk(_ fileURL: URL, pathExtension: String) -> Bool {
+        #if os(macOS)
+        let keys: Set<URLResourceKey> = [.contentTypeKey, .isApplicationKey, .isDirectoryKey, .isExecutableKey]
+        #else
+        let keys: Set<URLResourceKey> = [.contentTypeKey, .isDirectoryKey, .isExecutableKey]
+        #endif
+
+        guard let values = try? fileURL.resourceValues(forKeys: keys) else {
+            return false
+        }
+        #if os(macOS)
+        if values.isApplication == true {
+            return true
+        }
+        #endif
+        if let contentType = values.contentType, isUnsafeType(contentType) {
+            return true
+        }
+        if pathExtension.isEmpty && values.isDirectory != true && values.isExecutable == true {
+            return true
+        }
+        return false
     }
 }

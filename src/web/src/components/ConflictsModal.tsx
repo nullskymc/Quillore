@@ -5,6 +5,7 @@ import { t } from "../i18n"
 import { refreshLibrary } from "../load-library"
 import { conflictsModalOpen } from "../state"
 import { AlertIcon, CloseIcon } from "./Icons"
+import { ModalAlert, ModalDialog } from "./ModalDialog"
 
 type SyncConflictEntry = {
   id: string
@@ -20,8 +21,7 @@ type SyncConflictEntry = {
 }
 
 export function ConflictsModal() {
-  if (!conflictsModalOpen.value) return null
-
+  const open = conflictsModalOpen.value
   const [loading, setLoading] = useState(true)
   const [conflicts, setConflicts] = useState<SyncConflictEntry[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -57,22 +57,17 @@ export function ConflictsModal() {
   }
 
   useEffect(() => {
+    if (!open) return
     void loadList()
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        conflictsModalOpen.value = false
-      }
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [])
+  }, [open])
 
   const active = conflicts.find((c) => c.id === selectedId) ?? conflicts[0] ?? null
 
   useEffect(() => {
     if (active) setMergedDraft(active.localContent)
   }, [active?.id])
+
+  if (!open) return null
 
   async function resolve(strategy: "keepLocal" | "keepRemote" | "merged") {
     if (!active || busy || !bridgeAvailable()) return
@@ -99,13 +94,13 @@ export function ConflictsModal() {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) conflictsModalOpen.value = false
-      }}
+    <ModalDialog
+      open={open}
+      backdropClassName="modal-backdrop"
+      dialogClassName="modal-panel conflicts-modal"
+      ariaLabel={t("syncConflicts")}
+      onClose={() => (conflictsModalOpen.value = false)}
     >
-      <div className="modal-panel conflicts-modal" role="dialog" aria-modal="true" aria-label={t("syncConflicts")}>
         <header className="modal-head">
           <div className="conflicts-title-row">
             <AlertIcon size={15} />
@@ -168,7 +163,9 @@ export function ConflictsModal() {
                     <textarea value={mergedDraft} onInput={(e) => setMergedDraft(e.currentTarget.value)} />
                   </label>
 
-                  {error ? <p className="conflict-error">{error}</p> : null}
+                  <ModalAlert as="p" className="conflict-error">
+                    {error}
+                  </ModalAlert>
 
                   <footer className="conflict-actions">
                     <button type="button" className="tool-btn" disabled={busy} onClick={() => void resolve("keepLocal")}>
@@ -191,7 +188,6 @@ export function ConflictsModal() {
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }

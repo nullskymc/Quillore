@@ -363,9 +363,9 @@ enum EditBridge {
                     return .failure(.failure(LocalizedBridgeError(message: "找不到这个附件", category: "notFound")))
                 }
                 if row.linkMode == "linked_url" {
-                    guard let rawURL = row.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          let parsed = URL(string: rawURL) else {
-                        return .failure(.failure(LocalizedBridgeError(message: "链接地址无效", category: "invalidFormat")))
+                    guard let rawURL = row.url,
+                          let parsed = ExternalURLPolicy.webURL(rawURL) else {
+                        return .failure(.failure(LocalizedBridgeError(message: "链接地址无效，仅支持 http:// 或 https:// 链接", category: "invalidFormat")))
                     }
                     return .success(.url(parsed))
                 }
@@ -683,6 +683,8 @@ enum EditBridge {
             return LocalizedBridgeError(message: "抓取元数据或下载 PDF 超时", category: "network")
         case .refusedPath:
             return LocalizedBridgeError(message: "不能从受保护路径读取或写入", category: "unexpected")
+        case .disallowedURL:
+            return LocalizedBridgeError(message: "出于安全限制，不允许访问该地址或内网主机", category: "invalidFormat")
         }
     }
 
@@ -793,7 +795,7 @@ extension EditBridge {
             return reply
         case .success(let vaultRoot):
             do {
-                let service = IngestService(transport: URLSessionHTTPTransport())
+                let service = IngestService(transport: URLSessionHTTPTransport(hostValidator: .live))
                 let proposal = try await service.proposeMetadataRefresh(vaultRoot: vaultRoot, itemKey: itemKey)
                 if apply, !proposal.changes.isEmpty {
                     let store = try LibraryStore(vaultRoot: vaultRoot)
@@ -903,6 +905,7 @@ final class IngestQueueManager {
         var source: String
         var title: String
         var isBibTeX: Bool
+        var fromDeepLink: Bool
         var collectionKeys: [String]
         var tags: [String]
     }
@@ -927,6 +930,7 @@ final class IngestQueueManager {
                 source: url.path,
                 title: url.lastPathComponent,
                 isBibTeX: ext == "bib",
+                fromDeepLink: false,
                 collectionKeys: collectionKeys,
                 tags: tags
             )
@@ -936,11 +940,19 @@ final class IngestQueueManager {
         pump()
     }
 
-    func enqueueSources(_ sources: [String], collectionKeys: [String], tags: [String]) {
+    func enqueueSources(
+        _ sources: [String],
+        collectionKeys: [String],
+        tags: [String],
+        fromDeepLink: Bool = false
+    ) {
         for raw in sources {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let isBib = trimmed.lowercased().hasSuffix(".bib")
+            if fromDeepLink, !QuilloreDeepLink.isAllowedIngestSource(trimmed) {
+                continue
+            }
+            let isBib = !fromDeepLink && trimmed.lowercased().hasSuffix(".bib")
             let jobId = UUID().uuidString
             let label = URL(string: trimmed)?.lastPathComponent.isEmpty == false
                 ? (URL(string: trimmed)?.lastPathComponent ?? trimmed)
@@ -950,6 +962,7 @@ final class IngestQueueManager {
                 source: trimmed,
                 title: label,
                 isBibTeX: isBib,
+                fromDeepLink: fromDeepLink,
                 collectionKeys: collectionKeys,
                 tags: tags
             )
@@ -981,6 +994,10 @@ final class IngestQueueManager {
         }
         let vaultRoot = URL(fileURLWithPath: vaultPath, isDirectory: true)
         if spec.isBibTeX {
+            if spec.fromDeepLink {
+                emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: "外部链接不允许导入本地 BibTeX 文件")
+                return
+            }
             let outcome = await Task.detached { () -> Result<BibTeXImportSummary, Error> in
                 do {
                     let store = try LibraryStore(vaultRoot: vaultRoot)
@@ -1018,7 +1035,8 @@ final class IngestQueueManager {
                     vaultRoot: vaultRoot,
                     source: spec.source,
                     collectionKeys: spec.collectionKeys,
-                    tags: spec.tags
+                    tags: spec.tags,
+                    allowLocalFiles: !spec.fromDeepLink
                 )
                 _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
                 return .success(summary)

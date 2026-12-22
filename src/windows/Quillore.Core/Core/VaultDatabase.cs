@@ -14,7 +14,11 @@ public sealed class VaultDatabase : IDisposable
     public string VaultRoot { get; }
     public string DbPath { get; }
     private readonly SqliteConnection _conn;
+    private readonly string _readConnectionString;
     private readonly object _lock = new();
+    private readonly object _versionLock = new();
+    private SqliteConnection? _versionConn;
+    private volatile bool _disposed;
 
     public VaultDatabase(string vaultRoot)
     {
@@ -23,24 +27,66 @@ public sealed class VaultDatabase : IDisposable
         Directory.CreateDirectory(metaDir);
         DbPath = Path.Combine(metaDir, "library.sqlite");
 
-        var cs = new SqliteConnectionStringBuilder
+        var writeCs = new SqliteConnectionStringBuilder
         {
             DataSource = DbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
         }.ToString();
 
-        _conn = new SqliteConnection(cs);
+        _readConnectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Default,
+        }.ToString();
+
+        _conn = new SqliteConnection(writeCs);
         _conn.Open();
         ApplySchema();
     }
 
+    public SqliteConnection OpenReadConnection()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var conn = new SqliteConnection(_readConnectionString);
+        try
+        {
+            conn.Open();
+            using var pragma = conn.CreateCommand();
+            pragma.CommandText = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;";
+            pragma.ExecuteNonQuery();
+            return conn;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
+    }
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
+        lock (_versionLock)
+        {
+            if (_versionConn is not null)
+            {
+                _versionConn.Dispose();
+                _versionConn = null;
+            }
+        }
+
         lock (_lock)
         {
             _conn.Dispose();
+            SqliteConnection.ClearPool(_conn);
         }
+
+        using var readPoolProbe = new SqliteConnection(_readConnectionString);
+        SqliteConnection.ClearPool(readPoolProbe);
     }
 
     public string ResolveSafePath(string relPath)
@@ -263,13 +309,11 @@ END;
 
     public string GetSyncState(string key, string fallback = "")
     {
-        lock (_lock)
-        {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT value FROM sync_state WHERE key = $k";
-            cmd.Parameters.AddWithValue("$k", key);
-            return cmd.ExecuteScalar() as string ?? fallback;
-        }
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM sync_state WHERE key = $k";
+        cmd.Parameters.AddWithValue("$k", key);
+        return cmd.ExecuteScalar() as string ?? fallback;
     }
 
     public void SetSyncState(string key, string value)
@@ -356,9 +400,12 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
 
     public long GetDataVersion()
     {
-        lock (_lock)
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_versionLock)
         {
-            using var cmd = _conn.CreateCommand();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _versionConn ??= OpenReadConnection();
+            using var cmd = _versionConn.CreateCommand();
             cmd.CommandText = "PRAGMA data_version";
             var val = cmd.ExecuteScalar();
             return val is long l ? l : Convert.ToInt64(val ?? 0L);
@@ -367,189 +414,194 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
 
     public string? GetPrimaryAttachmentKey(string itemKey)
     {
-        lock (_lock)
+        using var conn = OpenReadConnection();
+        using (var cmd = conn.CreateCommand())
         {
-            using (var cmd = _conn.CreateCommand())
+            cmd.CommandText = "SELECT primary_attachment_key FROM items WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            if (cmd.ExecuteScalar() is string pk && !string.IsNullOrEmpty(pk))
             {
-                cmd.CommandText = "SELECT primary_attachment_key FROM items WHERE zotero_key = $k";
-                cmd.Parameters.AddWithValue("$k", itemKey);
-                if (cmd.ExecuteScalar() is string pk && !string.IsNullOrEmpty(pk))
-                {
-                    return pk;
-                }
+                return pk;
             }
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = @"
+        }
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
 SELECT zotero_key FROM attachments
 WHERE parent_item_key = $k AND (LOWER(content_type) = 'application/pdf' OR LOWER(filename) LIKE '%.pdf')
 ORDER BY zotero_key
 LIMIT 1";
-                cmd.Parameters.AddWithValue("$k", itemKey);
-                return cmd.ExecuteScalar() as string;
-            }
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            return cmd.ExecuteScalar() as string;
         }
     }
 
     public object GetLibrarySnapshot()
     {
-        lock (_lock)
+        using var conn = OpenReadConnection();
+        using var tx = conn.BeginTransaction(deferred: true);
+
+        var collections = new List<object>();
+        using (var cmd = conn.CreateCommand())
         {
-            var collections = new List<object>();
-            using (var cmd = _conn.CreateCommand())
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT zotero_key, name, parent_key FROM collections ORDER BY name, zotero_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                cmd.CommandText = "SELECT zotero_key, name, parent_key FROM collections ORDER BY name, zotero_key";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
+                collections.Add(new
                 {
-                    collections.Add(new
-                    {
-                        key = r.GetString(0),
-                        name = r.GetString(1),
-                        parentKey = r.IsDBNull(2) ? null : r.GetString(2),
-                    });
-                }
+                    key = r.GetString(0),
+                    name = r.GetString(1),
+                    parentKey = r.IsDBNull(2) ? null : r.GetString(2),
+                });
             }
+        }
 
-            var colMap = new Dictionary<string, List<string>>();
-            using (var cmd = _conn.CreateCommand())
+        var colMap = new Dictionary<string, List<string>>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                cmd.CommandText = "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var ik = r.GetString(0);
-                    if (!colMap.TryGetValue(ik, out var list)) colMap[ik] = list = new();
-                    list.Add(r.GetString(1));
-                }
+                var ik = r.GetString(0);
+                if (!colMap.TryGetValue(ik, out var list)) colMap[ik] = list = new();
+                list.Add(r.GetString(1));
             }
+        }
 
-            var tagMap = new Dictionary<string, List<string>>();
-            using (var cmd = _conn.CreateCommand())
+        var tagMap = new Dictionary<string, List<string>>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT item_key, tag_name FROM item_tags ORDER BY item_key, tag_name";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                cmd.CommandText = "SELECT item_key, tag_name FROM item_tags ORDER BY item_key, tag_name";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var ik = r.GetString(0);
-                    if (!tagMap.TryGetValue(ik, out var list)) tagMap[ik] = list = new();
-                    list.Add(r.GetString(1));
-                }
+                var ik = r.GetString(0);
+                if (!tagMap.TryGetValue(ik, out var list)) tagMap[ik] = list = new();
+                list.Add(r.GetString(1));
             }
+        }
 
-            var annCounts = new Dictionary<string, int>();
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = "SELECT attachment_key, COUNT(*) FROM annotations GROUP BY attachment_key";
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) annCounts[r.GetString(0)] = r.GetInt32(1);
-            }
+        var annCounts = new Dictionary<string, int>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT attachment_key, COUNT(*) FROM annotations GROUP BY attachment_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) annCounts[r.GetString(0)] = r.GetInt32(1);
+        }
 
-            var attMap = new Dictionary<string, List<object>>();
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = @"
+        var attMap = new Dictionary<string, List<object>>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = @"
 SELECT zotero_key, parent_item_key, title, filename, content_type, zotero_link_mode,
        local_state, remote_backend, url, size_bytes, page_count, last_read_page,
        last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop
 FROM attachments ORDER BY parent_item_key, filename, zotero_key";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var ak = r.GetString(0);
-                    var pk = r.GetString(1);
-                    if (!attMap.TryGetValue(pk, out var list)) attMap[pk] = list = new();
-                    var fn = r.GetString(3);
-                    list.Add(new
-                    {
-                        key = ak,
-                        title = r.IsDBNull(2) ? fn : r.GetString(2),
-                        filename = fn,
-                        contentType = r.IsDBNull(4) ? "application/pdf" : r.GetString(4),
-                        linkMode = r.IsDBNull(5) ? "imported_file" : r.GetString(5),
-                        localState = r.IsDBNull(6) ? "missing" : r.GetString(6),
-                        remoteBackend = r.IsDBNull(7) ? null : r.GetString(7),
-                        url = r.IsDBNull(8) ? null : r.GetString(8),
-                        sizeBytes = r.IsDBNull(9) ? (long?)null : r.GetInt64(9),
-                        pageCount = r.IsDBNull(10) ? (int?)null : r.GetInt32(10),
-                        annotationCount = annCounts.GetValueOrDefault(ak),
-                        lastReadPage = r.IsDBNull(11) ? (int?)null : r.GetInt32(11),
-                        lastReadScale = r.IsDBNull(12) ? (double?)null : r.GetDouble(12),
-                        lastReadZoomMode = r.IsDBNull(13) ? null : r.GetString(13),
-                        lastReadDestY = r.IsDBNull(14) ? (double?)null : r.GetDouble(14),
-                        autoCrop = r.IsDBNull(15) ? (bool?)null : r.GetInt32(15) != 0,
-                    });
-                }
-            }
-
-            var noteMap = new Dictionary<string, List<object>>();
-            using (var cmd = _conn.CreateCommand())
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                cmd.CommandText = "SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes ORDER BY parent_item_key, updated_at, zotero_key";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
+                var ak = r.GetString(0);
+                var pk = r.GetString(1);
+                if (!attMap.TryGetValue(pk, out var list)) attMap[pk] = list = new();
+                var fn = r.GetString(3);
+                list.Add(new
                 {
-                    var pk = r.GetString(0);
-                    if (!noteMap.TryGetValue(pk, out var list)) noteMap[pk] = list = new();
-                    var ms = r.GetInt64(4);
-                    var ts = ms > 10_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : DateTimeOffset.FromUnixTimeSeconds(ms);
-                    list.Add(new
-                    {
-                        key = r.GetString(1),
-                        title = r.IsDBNull(2) ? "Note" : r.GetString(2),
-                        markdown = r.IsDBNull(3) ? "" : r.GetString(3),
-                        updatedAt = ts.ToString("O"),
-                    });
-                }
+                    key = ak,
+                    title = r.IsDBNull(2) ? fn : r.GetString(2),
+                    filename = fn,
+                    contentType = r.IsDBNull(4) ? "application/pdf" : r.GetString(4),
+                    linkMode = r.IsDBNull(5) ? "imported_file" : r.GetString(5),
+                    localState = r.IsDBNull(6) ? "missing" : r.GetString(6),
+                    remoteBackend = r.IsDBNull(7) ? null : r.GetString(7),
+                    url = r.IsDBNull(8) ? null : r.GetString(8),
+                    sizeBytes = r.IsDBNull(9) ? (long?)null : r.GetInt64(9),
+                    pageCount = r.IsDBNull(10) ? (int?)null : r.GetInt32(10),
+                    annotationCount = annCounts.GetValueOrDefault(ak),
+                    lastReadPage = r.IsDBNull(11) ? (int?)null : r.GetInt32(11),
+                    lastReadScale = r.IsDBNull(12) ? (double?)null : r.GetDouble(12),
+                    lastReadZoomMode = r.IsDBNull(13) ? null : r.GetString(13),
+                    lastReadDestY = r.IsDBNull(14) ? (double?)null : r.GetDouble(14),
+                    autoCrop = r.IsDBNull(15) ? (bool?)null : r.GetInt32(15) != 0,
+                });
             }
+        }
 
-            var items = new List<object>();
-            using (var cmd = _conn.CreateCommand())
+        var noteMap = new Dictionary<string, List<object>>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes ORDER BY parent_item_key, updated_at, zotero_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                cmd.CommandText = @"
+                var pk = r.GetString(0);
+                if (!noteMap.TryGetValue(pk, out var list)) noteMap[pk] = list = new();
+                var ms = r.GetInt64(4);
+                var ts = ms > 10_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : DateTimeOffset.FromUnixTimeSeconds(ms);
+                list.Add(new
+                {
+                    key = r.GetString(1),
+                    title = r.IsDBNull(2) ? "Note" : r.GetString(2),
+                    markdown = r.IsDBNull(3) ? "" : r.GetString(3),
+                    updatedAt = ts.ToString("O"),
+                });
+            }
+        }
+
+        var items = new List<object>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = @"
 SELECT zotero_key, item_type, title, creators_json, year, venue, doi, arxiv_id,
        abstract, url, date_raw, starred, read_status, trashed_at,
        cover_annotation_key, primary_attachment_key, created_at, updated_at
 FROM items
 ORDER BY CASE WHEN year IS NULL THEN 1 ELSE 0 END, year DESC, title ASC, zotero_key ASC";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var key = r.GetString(0);
-                    items.Add(new
-                    {
-                        key,
-                        title = r.GetString(2),
-                        authors = ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3)),
-                        year = r.IsDBNull(4) ? 0 : r.GetInt32(4),
-                        venue = r.IsDBNull(5) ? "" : r.GetString(5),
-                        kind = r.GetString(1),
-                        doi = r.IsDBNull(6) ? null : r.GetString(6),
-                        arxiv = r.IsDBNull(7) ? null : r.GetString(7),
-                        abstractText = r.IsDBNull(8) ? "" : r.GetString(8),
-                        @abstract = r.IsDBNull(8) ? "" : r.GetString(8),
-                        url = r.IsDBNull(9) ? null : r.GetString(9),
-                        dateRaw = r.IsDBNull(10) ? null : r.GetString(10),
-                        starred = !r.IsDBNull(11) && r.GetInt32(11) != 0,
-                        readStatus = r.IsDBNull(12) ? "unread" : r.GetString(12),
-                        trashedAt = r.IsDBNull(13) ? (long?)null : r.GetInt64(13),
-                        coverAnnotationKey = r.IsDBNull(14) ? null : r.GetString(14),
-                        primaryAttachmentKey = r.IsDBNull(15) ? null : r.GetString(15),
-                        collectionKeys = colMap.GetValueOrDefault(key) ?? new List<string>(),
-                        tags = tagMap.GetValueOrDefault(key) ?? new List<string>(),
-                        attachments = attMap.GetValueOrDefault(key) ?? new List<object>(),
-                        notes = noteMap.GetValueOrDefault(key) ?? new List<object>(),
-                    });
-                }
-            }
-
-            return new
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
             {
-                vaultRoot = VaultRoot,
-                collections,
-                items,
-            };
+                var key = r.GetString(0);
+                items.Add(new
+                {
+                    key,
+                    title = r.GetString(2),
+                    authors = ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3)),
+                    year = r.IsDBNull(4) ? 0 : r.GetInt32(4),
+                    venue = r.IsDBNull(5) ? "" : r.GetString(5),
+                    kind = r.GetString(1),
+                    doi = r.IsDBNull(6) ? null : r.GetString(6),
+                    arxiv = r.IsDBNull(7) ? null : r.GetString(7),
+                    abstractText = r.IsDBNull(8) ? "" : r.GetString(8),
+                    @abstract = r.IsDBNull(8) ? "" : r.GetString(8),
+                    url = r.IsDBNull(9) ? null : r.GetString(9),
+                    dateRaw = r.IsDBNull(10) ? null : r.GetString(10),
+                    starred = !r.IsDBNull(11) && r.GetInt32(11) != 0,
+                    readStatus = r.IsDBNull(12) ? "unread" : r.GetString(12),
+                    trashedAt = r.IsDBNull(13) ? (long?)null : r.GetInt64(13),
+                    coverAnnotationKey = r.IsDBNull(14) ? null : r.GetString(14),
+                    primaryAttachmentKey = r.IsDBNull(15) ? null : r.GetString(15),
+                    collectionKeys = colMap.GetValueOrDefault(key) ?? new List<string>(),
+                    tags = tagMap.GetValueOrDefault(key) ?? new List<string>(),
+                    attachments = attMap.GetValueOrDefault(key) ?? new List<object>(),
+                    notes = noteMap.GetValueOrDefault(key) ?? new List<object>(),
+                });
+            }
         }
+
+        return new
+        {
+            vaultRoot = VaultRoot,
+            collections,
+            items,
+        };
     }
 
     public object SearchFts(string query, int limit = 40)
@@ -559,76 +611,72 @@ ORDER BY CASE WHEN year IS NULL THEN 1 ELSE 0 END, year DESC, title ASC, zotero_
         var terms = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .Select(t => "\"" + t.Replace("\"", "\"\"") + "\"");
         var matchExpr = string.Join(" OR ", terms);
-        lock (_lock)
-        {
-            var hits = new List<object>();
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+        using var conn = OpenReadConnection();
+        var hits = new List<object>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
 SELECT f.item_key, i.title, i.venue, i.year, bm25(fts_items) AS score
 FROM fts_items f
 JOIN items i ON i.zotero_key = f.item_key
 WHERE fts_items MATCH $q AND i.trashed_at IS NULL
 ORDER BY score ASC
 LIMIT $lim";
-            cmd.Parameters.AddWithValue("$q", matchExpr);
-            cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 200));
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+        cmd.Parameters.AddWithValue("$q", matchExpr);
+        cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 200));
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            hits.Add(new
             {
-                hits.Add(new
-                {
-                    itemKey = r.GetString(0),
-                    title = r.GetString(1),
-                    venue = r.IsDBNull(2) ? "" : r.GetString(2),
-                    year = r.IsDBNull(3) ? 0 : r.GetInt32(3),
-                    score = r.GetDouble(4),
-                });
-            }
-            return new { hits, mode = "fts5" };
+                itemKey = r.GetString(0),
+                title = r.GetString(1),
+                venue = r.IsDBNull(2) ? "" : r.GetString(2),
+                year = r.IsDBNull(3) ? 0 : r.GetInt32(3),
+                score = r.GetDouble(4),
+            });
         }
+        return new { hits, mode = "fts5" };
     }
 
     public List<object> ListAnnotations(string attachmentKey)
     {
-        lock (_lock)
-        {
-            var list = new List<object>();
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+        using var conn = OpenReadConnection();
+        var list = new List<object>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
 SELECT zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index, sync_state, updated_at
 FROM annotations WHERE attachment_key = $ak ORDER BY page_index, sort_index, zotero_key";
-            cmd.Parameters.AddWithValue("$ak", attachmentKey);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+        cmd.Parameters.AddWithValue("$ak", attachmentKey);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var posJson = r.IsDBNull(6) ? "{}" : r.GetString(6);
+            object? rects = Array.Empty<object>();
+            string pageLabel = (r.GetInt32(3) + 1).ToString();
+            try
             {
-                var posJson = r.IsDBNull(6) ? "{}" : r.GetString(6);
-                object? rects = Array.Empty<object>();
-                string pageLabel = (r.GetInt32(3) + 1).ToString();
-                try
-                {
-                    using var doc = JsonDocument.Parse(posJson);
-                    if (doc.RootElement.TryGetProperty("rects", out var rv)) rects = rv.Clone();
-                    if (doc.RootElement.TryGetProperty("pageLabel", out var lv) && lv.ValueKind == JsonValueKind.String)
-                        pageLabel = lv.GetString() ?? pageLabel;
-                }
-                catch { }
-                list.Add(new
-                {
-                    key = r.GetString(0),
-                    type = r.GetString(1),
-                    color = r.GetString(2),
-                    pageIndex = r.GetInt32(3),
-                    text = r.IsDBNull(4) ? "" : r.GetString(4),
-                    comment = r.IsDBNull(5) ? "" : r.GetString(5),
-                    rects,
-                    pageLabel,
-                    sortIndex = r.IsDBNull(7) ? "" : r.GetString(7),
-                    syncState = r.GetString(8),
-                    updatedAt = r.GetInt64(9),
-                });
+                using var doc = JsonDocument.Parse(posJson);
+                if (doc.RootElement.TryGetProperty("rects", out var rv)) rects = rv.Clone();
+                if (doc.RootElement.TryGetProperty("pageLabel", out var lv) && lv.ValueKind == JsonValueKind.String)
+                    pageLabel = lv.GetString() ?? pageLabel;
             }
-            return list;
+            catch { }
+            list.Add(new
+            {
+                key = r.GetString(0),
+                type = r.GetString(1),
+                color = r.GetString(2),
+                pageIndex = r.GetInt32(3),
+                text = r.IsDBNull(4) ? "" : r.GetString(4),
+                comment = r.IsDBNull(5) ? "" : r.GetString(5),
+                rects,
+                pageLabel,
+                sortIndex = r.IsDBNull(7) ? "" : r.GetString(7),
+                syncState = r.GetString(8),
+                updatedAt = r.GetInt64(9),
+            });
         }
+        return list;
     }
 
     public object CreateAnnotation(JsonElement p)
@@ -727,30 +775,26 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
 
     public string? GetAttachmentRelPath(string attachmentKey)
     {
-        lock (_lock)
-        {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT rel_path FROM attachments WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$k", attachmentKey);
-            return cmd.ExecuteScalar() as string;
-        }
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT rel_path FROM attachments WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        return cmd.ExecuteScalar() as string;
     }
 
     public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256) GetAttachmentBlobInfo(string attachmentKey)
     {
-        lock (_lock)
-        {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256 FROM attachments WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$k", attachmentKey);
-            using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (null, null, null, null);
-            return (
-                r.IsDBNull(0) ? null : r.GetString(0),
-                r.IsDBNull(1) ? null : r.GetString(1),
-                r.IsDBNull(2) ? null : r.GetString(2),
-                r.IsDBNull(3) ? null : r.GetString(3));
-        }
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256 FROM attachments WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return (null, null, null, null);
+        return (
+            r.IsDBNull(0) ? null : r.GetString(0),
+            r.IsDBNull(1) ? null : r.GetString(1),
+            r.IsDBNull(2) ? null : r.GetString(2),
+            r.IsDBNull(3) ? null : r.GetString(3));
     }
 
     public (string Key, string Name, string? ParentKey) CreateCollectionTuple(string name, string? parentKey)

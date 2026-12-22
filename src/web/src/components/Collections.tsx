@@ -29,7 +29,7 @@ import {
   toggleIncludeSubcollections,
   trashedCount,
 } from "../library"
-import { itemsSignal, libraryPhase, vaultName } from "../library-data"
+import { libraryPhase, vaultName } from "../library-data"
 import {
   accountStatus,
   clearTagFilters,
@@ -209,6 +209,7 @@ function NavRow({
   const drop = collectionDrop.value
   const targeted = drop?.key === id
   const bibRule = autoExportBibRules.value.find((r) => r.collectionKey === id && r.enabled) ?? null
+  const trashCount = id === "trash" ? trashedCount() : 0
   return (
     <div
       className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
@@ -282,7 +283,7 @@ function NavRow({
         {bibRule ? <span className="bib-bound-dot" title={bibRule.outputPath} aria-label={bibRule.outputPath} /> : null}
         {targeted ? <span className="drop-hint">{drop?.move ? t("dropMove") : t("dropAdd")}</span> : null}
         {id === "trash" ? (
-          trashedCount() > 0 ? <span className="nav-count warn">{trashedCount()}</span> : null
+          trashCount > 0 ? <span className="nav-count warn">{trashCount}</span> : null
         ) : (
           <span className="nav-count">{collectionCount(id)}</span>
         )}
@@ -507,7 +508,7 @@ export function Collections() {
   const recursive = includeSubcollections.value
   const version = shellVersion.value
   const phase = libraryPhase.value
-  const count = itemsSignal.value.filter((item) => item.trashedAt == null).length
+  const count = collectionCount("all")
 
   useEffect(() => {
     if (!bridgeAvailable()) return

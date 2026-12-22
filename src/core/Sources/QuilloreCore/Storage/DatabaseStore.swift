@@ -140,6 +140,7 @@ public final class DatabaseStore: Sendable {
             PRIMARY KEY (collection_key, item_key)
         )
         """,
+        "CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_key)",
         """
         CREATE TABLE IF NOT EXISTS tags (
             name TEXT PRIMARY KEY
@@ -192,6 +193,7 @@ public final class DatabaseStore: Sendable {
             updated_at INTEGER NOT NULL
         )
         """,
+        "CREATE INDEX IF NOT EXISTS idx_notes_parent ON notes(parent_item_key)",
         """
         CREATE TABLE IF NOT EXISTS annotations (
             zotero_key TEXT PRIMARY KEY,
@@ -211,6 +213,7 @@ public final class DatabaseStore: Sendable {
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_annotations_attachment ON annotations(attachment_key, page_index)",
+        "CREATE INDEX IF NOT EXISTS idx_annotations_parent ON annotations(parent_item_key)",
         """
         CREATE TABLE IF NOT EXISTS chunks (
             chunk_id TEXT PRIMARY KEY,
