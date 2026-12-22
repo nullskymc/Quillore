@@ -121,7 +121,7 @@ public static class CliPathInstaller
             trimmed = trimmed[1..^1].Trim();
         }
 
-        if (string.IsNullOrWhiteSpace(trimmed)) return null;
+        if (string.IsNullOrWhiteSpace(trimmed) || trimmed.IndexOf('\0') >= 0) return null;
 
         try
         {
