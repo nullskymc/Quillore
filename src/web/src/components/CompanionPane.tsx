@@ -20,10 +20,8 @@ import {
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import { compactNoteLabel, NotionNoteEditor } from "./NotionNoteEditor"
-import { PaneErrorBoundary } from "./PaneErrorBoundary"
-
-export { compactNoteLabel }
+import type { NotionNoteEditor as NotionNoteEditorComponent } from "./NotionNoteEditor"
+import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 
 type MetadataDiff = {
   field: string
@@ -51,9 +49,11 @@ export function CompanionPane({
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
 }) {
-  if (!companionOpen.value) return null
-
+  const isOpen = companionOpen.value
   const activeTab = companionTab.value
+  const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
+  const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
+  const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
   const [wikiTooltip, setWikiTooltip] = useState<{
     key: string
     title: string
@@ -68,9 +68,31 @@ export function CompanionPane({
   const [refreshNote, setRefreshNote] = useState<string | null>(null)
 
   useEffect(() => {
+    if (!isOpen || activeTab !== "notes" || NoteEditorMod || noteEditorLoadError) return
+    let cancelled = false
+    void import("./NotionNoteEditor")
+      .then((m) => {
+        if (!cancelled) {
+          setNoteEditorLoadError(null)
+          setNoteEditorMod(() => m.NotionNoteEditor)
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        console.error("[Quillore ErrorBoundary:NotionNoteEditor] Failed to load NotionNoteEditor", error)
+        setNoteEditorLoadError(error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen, activeTab, NoteEditorMod, noteEditorLoadError, noteEditorImportAttempt])
+
+  useEffect(() => {
     setRefreshPreview(null)
     setRefreshNote(null)
   }, [item.key])
+
+  if (!isOpen) return null
 
   async function checkPublishedMetadata() {
     if (!bridgeAvailable()) {
@@ -143,15 +165,30 @@ export function CompanionPane({
 
       {activeTab === "notes" ? (
         <PaneErrorBoundary key={activeTab} paneName="NotionNoteEditor">
-          <NotionNoteEditor
-            item={item}
-            attachmentKey={attachmentKey}
-            currentPage={currentPage}
-            paneWidth={width}
-            onJumpPage={onJumpPage}
-            onFocusAnnotation={onFocusAnnotation}
-            onWikiTooltip={setWikiTooltip}
-          />
+          {noteEditorLoadError ? (
+            <PaneErrorFallback
+              paneName="NotionNoteEditor"
+              error={noteEditorLoadError}
+              onRetry={() => {
+                setNoteEditorLoadError(null)
+                setNoteEditorImportAttempt((attempt) => attempt + 1)
+              }}
+            />
+          ) : NoteEditorMod ? (
+            <NoteEditorMod
+              item={item}
+              attachmentKey={attachmentKey}
+              currentPage={currentPage}
+              paneWidth={width}
+              onJumpPage={onJumpPage}
+              onFocusAnnotation={onFocusAnnotation}
+              onWikiTooltip={setWikiTooltip}
+            />
+          ) : (
+            <div className="reader-loading">
+              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            </div>
+          )}
         </PaneErrorBoundary>
       ) : (
         <div className="overview-pane scroll">
