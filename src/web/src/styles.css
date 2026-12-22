@@ -1134,6 +1134,7 @@ button.disclosure:hover { color: var(--text); }
   border: 1px solid var(--hairline-strong);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22), 0 4px 16px rgba(0, 0, 0, 0.10);
   animation: palettePopIn 160ms var(--ease-enter-snappy, ease-out) both;
+  outline: none;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -3023,6 +3024,7 @@ a.wiki-link:hover {
   max-height: 84vh;
   display: flex;
   flex-direction: column;
+  outline: none;
 }
 .conflicts-title-row {
   display: flex;

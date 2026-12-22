@@ -17,7 +17,8 @@ import {
   standaloneMode,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
-import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { CloseIcon, DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { ModalDialog } from "./ModalDialog"
 
 type QuickAction = {
   id: string
@@ -101,10 +102,6 @@ export function CommandPalette() {
     setError(null)
     setActiveIndex(0)
     lastPointerRef.current = null
-    requestAnimationFrame(() => {
-      inputRef.current?.focus()
-      inputRef.current?.select()
-    })
   }, [open])
 
   const trimmed = input.trim()
@@ -288,12 +285,6 @@ export function CommandPalette() {
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault()
-      event.stopPropagation()
-      close()
-      return
-    }
     if (event.key === "ArrowDown") {
       event.preventDefault()
       event.stopPropagation()
@@ -307,6 +298,7 @@ export function CommandPalette() {
       return
     }
     if (event.key === "Enter") {
+      if (event.target instanceof HTMLButtonElement) return
       const target = entries[safeActiveIndex]
       if (!target) return
       event.preventDefault()
@@ -316,20 +308,17 @@ export function CommandPalette() {
   }
 
   return (
-    <div
-      className="palette-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close()
-      }}
+    <ModalDialog
+      open={open}
+      onClose={close}
+      backdropClassName="palette-backdrop"
+      backdropRole="presentation"
+      dialogClassName="palette-sheet"
+      ariaLabel={t("commandPaletteAria")}
+      initialFocusRef={inputRef}
+      selectInitialFocus
+      onDialogKeyDown={handleKeyDown}
     >
-      <div
-        className="palette-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("commandPaletteAria")}
-        onKeyDown={handleKeyDown}
-      >
         <div className="palette-input-row">
           <SearchIcon size={16} />
           <input
@@ -360,6 +349,15 @@ export function CommandPalette() {
               ))}
             </div>
           ) : null}
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t("close")}
+            title={`${t("close")} (Esc)`}
+            onClick={close}
+          >
+            <CloseIcon size={14} />
+          </button>
         </div>
 
         <div className="palette-results scroll" ref={listRef}>
@@ -468,7 +466,6 @@ export function CommandPalette() {
           </span>
           {loading && entries.length > 0 ? <span className="palette-status">{t("searching")}</span> : null}
         </footer>
-      </div>
-    </div>
+    </ModalDialog>
   )
 }
