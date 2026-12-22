@@ -17,11 +17,7 @@ export async function copyToClipboard(text: string): Promise<void> {
   }
 }
 
-export function safeExternalUrl(url?: string | null): string | null {
-  const trimmed = url?.trim()
-  if (!trimmed) return null
-  return /^https?:\/\//i.test(trimmed) ? trimmed : null
-}
+export { safeExternalUrl } from "../external-url"
 
 export function DownloadPanel({
   title,
