@@ -89,7 +89,8 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
             self = .search(query: query, mode: mode, collection: collection, tag: tag)
 
         case "ingest":
-            guard let source = value("source") ?? value("url") else {
+            guard let source = value("source") ?? value("url"),
+                  Self.isAllowedIngestSource(source) else {
                 return nil
             }
             let collection = value("col") ?? value("collection")
@@ -200,6 +201,20 @@ public enum QuilloreDeepLink: Equatable, Hashable, Sendable, Codable {
             ]
             if let collection { payload["collection"] = collection }
             return payload
+        }
+    }
+
+    /// Returns `true` only for remote/identifier ingest sources (`http`, `https`, DOI, or arXiv).
+    /// Rejects `file://` URLs, `.bib` paths, and raw filesystem paths.
+    public static func isAllowedIngestSource(_ raw: String) -> Bool {
+        guard let parsed = try? IngestSource.parse(raw, allowLocalFiles: false) else {
+            return false
+        }
+        switch parsed {
+        case .arxiv, .doi, .url:
+            return true
+        case .localPDF:
+            return false
         }
     }
 

@@ -10,7 +10,7 @@ public enum IngestSource: Equatable, Sendable {
     case localPDF(URL)
     case url(URL)
 
-    public static func parse(_ raw: String) throws -> IngestSource {
+    public static func parse(_ raw: String, allowLocalFiles: Bool = true) throws -> IngestSource {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw IngestError.unrecognizedInput(raw)
@@ -34,20 +34,24 @@ public enum IngestSource: Equatable, Sendable {
             return source
         }
         if looksLikeBareHost(trimmed) {
-            return try parse("https://\(trimmed)")
+            return try parse("https://\(trimmed)", allowLocalFiles: allowLocalFiles)
         }
         if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() {
             switch scheme {
             case "http", "https":
-                guard url.host != nil else { throw IngestError.unrecognizedInput(trimmed) }
+                guard let host = url.host, !host.isEmpty else { throw IngestError.unrecognizedInput(trimmed) }
                 if let specific = classifyHTTP(url) { return specific }
                 return .url(url)
             case "file":
+                guard allowLocalFiles else { throw IngestError.unrecognizedInput(trimmed) }
                 let path = url.path.isEmpty ? trimmed : url.path
                 return try classifyFile(path, display: trimmed)
             default:
                 throw IngestError.unrecognizedInput(trimmed)
             }
+        }
+        guard allowLocalFiles else {
+            throw IngestError.unrecognizedInput(trimmed)
         }
         return try classifyFile(trimmed, display: trimmed)
     }

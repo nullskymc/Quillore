@@ -1845,7 +1845,8 @@ extension LibraryStore {
         vaultRoot: URL,
         source: String,
         collectionKeys: [String],
-        tags: [String]
+        tags: [String],
+        allowLocalFiles: Bool = true
     ) async throws -> IngestedItemSummary {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
@@ -1857,8 +1858,9 @@ extension LibraryStore {
             throw LibraryError.invalidArgument("请输入 DOI、arXiv ID、URL 或本地 PDF 路径")
         }
 
-        let service = IngestService(transport: URLSessionHTTPTransport())
-        let candidate = try await service.fetch(trimmed)
+        let parsedSource = try IngestSource.parse(trimmed, allowLocalFiles: allowLocalFiles)
+        let service = IngestService(transport: URLSessionHTTPTransport(hostValidator: .live))
+        let candidate = try await service.fetch(parsedSource)
 
         var downloadedURL: URL?
         if case .remote(let remote) = candidate.pdf {

@@ -44,7 +44,7 @@ struct IngestCommand: AsyncParsableCommand {
     private func execute() async throws {
         let store = try LibraryCLI.open(global.vault)
         let service = IngestService(
-            transport: URLSessionHTTPTransport(),
+            transport: URLSessionHTTPTransport(hostValidator: .live),
             options: IngestOptions(offline: offline)
         )
         let candidate = try await service.fetch(source)
