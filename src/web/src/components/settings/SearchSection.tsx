@@ -347,14 +347,14 @@ function LocalModelTab({
                 <div className="s-progress-track">
                   <div className="s-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
                 </div>
-                <p className="s-row-desc" style={{ marginTop: 0 }}>
+                <p className="s-row-desc s-mt-0">
                   {modelProgressText(progress)}
                 </p>
               </div>
             ) : null}
           </div>
 
-          <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+          <dl className="s-facts s-hairline-top">
             <FactRow label={t("modelLabel")} value={view.embedderID} mono />
             <FactRow
               label={t("directoryLabel")}
@@ -419,7 +419,7 @@ function LocalModelTab({
             disabled={busy !== null}
           />
         </label>
-        <div style={{ marginTop: "10px" }}>
+        <div className="s-mt-md">
           <label className="s-check">
             <input
               type="checkbox"
@@ -531,7 +531,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
               <div className="s-progress-track">
                 <div className="s-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
               </div>
-              <p className="s-row-desc" style={{ marginTop: 0 }}>
+              <p className="s-row-desc s-mt-0">
                 {t("vectorIndexIndexing", doneCount, progress.total, progress.currentTitle ?? "…")}
               </p>
             </div>
@@ -539,7 +539,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
         </div>
 
         {indexStatus ? (
-          <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+          <dl className="s-facts s-hairline-top">
             <FactRow
               label={t("vectorIndexPapersLabel")}
               value={`${indexStatus.indexedAttachments} / ${indexStatus.totalLocalPdfs}`}
@@ -716,7 +716,7 @@ function RemoteClientTab({
           </SettingRow>
 
           {showConfigFields ? (
-            <div className="s-card-body" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+            <div className="s-card-body s-hairline-top">
               <label className="s-field">
                 <span className="s-field-label">{t("remoteUrlLabel")}</span>
                 <input
@@ -731,12 +731,12 @@ function RemoteClientTab({
                     setUrl((e.currentTarget as HTMLInputElement).value)
                   }}
                 />
-                <span className="s-field-hint" style={{ display: "block" }}>
+                <span className="s-field-hint s-block">
                   {t("remoteHostUrlHint")}
                 </span>
               </label>
 
-              <div className="s-form-grid-token" style={{ marginTop: "12px" }}>
+              <div className="s-form-grid-token s-mt-lg">
                 <label className="s-field">
                   <span className="s-field-label">{t("remoteTokenLabel")}</span>
                   <div className="s-input-row">
@@ -1013,7 +1013,7 @@ function HostServiceTab({
           </div>
 
           {host.installed ? (
-            <dl className="s-facts" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+            <dl className="s-facts s-hairline-top">
               <FactRow
                 label="LaunchAgent"
                 value={host.plistPath}
@@ -1130,7 +1130,7 @@ function HostServiceTab({
           </dl>
 
           {confirmRotate ? (
-            <div className="s-card-body" style={{ borderTop: "0.5px solid var(--hairline)" }}>
+            <div className="s-card-body s-hairline-top">
               <ConfirmBox
                 message={t("remoteRotateConfirm")}
                 confirmLabel={t("remoteRotateConfirmBtn")}

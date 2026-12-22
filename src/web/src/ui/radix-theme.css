@@ -10,9 +10,7 @@
   --cursor-menu-item: pointer;
   --cursor-checkbox: pointer;
   --cursor-switch: pointer;
-  --radius-1: 5px;
-  --radius-2: 6px;
-  --radius-3: 8px;
+  /* Shared --radius-1..5 and --radius-pill tokens are defined in ../tokens.css */
   --gray-a4: rgba(0, 0, 0, 0.08);
   --gray-a5: rgba(0, 0, 0, 0.12);
 }

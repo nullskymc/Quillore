@@ -63,7 +63,7 @@
   flex: none;
   display: grid;
   place-items: center;
-  border-radius: 5px;
+  border-radius: var(--radius-1);
   color: var(--text-3);
 }
 
@@ -86,7 +86,7 @@
   justify-content: space-between;
   gap: 6px;
   padding: 5px 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   color: var(--text-2);
   font-size: 12px;
   line-height: 1.38;

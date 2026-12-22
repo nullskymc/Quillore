@@ -325,7 +325,7 @@ export function AccountSection({
       </SettingsGroup>
 
       <Disclosure summary={t("accountAdvancedSummary")} open={advancedOpen} onToggle={setAdvancedOpen}>
-        <p className="s-row-desc" style={{ marginTop: 0, marginBottom: "12px" }}>
+        <p className="s-row-desc s-mt-0 s-mb-lg">
           {t("accountAdvancedDesc")}
         </p>
 
@@ -363,7 +363,7 @@ export function AccountSection({
           </label>
         </div>
 
-        <div className="settings-actions" style={{ marginTop: "10px", marginBottom: "18px" }}>
+        <div className="settings-actions s-mt-md s-mb-xl">
           <button type="button" className="tool-btn" disabled={locked || busy !== null} onClick={() => void savePg()}>
             {busy === "savePg" ? t("savingClient") : t("saveChangesBtn")}
           </button>
@@ -388,7 +388,7 @@ export function AccountSection({
 
         <div className="s-divider-subtle" />
 
-        <p className="s-row-desc" style={{ marginTop: "14px", marginBottom: "10px" }}>
+        <p className="s-row-desc s-mt-xl s-mb-md">
           {t("driveSecretNote")}
         </p>
         <div className="s-form-grid-2">
@@ -418,7 +418,7 @@ export function AccountSection({
             />
           </label>
         </div>
-        <div className="settings-actions" style={{ marginTop: "10px" }}>
+        <div className="settings-actions s-mt-md">
           <button
             type="button"
             className="tool-btn"

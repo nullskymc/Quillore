@@ -39,7 +39,7 @@
   text-align: left;
   margin-bottom: 8px;
   padding: 10px 11px;
-  border-radius: 9px;
+  border-radius: var(--radius-3);
   background: var(--raised);
   box-shadow: var(--shadow-raised);
   color: var(--text);
@@ -54,7 +54,7 @@
 .ann-row-bar {
   width: 3px;
   flex: none;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--ann-color);
 }
 
@@ -96,7 +96,7 @@
 .ann-row-page {
   display: inline-block;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-1);
   background: var(--well);
   color: var(--text-2);
   font-family: var(--mono);
@@ -121,7 +121,7 @@
 .pdf-dl-card {
   width: min(420px, 100%);
   padding: 22px 22px 18px;
-  border-radius: 14px;
+  border-radius: var(--radius-5);
   background: var(--raised);
   box-shadow: var(--shadow-raised);
   text-align: left;
@@ -156,7 +156,7 @@
 .ann-progress {
   margin-top: 16px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--well);
   overflow: hidden;
 }
@@ -216,7 +216,7 @@
 .pdf-js-toolbar {
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: var(--z-sticky);
   flex: none;
   display: flex;
   flex-wrap: wrap;
@@ -224,10 +224,10 @@
   justify-content: space-between;
   gap: 8px;
   padding: 6px 10px;
-  background: var(--surface, var(--list));
-  border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.18));
+  background: var(--list);
+  border-bottom: 1px solid var(--hairline-strong);
   font-size: 12px;
-  color: var(--text-2, inherit);
+  color: var(--text-2);
   user-select: none;
 }
 
@@ -240,7 +240,7 @@
 .pdf-js-btn {
   appearance: none;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   padding: 3px 9px;
   font: inherit;
   color: inherit;
@@ -250,12 +250,12 @@
 }
 
 .pdf-js-btn:hover:not(:disabled) {
-  background: var(--raised-hover, rgba(127, 127, 127, 0.22));
+  background: var(--hover);
 }
 
 .pdf-js-btn.is-active {
-  background: var(--accent, #2563eb);
-  color: #fff;
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .pdf-js-btn:disabled {
@@ -273,10 +273,10 @@
 .pdf-js-page-input {
   width: 42px;
   padding: 2px 5px;
-  border: 1px solid var(--line, rgba(127, 127, 127, 0.25));
-  border-radius: 5px;
-  background: var(--canvas, transparent);
-  color: var(--text, inherit);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-1);
+  background: var(--reader);
+  color: var(--text);
   font: inherit;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -293,10 +293,10 @@
 .pdf-js-find-input {
   width: 150px;
   padding: 3px 8px;
-  border: 1px solid var(--line, rgba(127, 127, 127, 0.25));
-  border-radius: 6px;
-  background: var(--canvas, transparent);
-  color: var(--text, inherit);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-2);
+  background: var(--reader);
+  color: var(--text);
   font: inherit;
 }
 
@@ -309,14 +309,14 @@
 .pdf-js-swatch {
   width: 14px;
   height: 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 1.5px solid rgba(0, 0, 0, 0.22);
   padding: 0;
   cursor: pointer;
 }
 
 .pdf-js-swatch.is-selected {
-  outline: 2px solid var(--accent, #2563eb);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
@@ -333,8 +333,8 @@
   width: 240px;
   min-height: 0;
   overflow: auto;
-  border-right: 1px solid var(--line, rgba(127, 127, 127, 0.18));
-  background: var(--surface, var(--list));
+  border-right: 1px solid var(--hairline-strong);
+  background: var(--list);
   padding: 8px;
   font-size: 12px;
 }
@@ -371,7 +371,7 @@
   gap: 6px;
   text-align: left;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-1);
   padding: 4px 6px;
   background: transparent;
   color: inherit;
@@ -420,7 +420,7 @@
 .pdf-js-page-slot {
   position: relative;
   flex: none;
-  background: #fff;
+  background: var(--paper-surface);
   box-shadow: 0 1px 5px rgba(0, 0, 0, 0.18);
 }
 
@@ -455,7 +455,7 @@
 .pdf-js-highlight {
   opacity: 0.34;
   mix-blend-mode: multiply;
-  border-radius: 2px;
+  border-radius: var(--radius-1);
 }
 
 .pdf-js-text-layer {
@@ -484,7 +484,7 @@
 
 .pdf-js-text-layer .pdf-js-find-match {
   background: rgba(255, 212, 0, 0.42);
-  border-radius: 2px;
+  border-radius: var(--radius-1);
 }
 
 .pdf-js-text-layer .pdf-js-find-match-active {

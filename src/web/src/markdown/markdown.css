@@ -64,13 +64,13 @@
 .md strong { font-weight: 600; }
 .md blockquote { padding: 0 0 0 12px; border-left: 2px solid var(--border-strong); color: var(--text-2); }
 .md hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
-.md img { max-width: 100%; border-radius: 8px; }
+.md img { max-width: 100%; border-radius: var(--radius-3); }
 .md code { font-family: var(--mono); font-size: 0.88em; }
-.md :not(pre) > code { background: var(--fill); border-radius: 5px; padding: 1.5px 5px; }
+.md :not(pre) > code { background: var(--fill); border-radius: var(--radius-1); padding: 1.5px 5px; }
 
 .md .code-block {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-4);
   background: var(--code-bg);
   overflow: hidden;
 }
@@ -93,7 +93,7 @@
   place-items: center;
   width: 22px;
   height: 22px;
-  border-radius: 5px;
+  border-radius: var(--radius-1);
   padding: 0;
   opacity: 0;
   transition: opacity 0.12s, background 0.12s, color 0.12s;
@@ -148,7 +148,7 @@
   position: absolute;
   top: 4px;
   right: 6px;
-  z-index: 2;
+  z-index: var(--z-base);
   display: grid;
   place-items: center;
   width: 22px;
@@ -157,7 +157,7 @@
   padding: 0;
   box-sizing: border-box;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-2);
   background: color-mix(in srgb, var(--raised-strong) 82%, transparent);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
