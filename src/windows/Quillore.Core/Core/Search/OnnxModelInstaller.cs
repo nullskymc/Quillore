@@ -63,7 +63,7 @@ public sealed class OnnxModelInstaller
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromHours(1) };
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.9.0");
+            _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.9.1");
         }
         _expectedModelSha256 = expectedModelSha256;
         _expectedTokenizerSha256 = expectedTokenizerSha256;
