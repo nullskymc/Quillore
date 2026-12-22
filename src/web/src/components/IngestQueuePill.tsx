@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks"
 import { t } from "../i18n"
 import { enterStudio, ingestJobs } from "../state"
 import type { IngestJob } from "../types"
+import { DisclosureButton } from "./AriaPrimitives"
 import { CheckIcon, CloseIcon, SyncIcon } from "./Icons"
 
 function statusLabel(status: IngestJob["status"]): string {
@@ -40,7 +41,7 @@ export function IngestQueuePill() {
   return (
     <div className="ingest-pill-wrap" aria-live="polite">
       {expanded ? (
-        <div className="ingest-drawer" role="region" aria-label={t("ingestQueueTitle")}>
+        <div id="ingest-queue-drawer" className="ingest-drawer" role="region" aria-label={t("ingestQueueTitle")}>
           <header className="ingest-drawer-head">
             <span>{t("ingestQueueTitle")}</span>
             <div className="ingest-drawer-actions">
@@ -92,7 +93,12 @@ export function IngestQueuePill() {
         </div>
       ) : null}
 
-      <button type="button" className="ingest-pill" onClick={() => setExpanded((v) => !v)}>
+      <DisclosureButton
+        className="ingest-pill"
+        expanded={expanded}
+        controls="ingest-queue-drawer"
+        onClick={() => setExpanded((v) => !v)}
+      >
         {activeCount > 0 ? (
           <SyncIcon size={13} className="spin" />
         ) : (
@@ -105,7 +111,7 @@ export function IngestQueuePill() {
               ? `${t("ingestStatusDone")} ${doneCount} / ${t("ingestStatusFailed")} ${failedCount}`
               : latest?.title || `${t("ingestStatusDone")} (${doneCount})`}
         </span>
-      </button>
+      </DisclosureButton>
     </div>
   )
 }

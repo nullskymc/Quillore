@@ -1,4 +1,5 @@
 import { Button, IconButton } from "@radix-ui/themes"
+import type { JSX } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
@@ -14,6 +15,7 @@ import {
   enterStudio,
 } from "../state"
 import type { LibraryItem, Note } from "../types"
+import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
 import {
@@ -94,12 +96,15 @@ export function NotionNoteEditor({
   const [autoSaveState, setAutoSaveState] = useState<"idle" | "saving" | "saved">("idle")
   const [copiedAll, setCopiedAll] = useState(false)
   const [outlineOpen, setOutlineOpen] = useState(false)
+  const [outlineFocusIdx, setOutlineFocusIdx] = useState(0)
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null)
   const [menuIndex, setMenuIndex] = useState(0)
 
   const liveEditorRef = useRef<LiveMarkdownEditorHandle>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
   const outlineWrapRef = useRef<HTMLDivElement>(null)
+  const outlineTriggerRef = useRef<HTMLButtonElement>(null)
+  const outlineItemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const saveTimerRef = useRef<number>(0)
   const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
   const activeTargetRef = useRef<{ itemKey: string; noteKey: string | null }>({
@@ -147,9 +152,11 @@ export function NotionNoteEditor({
     }
   }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew])
 
-  // Close outline popover on outside click
+  // Close outline popover on outside click and focus first item on open
   useEffect(() => {
     if (!outlineOpen) return
+    setOutlineFocusIdx(0)
+    outlineItemRefs.current[0]?.focus()
     const onDown = (event: MouseEvent) => {
       if (outlineWrapRef.current && !outlineWrapRef.current.contains(event.target as Node)) {
         setOutlineOpen(false)
@@ -1016,35 +1023,71 @@ export function NotionNoteEditor({
             <>
               <div ref={outlineWrapRef} className="notion-outline-wrap">
                 <IconButton
+                  ref={outlineTriggerRef}
                   type="button"
                   size="1"
                   variant={outlineOpen ? "soft" : "ghost"}
                   color={outlineOpen ? "indigo" : "gray"}
                   title={isZh ? "笔记目录" : "Note Outline"}
                   aria-label={isZh ? "笔记目录" : "Note Outline"}
+                  aria-haspopup="menu"
                   aria-expanded={outlineOpen}
+                  aria-controls="notion-outline-menu"
                   disabled={outline.length === 0}
                   onClick={() => setOutlineOpen((v) => !v)}
                 >
                   <OutlineIcon size={13} />
                 </IconButton>
                 {outlineOpen && outline.length > 0 ? (
-                  <div className="notion-outline-popover" role="menu">
+                  <div
+                    id="notion-outline-menu"
+                    className="notion-outline-popover"
+                    role="menu"
+                    aria-label={isZh ? "笔记目录" : "Note Outline"}
+                    onKeyDown={(event: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
+                      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+                      if (event.key === "Escape") {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setOutlineOpen(false)
+                        outlineTriggerRef.current?.focus()
+                        return
+                      }
+                      const safeIdx = Math.min(outlineFocusIdx, Math.max(0, outline.length - 1))
+                      const nextIdx = computeRovingIndex(safeIdx, outline.length, event.key, {
+                        orientation: "vertical",
+                      })
+                      if (nextIdx === null) return
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setOutlineFocusIdx(nextIdx)
+                      outlineItemRefs.current[nextIdx]?.focus()
+                    }}
+                  >
                     <div className="notion-popover-head">
                       <span>{isZh ? "笔记目录" : "Table of Contents"}</span>
                       <span className="notion-popover-kbd">{outline.length}</span>
                     </div>
                     <div className="notion-outline-list">
-                      {outline.map((h) => (
-                        <button
-                          key={`${h.line}-${h.index}`}
-                          type="button"
-                          className={`notion-outline-item level-${h.level}`}
-                          onClick={() => jumpToHeading(h)}
-                        >
-                          {h.text}
-                        </button>
-                      ))}
+                      {outline.map((h, idx) => {
+                        const safeFocusIdx = Math.min(outlineFocusIdx, Math.max(0, outline.length - 1))
+                        return (
+                          <button
+                            key={`${h.line}-${h.index}`}
+                            ref={(el) => {
+                              outlineItemRefs.current[idx] = el
+                            }}
+                            type="button"
+                            role="menuitem"
+                            tabIndex={idx === safeFocusIdx ? 0 : -1}
+                            className={`notion-outline-item level-${h.level}`}
+                            onFocus={() => setOutlineFocusIdx(idx)}
+                            onClick={() => jumpToHeading(h)}
+                          >
+                            {h.text}
+                          </button>
+                        )
+                      })}
                     </div>
                   </div>
                 ) : null}
