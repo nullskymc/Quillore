@@ -339,6 +339,485 @@ final class AttachmentFileSyncTests: XCTestCase {
             XCTAssertEqual(error.description, "未登录 Google Drive")
         }
     }
+
+    func testUnchangedPresentFileSkipsHashingAndBackfillsLocalMtime() async throws {
+        let box = try BlobSyncFixture.make()
+        let file = try BlobSyncFixture.addItem(box, itemKey: "ITEMKEY1", attachmentKey: "ATTKEY01")
+        let expectedMetadata = try AttachmentBytes.fileMetadata(file)
+
+        let first = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(first.uploaded, 1)
+        XCTAssertEqual(first.failed, [])
+        let afterFirst = try BlobSyncFixture.attachment(box, key: "ATTKEY01")
+        XCTAssertEqual(afterFirst["local_mtime"] as Int64?, expectedMetadata.mtimeMillis)
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let steady = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(steady.uploaded, 0)
+        XCTAssertEqual(steady.failed, [])
+        XCTAssertEqual(recorder.calls, 0)
+        XCTAssertEqual(recorder.bytesHashed, 0)
+
+        // Simulate existing vault after schema upgrade with NULL local_mtime.
+        try box.store.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_mtime = NULL WHERE zotero_key = ?", arguments: ["ATTKEY01"])
+        }
+        recorder.reset()
+
+        let backfill = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(backfill.uploaded, 0)
+        XCTAssertEqual(backfill.failed, [])
+        XCTAssertEqual(recorder.calls, 1)
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "ATTKEY01")["local_mtime"] as Int64?, expectedMetadata.mtimeMillis)
+
+        recorder.reset()
+        let afterBackfill = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(afterBackfill.uploaded, 0)
+        XCTAssertEqual(afterBackfill.failed, [])
+        XCTAssertEqual(recorder.calls, 0)
+        XCTAssertEqual(recorder.bytesHashed, 0)
+    }
+
+    func testDirtyOrModifiedFileRehashesAndUploads() async throws {
+        let box = try BlobSyncFixture.make()
+        let file = try BlobSyncFixture.addItem(box, itemKey: "ITEMKEY1", attachmentKey: "ATTKEY01")
+        _ = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        // Dirty rows must always hash even when size and mtime match.
+        try box.store.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'dirty' WHERE zotero_key = ?", arguments: ["ATTKEY01"])
+        }
+        let dirtySync = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(dirtySync.uploaded, 0)
+        XCTAssertEqual(recorder.calls, 1)
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "ATTKEY01")["local_state"] as String?, "dirty")
+
+        // Modifying file content on a present row must rehash and upload.
+        try box.store.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'present' WHERE zotero_key = ?", arguments: ["ATTKEY01"])
+        }
+        try BlobSyncFixture.writePDF(at: file, pages: ["updated content page 1", "updated content page 2"])
+        let updatedDigest = try ContentHash.sha256Hex(file: file)
+        let updatedMeta = try AttachmentBytes.fileMetadata(file)
+
+        recorder.reset()
+        let modifiedSync = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(modifiedSync.uploaded, 1)
+        XCTAssertEqual(modifiedSync.changedAttachmentKeys, ["ATTKEY01"])
+        XCTAssertEqual(modifiedSync.failed, [])
+        XCTAssertGreaterThanOrEqual(recorder.calls, 1)
+        let updatedRow = try BlobSyncFixture.attachment(box, key: "ATTKEY01")
+        XCTAssertEqual((updatedRow["sha256"] as String?)?.lowercased(), updatedDigest)
+        XCTAssertEqual(updatedRow["local_mtime"] as Int64?, updatedMeta.mtimeMillis)
+
+        // Sub-second mtime change (50ms) with identical size must still trigger a rehash.
+        if let mtimeMillis = updatedMeta.mtimeMillis {
+            let bumpedDate = Date(timeIntervalSince1970: Double(mtimeMillis + 50) / 1000.0)
+            try FileManager.default.setAttributes([.modificationDate: bumpedDate], ofItemAtPath: file.storagePath)
+            let bumpedMeta = try AttachmentBytes.fileMetadata(file)
+            if bumpedMeta.mtimeMillis != mtimeMillis {
+                recorder.reset()
+                let mtimeSync = try await AttachmentFileSync.run(
+                    vaultRoot: box.root,
+                    store: box.blobStore,
+                    cachePolicy: "full",
+                    maxCacheGB: 10,
+                    dryRun: false
+                )
+                XCTAssertEqual(mtimeSync.uploaded, 0)
+                XCTAssertEqual(recorder.calls, 1)
+                XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "ATTKEY01")["local_mtime"] as Int64?, bumpedMeta.mtimeMillis)
+            }
+        }
+    }
+
+    func testDownloadComputesSHA256AtMostOnce() async throws {
+        let box = try BlobSyncFixture.make()
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        func seedRemote(itemKey: String, attachmentKey: String) async throws -> String {
+            let source = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(attachmentKey)-\(UUID().uuidString).pdf")
+            try BlobSyncFixture.writePDF(at: source, pages: ["payload-\(attachmentKey)"])
+            let digest = try ContentHash.sha256Hex(file: source)
+            let relative = BlobSyncFixture.folder(key: itemKey, title: itemKey) + "/paper.pdf"
+            _ = try await box.blobStore.put(localURL: source, objectKey: relative, contentType: "application/pdf", sha256: digest, onProgress: nil)
+            _ = try BlobSyncFixture.addItem(
+                box,
+                itemKey: itemKey,
+                attachmentKey: attachmentKey,
+                title: itemKey,
+                localState: "missing",
+                sha256: digest,
+                remoteBackend: "local",
+                remoteObjectKey: relative,
+                writeFile: false
+            )
+            return digest
+        }
+
+        // 1. Verifying store (LocalBlobStore) via AttachmentFileSync.run: hashed once inside LocalBlobStore.get, 0 times after.
+        let digest1 = try await seedRemote(itemKey: "ITEMDL01", attachmentKey: "ATTDL001")
+        recorder.reset()
+        let verifyingReport = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(verifyingReport.downloaded, 1)
+        XCTAssertEqual(verifyingReport.failed, [])
+        XCTAssertEqual(recorder.calls, 1)
+        let row1 = try BlobSyncFixture.attachment(box, key: "ATTDL001")
+        XCTAssertEqual((row1["sha256"] as String?)?.lowercased(), digest1)
+        XCTAssertNotNil(row1["local_mtime"] as Int64?)
+
+        // 2. Non-verifying store (descriptor.sha256 == nil) via AttachmentFileSync.run: hashed once in AttachmentBytes.download.
+        let digest2 = try await seedRemote(itemKey: "ITEMDL02", attachmentKey: "ATTDL002")
+        let nonVerifying = NonVerifyingBlobStore(box.blobStore)
+        recorder.reset()
+        let nonVerifyingReport = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: nonVerifying,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(nonVerifyingReport.downloaded, 1)
+        XCTAssertEqual(nonVerifyingReport.failed, [])
+        XCTAssertEqual(recorder.calls, 1)
+        let row2 = try BlobSyncFixture.attachment(box, key: "ATTDL002")
+        XCTAssertEqual((row2["sha256"] as String?)?.lowercased(), digest2)
+        XCTAssertNotNil(row2["local_mtime"] as Int64?)
+
+        // 3. On-demand AttachmentMaterializer with non-verifying store: hashed once in AttachmentBytes.download.
+        let digest3 = try await seedRemote(itemKey: "ITEMDL03", attachmentKey: "ATTDL003")
+        let materializer = AttachmentMaterializer(vaultRoot: box.root, store: nonVerifying)
+        let notifier = RecordingVaultNotifier()
+        VaultChangeNotifier.shared.replaceBackend(notifier)
+        defer { VaultChangeNotifier.shared.replaceBackend(DarwinVaultChangeNotifier()) }
+        recorder.reset()
+        let materializedURL = try await materializer.materialize(attachmentKey: "ATTDL003", onProgress: nil)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: materializedURL.storagePath))
+        XCTAssertEqual(recorder.calls, 1)
+        let row3 = try BlobSyncFixture.attachment(box, key: "ATTDL003")
+        XCTAssertEqual((row3["sha256"] as String?)?.lowercased(), digest3)
+        XCTAssertNotNil(row3["local_mtime"] as Int64?)
+    }
+
+    func testBoundedConcurrencyCapsAtFourAndProducesDeterministicReports() async throws {
+        let uploadBox = try BlobSyncFixture.make()
+        var failKeys = Set<String>()
+        for index in 1...10 {
+            let itemKey = String(format: "ITEM%04d", index)
+            let attKey = String(format: "ATT%05d", index)
+            _ = try BlobSyncFixture.addItem(uploadBox, itemKey: itemKey, attachmentKey: attKey, title: itemKey, text: "doc \(index)")
+            if index == 3 || index == 8 {
+                failKeys.insert(BlobSyncFixture.folder(key: itemKey, title: itemKey) + "/paper.pdf")
+            }
+        }
+        let delayedUploadStore = DelayedConcurrencyBlobStore(
+            uploadBox.blobStore,
+            delayNanoseconds: 60_000_000,
+            failKeys: failKeys
+        )
+        let uploadReport = try await AttachmentFileSync.run(
+            vaultRoot: uploadBox.root,
+            store: delayedUploadStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(uploadReport.uploaded, 8)
+        XCTAssertEqual(uploadReport.failed.map(\.attachmentKey), ["ATT00003", "ATT00008"])
+        XCTAssertGreaterThan(delayedUploadStore.maxObservedInflight, 1)
+        XCTAssertLessThanOrEqual(delayedUploadStore.maxObservedInflight, AttachmentFileSync.maxConcurrentTransfers)
+
+        let downloadBox = try BlobSyncFixture.make()
+        for index in 1...10 {
+            let itemKey = String(format: "DITM%04d", index)
+            let attKey = String(format: "DATT%04d", index)
+            let source = FileManager.default.temporaryDirectory.appendingPathComponent("dl-\(attKey)-\(UUID().uuidString).pdf")
+            try BlobSyncFixture.writePDF(at: source, pages: ["download \(index)"])
+            let digest = try ContentHash.sha256Hex(file: source)
+            let relative = BlobSyncFixture.folder(key: itemKey, title: itemKey) + "/paper.pdf"
+            _ = try await downloadBox.blobStore.put(localURL: source, objectKey: relative, contentType: "application/pdf", sha256: digest, onProgress: nil)
+            _ = try BlobSyncFixture.addItem(
+                downloadBox,
+                itemKey: itemKey,
+                attachmentKey: attKey,
+                title: itemKey,
+                localState: "missing",
+                sha256: digest,
+                remoteBackend: "local",
+                remoteObjectKey: relative,
+                writeFile: false
+            )
+        }
+        let delayedDownloadStore = DelayedConcurrencyBlobStore(
+            downloadBox.blobStore,
+            delayNanoseconds: 60_000_000
+        )
+        let downloadReport = try await AttachmentFileSync.run(
+            vaultRoot: downloadBox.root,
+            store: delayedDownloadStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(downloadReport.downloaded, 10)
+        XCTAssertEqual(downloadReport.failed, [])
+        XCTAssertEqual(downloadReport.changedAttachmentKeys.count, 10)
+        XCTAssertGreaterThan(delayedDownloadStore.maxObservedInflight, 1)
+        XCTAssertLessThanOrEqual(delayedDownloadStore.maxObservedInflight, AttachmentFileSync.maxConcurrentTransfers)
+    }
+
+    func testSteadyStateSyncBenchmarkZeroBytesHashed() async throws {
+        let box = try BlobSyncFixture.make()
+        for index in 1...12 {
+            let itemKey = String(format: "BCH%05d", index)
+            let attKey = String(format: "BAT%05d", index)
+            _ = try BlobSyncFixture.addItem(box, itemKey: itemKey, attachmentKey: attKey, title: itemKey, text: "benchmark \(index)")
+        }
+        let initial = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(initial.uploaded, 12)
+        XCTAssertEqual(initial.failed, [])
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let steady = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertEqual(steady.uploaded, 0)
+        XCTAssertEqual(steady.downloaded, 0)
+        XCTAssertEqual(steady.failed, [])
+        XCTAssertEqual(recorder.calls, 0)
+        XCTAssertEqual(recorder.bytesHashed, 0)
+        XCTAssertGreaterThanOrEqual(elapsed, .zero)
+    }
+}
+
+final class FileHashRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls = 0
+    private var _bytesHashed: Int64 = 0
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _calls
+    }
+
+    var bytesHashed: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _bytesHashed
+    }
+
+    func record(url: URL, bytes: Int64) {
+        _ = url
+        lock.lock()
+        _calls += 1
+        _bytesHashed += bytes
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        _calls = 0
+        _bytesHashed = 0
+        lock.unlock()
+    }
+}
+
+final class NonVerifyingBlobStore: BlobStore, @unchecked Sendable {
+    let base: LocalBlobStore
+
+    init(_ base: LocalBlobStore) {
+        self.base = base
+    }
+
+    var backendKind: String { base.backendKind }
+    func healthCheck() async throws { try await base.healthCheck() }
+    func stat(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
+        try await base.stat(objectKey: objectKey, providerId: providerId)
+    }
+    func put(localURL: URL, objectKey: String, contentType: String, sha256: String, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        try await base.put(localURL: localURL, objectKey: objectKey, contentType: contentType, sha256: sha256, onProgress: onProgress)
+    }
+    func get(objectKey: String, providerId: String?, to localURL: URL, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        guard let descriptor = try await base.stat(objectKey: objectKey, providerId: providerId),
+              let sha = descriptor.sha256 else {
+            throw BlobStoreError.objectNotFound(objectKey: objectKey)
+        }
+        let source = base.objectsDirectoryURL.appendingPathComponent(sha)
+        try FileManager.default.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: localURL.storagePath) {
+            try FileManager.default.removeItem(at: localURL)
+        }
+        try FileManager.default.copyItem(at: source, to: localURL)
+        onProgress?(BlobTransferProgress(bytesCompleted: descriptor.sizeBytes, totalBytes: descriptor.sizeBytes))
+        return BlobDescriptor(
+            objectKey: descriptor.objectKey,
+            sizeBytes: descriptor.sizeBytes,
+            etag: descriptor.etag,
+            sha256: nil,
+            providerId: descriptor.providerId,
+            modifiedAt: descriptor.modifiedAt
+        )
+    }
+    func move(from oldKey: String, providerId: String?, to newKey: String) async throws -> BlobDescriptor {
+        try await base.move(from: oldKey, providerId: providerId, to: newKey)
+    }
+    func delete(objectKey: String, providerId: String?) async throws {
+        try await base.delete(objectKey: objectKey, providerId: providerId)
+    }
+    func list(prefix: String) async throws -> [BlobDescriptor] {
+        try await base.list(prefix: prefix)
+    }
+}
+
+final class DelayedConcurrencyBlobStore: BlobStore, @unchecked Sendable {
+    let base: LocalBlobStore
+    let delayNanoseconds: UInt64
+    let failKeys: Set<String>
+    private let lock = NSLock()
+    private var currentInflight = 0
+    private var _maxObservedInflight = 0
+
+    init(_ base: LocalBlobStore, delayNanoseconds: UInt64, failKeys: Set<String> = []) {
+        self.base = base
+        self.delayNanoseconds = delayNanoseconds
+        self.failKeys = failKeys
+    }
+
+    var maxObservedInflight: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _maxObservedInflight
+    }
+
+    private func enter() {
+        lock.lock()
+        currentInflight += 1
+        if currentInflight > _maxObservedInflight {
+            _maxObservedInflight = currentInflight
+        }
+        lock.unlock()
+    }
+
+    private func leave() {
+        lock.lock()
+        currentInflight -= 1
+        lock.unlock()
+    }
+
+    var backendKind: String { base.backendKind }
+    func healthCheck() async throws { try await base.healthCheck() }
+    func stat(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
+        try await base.stat(objectKey: objectKey, providerId: providerId)
+    }
+    func put(localURL: URL, objectKey: String, contentType: String, sha256: String, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        enter()
+        defer { leave() }
+        try await Task.sleep(nanoseconds: delayNanoseconds)
+        if failKeys.contains(objectKey) {
+            throw BlobStoreError.io("injected failure for \(objectKey)")
+        }
+        return try await base.put(localURL: localURL, objectKey: objectKey, contentType: contentType, sha256: sha256, onProgress: onProgress)
+    }
+    func get(objectKey: String, providerId: String?, to localURL: URL, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        enter()
+        defer { leave() }
+        try await Task.sleep(nanoseconds: delayNanoseconds)
+        if failKeys.contains(objectKey) {
+            throw BlobStoreError.io("injected failure for \(objectKey)")
+        }
+        return try await base.get(objectKey: objectKey, providerId: providerId, to: localURL, onProgress: onProgress)
+    }
+    func move(from oldKey: String, providerId: String?, to newKey: String) async throws -> BlobDescriptor {
+        try await base.move(from: oldKey, providerId: providerId, to: newKey)
+    }
+    func delete(objectKey: String, providerId: String?) async throws {
+        try await base.delete(objectKey: objectKey, providerId: providerId)
+    }
+    func list(prefix: String) async throws -> [BlobDescriptor] {
+        try await base.list(prefix: prefix)
+    }
 }
 
 final class ProgressLog: @unchecked Sendable {
