@@ -54,7 +54,7 @@ final class StorageDatabaseTests: XCTestCase {
         try store.read { database in
             let names = try Row.fetchAll(database, sql: "PRAGMA table_info(attachments)").map { $0["name"] as String }
             XCTAssertEqual(
-                names.suffix(10),
+                names.suffix(11),
                 [
                     "last_accessed_at",
                     "updated_at",
@@ -66,6 +66,7 @@ final class StorageDatabaseTests: XCTestCase {
                     "last_read_zoom_mode",
                     "last_read_dest_y",
                     "auto_crop",
+                    "local_mtime",
                 ]
             )
             XCTAssertEqual(try String.fetchOne(database, sql: "SELECT filename FROM attachments"), "paper.pdf")
@@ -153,6 +154,7 @@ final class StorageDatabaseTests: XCTestCase {
                     "remote_provider_id", "remote_etag", "zotero_link_mode", "version", "sync_state",
                     "last_accessed_at", "updated_at", "title", "url", "linked_path",
                     "last_read_page", "last_read_scale", "last_read_zoom_mode", "last_read_dest_y", "auto_crop",
+                    "local_mtime",
                 ],
                 "notes": ["zotero_key", "parent_item_key", "title", "markdown", "html_raw", "version", "sync_state", "last_synced_json", "updated_at"],
                 "annotations": [
