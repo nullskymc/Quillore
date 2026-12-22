@@ -18,25 +18,46 @@ Pop-Location
 
 Write-Host "2. Publishing Quillore.Windows (in-process C# Core, no Rust)..."
 Push-Location $PSScriptRoot
+$Arch = $Platform.ToLower()
+$RelOut = "dist\win-$Arch"
+$CliStage = "dist\cli-stage-$Arch"
+if (Test-Path $CliStage) { Remove-Item -Recurse -Force $CliStage }
+
 dotnet publish "Quillore.Windows\Quillore.Windows.csproj" `
   -c $Configuration `
   -p:Platform=$Platform `
-  -r "win-$($Platform.ToLower())" `
+  -r "win-$Arch" `
   --self-contained true `
-  -o "dist\win-$($Platform.ToLower())"
+  -o $RelOut
 $publishExit = $LASTEXITCODE
 if ($publishExit -eq 0) {
-  Write-Host "2b. Publishing Quillore.Cli (quillore.exe)..."
+  Write-Host "2b. Publishing Quillore.Cli (sharing desktop .NET 8 and ONNX Runtime)..."
   dotnet publish "Quillore.Cli\Quillore.Cli.csproj" `
     -c $Configuration `
     -p:Platform=$Platform `
-    -r "win-$($Platform.ToLower())" `
+    -r "win-$Arch" `
     --self-contained true `
-    -o "dist\win-$($Platform.ToLower())\cli"
+    -o $CliStage
+  $publishExit = $LASTEXITCODE
+}
+if ($publishExit -eq 0) {
+  foreach ($f in @("quillore-cli.exe", "quillore-cli.dll", "quillore-cli.deps.json", "quillore-cli.runtimeconfig.json")) {
+    Copy-Item -Force (Join-Path $CliStage $f) (Join-Path $RelOut $f)
+  }
+  Remove-Item -Recurse -Force $CliStage
+
+  Write-Host "2c. Building thin CLI launcher (cli\quillore.exe)..."
+  $CliOut = Join-Path $RelOut "cli"
+  if (Test-Path $CliOut) { Remove-Item -Recurse -Force $CliOut }
+  dotnet build "Quillore.Cli.Launcher\Quillore.Cli.Launcher.csproj" `
+    -c $Configuration `
+    -p:Platform=$Platform `
+    -o $CliOut
   $publishExit = $LASTEXITCODE
 }
 Pop-Location
 if ($publishExit -ne 0) { exit $publishExit }
+if (-not (Test-Path (Join-Path $OutDir "quillore-cli.exe"))) { throw "Missing quillore-cli.exe" }
 if (-not (Test-Path (Join-Path $OutDir "cli\quillore.exe"))) { throw "Missing cli\quillore.exe" }
 
 Write-Host "3. Bundling WebApp/dist..."

@@ -327,6 +327,8 @@ AFTER DELETE ON chunks
 BEGIN
     DELETE FROM fts_chunks WHERE rowid = old.rowid;
 END;
+
+UPDATE attachments SET local_state = 'present' WHERE local_state = 'local';
 ";
             cmd.ExecuteNonQuery();
             MigrateSchema();
@@ -994,11 +996,11 @@ VALUES ($k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)";
 
     public object SaveNote(JsonElement p)
     {
-        var itemKey = p.GetProperty("itemKey").GetString()!;
-        var noteKey = p.TryGetProperty("noteKey", out var nk) && nk.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(nk.GetString())
-            ? nk.GetString()!
+        var itemKey = RequireString(p, "itemKey", "Missing itemKey.");
+        var noteKey = p.TryGetProperty("noteKey", out var nk) && nk.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nk.GetString())
+            ? nk.GetString()!.Trim()
             : NewZoteroKey();
-        var markdown = p.TryGetProperty("markdown", out var md) ? md.GetString() ?? "" : "";
+        var markdown = p.TryGetProperty("markdown", out var md) && md.ValueKind == JsonValueKind.String ? md.GetString() ?? "" : "";
         var title = markdown.Split('\n').FirstOrDefault()?.TrimStart('#', ' ').Trim();
         if (string.IsNullOrEmpty(title)) title = "Note";
         var now = NowMs();
@@ -1172,12 +1174,29 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
 
     public object CreateItem(JsonElement p)
     {
+        var title = RequireString(p, "title", "Title is required.");
         var key = NewZoteroKey();
-        var title = p.TryGetProperty("title", out var ti) ? ti.GetString() ?? "" : "";
-        var itemType = p.TryGetProperty("kind", out var kd) ? kd.GetString() ?? "journalArticle" : "journalArticle";
-        int? year = p.TryGetProperty("year", out var yr) && yr.ValueKind == JsonValueKind.Number ? yr.GetInt32() : null;
-        var venue = p.TryGetProperty("venue", out var ve) && ve.ValueKind == JsonValueKind.String ? ve.GetString() : null;
+        var itemType = ReadOptionalString(p, "itemType")
+            ?? ReadOptionalString(p, "kind")
+            ?? "journalArticle";
+        var authors = ReadStringList(p, "authors");
+        var creatorsJson = SerializeCreators(authors);
+        var dateRaw = ReadOptionalString(p, "dateRaw");
+        int? year = ReadOptionalInt(p, "year");
+        if (!year.HasValue && !string.IsNullOrWhiteSpace(dateRaw) && dateRaw.Length >= 4 && int.TryParse(dateRaw[..4], out var parsedYear))
+        {
+            year = parsedYear;
+        }
+        var venue = ReadOptionalString(p, "venue");
+        var doi = LibraryCliService.NormalizeDoi(ReadOptionalString(p, "doi"));
+        var arxiv = LibraryCliService.NormalizeArxivId(ReadOptionalString(p, "arxiv") ?? ReadOptionalString(p, "arxivID"));
+        var url = ReadOptionalString(p, "url");
+        var abs = ReadOptionalString(p, "abstract");
+        var collectionKeys = ReadStringList(p, "collectionKeys");
+        var tags = ReadStringList(p, "tags");
+        var rawZoteroJson = BuildRawBibJson(null, p);
         var now = NowMs();
+
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
@@ -1185,16 +1204,52 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
             {
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO items (zotero_key, item_type, title, creators_json, year, venue, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
-VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
+INSERT INTO items (zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dirty', $t, $t)";
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.Parameters.AddWithValue("$it", itemType);
                 cmd.Parameters.AddWithValue("$ti", title);
+                cmd.Parameters.AddWithValue("$cr", creatorsJson);
                 cmd.Parameters.AddWithValue("$yr", (object?)year ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$dr", (object?)dateRaw ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$ve", (object?)venue ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$doi", (object?)doi ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ax", (object?)arxiv ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ur", (object?)url ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ab", (object?)abs ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$fp", $"library/{key}");
+                cmd.Parameters.AddWithValue("$rz", rawZoteroJson);
                 cmd.Parameters.AddWithValue("$t", now);
                 cmd.ExecuteNonQuery();
+            }
+
+            foreach (var ck in collectionKeys.Distinct(StringComparer.Ordinal))
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES ($ck, $ik)";
+                cmd.Parameters.AddWithValue("$ck", ck);
+                cmd.Parameters.AddWithValue("$ik", key);
+                cmd.ExecuteNonQuery();
+            }
+
+            foreach (var tag in tags.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                using (var tCmd = _conn.CreateCommand())
+                {
+                    tCmd.Transaction = tx;
+                    tCmd.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($n)";
+                    tCmd.Parameters.AddWithValue("$n", tag);
+                    tCmd.ExecuteNonQuery();
+                }
+                using (var itCmd = _conn.CreateCommand())
+                {
+                    itCmd.Transaction = tx;
+                    itCmd.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $n, 0)";
+                    itCmd.Parameters.AddWithValue("$ik", key);
+                    itCmd.Parameters.AddWithValue("$n", tag);
+                    itCmd.ExecuteNonQuery();
+                }
             }
             RefreshFtsItem(tx, key);
             tx.Commit();
@@ -1211,11 +1266,125 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
         };
     }
 
-    public void UpdateItemState(JsonElement p)
+    public string UpdateItem(JsonElement p)
     {
-        var key = p.TryGetProperty("itemKey", out var ik) && ik.ValueKind == JsonValueKind.String
-            ? ik.GetString()!
-            : p.GetProperty("key").GetString()!;
+        var key = ReadFirstString(p, "itemKey", "key")
+            ?? throw new RpcException("Missing itemKey.", "invalidFormat");
+        var now = NowMs();
+
+        lock (_lock)
+        {
+            string? existingRawJson;
+            using (var check = _conn.CreateCommand())
+            {
+                check.CommandText = "SELECT raw_zotero_json FROM items WHERE zotero_key = $k";
+                check.Parameters.AddWithValue("$k", key);
+                var scalar = check.ExecuteScalar();
+                if (scalar is null || scalar == DBNull.Value)
+                {
+                    throw new RpcException($"Item not found: {key}", "notFound");
+                }
+                existingRawJson = scalar as string;
+            }
+
+            var updates = new List<string>();
+            using var tx = _conn.BeginTransaction();
+            using var cmd = _conn.CreateCommand();
+            cmd.Transaction = tx;
+
+            if (p.TryGetProperty("title", out var tiEl) && tiEl.ValueKind == JsonValueKind.String)
+            {
+                var t = tiEl.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(t))
+                {
+                    updates.Add("title = $ti");
+                    cmd.Parameters.AddWithValue("$ti", t);
+                }
+            }
+            if (p.TryGetProperty("itemType", out var itEl) && itEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(itEl.GetString()))
+            {
+                updates.Add("item_type = $it");
+                cmd.Parameters.AddWithValue("$it", itEl.GetString()!.Trim());
+            }
+            else if (p.TryGetProperty("kind", out var kdEl) && kdEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(kdEl.GetString()))
+            {
+                updates.Add("item_type = $it");
+                cmd.Parameters.AddWithValue("$it", kdEl.GetString()!.Trim());
+            }
+            if (p.TryGetProperty("authors", out var auEl) && auEl.ValueKind == JsonValueKind.Array)
+            {
+                updates.Add("creators_json = $cr");
+                cmd.Parameters.AddWithValue("$cr", SerializeCreators(ReadStringList(p, "authors")));
+            }
+            if (p.TryGetProperty("year", out var yrEl))
+            {
+                updates.Add("year = $yr");
+                int? y = yrEl.ValueKind == JsonValueKind.Number && yrEl.TryGetInt32(out var yi) ? yi
+                    : yrEl.ValueKind == JsonValueKind.String && int.TryParse(yrEl.GetString(), out var ys) ? ys
+                    : null;
+                cmd.Parameters.AddWithValue("$yr", (object?)y ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("dateRaw", out var drEl))
+            {
+                updates.Add("date_raw = $dr");
+                var dr = drEl.ValueKind == JsonValueKind.String ? NullIfEmpty(drEl.GetString()) : null;
+                cmd.Parameters.AddWithValue("$dr", (object?)dr ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("venue", out var veEl))
+            {
+                updates.Add("venue = $ve");
+                var ve = veEl.ValueKind == JsonValueKind.String ? NullIfEmpty(veEl.GetString()) : null;
+                cmd.Parameters.AddWithValue("$ve", (object?)ve ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("doi", out var doiEl))
+            {
+                updates.Add("doi = $doi");
+                var d = doiEl.ValueKind == JsonValueKind.String ? LibraryCliService.NormalizeDoi(doiEl.GetString()) : null;
+                cmd.Parameters.AddWithValue("$doi", (object?)d ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("arxiv", out var axEl) || p.TryGetProperty("arxivID", out axEl))
+            {
+                updates.Add("arxiv_id = $ax");
+                var ax = axEl.ValueKind == JsonValueKind.String ? LibraryCliService.NormalizeArxivId(axEl.GetString()) : null;
+                cmd.Parameters.AddWithValue("$ax", (object?)ax ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("url", out var urEl))
+            {
+                updates.Add("url = $ur");
+                var u = urEl.ValueKind == JsonValueKind.String ? NullIfEmpty(urEl.GetString()) : null;
+                cmd.Parameters.AddWithValue("$ur", (object?)u ?? DBNull.Value);
+            }
+            if (p.TryGetProperty("abstract", out var abEl))
+            {
+                updates.Add("abstract = $ab");
+                var ab = abEl.ValueKind == JsonValueKind.String ? abEl.GetString()?.Trim() : null;
+                cmd.Parameters.AddWithValue("$ab", (object?)ab ?? DBNull.Value);
+            }
+
+            var updatedRawJson = BuildRawBibJson(existingRawJson, p);
+            if (!string.Equals(updatedRawJson, existingRawJson ?? "{}", StringComparison.Ordinal))
+            {
+                updates.Add("raw_zotero_json = $rz");
+                cmd.Parameters.AddWithValue("$rz", updatedRawJson);
+            }
+
+            updates.Add("sync_state = 'dirty'");
+            updates.Add("updated_at = $t");
+            cmd.Parameters.AddWithValue("$t", now);
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.CommandText = $"UPDATE items SET {string.Join(", ", updates)} WHERE zotero_key = $k";
+            cmd.ExecuteNonQuery();
+            RefreshFtsItem(tx, key);
+            tx.Commit();
+        }
+        return key;
+    }
+
+    public string UpdateItemState(JsonElement p)
+    {
+        var key = ReadFirstString(p, "itemKey", "key")
+            ?? throw new RpcException("Missing itemKey.", "invalidFormat");
+        var now = NowMs();
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
@@ -1225,17 +1394,50 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
                 cmd.Transaction = tx;
                 cmd.CommandText = "UPDATE items SET starred = $s, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
                 cmd.Parameters.AddWithValue("$s", st.GetBoolean() ? 1 : 0);
-                cmd.Parameters.AddWithValue("$t", NowMs());
+                cmd.Parameters.AddWithValue("$t", now);
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
-            if (p.TryGetProperty("readStatus", out var rs) && rs.ValueKind == JsonValueKind.String)
+            if (p.TryGetProperty("readStatus", out var rs))
             {
                 using var cmd = _conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = "UPDATE items SET read_status = $r, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-                cmd.Parameters.AddWithValue("$r", rs.GetString()!);
-                cmd.Parameters.AddWithValue("$t", NowMs());
+                var val = rs.ValueKind == JsonValueKind.String ? NullIfEmpty(rs.GetString()) : null;
+                cmd.Parameters.AddWithValue("$r", (object?)val ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+            if (p.TryGetProperty("coverAnnotationKey", out var cov))
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = "UPDATE items SET cover_annotation_key = $c, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                var val = cov.ValueKind == JsonValueKind.String ? NullIfEmpty(cov.GetString()) : null;
+                cmd.Parameters.AddWithValue("$c", (object?)val ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        return key;
+    }
+
+    public void TrashItems(IReadOnlyList<string> keys)
+    {
+        if (keys.Count == 0) return;
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var tx = _conn.BeginTransaction();
+            foreach (var key in keys.Distinct(StringComparer.Ordinal))
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE items SET trashed_at = $tr, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$tr", now);
+                cmd.Parameters.AddWithValue("$t", now);
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
@@ -1253,35 +1455,292 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
         }
     }
 
-    public void TrashItem(string key)
+    public void RestoreItem(string key) => RestoreItems(new[] { key });
+
+    public void RestoreItems(IReadOnlyList<string> keys)
     {
+        if (keys.Count == 0) return;
         var now = NowMs();
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "UPDATE items SET trashed_at = $tr, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$tr", now);
-            cmd.Parameters.AddWithValue("$t", now);
-            cmd.Parameters.AddWithValue("$k", key);
-            cmd.ExecuteNonQuery();
+            using var tx = _conn.BeginTransaction();
+            foreach (var key in keys.Distinct(StringComparer.Ordinal))
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE items SET trashed_at = NULL, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
         }
     }
 
-    public void RestoreItem(string key)
+    public void PurgeItems(IReadOnlyList<string> keys)
     {
+        if (keys.Count == 0) return;
+        var now = NowMs();
         lock (_lock)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "UPDATE items SET trashed_at = NULL, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$t", NowMs());
-            cmd.Parameters.AddWithValue("$k", key);
-            cmd.ExecuteNonQuery();
+            using var tx = _conn.BeginTransaction();
+            foreach (var key in keys.Distinct(StringComparer.Ordinal))
+            {
+                using (var fts = _conn.CreateCommand())
+                {
+                    fts.Transaction = tx;
+                    fts.CommandText = "DELETE FROM fts_items WHERE item_key = $k";
+                    fts.Parameters.AddWithValue("$k", key);
+                    fts.ExecuteNonQuery();
+                }
+                using (var cmd = _conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "DELETE FROM items WHERE zotero_key = $k";
+                    cmd.Parameters.AddWithValue("$k", key);
+                    cmd.ExecuteNonQuery();
+                }
+                using (var ob = _conn.CreateCommand())
+                {
+                    ob.Transaction = tx;
+                    ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('item', $ek, 'delete', $wt, $t)";
+                    ob.Parameters.AddWithValue("$ek", key);
+                    ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
+                    ob.Parameters.AddWithValue("$t", now);
+                    ob.ExecuteNonQuery();
+                }
+            }
+            tx.Commit();
+        }
+    }
+
+    public void OrganizeItems(
+        IReadOnlyList<string> itemKeys,
+        IReadOnlyList<string> addCollections,
+        IReadOnlyList<string> removeCollections,
+        IReadOnlyList<string> addTags,
+        IReadOnlyList<string> removeTags)
+    {
+        if (itemKeys.Count == 0) return;
+        var now = NowMs();
+        var cleanAddCols = addCollections.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        var cleanRmCols = removeCollections.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        var cleanAddTags = addTags.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var cleanRmTags = removeTags.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+        lock (_lock)
+        {
+            using var tx = _conn.BeginTransaction();
+            foreach (var tag in cleanAddTags)
+            {
+                using var tCmd = _conn.CreateCommand();
+                tCmd.Transaction = tx;
+                tCmd.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($n)";
+                tCmd.Parameters.AddWithValue("$n", tag);
+                tCmd.ExecuteNonQuery();
+            }
+
+            foreach (var itemKey in itemKeys.Distinct(StringComparer.Ordinal))
+            {
+                bool changed = false;
+                foreach (var ck in cleanAddCols)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES ($ck, $ik)";
+                    cmd.Parameters.AddWithValue("$ck", ck);
+                    cmd.Parameters.AddWithValue("$ik", itemKey);
+                    if (cmd.ExecuteNonQuery() > 0) changed = true;
+                }
+                foreach (var ck in cleanRmCols)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "DELETE FROM collection_items WHERE collection_key = $ck AND item_key = $ik";
+                    cmd.Parameters.AddWithValue("$ck", ck);
+                    cmd.Parameters.AddWithValue("$ik", itemKey);
+                    if (cmd.ExecuteNonQuery() > 0) changed = true;
+                }
+                foreach (var tag in cleanAddTags)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $n, 0)";
+                    cmd.Parameters.AddWithValue("$ik", itemKey);
+                    cmd.Parameters.AddWithValue("$n", tag);
+                    if (cmd.ExecuteNonQuery() > 0) changed = true;
+                }
+                foreach (var tag in cleanRmTags)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "DELETE FROM item_tags WHERE item_key = $ik AND tag_name = $n COLLATE NOCASE";
+                    cmd.Parameters.AddWithValue("$ik", itemKey);
+                    cmd.Parameters.AddWithValue("$n", tag);
+                    if (cmd.ExecuteNonQuery() > 0) changed = true;
+                }
+                if (changed)
+                {
+                    using var upd = _conn.CreateCommand();
+                    upd.Transaction = tx;
+                    upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                    upd.Parameters.AddWithValue("$t", now);
+                    upd.Parameters.AddWithValue("$k", itemKey);
+                    upd.ExecuteNonQuery();
+                    RefreshFtsItem(tx, itemKey);
+                }
+            }
+            tx.Commit();
+        }
+    }
+
+    public object GetItemMembership(string itemKey)
+    {
+        using var conn = OpenReadConnection();
+        var collectionKeys = new List<string>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT collection_key FROM collection_items WHERE item_key = $k ORDER BY collection_key";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) collectionKeys.Add(r.GetString(0));
+        }
+        var tags = new List<string>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT tag_name FROM item_tags WHERE item_key = $k ORDER BY tag_name";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) tags.Add(r.GetString(0));
+        }
+        return new { itemKey, collectionKeys, tags };
+    }
+
+    public void RenameTag(string from, string to)
+    {
+        var src = from.Trim();
+        var dst = to.Trim();
+        if (string.IsNullOrEmpty(src) || string.IsNullOrEmpty(dst))
+            throw new RpcException("Tag names must not be empty.", "invalidFormat");
+        if (string.Equals(src, dst, StringComparison.Ordinal)) return;
+
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var tx = _conn.BeginTransaction();
+            var affectedItems = new List<string>();
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT item_key FROM item_tags WHERE tag_name = $from";
+                sel.Parameters.AddWithValue("$from", src);
+                using var r = sel.ExecuteReader();
+                while (r.Read()) affectedItems.Add(r.GetString(0));
+            }
+
+            using (var ins = _conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($to)";
+                ins.Parameters.AddWithValue("$to", dst);
+                ins.ExecuteNonQuery();
+            }
+
+            foreach (var ik in affectedItems)
+            {
+                using (var ins = _conn.CreateCommand())
+                {
+                    ins.Transaction = tx;
+                    ins.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $to, 0)";
+                    ins.Parameters.AddWithValue("$ik", ik);
+                    ins.Parameters.AddWithValue("$to", dst);
+                    ins.ExecuteNonQuery();
+                }
+            }
+
+            using (var delMap = _conn.CreateCommand())
+            {
+                delMap.Transaction = tx;
+                delMap.CommandText = "DELETE FROM item_tags WHERE tag_name = $from";
+                delMap.Parameters.AddWithValue("$from", src);
+                delMap.ExecuteNonQuery();
+            }
+            using (var delTag = _conn.CreateCommand())
+            {
+                delTag.Transaction = tx;
+                delTag.CommandText = "DELETE FROM tags WHERE name = $from";
+                delTag.Parameters.AddWithValue("$from", src);
+                delTag.ExecuteNonQuery();
+            }
+
+            foreach (var ik in affectedItems)
+            {
+                using var upd = _conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                upd.Parameters.AddWithValue("$t", now);
+                upd.Parameters.AddWithValue("$k", ik);
+                upd.ExecuteNonQuery();
+                RefreshFtsItem(tx, ik);
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public void DeleteTag(string tag)
+    {
+        var trimmed = tag.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            throw new RpcException("Tag name must not be empty.", "invalidFormat");
+
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var tx = _conn.BeginTransaction();
+            var affectedItems = new List<string>();
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT item_key FROM item_tags WHERE tag_name = $tag";
+                sel.Parameters.AddWithValue("$tag", trimmed);
+                using var r = sel.ExecuteReader();
+                while (r.Read()) affectedItems.Add(r.GetString(0));
+            }
+
+            using (var delMap = _conn.CreateCommand())
+            {
+                delMap.Transaction = tx;
+                delMap.CommandText = "DELETE FROM item_tags WHERE tag_name = $tag";
+                delMap.Parameters.AddWithValue("$tag", trimmed);
+                delMap.ExecuteNonQuery();
+            }
+            using (var delTag = _conn.CreateCommand())
+            {
+                delTag.Transaction = tx;
+                delTag.CommandText = "DELETE FROM tags WHERE name = $tag";
+                delTag.Parameters.AddWithValue("$tag", trimmed);
+                delTag.ExecuteNonQuery();
+            }
+
+            foreach (var ik in affectedItems)
+            {
+                using var upd = _conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+                upd.Parameters.AddWithValue("$t", now);
+                upd.Parameters.AddWithValue("$k", ik);
+                upd.ExecuteNonQuery();
+                RefreshFtsItem(tx, ik);
+            }
+
+            tx.Commit();
         }
     }
 
     public void UpdateAnnotation(JsonElement p)
     {
-        var key = p.GetProperty("key").GetString()!;
+        var key = RequireString(p, "key", "Missing annotation key.");
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
@@ -1312,49 +1771,749 @@ VALUES ($k, $it, $ti, '[]', $yr, $ve, $fp, '{}', 0, 'dirty', $t, $t)";
         }
     }
 
-    public void MarkAttachmentLocal(string attachmentKey)
+    public void MarkAttachmentLocal(string attachmentKey, string localState = "present")
     {
+        var normalizedState = string.Equals(localState, "dirty", StringComparison.Ordinal) ? "dirty" : "present";
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "UPDATE attachments SET local_state = 'local', last_accessed_at = $t WHERE zotero_key = $k";
+            cmd.CommandText = "UPDATE attachments SET local_state = $ls, last_accessed_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$ls", normalizedState);
             cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             cmd.Parameters.AddWithValue("$k", attachmentKey);
             cmd.ExecuteNonQuery();
         }
     }
 
-    public string ImportLocalPdf(string itemKey, string sourceFilePath)
+    public string? GetAttachmentLocalState(string attachmentKey)
     {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT local_state FROM attachments WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public string ImportLocalPdf(string itemKey, string sourceFilePath) =>
+        ImportLocalFile(itemKey, sourceFilePath, "application/pdf", null);
+
+    public string ImportLocalFile(string itemKey, string sourceFilePath, string? contentType = null, string? title = null)
+    {
+        if (!File.Exists(sourceFilePath))
+            throw new RpcException($"Source file not found: {sourceFilePath}", "notFound");
+
         var attKey = NewZoteroKey();
         var fileName = Path.GetFileName(sourceFilePath);
         var relPath = $"library/{itemKey}/{fileName}";
         var dest = ResolveSafePath(relPath);
+        if (File.Exists(dest))
+        {
+            var stem = Path.GetFileNameWithoutExtension(fileName);
+            var ext = Path.GetExtension(fileName);
+            fileName = $"{stem}-{attKey}{ext}";
+            relPath = $"library/{itemKey}/{fileName}";
+            dest = ResolveSafePath(relPath);
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         File.Copy(sourceFilePath, dest, overwrite: true);
         var info = new FileInfo(dest);
         using var sha = SHA256.Create();
         using var fs = File.OpenRead(dest);
         var hash = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+        var resolvedContentType = string.IsNullOrWhiteSpace(contentType) ? InferContentType(fileName) : contentType.Trim();
+        var resolvedTitle = string.IsNullOrWhiteSpace(title) ? fileName : title.Trim();
         var now = NowMs();
 
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = @"
-INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, zotero_link_mode, version, sync_state, updated_at)
-VALUES ($k, $pk, $fn, 'application/pdf', $rp, $sh, $sz, 'local', 'imported_file', 0, 'dirty', $t)";
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, zotero_link_mode, title, version, sync_state, updated_at)
+VALUES ($k, $pk, $fn, $ct, $rp, $sh, $sz, 'dirty', 'imported_file', $ti, 0, 'dirty', $t)";
             cmd.Parameters.AddWithValue("$k", attKey);
             cmd.Parameters.AddWithValue("$pk", itemKey);
             cmd.Parameters.AddWithValue("$fn", fileName);
+            cmd.Parameters.AddWithValue("$ct", resolvedContentType);
             cmd.Parameters.AddWithValue("$rp", relPath);
             cmd.Parameters.AddWithValue("$sh", hash);
             cmd.Parameters.AddWithValue("$sz", info.Length);
+            cmd.Parameters.AddWithValue("$ti", resolvedTitle);
             cmd.Parameters.AddWithValue("$t", now);
             cmd.ExecuteNonQuery();
         }
         return attKey;
     }
+
+    public string AddLinkAttachment(string itemKey, string url, string? title)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+            || (!uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new RpcException("Only http:// and https:// URLs are supported.", "invalidFormat");
+        }
+
+        var attKey = NewZoteroKey();
+        var resolvedTitle = !string.IsNullOrWhiteSpace(title) ? title.Trim() : uri.Host;
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, title, url, version, sync_state, updated_at)
+VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dirty', $t)";
+            cmd.Parameters.AddWithValue("$k", attKey);
+            cmd.Parameters.AddWithValue("$pk", itemKey);
+            cmd.Parameters.AddWithValue("$ti", resolvedTitle);
+            cmd.Parameters.AddWithValue("$ur", uri.AbsoluteUri);
+            cmd.Parameters.AddWithValue("$t", now);
+            cmd.ExecuteNonQuery();
+        }
+        return attKey;
+    }
+
+    public void RenameAttachment(string attachmentKey, string title)
+    {
+        var trimmed = title.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            throw new RpcException("Attachment title is required.", "invalidFormat");
+
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE attachments SET title = $ti, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$ti", trimmed);
+            cmd.Parameters.AddWithValue("$t", NowMs());
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            if (cmd.ExecuteNonQuery() == 0)
+                throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
+        }
+    }
+
+    public void SetPrimaryAttachment(string itemKey, string attachmentKey)
+    {
+        lock (_lock)
+        {
+            using (var check = _conn.CreateCommand())
+            {
+                check.CommandText = "SELECT COUNT(*) FROM attachments WHERE zotero_key = $ak AND parent_item_key = $ik";
+                check.Parameters.AddWithValue("$ak", attachmentKey);
+                check.Parameters.AddWithValue("$ik", itemKey);
+                var count = Convert.ToInt64(check.ExecuteScalar() ?? 0L);
+                if (count == 0)
+                    throw new RpcException($"Attachment {attachmentKey} not found on item {itemKey}.", "notFound");
+            }
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE items SET primary_attachment_key = $ak, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $ik";
+                cmd.Parameters.AddWithValue("$ak", attachmentKey);
+                cmd.Parameters.AddWithValue("$t", NowMs());
+                cmd.Parameters.AddWithValue("$ik", itemKey);
+                cmd.ExecuteNonQuery();
+            }
+        }
+    }
+
+    public void DeleteAttachment(string attachmentKey)
+    {
+        string? relPath = null;
+        string? parentItemKey = null;
+        var now = NowMs();
+
+        lock (_lock)
+        {
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT parent_item_key, rel_path FROM attachments WHERE zotero_key = $k";
+                sel.Parameters.AddWithValue("$k", attachmentKey);
+                using var r = sel.ExecuteReader();
+                if (!r.Read())
+                    throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
+                parentItemKey = r.GetString(0);
+                relPath = r.IsDBNull(1) ? null : r.GetString(1);
+            }
+
+            using var tx = _conn.BeginTransaction();
+            if (!string.IsNullOrEmpty(parentItemKey))
+            {
+                using var clr = _conn.CreateCommand();
+                clr.Transaction = tx;
+                clr.CommandText = "UPDATE items SET primary_attachment_key = NULL, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $ik AND primary_attachment_key = $ak";
+                clr.Parameters.AddWithValue("$t", now);
+                clr.Parameters.AddWithValue("$ik", parentItemKey);
+                clr.Parameters.AddWithValue("$ak", attachmentKey);
+                clr.ExecuteNonQuery();
+            }
+            using (var del = _conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM attachments WHERE zotero_key = $k";
+                del.Parameters.AddWithValue("$k", attachmentKey);
+                del.ExecuteNonQuery();
+            }
+            using (var ob = _conn.CreateCommand())
+            {
+                ob.Transaction = tx;
+                ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('attachment', $ek, 'delete', $wt, $t)";
+                ob.Parameters.AddWithValue("$ek", attachmentKey);
+                ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
+                ob.Parameters.AddWithValue("$t", now);
+                ob.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
+        if (!string.IsNullOrWhiteSpace(relPath))
+        {
+            try
+            {
+                var full = ResolveSafePath(relPath);
+                if (File.Exists(full)) File.Delete(full);
+            }
+            catch { }
+        }
+    }
+
+    public sealed record AttachmentTargetInfo(
+        string Key,
+        string LinkMode,
+        string RelPath,
+        string ContentType,
+        string Filename,
+        string LocalState,
+        string? Url);
+
+    public AttachmentTargetInfo? GetAttachmentTarget(string attachmentKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT zotero_key, zotero_link_mode, rel_path, content_type, filename, local_state, url
+FROM attachments WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new AttachmentTargetInfo(
+            Key: r.GetString(0),
+            LinkMode: r.IsDBNull(1) ? "imported_file" : r.GetString(1),
+            RelPath: r.IsDBNull(2) ? "" : r.GetString(2),
+            ContentType: r.IsDBNull(3) ? "application/octet-stream" : r.GetString(3),
+            Filename: r.IsDBNull(4) ? "" : r.GetString(4),
+            LocalState: r.IsDBNull(5) ? "missing" : r.GetString(5),
+            Url: r.IsDBNull(6) ? null : r.GetString(6));
+    }
+
+    public string? GetItemFolderRelPath(string itemKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT folder_rel_path FROM items WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", itemKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public sealed record ItemRefreshSnapshot(
+        string Key,
+        string Title,
+        string ItemType,
+        List<string> Authors,
+        int? Year,
+        string? Venue,
+        string? Doi,
+        string? ArxivId,
+        string? Url,
+        string? Abstract);
+
+    public ItemRefreshSnapshot? GetItemRefreshSnapshot(string itemKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT zotero_key, title, item_type, creators_json, year, venue, doi, arxiv_id, url, abstract
+FROM items WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", itemKey);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new ItemRefreshSnapshot(
+            Key: r.GetString(0),
+            Title: r.IsDBNull(1) ? "" : r.GetString(1),
+            ItemType: r.IsDBNull(2) ? "journalArticle" : r.GetString(2),
+            Authors: ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3)),
+            Year: r.IsDBNull(4) ? null : r.GetInt32(4),
+            Venue: r.IsDBNull(5) ? null : r.GetString(5),
+            Doi: r.IsDBNull(6) ? null : r.GetString(6),
+            ArxivId: r.IsDBNull(7) ? null : r.GetString(7),
+            Url: r.IsDBNull(8) ? null : r.GetString(8),
+            Abstract: r.IsDBNull(9) ? null : r.GetString(9));
+    }
+
+    public sealed record SyncConflictEntry(
+        string id,
+        string kind,
+        string entityKey,
+        string itemKey,
+        string title,
+        string localSummary,
+        string remoteSummary,
+        string localContent,
+        string remoteContent,
+        long updatedAt);
+
+    public List<SyncConflictEntry> ListConflicts()
+    {
+        var entries = new List<SyncConflictEntry>();
+        using var conn = OpenReadConnection();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
+SELECT id, entity_type, entity_key, operation, payload_json, last_error, created_at
+FROM sync_outbox
+WHERE last_error LIKE 'conflict:%'
+ORDER BY id ASC";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var rowId = r.GetInt64(0);
+                var entityType = r.GetString(1);
+                var entityKey = r.GetString(2);
+                var op = r.GetString(3);
+                var payload = r.IsDBNull(4) ? "{}" : r.GetString(4);
+                var lastErr = r.IsDBNull(5) ? "" : r.GetString(5);
+                var remoteMsg = lastErr.StartsWith("conflict:", StringComparison.OrdinalIgnoreCase)
+                    ? lastErr["conflict:".Length..].Trim()
+                    : lastErr.Trim();
+                var createdAt = r.GetInt64(6);
+                entries.Add(new SyncConflictEntry(
+                    id: $"outbox:{rowId}",
+                    kind: "outbox",
+                    entityKey: entityKey,
+                    itemKey: entityType == "item" ? entityKey : "",
+                    title: LookupEntityTitle(conn, entityType, entityKey) ?? entityKey,
+                    localSummary: $"{entityType} {op}",
+                    remoteSummary: remoteMsg,
+                    localContent: payload,
+                    remoteContent: remoteMsg,
+                    updatedAt: createdAt));
+            }
+        }
+
+        var itemFolders = new List<(string Key, string Title, string FolderRel, bool HasConflictFlag)>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
+SELECT i.zotero_key, i.title, i.folder_rel_path,
+       EXISTS(SELECT 1 FROM notes n WHERE n.parent_item_key = i.zotero_key AND n.sync_state = 'conflict') AS has_flag
+FROM items i
+WHERE i.trashed_at IS NULL
+ORDER BY i.zotero_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                itemFolders.Add((
+                    r.GetString(0),
+                    r.IsDBNull(1) ? "" : r.GetString(1),
+                    r.IsDBNull(2) ? "" : r.GetString(2),
+                    !r.IsDBNull(3) && r.GetInt32(3) != 0));
+            }
+        }
+
+        foreach (var item in itemFolders)
+        {
+            string? folderPath = null;
+            if (!string.IsNullOrWhiteSpace(item.FolderRel))
+            {
+                try { folderPath = ResolveSafePath(item.FolderRel); } catch { }
+            }
+
+            string[] conflictFiles = Array.Empty<string>();
+            if (folderPath is not null && Directory.Exists(folderPath))
+            {
+                conflictFiles = Directory.GetFiles(folderPath, "notes.conflict-*.md")
+                    .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+                    .ToArray();
+            }
+
+            if (conflictFiles.Length == 0 && !item.HasConflictFlag) continue;
+
+            var localMarkdown = LoadLocalNotesMarkdown(conn, item.Key, folderPath);
+            if (conflictFiles.Length > 0)
+            {
+                var file = conflictFiles[0];
+                var fileName = Path.GetFileName(file);
+                var rawRemote = File.ReadAllText(file);
+                var remoteMarkdown = StripConflictBanner(rawRemote);
+                var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
+                entries.Add(new SyncConflictEntry(
+                    id: $"note:{item.Key}:{fileName}",
+                    kind: "note",
+                    entityKey: item.Key,
+                    itemKey: item.Key,
+                    title: item.Title,
+                    localSummary: "local notes.md",
+                    remoteSummary: fileName,
+                    localContent: localMarkdown,
+                    remoteContent: remoteMarkdown,
+                    updatedAt: mtime));
+            }
+            else if (item.HasConflictFlag)
+            {
+                entries.Add(new SyncConflictEntry(
+                    id: $"note:{item.Key}:",
+                    kind: "note",
+                    entityKey: item.Key,
+                    itemKey: item.Key,
+                    title: item.Title,
+                    localSummary: "local notes.md",
+                    remoteSummary: "sync_state = conflict",
+                    localContent: localMarkdown,
+                    remoteContent: localMarkdown,
+                    updatedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+            }
+        }
+
+        return entries;
+    }
+
+    public void ResolveConflict(string id, string strategy, string? mergedContent)
+    {
+        if (strategy is not ("keepLocal" or "keepRemote" or "merged"))
+            throw new RpcException($"Unknown conflict resolution strategy: {strategy}", "invalidFormat");
+
+        if (id.StartsWith("outbox:", StringComparison.Ordinal))
+        {
+            if (!long.TryParse(id["outbox:".Length..], out var rowId))
+                throw new RpcException($"Invalid outbox conflict id: {id}", "invalidFormat");
+
+            lock (_lock)
+            {
+                using var tx = _conn.BeginTransaction();
+                if (strategy == "keepRemote")
+                {
+                    using var del = _conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM sync_outbox WHERE id = $id";
+                    del.Parameters.AddWithValue("$id", rowId);
+                    del.ExecuteNonQuery();
+                }
+                else
+                {
+                    var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                    using var upd = _conn.CreateCommand();
+                    upd.Transaction = tx;
+                    if (strategy == "merged" && !string.IsNullOrWhiteSpace(mergedContent))
+                    {
+                        upd.CommandText = "UPDATE sync_outbox SET payload_json = $p, write_token = $wt, last_error = NULL WHERE id = $id";
+                        upd.Parameters.AddWithValue("$p", mergedContent);
+                    }
+                    else
+                    {
+                        upd.CommandText = "UPDATE sync_outbox SET write_token = $wt, last_error = NULL WHERE id = $id";
+                    }
+                    upd.Parameters.AddWithValue("$wt", newToken);
+                    upd.Parameters.AddWithValue("$id", rowId);
+                    upd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+            return;
+        }
+
+        if (!id.StartsWith("note:", StringComparison.Ordinal))
+            throw new RpcException($"Unknown conflict id: {id}", "invalidFormat");
+
+        var remainder = id["note:".Length..];
+        var colon = remainder.IndexOf(':');
+        var itemKey = colon >= 0 ? remainder[..colon] : remainder;
+        var fileName = colon >= 0 ? remainder[(colon + 1)..] : "";
+        if (string.IsNullOrWhiteSpace(itemKey))
+            throw new RpcException($"Invalid note conflict id: {id}", "invalidFormat");
+
+        var folderRel = GetItemFolderRelPath(itemKey)
+            ?? throw new RpcException($"Item not found: {itemKey}", "notFound");
+        var folderPath = ResolveSafePath(folderRel);
+
+        string chosenText;
+        if (strategy == "keepLocal")
+        {
+            using var rConn = OpenReadConnection();
+            chosenText = LoadLocalNotesMarkdown(rConn, itemKey, folderPath);
+        }
+        else if (strategy == "keepRemote" && !string.IsNullOrEmpty(fileName))
+        {
+            var conflictPath = ResolveSafePath(Path.Combine(folderRel, fileName));
+            chosenText = File.Exists(conflictPath) ? StripConflictBanner(File.ReadAllText(conflictPath)) : "";
+        }
+        else
+        {
+            using var rConn = OpenReadConnection();
+            chosenText = mergedContent ?? LoadLocalNotesMarkdown(rConn, itemKey, folderPath);
+        }
+
+        var now = NowMs();
+        lock (_lock)
+        {
+            using var tx = _conn.BeginTransaction();
+            if (strategy != "keepLocal")
+            {
+                using (var del = _conn.CreateCommand())
+                {
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM notes WHERE parent_item_key = $k";
+                    del.Parameters.AddWithValue("$k", itemKey);
+                    del.ExecuteNonQuery();
+                }
+                if (!string.IsNullOrWhiteSpace(chosenText))
+                {
+                    var noteKey = NewZoteroKey();
+                    var title = chosenText.Split('\n').FirstOrDefault()?.TrimStart('#', ' ').Trim();
+                    if (string.IsNullOrEmpty(title)) title = "Note";
+                    using var ins = _conn.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = @"
+INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at)
+VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
+                    ins.Parameters.AddWithValue("$k", noteKey);
+                    ins.Parameters.AddWithValue("$pk", itemKey);
+                    ins.Parameters.AddWithValue("$ti", title);
+                    ins.Parameters.AddWithValue("$md", chosenText);
+                    ins.Parameters.AddWithValue("$t", now);
+                    ins.ExecuteNonQuery();
+                }
+            }
+            else
+            {
+                using var upd = _conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE notes SET sync_state = 'dirty', updated_at = $t WHERE parent_item_key = $k";
+                upd.Parameters.AddWithValue("$t", now);
+                upd.Parameters.AddWithValue("$k", itemKey);
+                upd.ExecuteNonQuery();
+            }
+            RefreshFtsItem(tx, itemKey);
+            tx.Commit();
+        }
+
+        if (!string.IsNullOrEmpty(fileName))
+        {
+            try
+            {
+                var conflictPath = ResolveSafePath(Path.Combine(folderRel, fileName));
+                if (File.Exists(conflictPath)) File.Delete(conflictPath);
+            }
+            catch { }
+        }
+        else if (Directory.Exists(folderPath))
+        {
+            foreach (var f in Directory.GetFiles(folderPath, "notes.conflict-*.md"))
+            {
+                try { File.Delete(f); } catch { }
+            }
+        }
+    }
+
+    public sealed record AutoExportBibRule(string collectionKey, string outputPath, bool enabled);
+
+    public List<AutoExportBibRule> GetAutoExportBibRules()
+    {
+        var raw = GetSyncState("auto_export_bib_rules", "[]");
+        try
+        {
+            return JsonSerializer.Deserialize<List<AutoExportBibRule>>(raw) ?? new List<AutoExportBibRule>();
+        }
+        catch
+        {
+            return new List<AutoExportBibRule>();
+        }
+    }
+
+    public (AutoExportBibRule? Rule, List<AutoExportBibRule> Rules) SetAutoExportBibRule(string collectionKey, string? outputPath, bool enabled)
+    {
+        var rules = GetAutoExportBibRules();
+        rules.RemoveAll(r => string.Equals(r.collectionKey, collectionKey, StringComparison.Ordinal));
+        AutoExportBibRule? added = null;
+        if (enabled)
+        {
+            if (string.IsNullOrWhiteSpace(outputPath))
+                throw new RpcException("Output path is required when enabling auto-export BibTeX.", "invalidFormat");
+            added = new AutoExportBibRule(collectionKey, outputPath.Trim(), true);
+            rules.Add(added);
+        }
+        SetSyncState("auto_export_bib_rules", JsonSerializer.Serialize(rules));
+        return (added, rules);
+    }
+
+    private static string? LookupEntityTitle(SqliteConnection conn, string entityType, string entityKey)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = entityType switch
+        {
+            "item" => "SELECT title FROM items WHERE zotero_key = $k",
+            "collection" => "SELECT name FROM collections WHERE zotero_key = $k",
+            "note" => "SELECT title FROM notes WHERE zotero_key = $k",
+            _ => "",
+        };
+        if (string.IsNullOrEmpty(cmd.CommandText)) return entityKey;
+        cmd.Parameters.AddWithValue("$k", entityKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    private static string LoadLocalNotesMarkdown(SqliteConnection conn, string itemKey, string? folderPath)
+    {
+        if (folderPath is not null)
+        {
+            var diskPath = Path.Combine(folderPath, "notes.md");
+            if (File.Exists(diskPath))
+            {
+                var disk = File.ReadAllText(diskPath);
+                if (!string.IsNullOrWhiteSpace(disk)) return disk;
+            }
+        }
+        var parts = new List<string>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k ORDER BY updated_at ASC, zotero_key ASC";
+        cmd.Parameters.AddWithValue("$k", itemKey);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (!r.IsDBNull(0)) parts.Add(r.GetString(0));
+        }
+        return string.Join("\n\n", parts);
+    }
+
+    private static string StripConflictBanner(string raw)
+    {
+        var normalized = raw.Replace("\r\n", "\n");
+        var idx = normalized.IndexOf('\n');
+        if (idx >= 0 && normalized[..idx].Trim().StartsWith("<!-- quillore-conflict:", StringComparison.Ordinal))
+        {
+            return normalized[(idx + 1)..];
+        }
+        return raw;
+    }
+
+    private static string InferContentType(string fileName) =>
+        Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".pdf" => "application/pdf",
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".svg" => "image/svg+xml",
+            ".txt" => "text/plain",
+            ".md" => "text/markdown",
+            ".html" or ".htm" => "text/html",
+            ".bib" => "application/x-bibtex",
+            ".json" => "application/json",
+            ".csv" => "text/csv",
+            ".zip" => "application/zip",
+            _ => "application/octet-stream",
+        };
+
+    private static string SerializeCreators(IReadOnlyList<string> authors)
+    {
+        var list = new List<object>(authors.Count);
+        foreach (var raw in authors)
+        {
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0) continue;
+            var parts = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2)
+            {
+                list.Add(new { creatorType = "author", firstName = string.Join(' ', parts[..^1]), lastName = parts[^1] });
+            }
+            else
+            {
+                list.Add(new { creatorType = "author", name = trimmed });
+            }
+        }
+        return JsonSerializer.Serialize(list);
+    }
+
+    private static string BuildRawBibJson(string? existingJson, JsonElement p)
+    {
+        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(existingJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(existingJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind == JsonValueKind.String)
+                            dict[prop.Name] = prop.Value.GetString() ?? "";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        string[] extraFields = { "publisher", "pages", "volume", "issue", "place", "proceedingsTitle", "conferenceName" };
+        foreach (var field in extraFields)
+        {
+            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(field, out var el))
+            {
+                if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                    dict[field] = el.GetString()!.Trim();
+                else
+                    dict.Remove(field);
+            }
+        }
+
+        return dict.Count == 0 ? "{}" : JsonSerializer.Serialize(dict);
+    }
+
+    private static string RequireString(JsonElement p, string prop, string errorMessage)
+    {
+        var val = ReadOptionalString(p, prop);
+        if (string.IsNullOrEmpty(val))
+            throw new RpcException(errorMessage, "invalidFormat");
+        return val;
+    }
+
+    private static string? ReadFirstString(JsonElement p, params string[] props)
+    {
+        foreach (var prop in props)
+        {
+            var val = ReadOptionalString(p, prop);
+            if (!string.IsNullOrEmpty(val)) return val;
+        }
+        return null;
+    }
+
+    private static string? ReadOptionalString(JsonElement p, string name) =>
+        p.ValueKind == JsonValueKind.Object
+        && p.TryGetProperty(name, out var el)
+        && el.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(el.GetString())
+            ? el.GetString()!.Trim()
+            : null;
+
+    private static int? ReadOptionalInt(JsonElement p, string name)
+    {
+        if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty(name, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var val)) return val;
+        if (el.ValueKind == JsonValueKind.String && int.TryParse(el.GetString(), out var parsed)) return parsed;
+        return null;
+    }
+
+    private static List<string> ReadStringList(JsonElement p, string name)
+    {
+        var list = new List<string>();
+        if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty(name, out var el) || el.ValueKind != JsonValueKind.Array)
+            return list;
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                list.Add(item.GetString()!.Trim());
+        }
+        return list;
+    }
+
+    private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     private static List<string> ExtractCreatorNames(string creatorsJson)
     {

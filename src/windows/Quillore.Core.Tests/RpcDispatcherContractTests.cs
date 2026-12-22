@@ -1,0 +1,778 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Quillore.Windows.Bridge;
+using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
+using Xunit;
+
+namespace Quillore.Core.Tests;
+
+public sealed class RpcDispatcherContractTests : IDisposable
+{
+    /// <summary>
+    /// All 72 cross-platform RPC methods defined in src/web/src/types.ts
+    /// (excluding macOS-only pdf.* and remoteSearch.* methods).
+    /// </summary>
+    public static readonly string[] All72CrossPlatformMethods =
+    {
+        "version",
+        "ping",
+        "settings.get",
+        "settings.getLanguage",
+        "settings.setLanguage",
+        "settings.chooseVault",
+        "system.openExternal",
+        "system.showContextMenu",
+        "window.openReader",
+        "window.setTitle",
+        "window.close",
+        "library.snapshot",
+        "search.query",
+        "settings.blobConfig",
+        "settings.saveBlobConfig",
+        "settings.testPostgresSync",
+        "settings.chooseBlobDirectory",
+        "settings.googleDriveStatus",
+        "settings.saveGoogleDriveClient",
+        "settings.clearGoogleDriveClient",
+        "sync.googleDriveLogin",
+        "sync.googleDriveCancel",
+        "sync.googleDriveLogout",
+        "sync.status",
+        "sync.runNow",
+        "items.organize",
+        "items.create",
+        "items.update",
+        "items.updateState",
+        "items.trash",
+        "items.restore",
+        "items.purge",
+        "items.batchOrganize",
+        "items.refreshMetadata",
+        "items.reveal",
+        "items.ingest",
+        "items.importPDF",
+        "tags.rename",
+        "tags.delete",
+        "attachments.attachPDF",
+        "attachments.addFile",
+        "attachments.addLink",
+        "attachments.rename",
+        "attachments.setPrimary",
+        "attachments.delete",
+        "attachments.open",
+        "attachments.reveal",
+        "attachments.setDropTarget",
+        "collections.create",
+        "collections.rename",
+        "collections.delete",
+        "collections.setAutoExportBib",
+        "notes.save",
+        "notes.delete",
+        "sync.listConflicts",
+        "sync.resolveConflict",
+        "attachments.materialize",
+        "cli.status",
+        "cli.install",
+        "cli.uninstall",
+        "model.status",
+        "model.install",
+        "model.cancel",
+        "model.uninstall",
+        "search.indexStatus",
+        "search.reindex",
+        "search.cancelIndex",
+        "annotations.list",
+        "onboarding.inspect",
+        "onboarding.chooseLocation",
+        "onboarding.createEmpty",
+        "onboarding.openExisting",
+    };
+
+    private readonly string _tempRoot;
+    private readonly string _vaultDir;
+    private readonly VaultSessionCoordinator _vault;
+    private readonly InMemoryCredentialStore _credentials = new();
+    private readonly S3BlobClient _blobs = new();
+    private readonly OnnxSearchService _search = new();
+    private readonly GoogleDriveClient _google;
+    private readonly FakeRpcHostAdapter _host;
+    private readonly StubHttpMessageHandler _httpHandler = new();
+    private readonly HttpClient _http;
+    private readonly RpcDispatcher _rpc;
+
+    public RpcDispatcherContractTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"quillore-rpc-test-{Guid.NewGuid():N}");
+        _vaultDir = Path.Combine(_tempRoot, "vault");
+        Directory.CreateDirectory(_vaultDir);
+        _vault = new VaultSessionCoordinator(_vaultDir);
+        _google = new GoogleDriveClient(_credentials);
+        _host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        _http = new HttpClient(_httpHandler);
+        _rpc = new RpcDispatcher(_vault, _credentials, _blobs, _search, _google, _host, _http);
+    }
+
+    public void Dispose()
+    {
+        _vault.Dispose();
+        _search.Dispose();
+        _http.Dispose();
+        try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+    }
+
+    private async Task<JsonElement> CallOkAsync(string method, object? parameters = null)
+    {
+        var req = parameters is null
+            ? JsonSerializer.Serialize(new { id = "req-1", method })
+            : JsonSerializer.Serialize(new { id = "req-1", method, @params = parameters });
+        var envelope = await _rpc.HandleMessageAsync(req);
+        Assert.True(envelope.response.ok, $"RPC '{method}' failed unexpectedly: {envelope.response.error?.message} ({envelope.response.error?.category})");
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(envelope.response.result));
+        return doc.RootElement.Clone();
+    }
+
+    private async Task<RpcReplyEnvelope> CallRawAsync(string rawJson) =>
+        await _rpc.HandleMessageAsync(rawJson);
+
+    [Fact]
+    public async Task All72CrossPlatformMethods_DispatchWithoutNotSupportedException()
+    {
+        Assert.Equal(72, All72CrossPlatformMethods.Length);
+        Assert.Equal(72, All72CrossPlatformMethods.Distinct(StringComparer.Ordinal).Count());
+
+        // Avoid launching external installers/browsers for side-effect-heavy methods;
+        // every other method runs with empty params to verify no NotSupportedException or InvalidOperationException.
+        var skipLiveExecution = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "sync.googleDriveLogin",
+            "model.install",
+            "model.uninstall",
+            "cli.install",
+            "cli.uninstall",
+            "settings.testPostgresSync",
+            "sync.runNow",
+            "search.reindex",
+        };
+
+        foreach (var method in All72CrossPlatformMethods)
+        {
+            if (skipLiveExecution.Contains(method))
+            {
+                continue;
+            }
+
+            var envelope = await CallRawAsync(JsonSerializer.Serialize(new { id = method, method }));
+            if (!envelope.response.ok)
+            {
+                Assert.NotNull(envelope.response.error);
+                Assert.DoesNotContain("Method not implemented", envelope.response.error!.message, StringComparison.OrdinalIgnoreCase);
+                Assert.NotEqual("unexpected", envelope.response.error.category);
+            }
+        }
+
+        // Verify skipped methods are also registered in the dispatcher (triggering structured errors, not NotSupportedException).
+        var pgReply = await CallRawAsync(JsonSerializer.Serialize(new { id = "pg", method = "settings.testPostgresSync" }));
+        Assert.False(pgReply.response.ok);
+        Assert.Equal("vault", pgReply.response.error?.category);
+
+        var syncReply = await CallRawAsync(JsonSerializer.Serialize(new { id = "sync", method = "sync.runNow" }));
+        Assert.False(syncReply.response.ok);
+        Assert.Equal("vault", syncReply.response.error?.category);
+
+        // Verify unknown method still reports NotSupportedException.
+        var unknownReply = await CallRawAsync(JsonSerializer.Serialize(new { id = "unk", method = "nonexistent.method" }));
+        Assert.False(unknownReply.response.ok);
+        Assert.Contains("Method not implemented", unknownReply.response.error?.message);
+    }
+
+    [Fact]
+    public async Task OmittedOrNullParams_NormalizedToEmptyObject_NeverThrowsInvalidOperationException()
+    {
+        // Omitted params on parameterless methods succeed cleanly.
+        var ping = await CallRawAsync("""{"id":"1","method":"ping"}""");
+        Assert.True(ping.response.ok);
+
+        var snapshot = await CallRawAsync("""{"id":"2","method":"library.snapshot","params":null}""");
+        Assert.True(snapshot.response.ok);
+
+        var search = await CallRawAsync("""{"id":"3","method":"search.query"}""");
+        Assert.True(search.response.ok);
+
+        // Direct DispatchAsync with default(JsonElement) (JsonValueKind.Undefined) works without crashing.
+        var direct = await _rpc.DispatchAsync("version", default(JsonElement));
+        Assert.NotNull(direct);
+
+        // Omitted params on methods requiring parameters returns structured invalidFormat error, never InvalidOperationException.
+        foreach (var method in new[] { "notes.delete", "collections.rename", "collections.delete", "items.updateState", "items.trash", "items.restore", "items.purge", "items.reveal" })
+        {
+            var reply = await CallRawAsync(JsonSerializer.Serialize(new { id = method, method }));
+            Assert.False(reply.response.ok);
+            Assert.Equal("invalidFormat", reply.response.error?.category);
+        }
+    }
+
+    [Fact]
+    public async Task NotesSaveAndDelete_MatchWebClientNoteKeyContract()
+    {
+        var created = await CallOkAsync("items.create", new { title = "Note Test Paper", itemType = "journalArticle" });
+        var itemKey = created.GetProperty("itemKey").GetString()!;
+
+        // Create new note: response MUST contain non-empty noteKey (edit-state.ts:L149-L151).
+        var saved = await CallOkAsync("notes.save", new { itemKey, markdown = "# My Heading\n\nBody text" });
+        var noteKey = saved.GetProperty("noteKey").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(noteKey));
+        Assert.False(string.IsNullOrWhiteSpace(saved.GetProperty("updatedAt").GetString()));
+
+        // Update existing note preserves noteKey.
+        var updated = await CallOkAsync("notes.save", new { itemKey, noteKey, markdown = "# Updated\n\nNew body" });
+        Assert.Equal(noteKey, updated.GetProperty("noteKey").GetString());
+
+        // Delete using web client's { noteKey } payload (edit-state.ts:L207).
+        var deleted = await CallOkAsync("notes.delete", new { noteKey });
+        Assert.Equal(noteKey, deleted.GetProperty("noteKey").GetString());
+
+        // Confirm note is removed from library.snapshot.
+        var snap = await CallOkAsync("library.snapshot");
+        var item = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == itemKey);
+        Assert.Empty(item.GetProperty("notes").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task CollectionsCrudAndAutoExportBib_MatchWebClientCollectionKeyContract()
+    {
+        var created = await CallOkAsync("collections.create", new { name = "ML Papers", parentKey = (string?)null });
+        var collectionKey = created.GetProperty("key").GetString()!;
+        Assert.False(string.IsNullOrWhiteSpace(collectionKey));
+
+        // Rename using { collectionKey, name } (edit-state.ts:L834).
+        var renamed = await CallOkAsync("collections.rename", new { collectionKey, name = "Deep Learning" });
+        Assert.Equal("Deep Learning", renamed.GetProperty("name").GetString());
+
+        // Create an item in the collection and bind auto-export BibTeX.
+        var itemRes = await CallOkAsync("items.create", new
+        {
+            title = "Attention Is All You Need",
+            itemType = "conferencePaper",
+            authors = new[] { "Ashish Vaswani", "Noam Shazeer" },
+            year = 2017,
+            venue = "NeurIPS",
+            collectionKeys = new[] { collectionKey },
+        });
+        Assert.False(string.IsNullOrWhiteSpace(itemRes.GetProperty("itemKey").GetString()));
+
+        var bibOutPath = Path.Combine(_tempRoot, "exports", "refs.bib");
+        _host.NextSaveBibPath = bibOutPath;
+        var bindRes = await CallOkAsync("collections.setAutoExportBib", new { collectionKey, chooseFile = true, enabled = true });
+        Assert.False(bindRes.GetProperty("cancelled").GetBoolean());
+        Assert.Single(bindRes.GetProperty("rules").EnumerateArray());
+        Assert.True(File.Exists(bibOutPath));
+        Assert.Contains("Attention Is All You Need", File.ReadAllText(bibOutPath));
+
+        // Disable auto-export BibTeX.
+        var unbindRes = await CallOkAsync("collections.setAutoExportBib", new { collectionKey, chooseFile = false, enabled = false });
+        Assert.Empty(unbindRes.GetProperty("rules").EnumerateArray());
+
+        // Delete using { collectionKey } (edit-state.ts:L867).
+        var deleted = await CallOkAsync("collections.delete", new { collectionKey });
+        Assert.Equal(collectionKey, deleted.GetProperty("collectionKey").GetString());
+
+        var snap = await CallOkAsync("library.snapshot");
+        Assert.Empty(snap.GetProperty("collections").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task ItemsTrashRestorePurge_SoftTrashesBatchAndOnlyPurgeDeletesPermanently()
+    {
+        var k1 = (await CallOkAsync("items.create", new { title = "Paper One" })).GetProperty("itemKey").GetString()!;
+        var k2 = (await CallOkAsync("items.create", new { title = "Paper Two" })).GetProperty("itemKey").GetString()!;
+
+        // Attach a local PDF to k1 to verify items.trash does NOT delete local user files.
+        var samplePdf = Path.Combine(_tempRoot, "sample.pdf");
+        File.WriteAllText(samplePdf, "%PDF-1.4\n%%EOF\n");
+        var attKey = (await CallOkAsync("attachments.attachPDF", new { itemKey = k1, path = samplePdf }))
+            .GetProperty("attachmentKey").GetString()!;
+
+        string storedPdfPath;
+        using (var lease = _vault.AcquireLease())
+        {
+            storedPdfPath = lease.Db.ResolveSafePath(lease.Db.GetAttachmentRelPath(attKey)!);
+        }
+        Assert.True(File.Exists(storedPdfPath));
+
+        // Soft-trash batch via { itemKeys: [k1, k2] }.
+        var trashRes = await CallOkAsync("items.trash", new { itemKeys = new[] { k1, k2 } });
+        Assert.Equal(2, trashRes.GetProperty("itemKeys").GetArrayLength());
+
+        var snapAfterTrash = await CallOkAsync("library.snapshot");
+        var itemsAfterTrash = snapAfterTrash.GetProperty("items").EnumerateArray().ToList();
+        Assert.Equal(2, itemsAfterTrash.Count);
+        Assert.All(itemsAfterTrash, item => Assert.Equal(JsonValueKind.Number, item.GetProperty("trashedAt").ValueKind));
+        Assert.True(File.Exists(storedPdfPath));
+
+        // Restore batch via { itemKeys: [k1, k2] }.
+        await CallOkAsync("items.restore", new { itemKeys = new[] { k1, k2 } });
+        var snapAfterRestore = await CallOkAsync("library.snapshot");
+        var itemsAfterRestore = snapAfterRestore.GetProperty("items").EnumerateArray().ToList();
+        Assert.Equal(2, itemsAfterRestore.Count);
+        Assert.All(itemsAfterRestore, item => Assert.Equal(JsonValueKind.Null, item.GetProperty("trashedAt").ValueKind));
+
+        // Purge batch via { itemKeys: [k1, k2] } permanently removes rows.
+        await CallOkAsync("items.purge", new { itemKeys = new[] { k1, k2 } });
+        var snapAfterPurge = await CallOkAsync("library.snapshot");
+        Assert.Empty(snapAfterPurge.GetProperty("items").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task ItemsUpdateStateUpdateOrganizeBatchOrganizeAndReveal_MatchWebContracts()
+    {
+        var col1 = (await CallOkAsync("collections.create", new { name = "Col A" })).GetProperty("key").GetString()!;
+        var col2 = (await CallOkAsync("collections.create", new { name = "Col B" })).GetProperty("key").GetString()!;
+        var k1 = (await CallOkAsync("items.create", new { title = "Original Title", year = 2020 })).GetProperty("itemKey").GetString()!;
+        var k2 = (await CallOkAsync("items.create", new { title = "Second Paper", year = 2021 })).GetProperty("itemKey").GetString()!;
+
+        // items.update
+        await CallOkAsync("items.update", new
+        {
+            itemKey = k1,
+            title = "Revised Title",
+            venue = "ICML",
+            year = 2024,
+            authors = new[] { "Jane Doe", "John Smith" },
+            @abstract = "Updated abstract text.",
+        });
+
+        // items.updateState using { itemKey, starred, readStatus, coverAnnotationKey }
+        await CallOkAsync("items.updateState", new
+        {
+            itemKey = k1,
+            starred = true,
+            readStatus = "reading",
+            coverAnnotationKey = "ANN00001",
+        });
+
+        // items.organize
+        var orgRes = await CallOkAsync("items.organize", new
+        {
+            itemKey = k1,
+            addCollections = new[] { col1 },
+            removeCollections = Array.Empty<string>(),
+            addTags = new[] { "transformers", "llm" },
+            removeTags = Array.Empty<string>(),
+        });
+        Assert.Contains(col1, orgRes.GetProperty("collectionKeys").EnumerateArray().Select(e => e.GetString()));
+        Assert.Contains("transformers", orgRes.GetProperty("tags").EnumerateArray().Select(e => e.GetString()));
+
+        // items.batchOrganize
+        await CallOkAsync("items.batchOrganize", new
+        {
+            itemKeys = new[] { k1, k2 },
+            addCollections = new[] { col2 },
+            removeCollections = Array.Empty<string>(),
+            addTags = new[] { "shared-tag" },
+            removeTags = Array.Empty<string>(),
+        });
+
+        // items.reveal using { itemKey } (Reader.tsx:L316)
+        var revealRes = await CallOkAsync("items.reveal", new { itemKey = k1 });
+        Assert.True(revealRes.GetProperty("revealed").GetBoolean());
+        Assert.Single(_host.RevealedPaths);
+        Assert.Contains(k1, _host.RevealedPaths[0], StringComparison.OrdinalIgnoreCase);
+
+        // Verify snapshot reflects all updates.
+        var snap = await CallOkAsync("library.snapshot");
+        var item1 = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == k1);
+        Assert.Equal("Revised Title", item1.GetProperty("title").GetString());
+        Assert.Equal("ICML", item1.GetProperty("venue").GetString());
+        Assert.Equal(2024, item1.GetProperty("year").GetInt32());
+        Assert.True(item1.GetProperty("starred").GetBoolean());
+        Assert.Equal("reading", item1.GetProperty("readStatus").GetString());
+        Assert.Equal("ANN00001", item1.GetProperty("coverAnnotationKey").GetString());
+        Assert.Contains(col2, item1.GetProperty("collectionKeys").EnumerateArray().Select(e => e.GetString()));
+        Assert.Contains("shared-tag", item1.GetProperty("tags").EnumerateArray().Select(e => e.GetString()));
+
+        // Clear nullable fields via items.updateState
+        await CallOkAsync("items.updateState", new { itemKey = k1, readStatus = (string?)null, coverAnnotationKey = (string?)null });
+        var snap2 = await CallOkAsync("library.snapshot");
+        var item1Cleared = snap2.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == k1);
+        Assert.Equal(JsonValueKind.Null, item1Cleared.GetProperty("coverAnnotationKey").ValueKind);
+    }
+
+    [Fact]
+    public async Task TagsRenameAndDelete_UpdateAllItemsAndMergeDuplicates()
+    {
+        var k1 = (await CallOkAsync("items.create", new { title = "P1", tags = new[] { "old-tag", "target-tag" } })).GetProperty("itemKey").GetString()!;
+        var k2 = (await CallOkAsync("items.create", new { title = "P2", tags = new[] { "old-tag" } })).GetProperty("itemKey").GetString()!;
+
+        var renameRes = await CallOkAsync("tags.rename", new { from = "old-tag", to = "target-tag" });
+        Assert.Equal("target-tag", renameRes.GetProperty("to").GetString());
+
+        var snap = await CallOkAsync("library.snapshot");
+        var items = snap.GetProperty("items").EnumerateArray().ToDictionary(i => i.GetProperty("key").GetString()!);
+        Assert.Equal(new[] { "target-tag" }, items[k1].GetProperty("tags").EnumerateArray().Select(e => e.GetString()).ToArray());
+        Assert.Equal(new[] { "target-tag" }, items[k2].GetProperty("tags").EnumerateArray().Select(e => e.GetString()).ToArray());
+
+        var delRes = await CallOkAsync("tags.delete", new { tag = "target-tag" });
+        Assert.Equal("target-tag", delRes.GetProperty("tag").GetString());
+
+        var snap2 = await CallOkAsync("library.snapshot");
+        Assert.All(snap2.GetProperty("items").EnumerateArray(), item => Assert.Empty(item.GetProperty("tags").EnumerateArray()));
+    }
+
+    [Fact]
+    public async Task AttachmentsSuite_AndLocalStateCompatibilityAndMigration()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Attachment Paper" })).GetProperty("itemKey").GetString()!;
+
+        // 1. attachments.attachPDF -> localState is "dirty" (never "local")
+        var pdfFile = Path.Combine(_tempRoot, "paper.pdf");
+        File.WriteAllText(pdfFile, "%PDF-1.4\n%%EOF\n");
+        _host.NextPdfPath = pdfFile;
+        var attachPdfRes = await CallOkAsync("attachments.attachPDF", new { itemKey });
+        var pdfAttKey = attachPdfRes.GetProperty("attachmentKey").GetString()!;
+
+        // 2. attachments.addFile -> multi-file import
+        var txtFile = Path.Combine(_tempRoot, "notes.txt");
+        File.WriteAllText(txtFile, "Supplementary notes");
+        _host.NextFilePaths = new[] { txtFile };
+        var addFileRes = await CallOkAsync("attachments.addFile", new { itemKey });
+        var txtAttKey = addFileRes.GetProperty("attachmentKey").GetString()!;
+        Assert.Single(addFileRes.GetProperty("attachmentKeys").EnumerateArray());
+
+        // 3. attachments.addLink -> valid https link succeeds, javascript: fails
+        var addLinkRes = await CallOkAsync("attachments.addLink", new { itemKey, url = "https://example.org/paper", title = "Project Page" });
+        var linkAttKey = addLinkRes.GetProperty("attachmentKey").GetString()!;
+
+        var badLinkReply = await CallRawAsync(JsonSerializer.Serialize(new
+        {
+            id = "bad-link",
+            method = "attachments.addLink",
+            @params = new { itemKey, url = "javascript:alert(1)" },
+        }));
+        Assert.False(badLinkReply.response.ok);
+        Assert.Equal("invalidFormat", badLinkReply.response.error?.category);
+
+        // 4. attachments.rename
+        var renameRes = await CallOkAsync("attachments.rename", new { attachmentKey = txtAttKey, title = "Supplemental Notes" });
+        Assert.Equal("Supplemental Notes", renameRes.GetProperty("title").GetString());
+
+        // 5. attachments.setPrimary
+        var primaryRes = await CallOkAsync("attachments.setPrimary", new { itemKey, attachmentKey = pdfAttKey });
+        Assert.Equal(pdfAttKey, primaryRes.GetProperty("primaryAttachmentKey").GetString());
+
+        // 6. attachments.open (URL + local file)
+        var openLinkRes = await CallOkAsync("attachments.open", new { attachmentKey = linkAttKey });
+        Assert.Equal("url", openLinkRes.GetProperty("kind").GetString());
+        Assert.Single(_host.OpenedExternalUris);
+
+        var openFileRes = await CallOkAsync("attachments.open", new { attachmentKey = pdfAttKey });
+        Assert.Equal("file", openFileRes.GetProperty("kind").GetString());
+        Assert.Single(_host.OpenedLocalFiles);
+
+        // 7. attachments.reveal (local file succeeds, linked_url fails)
+        var revealFileRes = await CallOkAsync("attachments.reveal", new { attachmentKey = pdfAttKey });
+        Assert.True(revealFileRes.GetProperty("revealed").GetBoolean());
+
+        var revealLinkReply = await CallRawAsync(JsonSerializer.Serialize(new
+        {
+            id = "rev-link",
+            method = "attachments.reveal",
+            @params = new { attachmentKey = linkAttKey },
+        }));
+        Assert.False(revealLinkReply.response.ok);
+        Assert.Equal("invalidFormat", revealLinkReply.response.error?.category);
+
+        // 8. attachments.setDropTarget
+        await CallOkAsync("attachments.setDropTarget", new { itemKey, rect = new { x = 10, y = 20, width = 300, height = 400 } });
+        Assert.Equal(itemKey, _host.LastDropTargetItemKey);
+        Assert.NotNull(_host.LastDropTargetRect);
+
+        // 9. Verify localState values in snapshot are only "present" or "dirty" (never "local")
+        var snap = await CallOkAsync("library.snapshot");
+        var item = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == itemKey);
+        foreach (var att in item.GetProperty("attachments").EnumerateArray())
+        {
+            var ls = att.GetProperty("localState").GetString();
+            Assert.True(ls is "present" or "dirty", $"Unexpected localState '{ls}'");
+        }
+
+        // 10. attachments.materialize from local blob backend returns "present" (never "local")
+        var blobRoot = Path.Combine(_tempRoot, "blob-store");
+        Directory.CreateDirectory(blobRoot);
+        var remoteBlobKey = "blobs/remote-paper.pdf";
+        var blobDiskPath = Path.Combine(blobRoot, remoteBlobKey);
+        Directory.CreateDirectory(Path.GetDirectoryName(blobDiskPath)!);
+        File.WriteAllText(blobDiskPath, "%PDF-1.4\nremote content\n%%EOF\n");
+
+        await CallOkAsync("settings.saveBlobConfig", new { activeBlobBackend = "local", localBlobPath = blobRoot });
+
+        var missingAttKey = "ATTREM01";
+        using (var lease = _vault.AcquireLease())
+        {
+            lock (lease.Db.SyncRoot)
+            {
+                using var cmd = lease.Db.Connection.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, remote_object_key, zotero_link_mode, version, sync_state, updated_at)
+VALUES ($k, $pk, 'remote-paper.pdf', 'application/pdf', $rp, 'missing', $rk, 'imported_file', 0, 'synced', $t)";
+                cmd.Parameters.AddWithValue("$k", missingAttKey);
+                cmd.Parameters.AddWithValue("$pk", itemKey);
+                cmd.Parameters.AddWithValue("$rp", $"library/{itemKey}/remote-paper.pdf");
+                cmd.Parameters.AddWithValue("$rk", remoteBlobKey);
+                cmd.Parameters.AddWithValue("$t", VaultDatabase.NowMs());
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        var matRes = await CallOkAsync("attachments.materialize", new { attachmentKey = missingAttKey });
+        Assert.Equal("present", matRes.GetProperty("localState").GetString());
+
+        // 11. attachments.delete
+        var delAttRes = await CallOkAsync("attachments.delete", new { attachmentKey = txtAttKey });
+        Assert.Equal(txtAttKey, delAttRes.GetProperty("attachmentKey").GetString());
+
+        // 12. Database open migration converts legacy 'local' rows to 'present'
+        var legacyVaultDir = Path.Combine(_tempRoot, "legacy-vault");
+        using (var legacyDb = new VaultDatabase(legacyVaultDir))
+        {
+            var legacyItem = (JsonElement)JsonDocument.Parse(JsonSerializer.Serialize(
+                legacyDb.CreateItem(JsonDocument.Parse("""{"title":"Legacy"}""").RootElement))).RootElement.Clone();
+            var legacyItemKey = legacyItem.GetProperty("itemKey").GetString()!;
+            lock (legacyDb.SyncRoot)
+            {
+                using var cmd = legacyDb.Connection.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, version, sync_state, updated_at)
+VALUES ('LEGATT01', $pk, 'legacy.pdf', 'application/pdf', 'library/legacy.pdf', 'local', 'imported_file', 0, 'synced', $t)";
+                cmd.Parameters.AddWithValue("$pk", legacyItemKey);
+                cmd.Parameters.AddWithValue("$t", VaultDatabase.NowMs());
+                cmd.ExecuteNonQuery();
+            }
+        }
+        using (var reopenedDb = new VaultDatabase(legacyVaultDir))
+        {
+            Assert.Equal("present", reopenedDb.GetAttachmentLocalState("LEGATT01"));
+        }
+    }
+
+    [Fact]
+    public async Task ItemsImportPdfIngestAndRefreshMetadata_WorkOfflineWithInjectedHostAndHttp()
+    {
+        // items.importPDF (cancelled)
+        _host.NextPdfPath = null;
+        var cancelled = await CallOkAsync("items.importPDF", new { collectionKeys = Array.Empty<string>(), tags = Array.Empty<string>() });
+        Assert.True(cancelled.GetProperty("cancelled").GetBoolean());
+
+        // items.importPDF (with file)
+        var localPdf = Path.Combine(_tempRoot, "Quantum_Computing_2025.pdf");
+        File.WriteAllText(localPdf, "%PDF-1.4\n%%EOF\n");
+        _host.NextPdfPath = localPdf;
+        var imported = await CallOkAsync("items.importPDF", new { collectionKeys = Array.Empty<string>(), tags = new[] { "quantum" } });
+        Assert.False(imported.GetProperty("cancelled").GetBoolean());
+        Assert.False(string.IsNullOrWhiteSpace(imported.GetProperty("itemKey").GetString()));
+        Assert.Equal("Quantum Computing 2025", imported.GetProperty("title").GetString());
+
+        // items.ingest via mocked Crossref DOI
+        _httpHandler.Register(
+            "https://api.crossref.org/works/10.1000%2Fxyz123",
+            """
+            {
+              "message": {
+                "title": ["Published Crossref Title"],
+                "author": [{"given": "Ada", "family": "Lovelace"}],
+                "published": {"date-parts": [[2025]]},
+                "container-title": ["Journal of Computing"],
+                "URL": "https://doi.org/10.1000/xyz123",
+                "type": "journal-article"
+              }
+            }
+            """);
+
+        var ingested = await CallOkAsync("items.ingest", new { source = "10.1000/xyz123", collectionKeys = Array.Empty<string>(), tags = new[] { "history" } });
+        var ingestedKey = ingested.GetProperty("itemKey").GetString()!;
+        Assert.Equal("Published Crossref Title", ingested.GetProperty("title").GetString());
+        Assert.False(ingested.GetProperty("duplicate").GetBoolean());
+
+        // Deduplication on second ingest
+        var dup = await CallOkAsync("items.ingest", new { source = "10.1000/xyz123", collectionKeys = Array.Empty<string>(), tags = Array.Empty<string>() });
+        Assert.Equal(ingestedKey, dup.GetProperty("itemKey").GetString());
+        Assert.True(dup.GetProperty("duplicate").GetBoolean());
+
+        // items.refreshMetadata preview + apply
+        await CallOkAsync("items.update", new { itemKey = ingestedKey, title = "Draft Preprint Title", venue = "arXiv" });
+        var preview = await CallOkAsync("items.refreshMetadata", new { itemKey = ingestedKey, apply = false });
+        Assert.Equal("Crossref", preview.GetProperty("source").GetString());
+        Assert.False(preview.GetProperty("applied").GetBoolean());
+        Assert.True(preview.GetProperty("changes").GetArrayLength() >= 2);
+
+        var applied = await CallOkAsync("items.refreshMetadata", new { itemKey = ingestedKey, apply = true });
+        Assert.True(applied.GetProperty("applied").GetBoolean());
+
+        var snap = await CallOkAsync("library.snapshot");
+        var refreshedItem = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == ingestedKey);
+        Assert.Equal("Published Crossref Title", refreshedItem.GetProperty("title").GetString());
+        Assert.Equal("Journal of Computing", refreshedItem.GetProperty("venue").GetString());
+    }
+
+    [Fact]
+    public async Task SyncConflicts_ListAndResolveOutboxAndNoteConflicts()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Conflict Paper" })).GetProperty("itemKey").GetString()!;
+        await CallOkAsync("notes.save", new { itemKey, markdown = "Local note body" });
+
+        // Seed an outbox conflict and a note conflict file.
+        using (var lease = _vault.AcquireLease())
+        {
+            lock (lease.Db.SyncRoot)
+            {
+                using var cmd = lease.Db.Connection.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, last_error, created_at)
+VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version mismatch', $t)";
+                cmd.Parameters.AddWithValue("$k", itemKey);
+                cmd.Parameters.AddWithValue("$t", VaultDatabase.NowMs());
+                cmd.ExecuteNonQuery();
+            }
+
+            var folderPath = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemKey)!);
+            Directory.CreateDirectory(folderPath);
+            File.WriteAllText(
+                Path.Combine(folderPath, "notes.conflict-20260101.md"),
+                "<!-- quillore-conflict: remote -->\nRemote note body");
+        }
+
+        var listRes = await CallOkAsync("sync.listConflicts");
+        var conflicts = listRes.GetProperty("conflicts").EnumerateArray().ToList();
+        Assert.Equal(2, conflicts.Count);
+
+        var outboxConflict = conflicts.Single(c => c.GetProperty("kind").GetString() == "outbox");
+        var noteConflict = conflicts.Single(c => c.GetProperty("kind").GetString() == "note");
+        Assert.Equal("Remote note body", noteConflict.GetProperty("remoteContent").GetString());
+
+        // Resolve outbox conflict with keepRemote, note conflict with merged.
+        await CallOkAsync("sync.resolveConflict", new { id = outboxConflict.GetProperty("id").GetString(), strategy = "keepRemote" });
+        await CallOkAsync("sync.resolveConflict", new
+        {
+            id = noteConflict.GetProperty("id").GetString(),
+            strategy = "merged",
+            mergedContent = "# Merged Heading\n\nCombined content",
+        });
+
+        var afterList = await CallOkAsync("sync.listConflicts");
+        Assert.Empty(afterList.GetProperty("conflicts").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task SystemShowContextMenu_DelegatesToHostAdapter()
+    {
+        _host.NextContextMenuSelection = "menu-item-2";
+        var res = await CallOkAsync("system.showContextMenu", new
+        {
+            x = 120,
+            y = 240,
+            items = new object[]
+            {
+                new { type = "item", id = "menu-item-1", label = "Open" },
+                new { type = "separator" },
+                new { type = "item", id = "menu-item-2", label = "Delete", danger = true },
+            },
+        });
+        Assert.Equal("menu-item-2", res.GetProperty("selectedId").GetString());
+        Assert.Equal(3, _host.LastContextMenuItems.Count);
+    }
+
+    private sealed class InMemoryCredentialStore : ICredentialStore
+    {
+        private readonly Dictionary<(string Service, string Account), string> _store = new();
+
+        public void Set(string service, string account, string secret) => _store[(service, account)] = secret;
+        public string? Get(string service, string account) => _store.TryGetValue((service, account), out var v) ? v : null;
+        public void Delete(string service, string account) => _store.Remove((service, account));
+    }
+
+    private sealed class FakeRpcHostAdapter : IRpcHostAdapter
+    {
+        private readonly string _defaultVaultDir;
+        public string? NextFolderPath { get; set; }
+        public string? NextPdfPath { get; set; }
+        public IReadOnlyList<string> NextFilePaths { get; set; } = Array.Empty<string>();
+        public string? NextSaveBibPath { get; set; }
+        public string? NextContextMenuSelection { get; set; }
+        public IReadOnlyList<RpcContextMenuItem> LastContextMenuItems { get; private set; } = Array.Empty<RpcContextMenuItem>();
+        public List<Uri> OpenedExternalUris { get; } = new();
+        public List<string> OpenedLocalFiles { get; } = new();
+        public List<string> RevealedPaths { get; } = new();
+        public string? LastDropTargetItemKey { get; private set; }
+        public RpcDropTargetRect? LastDropTargetRect { get; private set; }
+        public string? LastWindowTitle { get; private set; }
+        public bool WindowClosed { get; private set; }
+        public List<(string Name, object? Payload)> EmittedEvents { get; } = new();
+
+        public FakeRpcHostAdapter(string defaultVaultDir) => _defaultVaultDir = defaultVaultDir;
+
+        public Task<string?> PickFolderAsync(CancellationToken ct = default) => Task.FromResult(NextFolderPath);
+        public Task<string?> PickPdfAsync(CancellationToken ct = default) => Task.FromResult(NextPdfPath);
+        public Task<IReadOnlyList<string>> PickFilesAsync(CancellationToken ct = default) => Task.FromResult(NextFilePaths);
+        public Task<string?> PickSaveBibFileAsync(string suggestedFileName, CancellationToken ct = default) => Task.FromResult(NextSaveBibPath);
+
+        public Task<string?> ShowContextMenuAsync(double x, double y, IReadOnlyList<RpcContextMenuItem> items, CancellationToken ct = default)
+        {
+            LastContextMenuItems = items;
+            return Task.FromResult(NextContextMenuSelection);
+        }
+
+        public bool OpenExternalUri(Uri uri)
+        {
+            OpenedExternalUris.Add(uri);
+            return true;
+        }
+
+        public bool OpenLocalFile(string fullPath)
+        {
+            OpenedLocalFiles.Add(fullPath);
+            return true;
+        }
+
+        public bool RevealInFileManager(string fullPath)
+        {
+            RevealedPaths.Add(fullPath);
+            return true;
+        }
+
+        public void OpenReaderWindow(string vaultRoot, string query) { }
+        public void SetWindowTitle(string title) => LastWindowTitle = title;
+        public void CloseWindow() => WindowClosed = true;
+
+        public void SetAttachmentDropTarget(string? itemKey, RpcDropTargetRect? rect)
+        {
+            LastDropTargetItemKey = itemKey;
+            LastDropTargetRect = rect;
+        }
+
+        public void EmitEvent(string eventName, object? payload) => EmittedEvents.Add((eventName, payload));
+        public void SaveVaultRootConfig(string vaultDir) { }
+        public string GetDefaultVaultDir() => _defaultVaultDir;
+    }
+
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, string> _responses = new(StringComparer.OrdinalIgnoreCase);
+
+        public void Register(string url, string body) => _responses[url] = body;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var url = request.RequestUri?.AbsoluteUri ?? "";
+            if (_responses.TryGetValue(url, out var body))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+}

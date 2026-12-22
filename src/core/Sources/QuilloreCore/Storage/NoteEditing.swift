@@ -220,7 +220,7 @@ extension LibraryStore {
         try writeNotesFile(itemKey: saved.parent)
         return SavedNote(
             noteKey: saved.key,
-            title: NoteText.title(from: markdown),
+            title: NoteText.title(from: markdown) ?? "",
             preview: Self.notePreviewSnippet(markdown),
             updatedAt: editingISODate(saved.updated)
         )
