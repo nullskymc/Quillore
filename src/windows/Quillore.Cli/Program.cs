@@ -61,7 +61,7 @@ internal static class Program
         }
 
         using var searchService = new OnnxSearchService();
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        using var http = ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"Quillore-CLI/{AppVersion}");
 
         try
@@ -668,6 +668,11 @@ internal static class Program
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
         var creds = new DpapiCredentialStore();
+        var savedProxy = creds.Get(ProxySettings.Service, ProxySettings.Account);
+        if (!string.IsNullOrWhiteSpace(savedProxy))
+        {
+            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
         var google = new GoogleDriveClient(creds);
         var pg = new PostgresSyncClient(db);
 
@@ -708,6 +713,11 @@ internal static class Program
         var action = args.Positionals.Count >= 3 ? args.Positionals[2].ToLowerInvariant() : "status";
 
         var creds = new DpapiCredentialStore();
+        var savedProxy = creds.Get(ProxySettings.Service, ProxySettings.Account);
+        if (!string.IsNullOrWhiteSpace(savedProxy))
+        {
+            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
         var google = new GoogleDriveClient(creds);
         switch (action)
         {

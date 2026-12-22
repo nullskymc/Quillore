@@ -49,10 +49,11 @@ export function AccountSection({
   const [waiting, setWaiting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
-  // Advanced self-hosted PG fields
+  // Advanced self-hosted PG & proxy fields
   const [pgURL, setPgURL] = useState(blob.postgresSyncURL ?? "")
   const [pgToken, setPgToken] = useState("")
   const [clearPgToken, setClearPgToken] = useState(false)
+  const [proxyURL, setProxyURL] = useState(blob.proxyURL ?? "")
   const [pgTestMsg, setPgTestMsg] = useState("")
 
   // Advanced custom OAuth client fields
@@ -62,6 +63,10 @@ export function AccountSection({
   useEffect(() => {
     setPgURL(blob.postgresSyncURL ?? "")
   }, [blob.postgresSyncURL])
+
+  useEffect(() => {
+    setProxyURL(blob.proxyURL ?? "")
+  }, [blob.proxyURL])
 
   const signedIn = drive.state === "signedIn"
   const customClient = drive.clientMode === "custom"
@@ -95,7 +100,11 @@ export function AccountSection({
       onDriveChange(next)
       accountStatus.value = next
       await refreshDriveAndBlob()
-      void callBridge("sync.runNow", {}, 0).catch(() => undefined)
+      void callBridge("sync.runNow", {}, 0).catch((reason) => {
+        const msg = presentError(reason)
+        syncStatus.value = { ...syncStatus.value, state: "error", message: msg }
+        onError(msg)
+      })
     } catch (reason) {
       onError(presentError(reason))
     } finally {
@@ -128,7 +137,9 @@ export function AccountSection({
     try {
       await callBridge("sync.runNow", {}, 0)
     } catch (reason) {
-      onError(presentError(reason))
+      const msg = presentError(reason)
+      syncStatus.value = { ...syncStatus.value, state: "error", message: msg }
+      onError(msg)
     } finally {
       setBusy(null)
     }
@@ -155,6 +166,7 @@ export function AccountSection({
         postgresSyncURL: pgURL.trim() || null,
         postgresSyncToken: pgToken.trim() || null,
         clearPostgresToken: clearPgToken,
+        ...(blob.proxyURL !== undefined ? { proxyURL: proxyURL.trim() } : {}),
       })) as BlobSettings
       setPgToken("")
       setClearPgToken(false)
@@ -364,6 +376,24 @@ export function AccountSection({
             />
           </label>
         </div>
+
+        {blob.proxyURL !== undefined ? (
+          <label className="s-field s-mt-md">
+            <span className="s-field-label">{t("proxyUrlLabel")}</span>
+            <input
+              className="s-input mono"
+              value={proxyURL}
+              placeholder={t("proxyUrlPlaceholder")}
+              disabled={locked || busy !== null}
+              spellcheck={false}
+              onInput={(event) => {
+                setPgTestMsg("")
+                setProxyURL((event.currentTarget as HTMLInputElement).value)
+              }}
+            />
+            <span className="s-row-desc s-mt-xs">{t("proxyUrlHint")}</span>
+          </label>
+        ) : null}
 
         <div className="settings-actions s-mt-md s-mb-xl">
           <button type="button" className="tool-btn" disabled={locked || busy !== null} onClick={() => void savePg()}>

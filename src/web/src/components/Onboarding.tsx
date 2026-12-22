@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t } from "../i18n"
+import { syncStatus } from "../state"
 import type {
   OnboardingInspection,
   OnboardingLocationChoice,
@@ -142,7 +143,13 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
         cachePolicy: "on_demand",
         postgresSyncURL: "https://quillore-sync.nullskymc.site",
       }, 15_000)
-      void callBridge("sync.runNow", {}, 0).catch(() => undefined)
+      void callBridge("sync.runNow", {}, 0).catch((reason) => {
+        syncStatus.value = {
+          ...syncStatus.value,
+          state: "error",
+          message: reason instanceof Error ? reason.message : String(reason),
+        }
+      })
       onDone()
     } catch (reason) {
       setError(present(reason))
@@ -166,7 +173,13 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
         cachePolicy: "on_demand",
         postgresSyncURL: "https://quillore-sync.nullskymc.site",
       }, 15_000)
-      void callBridge("sync.runNow", {}, 0).catch(() => undefined)
+      void callBridge("sync.runNow", {}, 0).catch((reason) => {
+        syncStatus.value = {
+          ...syncStatus.value,
+          state: "error",
+          message: reason instanceof Error ? reason.message : String(reason),
+        }
+      })
       onDone()
     } catch (reason) {
       setError(present(reason))

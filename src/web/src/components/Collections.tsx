@@ -181,7 +181,13 @@ function SyncStatusBlock({
         onClick={() => {
           if (!bridgeAvailable() || syncStatus.value.state === "syncing") return
           syncStatus.value = { ...syncStatus.value, state: "syncing" }
-          void callBridge("sync.runNow", {}, 0).catch(() => undefined)
+          void callBridge("sync.runNow", {}, 0).catch((err) => {
+            syncStatus.value = {
+              ...syncStatus.value,
+              state: "error",
+              message: err instanceof Error ? err.message : String(err),
+            }
+          })
         }}
       >
         <SyncIcon size={15} />

@@ -57,7 +57,7 @@ public sealed class GoogleDriveClient
         Action<string>? openBrowser)
     {
         _credentials = credentials;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
         _openBrowser = openBrowser ?? (static url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }));
     }
 

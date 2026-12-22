@@ -12,7 +12,7 @@ public sealed class S3BlobClient
 
     public S3BlobClient(HttpClient? httpClient = null)
     {
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
     }
 
     public Task<byte[]> GetFromLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)

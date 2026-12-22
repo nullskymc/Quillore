@@ -60,7 +60,7 @@ public sealed class OnnxModelInstaller
         int maxZipEntries = DefaultMaxZipEntries,
         long maxZipUncompressedBytes = DefaultMaxZipUncompressedBytes)
     {
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromHours(1) };
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromHours(1));
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.9.1");

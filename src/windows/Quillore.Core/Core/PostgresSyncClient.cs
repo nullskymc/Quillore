@@ -17,7 +17,7 @@ public sealed class PostgresSyncClient
     public PostgresSyncClient(VaultDatabase db, HttpClient? httpClient = null)
     {
         _db = db;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
     }
 
     public async Task<JsonElement> StatusAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)

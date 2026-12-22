@@ -48,8 +48,13 @@ public sealed class RpcDispatcher
         _search = search;
         _google = google;
         _host = host;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
         _appHost = appHost;
+        var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
+        if (!string.IsNullOrWhiteSpace(savedProxy))
+        {
+            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
     }
 
     /// <summary>
@@ -214,6 +219,16 @@ public sealed class RpcDispatcher
                         _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
                     if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
                         _credentials.Delete(PgService, "jwt");
+                    if (p.TryGetProperty("proxyURL", out var px))
+                    {
+                        var rawProxy = px.ValueKind == JsonValueKind.String ? px.GetString() : "";
+                        var normalizedProxy = ProxySettings.Validate(rawProxy);
+                        if (string.IsNullOrEmpty(normalizedProxy))
+                            _credentials.Delete(ProxySettings.Service, ProxySettings.Account);
+                        else
+                            _credentials.Set(ProxySettings.Service, ProxySettings.Account, normalizedProxy);
+                        ProxySettings.Configure(normalizedProxy);
+                    }
                     return BuildBlobConfigReply(lease.Db);
                 }).ConfigureAwait(false);
 
@@ -294,11 +309,11 @@ public sealed class RpcDispatcher
             case "sync.runNow":
                 return await RunWithVaultAsync(async lease =>
                 {
-                    var url = FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
-                    var (provider, mode) = ResolveSyncTokenProvider(url, null);
                     _host.EmitEvent("sync.status", new { state = "syncing" });
                     try
                     {
+                        var url = FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                        var (provider, mode) = ResolveSyncTokenProvider(url, null);
                         var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
                         _host.EmitEvent("sync.status", new
                         {
@@ -1150,6 +1165,7 @@ public sealed class RpcDispatcher
             postgresSyncURL = NullIfEmpty(db.GetSyncState("pg_sync_url")),
             postgresTokenConfigured = tokenSet,
             postgresAuthMode = authMode,
+            proxyURL = _credentials.Get(ProxySettings.Service, ProxySettings.Account) ?? "",
         };
     }
 
