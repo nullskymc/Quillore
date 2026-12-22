@@ -484,7 +484,7 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                         path = absPath,
                         size_bytes = r.IsDBNull(4) ? (long?)null : r.GetInt64(4),
                         page_count = r.IsDBNull(5) ? (int?)null : r.GetInt32(5),
-                        local_state = exists ? "local" : (r.IsDBNull(6) ? "missing" : r.GetString(6)),
+                        local_state = exists ? "present" : (r.IsDBNull(6) ? "missing" : r.GetString(6)),
                         title = r.IsDBNull(7) ? null : r.GetString(7),
                         url = r.IsDBNull(8) ? null : r.GetString(8),
                     });
@@ -1300,9 +1300,9 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
     // ---- Internal helpers ----
 
     private sealed record CollectionRow(string Key, string? ParentKey, string Name);
-    private sealed record RemoteMeta(string Title, string ItemType, List<string> Authors, int? Year, string? Venue, string? Url, string? Abstract);
+    internal sealed record RemoteMeta(string Title, string ItemType, List<string> Authors, int? Year, string? Venue, string? Url, string? Abstract);
 
-    private static async Task<RemoteMeta> FetchArxivMetadataAsync(HttpClient http, string arxivId, CancellationToken ct)
+    internal static async Task<RemoteMeta> FetchArxivMetadataAsync(HttpClient http, string arxivId, CancellationToken ct)
     {
         string xml;
         try
@@ -1332,7 +1332,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         return new RemoteMeta(title, "preprint", authors, year, "arXiv", $"https://arxiv.org/abs/{arxivId}", abs);
     }
 
-    private static async Task<RemoteMeta> FetchCrossrefMetadataAsync(HttpClient http, string doi, CancellationToken ct)
+    internal static async Task<RemoteMeta> FetchCrossrefMetadataAsync(HttpClient http, string doi, CancellationToken ct)
     {
         string json;
         try

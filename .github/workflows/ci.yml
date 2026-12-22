@@ -113,6 +113,16 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Run Quillore.Core contract and unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location src/windows
+          dotnet test Quillore.Core.Tests/Quillore.Core.Tests.csproj -c Release
+          $testExit = $LASTEXITCODE
+          Pop-Location
+          if ($testExit -ne 0) { exit $testExit }
+
       - name: Publish Quillore.Windows (win-x64)
         shell: pwsh
         run: |

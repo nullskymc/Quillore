@@ -33,7 +33,7 @@ public sealed class GoogleDriveClient
     private const string AccEmail = "accountEmail";
     private const string AccName = "accountName";
 
-    private readonly DpapiCredentialStore _credentials;
+    private readonly ICredentialStore _credentials;
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private CancellationTokenSource? _loginCts;
@@ -42,7 +42,7 @@ public sealed class GoogleDriveClient
     private string? _cachedSyncEndpoint;
     private DateTimeOffset _cachedSyncExpiry = DateTimeOffset.MinValue;
 
-    public GoogleDriveClient(DpapiCredentialStore credentials, HttpClient? httpClient = null)
+    public GoogleDriveClient(ICredentialStore credentials, HttpClient? httpClient = null)
     {
         _credentials = credentials;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(2) };

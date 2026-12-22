@@ -7,7 +7,7 @@ namespace Quillore.Windows.Bridge;
 /// <summary>
 /// Windows DPAPI-backed credential store for S3 / Google Drive / remote search tokens.
 /// </summary>
-public sealed class DpapiCredentialStore
+public sealed class DpapiCredentialStore : ICredentialStore
 {
     private readonly string _storePath;
 
