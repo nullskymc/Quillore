@@ -468,6 +468,7 @@ export function TopicDesk(): JSX.Element {
 
             <div className="desk-controls">
               <label className="desk-search">
+                <span className="sr-only">{t("deskSearchLabel")}</span>
                 <SearchIcon size={13} />
                 <input
                   ref={(el) => {

@@ -62,16 +62,24 @@ export function SettingsGroup({
 export function SettingRow({
   title,
   description,
+  htmlFor,
   children,
 }: {
   title: string
   description?: ComponentChildren
+  htmlFor?: string
   children: ComponentChildren
 }) {
   return (
     <div className="s-row">
       <div className="s-row-info">
-        <div className="s-row-title">{title}</div>
+        {htmlFor ? (
+          <label htmlFor={htmlFor} className="s-row-title">
+            {title}
+          </label>
+        ) : (
+          <div className="s-row-title">{title}</div>
+        )}
         {description ? <div className="s-row-desc">{description}</div> : null}
       </div>
       <div className="s-row-control">{children}</div>

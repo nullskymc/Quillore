@@ -245,6 +245,7 @@ export function AttachmentList({
           <TextField.Root
             size="1"
             type="url"
+            aria-label={t("attachLinkUrlLabel")}
             placeholder={t("attachLinkUrlPlaceholder")}
             value={linkUrl}
             onInput={(e) => setLinkUrl((e.currentTarget as HTMLInputElement).value)}
@@ -254,6 +255,7 @@ export function AttachmentList({
           <TextField.Root
             size="1"
             type="text"
+            aria-label={t("attachLinkTitleLabel")}
             placeholder={t("attachLinkTitlePlaceholder")}
             value={linkTitle}
             onInput={(e) => setLinkTitle((e.currentTarget as HTMLInputElement).value)}
@@ -292,6 +294,7 @@ export function AttachmentList({
                     size="1"
                     type="text"
                     className="att-rename-input"
+                    aria-label={t("attachRenameLabel")}
                     value={renameDraft}
                     autoFocus
                     onInput={(e) => setRenameDraft((e.currentTarget as HTMLInputElement).value)}

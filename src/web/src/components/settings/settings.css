@@ -405,6 +405,7 @@
 }
 
 .s-row-title {
+  display: block;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;

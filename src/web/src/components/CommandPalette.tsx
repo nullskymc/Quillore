@@ -336,6 +336,7 @@ export function CommandPalette() {
             ref={inputRef}
             type="text"
             className="palette-input"
+            aria-label={t("commandPaletteSearchLabel")}
             placeholder={t("commandPalettePlaceholder")}
             value={input}
             spellcheck={false}

@@ -256,9 +256,10 @@ export function StorageSection({
 
           {policy === "on_demand" ? (
             <div className="s-card">
-              <SettingRow title={t("maxCacheGb")} description={t("storageMaxCacheHint")}>
+              <SettingRow title={t("maxCacheGb")} description={t("storageMaxCacheHint")} htmlFor="storage-max-cache-gb">
                 <div className="s-input-unit-wrap" style={{ width: "128px" }}>
                   <input
+                    id="storage-max-cache-gb"
                     type="number"
                     min="0"
                     step="0.5"
