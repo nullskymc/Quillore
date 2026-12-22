@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
+        TrySetAppIcon();
         TrySetMicaBackdrop();
 
         _startQuery = startQuery;
@@ -64,6 +65,13 @@ public sealed partial class MainWindow : Window
             _ = drainTask.ContinueWith(_ => _search.Dispose(), TaskScheduler.Default);
         };
         _ = InitializeWebViewAsync();
+    }
+
+    private void TrySetAppIcon()
+    {
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+        if (File.Exists(iconPath))
+            AppWindow.SetIcon(iconPath);
     }
 
     private void TrySetMicaBackdrop()
