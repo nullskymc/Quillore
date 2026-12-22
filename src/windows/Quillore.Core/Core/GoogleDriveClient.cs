@@ -33,7 +33,10 @@ public sealed class GoogleDriveClient
     private const string AccEmail = "accountEmail";
     private const string AccName = "accountName";
 
-    private readonly DpapiCredentialStore _credentials;
+    public const string UnauthorizedClientMessage =
+        "SyncServer rejected this Google OAuth client (client_id_not_allowed). To sync, switch to Quillore's built-in Google sign-in, add your custom client ID to ALLOWED_GOOGLE_CLIENT_IDS on a self-hosted SyncServer, or configure a static sync token.";
+
+    private readonly ICredentialStore _credentials;
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private CancellationTokenSource? _loginCts;
@@ -42,7 +45,7 @@ public sealed class GoogleDriveClient
     private string? _cachedSyncEndpoint;
     private DateTimeOffset _cachedSyncExpiry = DateTimeOffset.MinValue;
 
-    public GoogleDriveClient(DpapiCredentialStore credentials, HttpClient? httpClient = null)
+    public GoogleDriveClient(ICredentialStore credentials, HttpClient? httpClient = null)
     {
         _credentials = credentials;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
@@ -326,10 +329,14 @@ public sealed class GoogleDriveClient
 
         var googleToken = await GetValidAccessTokenAsync(forceRefresh, ct);
         var (status, body) = await PostAuthExchangeAsync(normalized, googleToken, ct);
+        if (IsUnauthorizedClientError(status, body))
+            throw new InvalidOperationException(UnauthorizedClientMessage);
         if (status == HttpStatusCode.Unauthorized && !forceRefresh)
         {
             googleToken = await GetValidAccessTokenAsync(true, ct);
             (status, body) = await PostAuthExchangeAsync(normalized, googleToken, ct);
+            if (IsUnauthorizedClientError(status, body))
+                throw new InvalidOperationException(UnauthorizedClientMessage);
         }
         if ((int)status < 200 || (int)status > 299)
             throw new InvalidOperationException($"Google OAuth sync login failed (HTTP {(int)status}): {body}");
@@ -353,6 +360,26 @@ public sealed class GoogleDriveClient
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var resp = await _http.SendAsync(req, ct);
         return (resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
+    }
+
+    internal static bool IsUnauthorizedClientError(HttpStatusCode status, string body)
+    {
+        if (status is not (HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized))
+            return false;
+        if (string.IsNullOrWhiteSpace(body))
+            return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error", out var err)
+                && err.ValueKind == JsonValueKind.String
+                && err.GetString() == "client_id_not_allowed";
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     public async Task<byte[]> DownloadFileAsync(string? providerId, string? objectKey, CancellationToken ct = default)

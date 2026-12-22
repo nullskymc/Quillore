@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 AUTH_GOOGLE_PATH = "/auth/google"
 HEALTH_PATH = "/health"
 JWT_TTL_SECONDS = 3600
+MAX_BODY = 8 * 1024
 RATE_LIMIT = 30
 RATE_WINDOW = 60.0
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
@@ -191,6 +192,26 @@ def make_handler(
             if not limiter.allow(ip):
                 self.send_json(429, {"error": "rate_limited"})
                 return
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self.send_json(415, {"error": "unsupported_media_type"})
+                return
+            if self.headers.get("Transfer-Encoding"):
+                self.send_json(411, {"error": "length_required"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_json(400, {"error": "invalid_content_length"})
+                return
+            if length < 0:
+                self.send_json(400, {"error": "invalid_content_length"})
+                return
+            if length > MAX_BODY:
+                self.send_json(413, {"error": "payload_too_large"})
+                return
+            if length > 0:
+                self.rfile.read(length)
             auth_header = self.headers.get("Authorization", "")
             if not auth_header.lower().startswith("bearer "):
                 self.send_json(401, {"error": "missing_bearer_token"})
@@ -213,7 +234,13 @@ def make_handler(
                 return
 
             if err or not identity:
-                self.send_json(401, {"error": err or "unauthorized"})
+                if err == "client_id_not_allowed":
+                    status_code = 403
+                elif err == "allowed_client_ids_not_configured":
+                    status_code = 500
+                else:
+                    status_code = 401
+                self.send_json(status_code, {"error": err or "unauthorized"})
                 return
 
             now = int(time.time())

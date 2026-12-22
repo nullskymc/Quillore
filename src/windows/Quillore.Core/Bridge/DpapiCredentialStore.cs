@@ -4,10 +4,17 @@ using System.Text.Json;
 
 namespace Quillore.Windows.Bridge;
 
+public interface ICredentialStore
+{
+    void Set(string service, string account, string secret);
+    string? Get(string service, string account);
+    void Delete(string service, string account);
+}
+
 /// <summary>
 /// Windows DPAPI-backed credential store for S3 / Google Drive / remote search tokens.
 /// </summary>
-public sealed class DpapiCredentialStore
+public sealed class DpapiCredentialStore : ICredentialStore
 {
     private readonly string _storePath;
 

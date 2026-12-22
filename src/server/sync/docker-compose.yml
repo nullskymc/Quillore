@@ -58,11 +58,16 @@ services:
       - "127.0.0.1:3457:3457"
     environment:
       PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
-      ALLOWED_GOOGLE_CLIENT_IDS: ${ALLOWED_GOOGLE_CLIENT_IDS:?ALLOWED_GOOGLE_CLIENT_IDS is required}
+      ALLOWED_GOOGLE_CLIENT_IDS: ${ALLOWED_GOOGLE_CLIENT_IDS:-337142059975-ci82cnocq9vj7b4knk4lebjnv4368l9v.apps.googleusercontent.com}
     volumes:
       - ./auth:/app:ro
     networks:
       - quillore_net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3457/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 networks:
   quillore_net:
