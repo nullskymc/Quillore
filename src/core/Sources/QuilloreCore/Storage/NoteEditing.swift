@@ -17,12 +17,14 @@ public struct ItemMembership: Codable, Sendable, Equatable {
 /// `notes.save` result. `updatedAt` is a UTC `yyyy-MM-dd` date, matching the app snapshot.
 public struct SavedNote: Codable, Sendable, Equatable {
     public var noteKey: String
+    public var itemKey: String
     public var title: String
     public var preview: String
     public var updatedAt: String
 
-    public init(noteKey: String, title: String = "", preview: String = "", updatedAt: String) {
+    public init(noteKey: String, itemKey: String = "", title: String = "", preview: String = "", updatedAt: String) {
         self.noteKey = noteKey
+        self.itemKey = itemKey
         self.title = title
         self.preview = preview
         self.updatedAt = updatedAt
@@ -220,6 +222,7 @@ extension LibraryStore {
         try writeNotesFile(itemKey: saved.parent)
         return SavedNote(
             noteKey: saved.key,
+            itemKey: saved.parent,
             title: NoteText.title(from: markdown) ?? "",
             preview: Self.notePreviewSnippet(markdown),
             updatedAt: editingISODate(saved.updated)
