@@ -104,7 +104,7 @@ export function FactRow({
     <div className="s-fact">
       <dt>{label}</dt>
       <dd className={[mono ? "mono" : "", muted ? "s-fact-muted" : ""].filter(Boolean).join(" ") || undefined}>{value}</dd>
-      <div className="s-fact-action">{action}</div>
+      <dd className="s-fact-action">{action}</dd>
     </div>
   )
 }

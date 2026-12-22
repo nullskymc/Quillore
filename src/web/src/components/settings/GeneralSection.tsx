@@ -11,6 +11,7 @@ import {
   type SortBy,
 } from "../../state"
 import type { LanguagePref } from "../../types"
+import { RadioGroup } from "../AriaPrimitives"
 import { SortArrowIcon } from "../Icons"
 import { SettingRow, SettingsGroup, ToggleSwitch } from "./SettingsPrimitives"
 
@@ -39,20 +40,18 @@ export function GeneralSection() {
       <SettingsGroup title={t("settingsAppearanceLanguage")}>
         <div className="s-card">
           <SettingRow title={t("uiLanguage")} description={t("languageFooter")}>
-            <div className="segmented" role="radiogroup" aria-label={t("uiLanguage")}>
-              {languageChoices.map((choice) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={currentLang === choice.id}
-                  className={currentLang === choice.id ? "segment active" : "segment"}
-                  onClick={() => setLanguagePref(choice.id)}
-                >
-                  {t(choice.labelKey)}
-                </button>
-              ))}
-            </div>
+            <RadioGroup
+              label={t("uiLanguage")}
+              value={currentLang}
+              className="segmented"
+              optionClassName="segment"
+              activeOptionClassName="segment active"
+              options={languageChoices.map((choice) => ({
+                id: choice.id,
+                content: t(choice.labelKey),
+              }))}
+              onChange={(next) => setLanguagePref(next)}
+            />
           </SettingRow>
         </div>
       </SettingsGroup>
@@ -60,20 +59,18 @@ export function GeneralSection() {
       <SettingsGroup title={t("settingsListPrefs")}>
         <div className="s-card">
           <SettingRow title={t("settingsDefaultSort")} description={t("settingsDefaultSortDesc")}>
-            <div className="segmented" role="radiogroup" aria-label={t("sortByAria")}>
-              {sortChoices.map((choice) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={currentSortBy === choice.id}
-                  className={currentSortBy === choice.id ? "segment active" : "segment"}
-                  onClick={() => setSortBy(choice.id)}
-                >
-                  {t(choice.labelKey)}
-                </button>
-              ))}
-            </div>
+            <RadioGroup
+              label={t("sortByAria")}
+              value={currentSortBy}
+              className="segmented"
+              optionClassName="segment"
+              activeOptionClassName="segment active"
+              options={sortChoices.map((choice) => ({
+                id: choice.id,
+                content: t(choice.labelKey),
+              }))}
+              onChange={(next) => setSortBy(next)}
+            />
             <button
               type="button"
               className="tool-btn"
