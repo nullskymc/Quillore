@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
+import { t } from "../i18n"
+import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import {
   clampScale,
@@ -904,17 +906,13 @@ export function PdfJsStage({
 
         {pendingSelection ? (
           <div className="pdf-js-toolbar-group pdf-js-highlight-group">
-            {ZOTERO_COLORS.slice(0, 5).map((c) => (
-              <button
-                key={c}
-                type="button"
-                className={"pdf-js-swatch" + (selectedColor === c ? " is-selected" : "")}
-                style={{ backgroundColor: c }}
-                title="Highlight with this color"
-                disabled={savingHighlight}
-                onClick={() => void handleCreateHighlight(c)}
-              />
-            ))}
+            <HighlightColorPicker
+              className="pdf-js-swatch-group"
+              label={t("highlightColorPickerAria")}
+              selectedColor={selectedColor}
+              disabled={savingHighlight}
+              onSelect={(color) => void handleCreateHighlight(color)}
+            />
             <button
               type="button"
               className="pdf-js-btn is-active"

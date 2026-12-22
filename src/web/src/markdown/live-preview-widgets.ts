@@ -220,34 +220,45 @@ export class TableWidget extends WidgetType {
       cells.forEach((cell) => {
         const td = document.createElement(tag)
         renderInlineMarkdown(td, cell.trim())
-        td.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a) => {
-          const href = a.getAttribute("href") ?? ""
-          const wikiKey = a.getAttribute("data-cite-key")
-          a.classList.add(wikiKey ? "cm-md-wiki" : "cm-md-link")
+        td.querySelectorAll<HTMLElement>("a[href], area[href], [xlink\\:href]").forEach((linkEl) => {
+          const href =
+            linkEl.getAttribute("href") ??
+            linkEl.getAttributeNS("http://www.w3.org/1999/xlink", "href") ??
+            linkEl.getAttribute("xlink:href") ??
+            ""
+          const wikiKey = linkEl.getAttribute("data-cite-key")
+          linkEl.classList.add(wikiKey ? "cm-md-wiki" : "cm-md-link")
           if (wikiKey) {
-            a.addEventListener("mouseenter", () => {
-              this.onHover()(wikiKey, a)
+            linkEl.addEventListener("mouseenter", () => {
+              this.onHover()(wikiKey, linkEl)
             })
-            a.addEventListener("mouseleave", () => {
-              this.onHover()(null, a)
+            linkEl.addEventListener("mouseleave", () => {
+              this.onHover()(null, linkEl)
             })
           }
-          a.addEventListener("mousedown", (e) => {
+          linkEl.addEventListener("mousedown", (e) => {
             e.stopPropagation()
           })
-          a.addEventListener("click", (e) => {
+          linkEl.addEventListener("click", (e) => {
             e.preventDefault()
             e.stopPropagation()
-            this.onOpen()(href, wikiKey, a, e)
+            this.onOpen()(href, wikiKey, linkEl, e)
           })
         })
         tr.appendChild(td)
       })
       table.appendChild(tr)
     })
+    table.addEventListener("click", (e) => {
+      const target = e.target as Element | null
+      if (target?.closest("a, area, [xlink\\:href]")) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    })
     wrap.appendChild(table)
     wrap.addEventListener("mousedown", (e) => {
-      if ((e.target as HTMLElement | null)?.closest("a")) return
+      if ((e.target as Element | null)?.closest("a, area, [xlink\\:href]")) return
       e.preventDefault()
       view.focus()
       view.dispatch({ selection: { anchor: this.pos } })

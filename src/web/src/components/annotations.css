@@ -300,6 +300,12 @@
   font: inherit;
 }
 
+.pdf-js-swatch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .pdf-js-swatch {
   width: 14px;
   height: 14px;

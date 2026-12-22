@@ -1,9 +1,15 @@
-import fs from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import ts from "typescript"
 
-// Lets node --test load app sources that use bundler-style extensionless imports and Preact TSX.
+// Lets node --test load app sources that use bundler-style extensionless imports, TSX, and CSS imports.
 export async function resolve(specifier, context, next) {
+  if (specifier === "react" || specifier === "react-dom") {
+    return next("preact/compat", context)
+  }
+  if (specifier.endsWith(".css")) {
+    return { url: "data:text/javascript,export%20default%20%7B%7D", shortCircuit: true }
+  }
   try {
     return await next(specifier, context)
   } catch (error) {
@@ -21,7 +27,7 @@ export async function resolve(specifier, context, next) {
 
 export async function load(url, context, next) {
   if (url.endsWith(".tsx")) {
-    const source = await fs.readFile(fileURLToPath(url), "utf8")
+    const source = await readFile(fileURLToPath(url), "utf8")
     const transpiled = ts.transpileModule(source, {
       fileName: fileURLToPath(url),
       compilerOptions: {
@@ -39,4 +45,3 @@ export async function load(url, context, next) {
   }
   return next(url, context)
 }
-

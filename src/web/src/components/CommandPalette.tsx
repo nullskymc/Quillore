@@ -342,8 +342,8 @@ export function CommandPalette() {
             aria-controls={PALETTE_LISTBOX_ID}
             aria-expanded={entries.length > 0}
             aria-activedescendant={activeOptionId}
-            aria-label={t("commandPaletteAria")}
             className="palette-input"
+            aria-label={t("commandPaletteSearchLabel")}
             placeholder={t("commandPalettePlaceholder")}
             value={input}
             spellcheck={false}

@@ -1,6 +1,6 @@
 import { Button, IconButton } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
-import { ZOTERO_COLORS } from "../annotation-geometry"
+import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
 import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
@@ -21,6 +21,7 @@ import {
   type LiveCursorTrigger,
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
+import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
 import "./notion-note.css"
 
 type SlashCommand = {
@@ -786,6 +787,7 @@ export function NotionNoteEditor({
         <LiveMarkdownEditor
           editorRef={liveEditorRef}
           value={docBody}
+          ariaLabel={t("markdownNoteEditorLabel")}
           placeholderText={
             isZh
               ? "输入正文，键入 / 插入标题、公式、表格或代码块，键入 [[ 引用库内文献…"
@@ -993,17 +995,18 @@ export function NotionNoteEditor({
           {viewingAnnotations ? (
             allAnnotations.length > 0 ? (
               <div className="ann-filter-dots" role="group" aria-label={t("filterAnnotationsByColorAria")}>
-                {ZOTERO_COLORS.map((swatch) => {
-                  const selected = annColorFilter === swatch
+                {HIGHLIGHT_COLORS.map((swatch) => {
+                  const selected = annColorFilter === swatch.hex
                   return (
                     <button
-                      key={swatch}
+                      key={swatch.hex}
                       type="button"
                       className={selected ? "ann-filter-dot active" : "ann-filter-dot"}
-                      style={{ background: swatch }}
+                      style={{ background: swatch.hex }}
                       aria-pressed={selected}
-                      aria-label={t("filterSwatchAria", swatch)}
-                      onClick={() => setAnnColorFilter((current) => (current === swatch ? null : swatch))}
+                      aria-label={t("filterSwatchAria", t(swatch.labelKey))}
+                      title={t("filterSwatchAria", t(swatch.labelKey))}
+                      onClick={() => setAnnColorFilter((current) => (current === swatch.hex ? null : swatch.hex))}
                     />
                   )
                 })}
@@ -1066,103 +1069,96 @@ export function NotionNoteEditor({
       </div>
 
       {!viewingAnnotations ? (
-        <div className="notion-toolbar" role="toolbar" aria-label={isZh ? "Markdown 格式工具栏" : "Formatting toolbar"}>
-          <button type="button" className="nt-btn" title="Heading 1" onClick={() => prefixCurrentLine("# ")}>
+        <div className="notion-toolbar" role="toolbar" aria-label={t("formattingToolbarAria")}>
+          <ToolbarActionButton className="nt-btn" label={t("fmtHeading1")} onClick={() => prefixCurrentLine("# ")}>
             H1
-          </button>
-          <button type="button" className="nt-btn" title="Heading 2" onClick={() => prefixCurrentLine("## ")}>
+          </ToolbarActionButton>
+          <ToolbarActionButton className="nt-btn" label={t("fmtHeading2")} onClick={() => prefixCurrentLine("## ")}>
             H2
-          </button>
-          <button type="button" className="nt-btn" title="Heading 3" onClick={() => prefixCurrentLine("### ")}>
+          </ToolbarActionButton>
+          <ToolbarActionButton className="nt-btn" label={t("fmtHeading3")} onClick={() => prefixCurrentLine("### ")}>
             H3
-          </button>
-          <span className="nt-sep" />
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <span className="nt-sep" aria-hidden="true" />
+          <ToolbarActionButton
             className="nt-btn nt-bold"
-            title={isZh ? "加粗 (⌘B)" : "Bold (⌘B)"}
+            label={t("fmtBold")}
+            title={t("fmtBoldTitle")}
             onClick={() => wrapSelection("**", "**", isZh ? "加粗文本" : "bold")}
           >
             B
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn nt-italic"
-            title={isZh ? "斜体 (⌘I)" : "Italic (⌘I)"}
+            label={t("fmtItalic")}
+            title={t("fmtItalicTitle")}
             onClick={() => wrapSelection("*", "*", isZh ? "斜体文本" : "italic")}
           >
             I
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn nt-strike"
-            title={isZh ? "删除线 (⌘⇧X)" : "Strikethrough (⌘⇧X)"}
+            label={t("fmtStrikethrough")}
+            title={t("fmtStrikethroughTitle")}
             onClick={() => wrapSelection("~~", "~~", isZh ? "删除线" : "text")}
           >
             S
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn mono"
-            title={isZh ? "行内代码 (⌘E)" : "Inline Code (⌘E)"}
+            label={t("fmtInlineCode")}
+            title={t("fmtInlineCodeTitle")}
             onClick={() => wrapSelection("`", "`", "code")}
           >
             {"</>"}
-          </button>
-          <span className="nt-sep" />
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <span className="nt-sep" aria-hidden="true" />
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "无序列表" : "Bullet list"}
+            label={t("fmtBulletList")}
             onClick={() => prefixCurrentLine("- ")}
           >
             •
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "有序列表" : "Numbered list"}
+            label={t("fmtNumberedList")}
             onClick={() => prefixCurrentLine("1. ")}
           >
             1.
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "待办清单" : "Checklist"}
+            label={t("fmtChecklist")}
             onClick={() => prefixCurrentLine("- [ ] ")}
           >
             ☑
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "引用块" : "Quote"}
+            label={t("fmtQuote")}
             onClick={() => prefixCurrentLine("> ")}
           >
             ❝
-          </button>
-          <span className="nt-sep" />
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <span className="nt-sep" aria-hidden="true" />
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "LaTeX 公式块" : "Math block"}
+            label={t("fmtMathBlock")}
             onClick={() => insertBlockSnippet("$$\n\n$$", 3)}
           >
             Σ
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "代码块" : "Code block"}
+            label={t("fmtCodeBlock")}
             onClick={() => insertBlockSnippet("```python\n\n```", 10)}
           >
             {isZh ? "代码" : "Code"}
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn"
-            title={isZh ? "表格" : "Table"}
+            label={t("fmtTable")}
             onClick={() =>
               insertBlockSnippet(
                 isZh
@@ -1173,24 +1169,23 @@ export function NotionNoteEditor({
             }
           >
             {isZh ? "表格" : "Table"}
-          </button>
-          <button
-            type="button"
+          </ToolbarActionButton>
+          <ToolbarActionButton
             className="nt-btn mono"
-            title={isZh ? "引用库内文献 [[CiteKey]]" : "Cite paper [[CiteKey]]"}
+            label={t("fmtCitePaper")}
+            title={t("fmtCitePaperTitle")}
             onClick={openWikiTriggerFromToolbar}
           >
             {"[[]]"}
-          </button>
+          </ToolbarActionButton>
           {currentPage ? (
-            <button
-              type="button"
+            <ToolbarActionButton
               className="nt-btn nt-page-btn"
-              title={isZh ? `插入第 ${currentPage} 页跳转链接` : `Insert link to PDF page ${currentPage}`}
+              label={t("fmtInsertPageLink", currentPage)}
               onClick={insertPageRef}
             >
               ↗ p.{currentPage}
-            </button>
+            </ToolbarActionButton>
           ) : null}
         </div>
       ) : null}

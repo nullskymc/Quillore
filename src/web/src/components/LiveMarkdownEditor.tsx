@@ -1,5 +1,6 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
+import { Compartment } from "@codemirror/state"
 import { EditorView, ViewPlugin, keymap, placeholder as cmPlaceholder, type ViewUpdate } from "@codemirror/view"
 import type { Ref } from "preact"
 import { useEffect, useImperativeHandle, useRef } from "preact/hooks"
@@ -16,6 +17,7 @@ export type { LiveCursorTrigger, LiveMarkdownEditorHandle }
 
 export function LiveMarkdownEditor({
   value,
+  ariaLabel,
   placeholderText,
   onChange,
   onTrigger,
@@ -26,6 +28,7 @@ export function LiveMarkdownEditor({
   editorRef,
 }: {
   value: string
+  ariaLabel: string
   placeholderText?: string
   onChange: (next: string) => void
   onTrigger: (trigger: LiveCursorTrigger | null) => void
@@ -37,6 +40,8 @@ export function LiveMarkdownEditor({
 }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const controllerRef = useRef<LiveEditorController | null>(null)
+  const viewRef = useRef<EditorView | null>(null)
+  const contentAttrsCompartmentRef = useRef<Compartment | null>(null)
   const onChangeRef = useRef(onChange)
   const onTriggerRef = useRef(onTrigger)
   const onKeyDownRef = useRef(onKeyDown)
@@ -103,6 +108,9 @@ export function LiveMarkdownEditor({
       },
     })
 
+    const contentAttrsCompartment = new Compartment()
+    contentAttrsCompartmentRef.current = contentAttrsCompartment
+
     const view = new EditorView({
       doc: value,
       parent: host,
@@ -111,6 +119,7 @@ export function LiveMarkdownEditor({
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
+        contentAttrsCompartment.of(EditorView.contentAttributes.of({ "aria-label": ariaLabel })),
         placeholderText ? cmPlaceholder(placeholderText) : [],
         engine.createStateField(),
         listener,
@@ -119,12 +128,25 @@ export function LiveMarkdownEditor({
     })
 
     const controller = new LiveEditorController(view)
+    viewRef.current = view
     controllerRef.current = controller
     return () => {
       controller.destroy()
+      viewRef.current = null
       controllerRef.current = null
+      contentAttrsCompartmentRef.current = null
     }
   }, [])
+
+  // Update accessible name dynamically when locale or label changes
+  useEffect(() => {
+    const view = viewRef.current
+    const compartment = contentAttrsCompartmentRef.current
+    if (!view || !compartment) return
+    view.dispatch({
+      effects: compartment.reconfigure(EditorView.contentAttributes.of({ "aria-label": ariaLabel })),
+    })
+  }, [ariaLabel])
 
   // Sync external document updates without disturbing IME composition
   useEffect(() => {

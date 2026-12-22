@@ -1,6 +1,7 @@
 import type { JSX } from "preact"
 import { useState } from "preact/hooks"
-import { copyToClipboard } from "./Annotations"
+import { bridgeAvailable, callBridge } from "../bridge"
+import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { buildCollectionMenuItems, openContextMenu } from "./ContextMenu"
 import {
   addItemCollection,
@@ -88,6 +89,7 @@ function hitPages(hit: SearchHit | undefined): number[] {
 function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
   const isTrashed = item.trashedAt != null
   const pdf = primaryPdf(item)
+  const externalUrl = safeExternalUrl(item.url)
   const cols = collectionsSignal.value
   const addSet = new Set(cols.filter((col) => !item.collectionKeys.includes(col.key)).map((col) => col.key))
   const removeSet = new Set(cols.filter((col) => item.collectionKeys.includes(col.key)).map((col) => col.key))
@@ -159,14 +161,19 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
         showEditToast(t("copied"))
       },
     },
-    ...(pdf || item.url
+    ...(pdf || externalUrl
       ? [
           {
             type: "item" as const,
             label: t("openLink"),
-            disabled: !item.url,
+            disabled: !externalUrl,
             onSelect: () => {
-              if (item.url) window.open(item.url, "_blank", "noopener,noreferrer")
+              if (!externalUrl) return
+              if (bridgeAvailable()) {
+                void callBridge("system.openExternal", { url: externalUrl }).catch(() => {})
+              } else {
+                window.open(externalUrl, "_blank", "noopener,noreferrer")
+              }
             },
           },
         ]

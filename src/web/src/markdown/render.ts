@@ -80,7 +80,8 @@ const QUILLORE_ALLOWED_URI_REGEXP =
 const purify = (html: string) =>
   DOMPurify.sanitize(html, {
     ADD_ATTR: ["target", "type", "data-cite-key"],
-    FORBID_TAGS: ["style", "form", "input"],
+    FORBID_TAGS: ["style", "form", "input", "area", "map"],
+    FORBID_ATTR: ["xlink:href"],
     ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
   })
 
@@ -97,7 +98,8 @@ const purifyDocument = (html: string) =>
   DOMPurify.sanitize(html, {
     ADD_TAGS: ["input"],
     ADD_ATTR: ["target", "type", "checked", "disabled", "data-cite-key"],
-    FORBID_TAGS: ["style", "form"],
+    FORBID_TAGS: ["style", "form", "area", "map"],
+    FORBID_ATTR: ["xlink:href"],
     ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
   })
 

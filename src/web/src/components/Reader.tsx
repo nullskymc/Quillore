@@ -298,7 +298,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             {
               type: "item" as const,
               label: t("openLink"),
-              onSelect: () => window.open(extUrl, "_blank", "noopener,noreferrer"),
+              onSelect: () => {
+                if (bridgeAvailable()) {
+                  void callBridge("system.openExternal", { url: extUrl }).catch(() => {})
+                } else {
+                  window.open(extUrl, "_blank", "noopener,noreferrer")
+                }
+              },
             },
           ]
         : []),
@@ -384,6 +390,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 inputMode="numeric"
                 className="studio-page-input"
                 value={pageDraft}
+                aria-label={t("goToPageLabel")}
                 title={t("pageInputHint")}
                 onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
                 onBlur={commitPageEdit}
