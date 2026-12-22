@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Quillore.Windows.Bridge;
 using Quillore.Windows.Core.Search;
 
 namespace Quillore.Windows.Core;
@@ -91,7 +92,22 @@ public sealed class VaultDatabase : IDisposable
 
     public string ResolveSafePath(string relPath)
     {
-        var normalized = relPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+        if (string.IsNullOrWhiteSpace(relPath))
+        {
+            throw new UnauthorizedAccessException("Path cannot be empty.");
+        }
+
+        if (relPath.StartsWith(@"\\", StringComparison.Ordinal)
+            || relPath.StartsWith("//", StringComparison.Ordinal)
+            || (relPath.Length >= 2 && relPath[1] == ':' && char.IsAsciiLetter(relPath[0])))
+        {
+            throw new UnauthorizedAccessException($"Absolute path escapes vault root: {relPath}");
+        }
+
+        var normalized = relPath
+            .Replace('\\', Path.DirectorySeparatorChar)
+            .Replace('/', Path.DirectorySeparatorChar)
+            .TrimStart(Path.DirectorySeparatorChar);
         var full = Path.GetFullPath(Path.Combine(VaultRoot, normalized));
         var rootWithSep = Path.EndsInDirectorySeparator(VaultRoot)
             ? VaultRoot
@@ -102,6 +118,9 @@ public sealed class VaultDatabase : IDisposable
         }
         return full;
     }
+
+    public string ResolveSafeFigurePath(string? annKey) =>
+        WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
 
     private void ApplySchema()
     {

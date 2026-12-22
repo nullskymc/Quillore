@@ -69,12 +69,56 @@ public sealed partial class MainWindow : Window
             SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
     }
 
+    private const string MissingWebDistErrorHtml = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>Quillore — Missing Web Bundle</title>
+          <style>
+            body { font-family: "Segoe UI", system-ui, sans-serif; margin: 48px; color: #1f2328; background: #ffffff; }
+            h1 { font-size: 20px; margin-bottom: 12px; }
+            p { font-size: 14px; line-height: 1.5; max-width: 560px; color: #57606a; }
+            code { font-family: Consolas, monospace; background: #f6f8fa; padding: 2px 6px; border-radius: 4px; }
+          </style>
+        </head>
+        <body>
+          <h1>Quillore could not locate its web bundle</h1>
+          <p>Neither <code>WebDist</code> nor <code>src/web/dist</code> was found. Startup was aborted safely to avoid exposing the application binary directory.</p>
+          <p>Rebuild the web bundle or reinstall Quillore and try again.</p>
+        </body>
+        </html>
+        """;
+
+    private static void ConfigureWebViewSettings(CoreWebView2Settings settings)
+    {
+        settings.AreDefaultContextMenusEnabled = false;
+        settings.IsStatusBarEnabled = false;
+        settings.IsBuiltInErrorPageEnabled = false;
+        settings.AreHostObjectsAllowed = false;
+#if DEBUG
+        settings.AreDevToolsEnabled = true;
+#else
+        settings.AreDevToolsEnabled = false;
+#endif
+    }
+
     private async Task InitializeWebViewAsync()
     {
         await WebView.EnsureCoreWebView2Async();
         var core = WebView.CoreWebView2;
+        ConfigureWebViewSettings(core.Settings);
 
         var webDist = FindWebDist();
+        if (webDist is null)
+        {
+            core.Settings.IsScriptEnabled = false;
+            core.Settings.IsWebMessageEnabled = false;
+            core.NewWindowRequested += OnNewWindowRequested;
+            core.NavigateToString(MissingWebDistErrorHtml);
+            return;
+        }
+
         core.SetVirtualHostNameToFolderMapping(AppHost, webDist, CoreWebView2HostResourceAccessKind.Allow);
 
         await core.AddScriptToExecuteOnDocumentCreatedAsync(
@@ -745,22 +789,35 @@ public sealed partial class MainWindow : Window
                     var attKey = Uri.UnescapeDataString(path["/pdf/".Length..]);
                     var rel = lease.Db.GetAttachmentRelPath(attKey);
                     if (string.IsNullOrEmpty(rel)) return AssetRangeResponse.NotFound(originHeader);
-                    return AssetRangeResponse.PrepareFileResponse(
-                        lease.Db.ResolveSafePath(rel),
-                        method,
-                        rangeHeader,
-                        "application/pdf",
-                        originHeader);
+                    try
+                    {
+                        return AssetRangeResponse.PrepareFileResponse(
+                            lease.Db.ResolveSafePath(rel),
+                            method,
+                            rangeHeader,
+                            "application/pdf",
+                            originHeader);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return AssetRangeResponse.Forbidden(originHeader);
+                    }
                 }
 
                 var annKey = Uri.UnescapeDataString(path["/figure/".Length..]);
-                var figRel = Path.Combine(".quillore", "figures", $"{annKey}.png");
-                return AssetRangeResponse.PrepareFileResponse(
-                    lease.Db.ResolveSafePath(figRel),
-                    method,
-                    rangeHeader,
-                    "image/png",
-                    originHeader);
+                try
+                {
+                    return AssetRangeResponse.PrepareFileResponse(
+                        lease.Db.ResolveSafeFigurePath(annKey),
+                        method,
+                        rangeHeader,
+                        "image/png",
+                        originHeader);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return AssetRangeResponse.Forbidden(originHeader);
+                }
             });
 
             if (_isClosing)
@@ -828,17 +885,6 @@ public sealed partial class MainWindow : Window
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private static string FirstNonEmpty(string? a, string b) => !string.IsNullOrWhiteSpace(a) ? a.Trim() : b;
 
-    private static string FindWebDist()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        var bundled = Path.Combine(dir.FullName, "WebDist");
-        if (Directory.Exists(bundled)) return bundled;
-        while (dir is not null)
-        {
-            var candidate = Path.Combine(dir.FullName, "src", "web", "dist");
-            if (Directory.Exists(candidate)) return candidate;
-            dir = dir.Parent;
-        }
-        return AppContext.BaseDirectory;
-    }
+    private static string? FindWebDist() =>
+        WebViewAssetPolicy.TryFindWebDist(AppContext.BaseDirectory);
 }
