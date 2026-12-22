@@ -184,6 +184,9 @@ public sealed class AssetRangeResponse : IDisposable
     public static AssetRangeResponse NotFound(string originHeader) =>
         new(404, "Not Found", originHeader, null, 0);
 
+    public static AssetRangeResponse Forbidden(string originHeader) =>
+        new(403, "Forbidden", originHeader, null, 0);
+
     public static AssetRangeResponse PrepareFileResponse(
         string fullPath,
         string method,
