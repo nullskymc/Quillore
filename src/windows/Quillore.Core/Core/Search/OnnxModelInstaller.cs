@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -26,19 +27,48 @@ public sealed record ModelStatusDto(
 public sealed class OnnxModelInstaller
 {
     private const int DownloadBufferBytes = 256 * 1024;
+    internal const int DefaultMaxZipEntries = 64;
+    internal const long DefaultMaxZipUncompressedBytes = 2L * 1024 * 1024 * 1024;
+    private const string BackupDirPrefix = ".qwen3_onnx.old.";
+    private const string StagingDirPrefix = ".qwen3_onnx.staging.";
+    private const string TempZipPrefix = ".qwen3_onnx.";
     private static readonly TimeSpan ProgressThrottle = TimeSpan.FromMilliseconds(150);
 
     private static readonly Lazy<bool> CachedDirectMlAvailable = new(ProbeDirectMlAvailable);
+    private static readonly ConcurrentDictionary<string, byte> ActiveSwapPaths = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly HttpClient _http;
+    private readonly string _expectedModelSha256;
+    private readonly string _expectedTokenizerSha256;
+    private readonly int _maxZipEntries;
+    private readonly long _maxZipUncompressedBytes;
 
     public OnnxModelInstaller(HttpClient? httpClient = null)
+        : this(
+            httpClient,
+            OnnxEmbeddingContract.ExpectedModelSha256,
+            OnnxEmbeddingContract.ExpectedTokenizerSha256,
+            DefaultMaxZipEntries,
+            DefaultMaxZipUncompressedBytes)
+    {
+    }
+
+    internal OnnxModelInstaller(
+        HttpClient? httpClient,
+        string expectedModelSha256,
+        string expectedTokenizerSha256,
+        int maxZipEntries = DefaultMaxZipEntries,
+        long maxZipUncompressedBytes = DefaultMaxZipUncompressedBytes)
     {
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromHours(1) };
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("Quillore-Windows/0.8.0");
         }
+        _expectedModelSha256 = expectedModelSha256;
+        _expectedTokenizerSha256 = expectedTokenizerSha256;
+        _maxZipEntries = maxZipEntries;
+        _maxZipUncompressedBytes = maxZipUncompressedBytes;
     }
 
     public static bool IsDirectMlAvailable()
@@ -48,13 +78,18 @@ public sealed class OnnxModelInstaller
         return CachedDirectMlAvailable.Value;
     }
 
-    public bool IsInstalled() =>
-        OnnxEmbeddingContract.IsModelDirectoryReady(OnnxEmbeddingContract.ResolvedModelDirectory());
+    public bool IsInstalled()
+    {
+        var resolved = OnnxEmbeddingContract.ResolvedModelDirectory();
+        RecoverOrphanedSwapDirectories(resolved);
+        return OnnxEmbeddingContract.IsModelDirectoryReady(resolved);
+    }
 
     public ModelStatusDto GetStatus(string? activeExecutionProvider = null)
     {
         var managed = OnnxEmbeddingContract.DefaultInstallDirectory;
         var resolved = OnnxEmbeddingContract.ResolvedModelDirectory();
+        RecoverOrphanedSwapDirectories(resolved);
         var installed = OnnxEmbeddingContract.IsModelDirectoryReady(resolved);
         var isManaged = installed && string.Equals(
             Path.GetFullPath(resolved).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
@@ -93,12 +128,16 @@ public sealed class OnnxModelInstaller
         Action<string, long, long> onProgress,
         CancellationToken ct)
     {
-        var targetDir = OnnxEmbeddingContract.DefaultInstallDirectory;
-        var parentDir = Path.GetDirectoryName(targetDir)!;
+        var targetDir = NormalizeDirectoryPath(OnnxEmbeddingContract.ResolvedModelDirectory());
+        var parentDir = Path.GetDirectoryName(targetDir)
+            ?? throw new InvalidOperationException($"Invalid model install directory: {targetDir}");
+        RecoverOrphanedSwapDirectories(targetDir);
         Directory.CreateDirectory(parentDir);
 
-        var stagingDir = Path.Combine(parentDir, $".qwen3_onnx.staging.{Guid.NewGuid():N}");
-        var tempZip = Path.Combine(parentDir, $".qwen3_onnx.{Guid.NewGuid():N}.zip");
+        var stagingDir = Path.Combine(parentDir, $"{StagingDirPrefix}{Guid.NewGuid():N}");
+        var tempZip = Path.Combine(parentDir, $"{TempZipPrefix}{Guid.NewGuid():N}.zip");
+        ActiveSwapPaths[stagingDir] = 0;
+        ActiveSwapPaths[tempZip] = 0;
         Directory.CreateDirectory(stagingDir);
 
         try
@@ -109,7 +148,6 @@ public sealed class OnnxModelInstaller
                 await DownloadFromBaseUrlAsync(
                     OnnxEmbeddingContract.DefaultBaseUrl(),
                     stagingDir,
-                    skipVerify,
                     onProgress,
                     ct);
             }
@@ -121,9 +159,18 @@ public sealed class OnnxModelInstaller
             {
                 await InstallFromZipFileAsync(trimmed, stagingDir, onProgress, ct);
             }
-            else if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                     || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            else if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
+                throw new ArgumentException("Insecure HTTP model URLs are not allowed; use HTTPS instead.", nameof(customUrl));
+            }
+            else if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var remoteUri)
+                    || !string.Equals(remoteUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ArgumentException($"Invalid HTTPS model URL: {trimmed}", nameof(customUrl));
+                }
+
                 if (trimmed.Split('?', '#')[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
                     onProgress("downloading", 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes);
@@ -136,7 +183,7 @@ public sealed class OnnxModelInstaller
                 }
                 else
                 {
-                    await DownloadFromBaseUrlAsync(trimmed.TrimEnd('/'), stagingDir, skipVerify, onProgress, ct);
+                    await DownloadFromBaseUrlAsync(trimmed.TrimEnd('/'), stagingDir, onProgress, ct);
                 }
             }
             else if (Uri.TryCreate(trimmed, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
@@ -165,6 +212,13 @@ public sealed class OnnxModelInstaller
             var payloadDir = LocatePayloadDirectory(stagingDir)
                 ?? throw new InvalidDataException($"Model package is missing {OnnxEmbeddingContract.ModelFileName} or {OnnxEmbeddingContract.TokenizerFileName}.");
 
+            if (!skipVerify)
+            {
+                ct.ThrowIfCancellationRequested();
+                onProgress("verifying", 0, 0);
+                VerifyPayloadSha256(payloadDir);
+            }
+
             ReplaceDirectoryAtomically(payloadDir, targetDir);
             onProgress("done", 1, 1);
             return GetStatus();
@@ -173,15 +227,18 @@ public sealed class OnnxModelInstaller
         {
             TryDeleteFile(tempZip);
             TryDeleteDirectory(stagingDir);
+            ActiveSwapPaths.TryRemove(tempZip, out _);
+            ActiveSwapPaths.TryRemove(stagingDir, out _);
         }
     }
 
     public ModelStatusDto Uninstall()
     {
-        var managed = OnnxEmbeddingContract.DefaultInstallDirectory;
-        if (Directory.Exists(managed))
+        var targetDir = NormalizeDirectoryPath(OnnxEmbeddingContract.ResolvedModelDirectory());
+        RecoverOrphanedSwapDirectories(targetDir);
+        if (Directory.Exists(targetDir))
         {
-            Directory.Delete(managed, recursive: true);
+            Directory.Delete(targetDir, recursive: true);
         }
         return GetStatus();
     }
@@ -189,7 +246,6 @@ public sealed class OnnxModelInstaller
     private async Task DownloadFromBaseUrlAsync(
         string baseUrl,
         string stagingDir,
-        bool skipVerify,
         Action<string, long, long> onProgress,
         CancellationToken ct)
     {
@@ -203,14 +259,6 @@ public sealed class OnnxModelInstaller
 
         var modelBytes = await DownloadFileAsync(modelUrl, modelDest, 0, totalExpected, onProgress, ct);
         await DownloadFileAsync(tokenizerUrl, tokDest, modelBytes, totalExpected, onProgress, ct);
-
-        if (!skipVerify)
-        {
-            ct.ThrowIfCancellationRequested();
-            onProgress("verifying", 0, 0);
-            VerifySha256(modelDest, OnnxEmbeddingContract.ExpectedModelSha256, "model.onnx");
-            VerifySha256(tokDest, OnnxEmbeddingContract.ExpectedTokenizerSha256, "tokenizer.json");
-        }
     }
 
     private async Task DownloadDirectOnnxAsync(
@@ -296,7 +344,7 @@ public sealed class OnnxModelInstaller
         onProgress("downloading", total, total);
     }
 
-    private static Task InstallFromZipFileAsync(
+    private Task InstallFromZipFileAsync(
         string zipPath,
         string stagingDir,
         Action<string, long, long> onProgress,
@@ -315,11 +363,27 @@ public sealed class OnnxModelInstaller
             {
                 throw new InvalidDataException("Model archive is empty.");
             }
+            if (archive.Entries.Count > _maxZipEntries)
+            {
+                throw new InvalidDataException($"Model archive exceeds maximum allowed entry count ({_maxZipEntries}).");
+            }
+
+            long totalUncompressedBytes = 0;
+            int entryCount = 0;
+            var buffer = new byte[DownloadBufferBytes];
 
             foreach (var entry in archive.Entries)
             {
                 ct.ThrowIfCancellationRequested();
-                var entryName = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                entryCount++;
+                if (entryCount > _maxZipEntries)
+                {
+                    throw new InvalidDataException($"Model archive exceeds maximum allowed entry count ({_maxZipEntries}).");
+                }
+
+                var entryName = entry.FullName
+                    .Replace('\\', Path.DirectorySeparatorChar)
+                    .Replace('/', Path.DirectorySeparatorChar);
                 if (Path.IsPathRooted(entryName))
                 {
                     throw new InvalidDataException($"Archive contains rooted path: {entry.FullName}");
@@ -331,13 +395,36 @@ public sealed class OnnxModelInstaller
                     throw new InvalidDataException($"Archive entry escapes target directory: {entry.FullName}");
                 }
 
-                if (string.IsNullOrEmpty(entry.Name))
+                if (string.IsNullOrEmpty(entry.Name) || entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
                 {
                     Directory.CreateDirectory(outPath);
                     continue;
                 }
+
+                if (entry.Length < 0 || entry.Length > _maxZipUncompressedBytes - totalUncompressedBytes)
+                {
+                    throw new InvalidDataException(
+                        $"Model archive exceeds maximum allowed uncompressed size ({_maxZipUncompressedBytes} bytes).");
+                }
+
                 Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
-                entry.ExtractToFile(outPath, overwrite: true);
+                using var entryStream = entry.Open();
+                using var outStream = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, DownloadBufferBytes);
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int read = entryStream.Read(buffer, 0, buffer.Length);
+                    if (read == 0) break;
+
+                    if (read > _maxZipUncompressedBytes - totalUncompressedBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"Model archive exceeds maximum allowed uncompressed size ({_maxZipUncompressedBytes} bytes).");
+                    }
+
+                    totalUncompressedBytes += read;
+                    outStream.Write(buffer, 0, read);
+                }
             }
         }, ct);
     }
@@ -350,8 +437,19 @@ public sealed class OnnxModelInstaller
         Action<string, long, long> onProgress,
         CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var requestUri)
+            || !string.Equals(requestUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Insecure or unsupported download URL (HTTPS required): {url}", nameof(url));
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, requestUri);
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (resp.RequestMessage?.RequestUri is { } finalUri
+            && !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HttpRequestException($"Refused redirect to non-HTTPS URL: {finalUri}");
+        }
         if (!resp.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"Failed to download {url}: HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
@@ -384,8 +482,28 @@ public sealed class OnnxModelInstaller
             }
         }
 
+        if (contentLen.HasValue && written != contentLen.Value)
+        {
+            throw new IOException(
+                $"Incomplete download for {url}: expected {contentLen.Value} bytes, received {written} bytes.");
+        }
+
         onProgress("downloading", baseCompleted + written, Math.Max(expectedTotal, baseCompleted + written));
         return written;
+    }
+
+    private void VerifyPayloadSha256(string payloadDir)
+    {
+        var modelFile = OnnxEmbeddingContract.FindModelFile(payloadDir)
+            ?? throw new InvalidDataException($"Model package is missing {OnnxEmbeddingContract.ModelFileName}.");
+        var tokFile = Path.Combine(payloadDir, OnnxEmbeddingContract.TokenizerFileName);
+        if (!File.Exists(tokFile))
+        {
+            throw new InvalidDataException($"Model package is missing {OnnxEmbeddingContract.TokenizerFileName}.");
+        }
+
+        VerifySha256(modelFile, _expectedModelSha256, Path.GetFileName(modelFile));
+        VerifySha256(tokFile, _expectedTokenizerSha256, OnnxEmbeddingContract.TokenizerFileName);
     }
 
     private static void VerifySha256(string filePath, string expectedHex, string label)
@@ -395,8 +513,10 @@ public sealed class OnnxModelInstaller
         var actualHex = Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
         if (!string.Equals(actualHex, expectedHex, StringComparison.OrdinalIgnoreCase))
         {
+            var expectedPrefix = expectedHex[..Math.Min(12, expectedHex.Length)];
+            var actualPrefix = actualHex[..Math.Min(12, actualHex.Length)];
             throw new InvalidDataException(
-                $"SHA-256 mismatch for {label} (expected {expectedHex[..12]}..., got {actualHex[..12]}...).");
+                $"SHA-256 mismatch for {label} (expected {expectedPrefix}..., got {actualPrefix}...).");
         }
     }
 
@@ -416,33 +536,115 @@ public sealed class OnnxModelInstaller
         return null;
     }
 
-    private static void ReplaceDirectoryAtomically(string payloadDir, string targetDir)
+    public static void RecoverOrphanedSwapDirectories(string targetDir)
     {
-        var parentDir = Path.GetDirectoryName(targetDir)!;
-        var backupDir = Path.Combine(parentDir, $".qwen3_onnx.old.{Guid.NewGuid():N}");
-        bool hadExisting = Directory.Exists(targetDir);
+        if (string.IsNullOrWhiteSpace(targetDir)) return;
 
-        if (hadExisting)
+        var normalizedTarget = NormalizeDirectoryPath(targetDir);
+        var parentDir = Path.GetDirectoryName(normalizedTarget);
+        if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
         {
-            Directory.Move(targetDir, backupDir);
+            return;
         }
 
         try
         {
-            Directory.Move(payloadDir, targetDir);
-            if (hadExisting)
+            var backupDirs = Directory.EnumerateDirectories(parentDir, $"{BackupDirPrefix}*", SearchOption.TopDirectoryOnly)
+                .Where(d => !ActiveSwapPaths.ContainsKey(d))
+                .OrderByDescending(GetSafeLastWriteTimeUtc)
+                .ToList();
+
+            if (!Directory.Exists(normalizedTarget) && backupDirs.Count > 0)
             {
-                TryDeleteDirectory(backupDir);
+                var toRestore = backupDirs.FirstOrDefault(OnnxEmbeddingContract.IsModelDirectoryReady)
+                    ?? backupDirs[0];
+                try
+                {
+                    Directory.Move(toRestore, normalizedTarget);
+                    backupDirs.Remove(toRestore);
+                }
+                catch
+                {
+                    // Best-effort recovery; do not crash status/lookup paths.
+                }
+            }
+
+            if (Directory.Exists(normalizedTarget))
+            {
+                foreach (var backupDir in backupDirs)
+                {
+                    TryDeleteDirectory(backupDir);
+                }
+            }
+
+            foreach (var stagingDir in Directory.EnumerateDirectories(parentDir, $"{StagingDirPrefix}*", SearchOption.TopDirectoryOnly))
+            {
+                if (!ActiveSwapPaths.ContainsKey(stagingDir))
+                {
+                    TryDeleteDirectory(stagingDir);
+                }
+            }
+
+            foreach (var tempZip in Directory.EnumerateFiles(parentDir, $"{TempZipPrefix}*.zip", SearchOption.TopDirectoryOnly))
+            {
+                if (!ActiveSwapPaths.ContainsKey(tempZip))
+                {
+                    TryDeleteFile(tempZip);
+                }
             }
         }
         catch
         {
-            if (hadExisting && Directory.Exists(backupDir) && !Directory.Exists(targetDir))
-            {
-                try { Directory.Move(backupDir, targetDir); } catch { }
-            }
-            throw;
+            // Best-effort cleanup and recovery; never block startup or lookup.
         }
+    }
+
+    private static void ReplaceDirectoryAtomically(string payloadDir, string targetDir)
+    {
+        var normalizedTarget = NormalizeDirectoryPath(targetDir);
+        var parentDir = Path.GetDirectoryName(normalizedTarget)!;
+        var backupDir = Path.Combine(parentDir, $"{BackupDirPrefix}{Guid.NewGuid():N}");
+        ActiveSwapPaths[backupDir] = 0;
+
+        try
+        {
+            bool hadExisting = Directory.Exists(normalizedTarget);
+
+            if (hadExisting)
+            {
+                Directory.Move(normalizedTarget, backupDir);
+            }
+
+            try
+            {
+                Directory.Move(payloadDir, normalizedTarget);
+                if (hadExisting)
+                {
+                    TryDeleteDirectory(backupDir);
+                }
+            }
+            catch
+            {
+                if (hadExisting && Directory.Exists(backupDir) && !Directory.Exists(normalizedTarget))
+                {
+                    try { Directory.Move(backupDir, normalizedTarget); } catch { }
+                }
+                throw;
+            }
+        }
+        finally
+        {
+            ActiveSwapPaths.TryRemove(backupDir, out _);
+        }
+    }
+
+    private static string NormalizeDirectoryPath(string path) =>
+        Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private static DateTime GetSafeLastWriteTimeUtc(string path)
+    {
+        try { return Directory.GetLastWriteTimeUtc(path); }
+        catch { return DateTime.MinValue; }
     }
 
     private static long GetDirectorySize(string dir)
