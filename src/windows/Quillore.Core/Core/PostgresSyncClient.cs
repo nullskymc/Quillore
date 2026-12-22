@@ -28,9 +28,15 @@ public sealed class PostgresSyncClient
     public async Task<object> SyncAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
     {
         var deviceId = EnsureDeviceId();
-        var (pulled, nextSeq) = await PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
         var pushed = await PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
-        return new { ok = true, pulled, pushed, seq = Math.Max(nextSeq, long.Parse(_db.GetSyncState("pg_last_seq", "0"))) };
+        var (pulled, nextSeq) = await PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
+        return new { ok = true, pulled, pushed, seq = Math.Max(nextSeq, ReadLastSeq()) };
+    }
+
+    private long ReadLastSeq()
+    {
+        var raw = _db.GetSyncState("pg_last_seq", "0");
+        return long.TryParse(raw, out var seq) && seq >= 0 ? seq : 0;
     }
 
     private string EnsureDeviceId()
@@ -44,7 +50,7 @@ public sealed class PostgresSyncClient
 
     private async Task<(int pulled, long seq)> PullAllAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct)
     {
-        long cursor = long.TryParse(_db.GetSyncState("pg_last_seq", "0"), out var c) ? c : 0;
+        long cursor = ReadLastSeq();
         int total = 0;
 
         while (true)
@@ -54,7 +60,8 @@ public sealed class PostgresSyncClient
             var hasMore = res.GetProperty("hasMore").GetBoolean();
             var changes = res.GetProperty("changes");
 
-            total += ApplyChanges(changes, nextSeq);
+            var effectiveSeq = Math.Max(cursor, nextSeq);
+            total += ApplyChanges(changes, effectiveSeq);
             if (nextSeq <= cursor) break;
             cursor = nextSeq;
             if (!hasMore) break;
@@ -77,14 +84,15 @@ public sealed class PostgresSyncClient
                 var key = col.GetProperty("zotero_key").GetString()!;
                 if (IsDeleted(col))
                 {
-                    Exec(tx, "DELETE FROM collections WHERE zotero_key = $k", ("$k", key));
+                    Exec(tx, "DELETE FROM collections WHERE zotero_key = $k AND sync_state NOT IN ('dirty', 'local')", ("$k", key));
                 }
                 else
                 {
                     Exec(tx, @"
 INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at)
 VALUES ($k, $p, $n, $v, 'synced', $t)
-ON CONFLICT(zotero_key) DO UPDATE SET parent_key=excluded.parent_key, name=excluded.name, version=excluded.version, sync_state='synced', updated_at=excluded.updated_at",
+ON CONFLICT(zotero_key) DO UPDATE SET parent_key=excluded.parent_key, name=excluded.name, version=excluded.version, sync_state='synced', updated_at=excluded.updated_at
+WHERE collections.sync_state NOT IN ('dirty', 'local')",
                         ("$k", key), ("$p", Str(col, "parent_key")), ("$n", Str(col, "name") ?? ""), ("$v", col.GetProperty("seq").GetInt64()), ("$t", col.GetProperty("updated_at").GetInt64()));
                 }
             }
@@ -95,12 +103,14 @@ ON CONFLICT(zotero_key) DO UPDATE SET parent_key=excluded.parent_key, name=exclu
                 var key = item.GetProperty("zotero_key").GetString()!;
                 if (IsDeleted(item))
                 {
-                    Exec(tx, "DELETE FROM fts_items WHERE item_key = $k", ("$k", key));
-                    Exec(tx, "DELETE FROM items WHERE zotero_key = $k", ("$k", key));
+                    if (Exec(tx, "DELETE FROM items WHERE zotero_key = $k AND sync_state NOT IN ('dirty', 'local')", ("$k", key)) > 0)
+                    {
+                        Exec(tx, "DELETE FROM fts_items WHERE item_key = $k", ("$k", key));
+                    }
                 }
                 else
                 {
-                    Exec(tx, @"
+                    var affected = Exec(tx, @"
 INSERT INTO items (zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key, folder_rel_path, extra, raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key, primary_attachment_key, version, sync_state, created_at, updated_at)
 VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $ck, $fp, $ex, $rz, $st, $rs, $tr, $ca, $pa, $v, 'synced', $ca2, $ua)
 ON CONFLICT(zotero_key) DO UPDATE SET
@@ -110,7 +120,8 @@ ON CONFLICT(zotero_key) DO UPDATE SET
   raw_zotero_json=excluded.raw_zotero_json, starred=excluded.starred, read_status=excluded.read_status,
   trashed_at=excluded.trashed_at, cover_annotation_key=excluded.cover_annotation_key,
   primary_attachment_key=excluded.primary_attachment_key, version=excluded.version, sync_state='synced',
-  created_at=excluded.created_at, updated_at=excluded.updated_at",
+  created_at=excluded.created_at, updated_at=excluded.updated_at
+WHERE items.sync_state NOT IN ('dirty', 'local')",
                         ("$k", key), ("$it", Str(item, "item_type") ?? "journalArticle"), ("$ti", Str(item, "title") ?? ""),
                         ("$cr", Raw(item, "creators_json", "[]")), ("$yr", IntOpt(item, "year")), ("$dr", Str(item, "date_raw")),
                         ("$ve", Str(item, "venue")), ("$doi", Str(item, "doi")), ("$ax", Str(item, "arxiv_id")),
@@ -123,30 +134,33 @@ ON CONFLICT(zotero_key) DO UPDATE SET
                         ("$v", item.GetProperty("seq").GetInt64()), ("$ca2", item.GetProperty("created_at").GetInt64()),
                         ("$ua", item.GetProperty("updated_at").GetInt64()));
 
-                    Exec(tx, "DELETE FROM collection_items WHERE item_key = $k", ("$k", key));
-                    if (item.TryGetProperty("collection_keys", out var cks) && cks.ValueKind == JsonValueKind.Array)
+                    if (affected > 0)
                     {
-                        foreach (var ck in cks.EnumerateArray())
+                        Exec(tx, "DELETE FROM collection_items WHERE item_key = $k", ("$k", key));
+                        if (item.TryGetProperty("collection_keys", out var cks) && cks.ValueKind == JsonValueKind.Array)
                         {
-                            var ckStr = ck.GetString();
-                            if (!string.IsNullOrEmpty(ckStr))
-                                Exec(tx, "INSERT OR IGNORE INTO collection_items (collection_key, item_key) SELECT zotero_key, $ik FROM collections WHERE zotero_key = $ck", ("$ik", key), ("$ck", ckStr));
+                            foreach (var ck in cks.EnumerateArray())
+                            {
+                                var ckStr = ck.GetString();
+                                if (!string.IsNullOrEmpty(ckStr))
+                                    Exec(tx, "INSERT OR IGNORE INTO collection_items (collection_key, item_key) SELECT zotero_key, $ik FROM collections WHERE zotero_key = $ck", ("$ik", key), ("$ck", ckStr));
+                            }
                         }
-                    }
 
-                    Exec(tx, "DELETE FROM item_tags WHERE item_key = $k", ("$k", key));
-                    if (item.TryGetProperty("tags", out var tgs) && tgs.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var t in tgs.EnumerateArray())
+                        Exec(tx, "DELETE FROM item_tags WHERE item_key = $k", ("$k", key));
+                        if (item.TryGetProperty("tags", out var tgs) && tgs.ValueKind == JsonValueKind.Array)
                         {
-                            string? tName = t.ValueKind == JsonValueKind.String ? t.GetString() : (t.TryGetProperty("name", out var nv) ? nv.GetString() : null);
-                            int tType = t.ValueKind == JsonValueKind.Object && t.TryGetProperty("type", out var tv) ? tv.GetInt32() : 0;
-                            if (string.IsNullOrEmpty(tName)) continue;
-                            Exec(tx, "INSERT OR IGNORE INTO tags (name) VALUES ($n)", ("$n", tName));
-                            Exec(tx, "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $n, $ty)", ("$ik", key), ("$n", tName), ("$ty", tType));
+                            foreach (var t in tgs.EnumerateArray())
+                            {
+                                string? tName = t.ValueKind == JsonValueKind.String ? t.GetString() : (t.TryGetProperty("name", out var nv) ? nv.GetString() : null);
+                                int tType = t.ValueKind == JsonValueKind.Object && t.TryGetProperty("type", out var tv) ? tv.GetInt32() : 0;
+                                if (string.IsNullOrEmpty(tName)) continue;
+                                Exec(tx, "INSERT OR IGNORE INTO tags (name) VALUES ($n)", ("$n", tName));
+                                Exec(tx, "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $n, $ty)", ("$ik", key), ("$n", tName), ("$ty", tType));
+                            }
                         }
+                        dirtyFts.Add(key);
                     }
-                    dirtyFts.Add(key);
                 }
             }
 
@@ -156,7 +170,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET
                 var key = att.GetProperty("zotero_key").GetString()!;
                 if (IsDeleted(att))
                 {
-                    Exec(tx, "DELETE FROM attachments WHERE zotero_key = $k", ("$k", key));
+                    Exec(tx, "DELETE FROM attachments WHERE zotero_key = $k AND sync_state NOT IN ('dirty', 'local')", ("$k", key));
                 }
                 else
                 {
@@ -164,9 +178,38 @@ ON CONFLICT(zotero_key) DO UPDATE SET
                     var existsLocally = false;
                     try { existsLocally = !string.IsNullOrEmpty(rel) && File.Exists(_db.ResolveSafePath(rel)); } catch { }
                     Exec(tx, @"
-INSERT OR IGNORE INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop, version, sync_state, updated_at)
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop, version, sync_state, updated_at)
 SELECT $k, $pk, $fn, $ct, $rp, $sh, $sz, $pc, $ls, $rb, $rk, $rp2, $re, $lm, $ti, $ur, $lp, $lrp, $lrs, $lrz, $lrd, $ac, $v, 'synced', $ua
-WHERE EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)",
+WHERE EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)
+ON CONFLICT(zotero_key) DO UPDATE SET
+  parent_item_key=excluded.parent_item_key,
+  filename=excluded.filename,
+  content_type=excluded.content_type,
+  rel_path=excluded.rel_path,
+  sha256=excluded.sha256,
+  size_bytes=excluded.size_bytes,
+  page_count=excluded.page_count,
+  local_state=CASE
+    WHEN attachments.local_state = 'local' THEN 'local'
+    ELSE excluded.local_state
+  END,
+  remote_backend=excluded.remote_backend,
+  remote_object_key=excluded.remote_object_key,
+  remote_provider_id=excluded.remote_provider_id,
+  remote_etag=excluded.remote_etag,
+  zotero_link_mode=excluded.zotero_link_mode,
+  title=excluded.title,
+  url=excluded.url,
+  linked_path=excluded.linked_path,
+  last_read_page=excluded.last_read_page,
+  last_read_scale=excluded.last_read_scale,
+  last_read_zoom_mode=excluded.last_read_zoom_mode,
+  last_read_dest_y=excluded.last_read_dest_y,
+  auto_crop=excluded.auto_crop,
+  version=excluded.version,
+  sync_state='synced',
+  updated_at=excluded.updated_at
+WHERE attachments.sync_state NOT IN ('dirty', 'local')",
                         ("$k", key), ("$pk", Str(att, "parent_item_key") ?? ""), ("$fn", Str(att, "filename") ?? ""),
                         ("$ct", Str(att, "content_type") ?? "application/pdf"), ("$rp", rel), ("$sh", Str(att, "sha256")),
                         ("$sz", LongOpt(att, "size_bytes")), ("$pc", IntOpt(att, "page_count")), ("$ls", existsLocally ? "local" : "missing"),
@@ -185,21 +228,30 @@ WHERE EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)",
                 count++;
                 var key = note.GetProperty("zotero_key").GetString()!;
                 var pk = Str(note, "parent_item_key") ?? "";
+                int affected;
                 if (IsDeleted(note))
                 {
-                    Exec(tx, "DELETE FROM notes WHERE zotero_key = $k", ("$k", key));
+                    affected = Exec(tx, "DELETE FROM notes WHERE zotero_key = $k AND sync_state NOT IN ('dirty', 'local')", ("$k", key));
                 }
                 else
                 {
-                    Exec(tx, @"
+                    affected = Exec(tx, @"
 INSERT INTO notes (zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state, updated_at)
 SELECT $k, $pk, $ti, $md, $hr, $v, 'synced', $ua
 WHERE EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)
-ON CONFLICT(zotero_key) DO UPDATE SET title=excluded.title, markdown=excluded.markdown, html_raw=excluded.html_raw, version=excluded.version, sync_state='synced', updated_at=excluded.updated_at",
+ON CONFLICT(zotero_key) DO UPDATE SET
+  parent_item_key=excluded.parent_item_key,
+  title=excluded.title,
+  markdown=excluded.markdown,
+  html_raw=excluded.html_raw,
+  version=excluded.version,
+  sync_state='synced',
+  updated_at=excluded.updated_at
+WHERE notes.sync_state NOT IN ('dirty', 'local')",
                         ("$k", key), ("$pk", pk), ("$ti", Str(note, "title")), ("$md", Str(note, "markdown") ?? ""),
                         ("$hr", Str(note, "html_raw")), ("$v", note.GetProperty("seq").GetInt64()), ("$ua", note.GetProperty("updated_at").GetInt64()));
                 }
-                if (!string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
+                if (affected > 0 && !string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
             }
 
             foreach (var ann in changes.GetProperty("annotations").EnumerateArray())
@@ -207,24 +259,38 @@ ON CONFLICT(zotero_key) DO UPDATE SET title=excluded.title, markdown=excluded.ma
                 count++;
                 var key = ann.GetProperty("zotero_key").GetString()!;
                 var pk = Str(ann, "parent_item_key") ?? "";
+                int affected;
                 if (IsDeleted(ann))
                 {
-                    Exec(tx, "DELETE FROM annotations WHERE zotero_key = $k", ("$k", key));
+                    affected = Exec(tx, "DELETE FROM annotations WHERE zotero_key = $k AND sync_state NOT IN ('dirty', 'local')", ("$k", key));
                 }
                 else
                 {
-                    Exec(tx, @"
+                    affected = Exec(tx, @"
 INSERT INTO annotations (zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, sync_state, updated_at)
 SELECT $k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, $v, 'synced', $ua
 WHERE EXISTS (SELECT 1 FROM attachments WHERE zotero_key = $ak) AND EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)
-ON CONFLICT(zotero_key) DO UPDATE SET color=excluded.color, text=excluded.text, comment=excluded.comment, position_json=excluded.position_json, sort_index=excluded.sort_index, version=excluded.version, sync_state='synced', updated_at=excluded.updated_at",
+ON CONFLICT(zotero_key) DO UPDATE SET
+  attachment_key=excluded.attachment_key,
+  parent_item_key=excluded.parent_item_key,
+  annotation_type=excluded.annotation_type,
+  color=excluded.color,
+  page_index=excluded.page_index,
+  text=excluded.text,
+  comment=excluded.comment,
+  position_json=excluded.position_json,
+  sort_index=excluded.sort_index,
+  version=excluded.version,
+  sync_state='synced',
+  updated_at=excluded.updated_at
+WHERE annotations.sync_state NOT IN ('dirty', 'local')",
                         ("$k", key), ("$ak", Str(ann, "attachment_key") ?? ""), ("$pk", pk),
                         ("$ty", Str(ann, "annotation_type") ?? "highlight"), ("$co", Str(ann, "color") ?? "#ffd400"),
                         ("$pi", ann.GetProperty("page_index").GetInt32()), ("$tx", Str(ann, "text")),
                         ("$cm", Str(ann, "comment")), ("$po", Raw(ann, "position_json", "{}")),
                         ("$si", Str(ann, "sort_index")), ("$v", ann.GetProperty("seq").GetInt64()), ("$ua", ann.GetProperty("updated_at").GetInt64()));
                 }
-                if (!string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
+                if (affected > 0 && !string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
             }
 
             foreach (var ik in dirtyFts) _db.RefreshFtsItem(tx, ik);
@@ -242,39 +308,250 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
     private async Task<int> PushDirtyAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string deviceId, CancellationToken ct)
     {
         var muts = new List<object>();
-        var outboxIds = new List<long>();
+        var pushedUpdatedAt = new Dictionary<(string Entity, string Key), long>();
+        var pushedOutboxDeletes = new Dictionary<(string Entity, string Key), List<long>>();
 
         lock (_db.SyncRoot)
         {
+            // 1. Collections
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = "SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, updated_at FROM notes WHERE sync_state IN ('dirty', 'local')";
+                cmd.CommandText = "SELECT zotero_key, parent_key, name, version, updated_at FROM collections WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
+                    var key = r.GetString(0);
+                    var updatedAt = r.GetInt64(4);
+                    pushedUpdatedAt[("collections", key)] = updatedAt;
+                    muts.Add(new
+                    {
+                        entity = "collections",
+                        key,
+                        baseSeq = r.GetInt64(3),
+                        updatedAt,
+                        deletedAt = (long?)null,
+                        payload = new
+                        {
+                            parent_key = r.IsDBNull(1) ? null : r.GetString(1),
+                            name = r.GetString(2),
+                        },
+                    });
+                }
+            }
+
+            // 2. Items (including collection memberships and tags)
+            var dirtyItems = new List<(
+                string Key,
+                string ItemType,
+                string Title,
+                string CreatorsJson,
+                int? Year,
+                string? DateRaw,
+                string? Venue,
+                string? Doi,
+                string? ArxivId,
+                string? Url,
+                string? Abstract,
+                string? CiteKey,
+                string FolderRelPath,
+                string? Extra,
+                string RawZoteroJson,
+                bool Starred,
+                string? ReadStatus,
+                long? TrashedAt,
+                string? CoverAnnotationKey,
+                string? PrimaryAttachmentKey,
+                long Version,
+                long CreatedAt,
+                long UpdatedAt)>();
+
+            using (var cmd = _db.Connection.CreateCommand())
+            {
+                cmd.CommandText = @"
+SELECT zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key,
+       folder_rel_path, extra, raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key,
+       primary_attachment_key, version, created_at, updated_at
+FROM items
+WHERE sync_state IN ('dirty', 'local')
+ORDER BY zotero_key";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    dirtyItems.Add((
+                        Key: r.GetString(0),
+                        ItemType: r.GetString(1),
+                        Title: r.GetString(2),
+                        CreatorsJson: r.IsDBNull(3) ? "[]" : r.GetString(3),
+                        Year: r.IsDBNull(4) ? null : r.GetInt32(4),
+                        DateRaw: r.IsDBNull(5) ? null : r.GetString(5),
+                        Venue: r.IsDBNull(6) ? null : r.GetString(6),
+                        Doi: r.IsDBNull(7) ? null : r.GetString(7),
+                        ArxivId: r.IsDBNull(8) ? null : r.GetString(8),
+                        Url: r.IsDBNull(9) ? null : r.GetString(9),
+                        Abstract: r.IsDBNull(10) ? null : r.GetString(10),
+                        CiteKey: r.IsDBNull(11) ? null : r.GetString(11),
+                        FolderRelPath: r.GetString(12),
+                        Extra: r.IsDBNull(13) ? null : r.GetString(13),
+                        RawZoteroJson: r.IsDBNull(14) ? "{}" : r.GetString(14),
+                        Starred: !r.IsDBNull(15) && r.GetInt32(15) != 0,
+                        ReadStatus: r.IsDBNull(16) ? null : r.GetString(16),
+                        TrashedAt: r.IsDBNull(17) ? null : r.GetInt64(17),
+                        CoverAnnotationKey: r.IsDBNull(18) ? null : r.GetString(18),
+                        PrimaryAttachmentKey: r.IsDBNull(19) ? null : r.GetString(19),
+                        Version: r.GetInt64(20),
+                        CreatedAt: r.GetInt64(21),
+                        UpdatedAt: r.GetInt64(22)));
+                }
+            }
+
+            foreach (var it in dirtyItems)
+            {
+                var collectionKeys = new List<string>();
+                using (var colCmd = _db.Connection.CreateCommand())
+                {
+                    colCmd.CommandText = "SELECT collection_key FROM collection_items WHERE item_key = $k ORDER BY collection_key";
+                    colCmd.Parameters.AddWithValue("$k", it.Key);
+                    using var cr = colCmd.ExecuteReader();
+                    while (cr.Read()) collectionKeys.Add(cr.GetString(0));
+                }
+
+                var tags = new List<object>();
+                using (var tagCmd = _db.Connection.CreateCommand())
+                {
+                    tagCmd.CommandText = "SELECT tag_name, tag_type FROM item_tags WHERE item_key = $k ORDER BY tag_name";
+                    tagCmd.Parameters.AddWithValue("$k", it.Key);
+                    using var tr = tagCmd.ExecuteReader();
+                    while (tr.Read())
+                    {
+                        tags.Add(new { name = tr.GetString(0), type = tr.GetInt32(1) });
+                    }
+                }
+
+                pushedUpdatedAt[("items", it.Key)] = it.UpdatedAt;
+                muts.Add(new
+                {
+                    entity = "items",
+                    key = it.Key,
+                    baseSeq = it.Version,
+                    updatedAt = it.UpdatedAt,
+                    deletedAt = (long?)null,
+                    payload = new
+                    {
+                        item_type = it.ItemType,
+                        title = it.Title,
+                        creators_json = ParseJsonElement(it.CreatorsJson, JsonValueKind.Array, "[]"),
+                        year = it.Year,
+                        date_raw = it.DateRaw,
+                        venue = it.Venue,
+                        doi = it.Doi,
+                        arxiv_id = it.ArxivId,
+                        url = it.Url,
+                        @abstract = it.Abstract,
+                        cite_key = it.CiteKey,
+                        folder_rel_path = it.FolderRelPath,
+                        extra = it.Extra,
+                        raw_zotero_json = ParseJsonElement(it.RawZoteroJson, JsonValueKind.Object, "{}"),
+                        starred = it.Starred,
+                        read_status = it.ReadStatus,
+                        trashed_at = it.TrashedAt,
+                        cover_annotation_key = it.CoverAnnotationKey,
+                        primary_attachment_key = it.PrimaryAttachmentKey,
+                        collection_keys = collectionKeys,
+                        tags,
+                        created_at = it.CreatedAt,
+                    },
+                });
+            }
+
+            // 3. Attachments
+            using (var cmd = _db.Connection.CreateCommand())
+            {
+                cmd.CommandText = @"
+SELECT zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count,
+       remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url,
+       linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop,
+       version, updated_at
+FROM attachments
+WHERE sync_state IN ('dirty', 'local')
+ORDER BY zotero_key";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var key = r.GetString(0);
+                    var updatedAt = r.GetInt64(22);
+                    pushedUpdatedAt[("attachments", key)] = updatedAt;
+                    muts.Add(new
+                    {
+                        entity = "attachments",
+                        key,
+                        baseSeq = r.GetInt64(21),
+                        updatedAt,
+                        deletedAt = (long?)null,
+                        payload = new
+                        {
+                            parent_item_key = r.GetString(1),
+                            filename = r.GetString(2),
+                            content_type = r.GetString(3),
+                            rel_path = r.GetString(4),
+                            sha256 = r.IsDBNull(5) ? null : r.GetString(5),
+                            size_bytes = r.IsDBNull(6) ? (long?)null : r.GetInt64(6),
+                            page_count = r.IsDBNull(7) ? (int?)null : r.GetInt32(7),
+                            remote_backend = r.IsDBNull(8) ? null : r.GetString(8),
+                            remote_object_key = r.IsDBNull(9) ? null : r.GetString(9),
+                            remote_provider_id = r.IsDBNull(10) ? null : r.GetString(10),
+                            remote_etag = r.IsDBNull(11) ? null : r.GetString(11),
+                            zotero_link_mode = r.GetString(12),
+                            title = r.IsDBNull(13) ? null : r.GetString(13),
+                            url = r.IsDBNull(14) ? null : r.GetString(14),
+                            linked_path = r.IsDBNull(15) ? null : r.GetString(15),
+                            last_read_page = r.IsDBNull(16) ? (int?)null : r.GetInt32(16),
+                            last_read_scale = r.IsDBNull(17) ? (double?)null : r.GetDouble(17),
+                            last_read_zoom_mode = r.IsDBNull(18) ? null : r.GetString(18),
+                            last_read_dest_y = r.IsDBNull(19) ? (double?)null : r.GetDouble(19),
+                            auto_crop = r.IsDBNull(20) ? (bool?)null : r.GetInt32(20) != 0,
+                        },
+                    });
+                }
+            }
+
+            // 4. Notes
+            using (var cmd = _db.Connection.CreateCommand())
+            {
+                cmd.CommandText = "SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, updated_at FROM notes WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var key = r.GetString(0);
+                    var updatedAt = r.GetInt64(6);
+                    pushedUpdatedAt[("notes", key)] = updatedAt;
                     muts.Add(new
                     {
                         entity = "notes",
-                        key = r.GetString(0),
+                        key,
                         baseSeq = r.GetInt64(5),
-                        updatedAt = r.GetInt64(6),
+                        updatedAt,
                         deletedAt = (long?)null,
                         payload = new { parent_item_key = r.GetString(1), title = r.IsDBNull(2) ? null : r.GetString(2), markdown = r.GetString(3), html_raw = r.IsDBNull(4) ? null : r.GetString(4) },
                     });
                 }
             }
+
+            // 5. Annotations
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = "SELECT zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, updated_at FROM annotations WHERE sync_state IN ('dirty', 'local')";
+                cmd.CommandText = "SELECT zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, updated_at FROM annotations WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
+                    var key = r.GetString(0);
+                    var updatedAt = r.GetInt64(11);
+                    pushedUpdatedAt[("annotations", key)] = updatedAt;
                     muts.Add(new
                     {
                         entity = "annotations",
-                        key = r.GetString(0),
+                        key,
                         baseSeq = r.GetInt64(10),
-                        updatedAt = r.GetInt64(11),
+                        updatedAt,
                         deletedAt = (long?)null,
                         payload = new
                         {
@@ -285,19 +562,22 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
                             page_index = r.GetInt32(5),
                             text = r.IsDBNull(6) ? null : r.GetString(6),
                             comment = r.IsDBNull(7) ? null : r.GetString(7),
-                            position_json = JsonDocument.Parse(r.GetString(8)).RootElement,
+                            position_json = ParseJsonElement(r.IsDBNull(8) ? null : r.GetString(8), null, "{}"),
                             sort_index = r.IsDBNull(9) ? null : r.GetString(9),
                         },
                     });
                 }
             }
+
+            // 6. Pending deletes from sync_outbox
+            var deleteTimestamps = new Dictionary<(string Entity, string Key), long>();
+            var deleteOrder = new List<(string Entity, string Key)>();
             using (var cmd = _db.Connection.CreateCommand())
             {
                 cmd.CommandText = "SELECT id, entity_type, entity_key, operation, created_at FROM sync_outbox ORDER BY id";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
-                    outboxIds.Add(r.GetInt64(0));
                     if (r.GetString(3) != "delete") continue;
                     var pgEntity = r.GetString(1) switch
                     {
@@ -309,35 +589,65 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
                         _ => null,
                     };
                     if (pgEntity is null) continue;
+                    var outboxId = r.GetInt64(0);
+                    var entityKey = r.GetString(2);
                     var t = r.GetInt64(4);
-                    muts.Add(new { entity = pgEntity, key = r.GetString(2), baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } });
+                    var pair = (pgEntity, entityKey);
+                    if (!pushedOutboxDeletes.TryGetValue(pair, out var ids))
+                    {
+                        ids = new List<long>();
+                        pushedOutboxDeletes[pair] = ids;
+                        deleteOrder.Add(pair);
+                        deleteTimestamps[pair] = t;
+                    }
+                    else if (t > deleteTimestamps[pair])
+                    {
+                        deleteTimestamps[pair] = t;
+                    }
+                    ids.Add(outboxId);
                 }
+            }
+
+            foreach (var pair in deleteOrder)
+            {
+                var t = deleteTimestamps[pair];
+                muts.Add(new { entity = pair.Entity, key = pair.Key, baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } });
             }
         }
 
         if (muts.Count == 0) return 0;
 
         var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = muts }, ct);
-        var serverSeq = res.GetProperty("serverSeq").GetInt64();
-        var applied = res.GetProperty("applied");
         int count = 0;
 
         lock (_db.SyncRoot)
         {
             using var tx = _db.Connection.BeginTransaction();
-            foreach (var a in applied.EnumerateArray())
+            if (res.TryGetProperty("applied", out var applied) && applied.ValueKind == JsonValueKind.Array)
             {
-                count++;
-                var entity = a.GetProperty("entity").GetString();
-                if (entity is "collections" or "items" or "attachments" or "notes" or "annotations")
+                foreach (var a in applied.EnumerateArray())
                 {
-                    Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k",
-                        ("$v", a.GetProperty("seq").GetInt64()), ("$k", a.GetProperty("key").GetString()!));
+                    count++;
+                    var entity = a.GetProperty("entity").GetString();
+                    var key = a.GetProperty("key").GetString();
+                    if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
+
+                    if (entity is "collections" or "items" or "attachments" or "notes" or "annotations"
+                        && pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
+                    {
+                        Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k AND updated_at = $ua",
+                            ("$v", a.GetProperty("seq").GetInt64()), ("$k", key), ("$ua", expectedUpdatedAt));
+                    }
+
+                    if (pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+                    {
+                        foreach (var id in outboxIds)
+                        {
+                            Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
+                        }
+                    }
                 }
             }
-            foreach (var id in outboxIds) Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
-            Exec(tx, "INSERT INTO sync_state (key, value, updated_at) VALUES ('pg_last_seq', $v, $t) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                ("$v", serverSeq.ToString()), ("$t", VaultDatabase.NowMs()));
             tx.Commit();
         }
         return count;
@@ -368,13 +678,33 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
         return (resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
     }
 
-    private static void Exec(SqliteTransaction tx, string sql, params (string name, object? value)[] args)
+    private static int Exec(SqliteTransaction tx, string sql, params (string name, object? value)[] args)
     {
         using var cmd = tx.Connection!.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = sql;
         foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        cmd.ExecuteNonQuery();
+        return cmd.ExecuteNonQuery();
+    }
+
+    private static JsonElement ParseJsonElement(string? raw, JsonValueKind? expectedKind, string fallbackJson)
+    {
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                if (expectedKind is null
+                    ? doc.RootElement.ValueKind != JsonValueKind.Null && doc.RootElement.ValueKind != JsonValueKind.Undefined
+                    : doc.RootElement.ValueKind == expectedKind.Value)
+                {
+                    return doc.RootElement.Clone();
+                }
+            }
+            catch (JsonException) { }
+        }
+        using var fallbackDoc = JsonDocument.Parse(fallbackJson);
+        return fallbackDoc.RootElement.Clone();
     }
 
     private static bool IsDeleted(JsonElement el) => el.TryGetProperty("deleted_at", out var d) && d.ValueKind == JsonValueKind.Number;
