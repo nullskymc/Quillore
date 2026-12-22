@@ -192,6 +192,15 @@ enum BlobObjectKey {
 }
 
 public enum ContentHash {
+    private static let observerLock = NSLock()
+    nonisolated(unsafe) private static var fileHashObserver: (@Sendable (URL, Int64) -> Void)?
+
+    static func setFileHashObserver(_ observer: (@Sendable (URL, Int64) -> Void)?) {
+        observerLock.lock()
+        fileHashObserver = observer
+        observerLock.unlock()
+    }
+
     public static func sha256Hex(data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -200,12 +209,19 @@ public enum ContentHash {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
+        var totalBytes: Int64 = 0
         while true {
             let chunk = try handle.read(upToCount: 1024 * 1024)
             guard let chunk, !chunk.isEmpty else { break }
+            totalBytes += Int64(chunk.count)
             hasher.update(data: chunk)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        observerLock.lock()
+        let observer = fileHashObserver
+        observerLock.unlock()
+        observer?(url, totalBytes)
+        return digest
     }
 }
 

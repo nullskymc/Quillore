@@ -20,11 +20,19 @@ internal static class Program
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    private static async Task<int> Main(string[] rawArgs)
+    private static Task<int> Main(string[] rawArgs)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-        Console.InputEncoding = Encoding.UTF8;
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.OutputEncoding = utf8NoBom;
+        Console.InputEncoding = utf8NoBom;
+        return RunAsync(rawArgs);
+    }
 
+    internal static async Task<int> RunAsync(
+        string[] rawArgs,
+        Action<string>? openUrlHandler = null,
+        Func<VaultDatabase, OnnxSearchService, DoctorReportDto>? doctorRunner = null)
+    {
         var args = CliArgs.Parse(rawArgs);
         bool json = args.HasFlag("json");
         bool quiet = args.HasFlag("quiet") || json;
@@ -87,9 +95,12 @@ internal static class Program
                 {
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
-                    var report = LibraryCliService.Doctor(db, searchService);
-                    Emit(json, quiet, report, $"ok: true\nvault: {vaultRoot}");
-                    return 0;
+                    var report = (doctorRunner ?? LibraryCliService.Doctor)(db, searchService);
+                    var text = report.ok
+                        ? $"ok: true\nvault: {vaultRoot}"
+                        : $"ok: false\nvault: {vaultRoot}\nissues:\n- {string.Join("\n- ", report.issues)}";
+                    Emit(json, quiet, report, text);
+                    return report.ok ? 0 : 1;
                 }
 
                 case "search":
@@ -351,7 +362,7 @@ internal static class Program
                     return await HandleAuthAsync(args, json, quiet);
 
                 case "open":
-                    return HandleOpen(args, json, quiet);
+                    return HandleOpen(args, json, quiet, openUrlHandler);
 
                 default:
                     throw new CliErrorException(2, $"Unknown command: {cmd}. Run 'quillore --help' for usage.");
@@ -728,7 +739,7 @@ internal static class Program
         }
     }
 
-    private static int HandleOpen(CliArgs args, bool json, bool quiet)
+    private static int HandleOpen(CliArgs args, bool json, bool quiet, Action<string>? openUrlHandler = null)
     {
         if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore open <id> [--page N] [--tab notes|read] [--note KEY] [--annotation KEY] [--url]");
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
@@ -741,13 +752,20 @@ internal static class Program
             args.GetOption("note"),
             args.GetOption("annotation"));
 
-        if (!args.HasFlag("url"))
+        if (!args.HasFlag("url") && !json)
         {
-            try
+            if (openUrlHandler is not null)
             {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                openUrlHandler(url);
             }
-            catch { }
+            else
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                catch { }
+            }
         }
         Emit(json, quiet, new { item_key = itemKey, url }, url);
         return 0;

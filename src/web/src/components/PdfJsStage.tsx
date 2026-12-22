@@ -3,6 +3,7 @@ import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
 import { t } from "../i18n"
+import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import {
@@ -912,6 +913,13 @@ export function PdfJsStage({
     }
   }, [localFindQuery, status, ensureAllPageTexts])
 
+  useEffect(() => {
+    const q = localFindQuery.trim()
+    if (!q || status !== "ready" || searching) return
+    const message = matches.length > 0 ? `${activeMatchIdx + 1} / ${matches.length}` : t("findNoMatches")
+    announcePolite(message, ANNOUNCE_DEBOUNCE_MS)
+  }, [localFindQuery, status, searching, matches.length, activeMatchIdx])
+
   const stepFind = (direction: "next" | "prev") => {
     if (matches.length === 0) return
     const nextIdx = stepMatchIndex(activeMatchIdx, matches.length, direction)
@@ -1167,7 +1175,7 @@ export function PdfJsStage({
       </div>
 
       {status === "error" ? (
-        <div className="pdf-status-inline">{errorMsg || "Unable to render PDF"}</div>
+        <div className="pdf-status-inline" role="alert">{errorMsg || "Unable to render PDF"}</div>
       ) : (
         <div className="pdf-js-body">
           {outlineOpen ? (
@@ -1198,7 +1206,7 @@ export function PdfJsStage({
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (
-              <div className="pdf-status-inline">Loading PDF…</div>
+              <div className="pdf-status-inline" role="status">Loading PDF…</div>
             ) : (
               Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
                 <PdfJsPage

@@ -14,6 +14,7 @@ public enum PostgresSyncError: Error, Equatable, Sendable, LocalizedError, Custo
     case invalidResponse(String)
     case missingToken
     case authExchangeFailed(Int, String)
+    case unauthorizedOAuthClient
 
     public var errorDescription: String? { description }
 
@@ -29,6 +30,8 @@ public enum PostgresSyncError: Error, Equatable, Sendable, LocalizedError, Custo
             return "PostgreSQL sync JWT token is not configured"
         case .authExchangeFailed(let code, let body):
             return "Google OAuth sync login failed (HTTP \(code)): \(body)"
+        case .unauthorizedOAuthClient:
+            return "SyncServer rejected this Google OAuth client (client_id_not_allowed). To sync, switch to Quillore's built-in Google sign-in, add your custom client ID to ALLOWED_GOOGLE_CLIENT_IDS on a self-hosted SyncServer, or configure a static sync token."
         }
     }
 }
@@ -90,12 +93,28 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
             : try await googleTokens.accessToken()
 
         let exchange = try await exchangeGoogleToken(googleAccess)
+        if Self.isUnauthorizedClientResponse(exchange) {
+            throw PostgresSyncError.unauthorizedOAuthClient
+        }
         if exchange.statusCode == 401 && !forceRefresh {
             let refreshedGoogle = try await googleTokens.forceRefresh()
             let retry = try await exchangeGoogleToken(refreshedGoogle)
             return try decodeAndCache(retry)
         }
         return try decodeAndCache(exchange)
+    }
+
+    private static func isUnauthorizedClientResponse(_ response: HTTPResponse) -> Bool {
+        guard response.statusCode == 403 || response.statusCode == 401 else {
+            return false
+        }
+        struct ErrorReply: Decodable {
+            var error: String?
+        }
+        guard let decoded = try? JSONDecoder().decode(ErrorReply.self, from: response.body) else {
+            return false
+        }
+        return decoded.error == "client_id_not_allowed"
     }
 
     private func exchangeGoogleToken(_ googleAccessToken: String) async throws -> HTTPResponse {
@@ -114,6 +133,9 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     }
 
     private func decodeAndCache(_ response: HTTPResponse) throws -> String {
+        if Self.isUnauthorizedClientResponse(response) {
+            throw PostgresSyncError.unauthorizedOAuthClient
+        }
         guard (200...299).contains(response.statusCode) else {
             let body = String(data: response.body, encoding: .utf8) ?? ""
             throw PostgresSyncError.authExchangeFailed(response.statusCode, body)

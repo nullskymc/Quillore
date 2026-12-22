@@ -17,9 +17,17 @@ public sealed class S3BlobClient
 
     public Task<byte[]> GetFromLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)
     {
-        var full = Path.GetFullPath(Path.Combine(localRoot, objectKey.Replace('/', Path.DirectorySeparatorChar)));
-        var rootSep = Path.EndsInDirectorySeparator(localRoot) ? localRoot : localRoot + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(rootSep, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(localRoot))
+            throw new ArgumentException("Local root is required.", nameof(localRoot));
+        ValidateObjectKey(objectKey);
+
+        var normalizedRoot = Path.GetFullPath(localRoot);
+        var rootSep = Path.EndsInDirectorySeparator(normalizedRoot)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(normalizedRoot, objectKey.Replace('/', Path.DirectorySeparatorChar)));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.StartsWith(rootSep, comparison))
             throw new UnauthorizedAccessException($"Blob key escapes local root: {objectKey}");
         return File.ReadAllBytesAsync(full, ct);
     }
@@ -33,7 +41,9 @@ public sealed class S3BlobClient
         string secretKey,
         CancellationToken ct = default)
     {
-        var baseUri = new Uri(endpoint.TrimEnd('/') + "/");
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(objectKey);
+
         var escapedKey = string.Join("/", objectKey.TrimStart('/').Split('/').Select(Uri.EscapeDataString));
         var targetUri = new Uri(baseUri, $"{Uri.EscapeDataString(bucket)}/{escapedKey}");
 
@@ -61,6 +71,48 @@ public sealed class S3BlobClient
         using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
         return await resp.Content.ReadAsByteArrayAsync(ct);
+    }
+
+    internal static Uri ValidateRemoteEndpoint(string endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+            throw new ArgumentException("S3 endpoint is required.", nameof(endpoint));
+
+        var trimmed = endpoint.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
+            throw new ArgumentException("S3 endpoint must be a valid absolute URL.", nameof(endpoint));
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new ArgumentException("S3 endpoint must not contain userinfo credentials.", nameof(endpoint));
+
+        var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var isLocalHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
+
+        if (!isHttps && !isLocalHttp)
+            throw new ArgumentException("S3 endpoint must use HTTPS (http is only permitted for localhost or 127.0.0.1).", nameof(endpoint));
+
+        var normalized = uri.ToString().TrimEnd('/') + "/";
+        return new Uri(normalized);
+    }
+
+    internal static void ValidateObjectKey(string objectKey)
+    {
+        if (string.IsNullOrWhiteSpace(objectKey))
+            throw new ArgumentException("Object key is required.", nameof(objectKey));
+
+        if (objectKey.Contains('\0'))
+            throw new ArgumentException("Object key must not contain null characters.", nameof(objectKey));
+
+        if (objectKey.Contains('\\'))
+            throw new ArgumentException("Object key must not contain backslashes.", nameof(objectKey));
+
+        foreach (var segment in objectKey.Split('/'))
+        {
+            if (segment == "..")
+                throw new ArgumentException("Object key must not contain '..' traversal segments.", nameof(objectKey));
+        }
     }
 
     private static byte[] DeriveSigningKey(string secretKey, string dateStamp, string region, string service)

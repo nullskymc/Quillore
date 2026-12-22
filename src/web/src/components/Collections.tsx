@@ -30,6 +30,7 @@ import {
   trashedCount,
 } from "../library"
 import { libraryPhase, vaultName } from "../library-data"
+import { DisclosureButton } from "./AriaPrimitives"
 import {
   accountStatus,
   clearTagFilters,
@@ -264,9 +265,15 @@ function NavRow({
       }}
     >
       {parent ? (
-        <button type="button" className="disclosure" aria-label={open ? t("collapseCollection") : t("expandCollection")} onClick={() => toggleCollection(id)}>
+        <DisclosureButton
+          className="disclosure"
+          expanded={open}
+          controls={`collection-children-${id}`}
+          aria-label={open ? t("collapseCollection") : t("expandCollection")}
+          onClick={() => toggleCollection(id)}
+        >
           <ChevronIcon open={open} size={12} />
-        </button>
+        </DisclosureButton>
       ) : (
         <span className="disclosure" aria-hidden="true" />
       )}
@@ -280,7 +287,7 @@ function NavRow({
       >
         <span className="nav-icon">{icon}</span>
         <span className="nav-name">{name}</span>
-        {bibRule ? <span className="bib-bound-dot" title={bibRule.outputPath} aria-label={bibRule.outputPath} /> : null}
+        {bibRule ? <span className="bib-bound-dot" role="img" title={bibRule.outputPath} aria-label={bibRule.outputPath} /> : null}
         {targeted ? <span className="drop-hint">{drop?.move ? t("dropMove") : t("dropAdd")}</span> : null}
         {id === "trash" ? (
           trashCount > 0 ? <span className="nav-count warn">{trashCount}</span> : null
@@ -302,7 +309,11 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
         return (
           <Fragment key={collection.key}>
             <NavRow id={collection.key} name={collection.name} icon={<FolderIcon />} depth={depth} parent={isParent} collection={collection} />
-            {isParent && open ? <CollectionTree parentKey={collection.key} depth={depth + 1} /> : null}
+            {isParent && open ? (
+              <div id={`collection-children-${collection.key}`}>
+                <CollectionTree parentKey={collection.key} depth={depth + 1} />
+              </div>
+            ) : null}
           </Fragment>
         )
       })}

@@ -12,8 +12,8 @@
   --well: rgba(0, 0, 0, 0.038);
 
   --text: #1d1d1f;
-  --text-2: rgba(29, 29, 31, 0.68);
-  --text-3: rgba(29, 29, 31, 0.48);
+  --text-2: rgba(29, 29, 31, 0.78);
+  --text-3: #5c5c61;
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
   --hover: rgba(0, 0, 0, 0.045);
@@ -22,10 +22,12 @@
   --accent-text: #2f55c4;
   --accent-soft: rgba(59, 99, 214, 0.1);
   --accent-ring: rgba(59, 99, 214, 0.38);
+  --focus-ring: #2f55c4;
+  --target-min: 24px;
   --selected-row: rgba(59, 99, 214, 0.1);
   --selected-nav: rgba(0, 0, 0, 0.075);
-  --ok: #2f8f5b;
-  --warn: #b5671b;
+  --ok: #1e7a49;
+  --warn: #9e560e;
 
   --tag-l: 42%;
   --tag-bg-l: 94%;
@@ -61,7 +63,7 @@
 
     --text: #ededf0;
     --text-2: rgba(237, 237, 240, 0.74);
-    --text-3: rgba(237, 237, 240, 0.52);
+    --text-3: rgba(237, 237, 240, 0.65);
     --hairline: rgba(255, 255, 255, 0.08);
     --hairline-strong: rgba(255, 255, 255, 0.14);
     --hover: rgba(255, 255, 255, 0.06);
@@ -70,6 +72,7 @@
     --accent-text: #a1b7ff;
     --accent-soft: rgba(125, 155, 255, 0.14);
     --accent-ring: rgba(125, 155, 255, 0.46);
+    --focus-ring: #7d9bff;
     --selected-row: rgba(125, 155, 255, 0.15);
     --selected-nav: rgba(255, 255, 255, 0.10);
     --ok: #5cc28a;
@@ -97,6 +100,7 @@
   margin: -1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
@@ -185,7 +189,17 @@ body {
 input { user-select: text; }
 h1, h2, h3, p, ul { margin: 0; padding: 0; }
 a { color: inherit; text-decoration: none; }
-:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; border-radius: 6px; }
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--reader);
+  border-radius: 6px;
+}
+
+.target-24 {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+}
 
 kbd {
   display: inline-grid;
@@ -254,8 +268,9 @@ kbd {
   background: var(--accent);
 }
 .pane-resizer:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: -1px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 3px;
 }
 .resizer-sidebar { left: var(--sidebar-w); }
@@ -328,8 +343,10 @@ kbd {
 .section-add-btn,
 .section-toggle {
   flex: none;
-  width: 22px;
-  height: 22px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: 6px;
@@ -357,7 +374,9 @@ kbd {
 
 .nav-line { display: flex; align-items: center; min-width: 0; }
 .disclosure {
-  width: 16px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  width: 24px;
   height: 28px;
   flex: none;
   display: grid;
@@ -466,8 +485,10 @@ button.disclosure:hover { color: var(--text); }
 }
 .tag-clear-btn {
   flex: none;
-  height: 19px;
-  padding: 0 6px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  height: 24px;
+  padding: 0 7px;
   border-radius: 5px;
   display: inline-flex;
   align-items: center;
@@ -494,7 +515,7 @@ button.disclosure:hover { color: var(--text); }
 }
 .tag-search:focus-within {
   background: var(--raised);
-  box-shadow: 0 0 0 2px var(--accent-soft), inset 0 0 0 1px var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--reader), 0 0 0 3.5px var(--focus-ring);
 }
 .tag-search input {
   flex: 1;
@@ -1180,20 +1201,24 @@ button.disclosure:hover { color: var(--text); }
   border-bottom: 1px solid var(--hairline);
   color: var(--text-3);
 }
+.palette-input-row:focus-within,
+.palette-input-row:has(:focus-visible) {
+  box-shadow: inset 0 -2px 0 var(--focus-ring);
+}
 
 .palette-input {
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: none;
   background: transparent;
   color: var(--text);
   font-size: 15px;
   line-height: 1.35;
 }
 .palette-input:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 6px;
 }
 
@@ -1487,7 +1512,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 }
 .desk-search:focus-within {
   background: var(--raised);
-  box-shadow: inset 0 0 0 1px var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--reader), 0 0 0 3.5px var(--focus-ring);
 }
 .desk-search input {
   width: 100%;
@@ -1605,8 +1630,10 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   white-space: nowrap;
 }
 .desk-scope-btn {
-  height: 20px;
-  padding: 0 7px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  height: 24px;
+  padding: 0 8px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 550;
@@ -1708,8 +1735,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--accent-ring);
 }
 .desk-inspector-resizer:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 0;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 2px;
 }
 .desk-inspector {
@@ -1797,8 +1825,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   color: var(--accent-text);
 }
 .copyable-heading-btn:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 6px;
 }
 .desk-insp-title {
@@ -2271,14 +2300,15 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .paper-row-open-btn {
   display: none;
   flex: none;
-  padding: 1px 7px;
+  min-height: var(--target-min);
+  padding: 2px 8px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 550;
   color: var(--accent-text);
   background: var(--accent-soft);
   white-space: nowrap;
-  transition: background var(--dur-fast) ease;
+  transition: background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
 }
 .paper-row:hover .paper-row-open-btn,
 .paper-row:focus-within .paper-row-open-btn,
@@ -2298,13 +2328,16 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   opacity: 1;
 }
 .paper-row-open-btn:hover {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
 .paper-row-star {
   display: none;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   color: var(--text-3);
   opacity: 0;
@@ -2565,13 +2598,15 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--raised);
   box-shadow: 0 0 0 1px var(--accent-ring);
 }
-.studio-page-form:focus-within {
-  box-shadow: 0 0 0 2px var(--accent-soft), inset 0 0 0 1px var(--accent-ring);
+.studio-page-form:focus-within,
+.studio-page-form:has(:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 2px var(--reader);
 }
 .pdf-page-input {
   width: 40px;
   border: 0;
-  outline: 0;
   background: transparent;
   text-align: right;
   font-size: 12px;
@@ -2579,8 +2614,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   color: var(--text);
 }
 .pdf-page-input:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 4px;
 }
 .studio-page-total {
@@ -2683,8 +2719,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--accent);
 }
 .companion-resizer:focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: -1px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: 3px;
 }
 .companion-pane {
@@ -3422,8 +3459,9 @@ html[data-platform="linux"] .sidebar-bar {
 }
 
 .pane-error-btn:focus-visible {
-  outline: 2px solid var(--focus-8, var(--accent-ring));
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--reader);
 }
 
 .pane-error-btn--primary {
@@ -3459,8 +3497,9 @@ html[data-platform="linux"] .sidebar-bar {
 }
 
 .pane-error-details-summary:focus-visible {
-  outline: 2px solid var(--focus-8, var(--accent-ring));
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--reader);
   border-radius: var(--radius-1, 4px);
 }
 

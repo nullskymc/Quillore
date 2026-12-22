@@ -573,6 +573,7 @@ export function TopicDesk(): JSX.Element {
                 ))}
               </SegmentedControl.Root>
               <span
+                role={searchErr ? "alert" : "status"}
                 className={
                   searchErr
                     ? "desk-search-status error"

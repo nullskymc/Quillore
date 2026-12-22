@@ -24,29 +24,26 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
   margin-left: 2px;
   border-radius: 4px;
   color: var(--text-3);
   flex: none;
 }
-.tag-x { width: 0; margin-left: 0; overflow: hidden; opacity: 0; }
 .tag-edit:hover .tag-x,
 .tag-edit:focus-within .tag-x {
-  width: 16px;
-  margin-left: 2px;
-  opacity: 1;
+  color: var(--text);
 }
 .chip-x:hover, .tag-x:hover, .chip-add:hover { background: var(--hover); color: var(--text); }
 .chip-add {
-  width: 22px;
-  height: 22px;
   margin-left: 0;
   padding: 0;
   color: var(--text-2);
 }
-.tag-add.chip-add { height: 18px; }
+.tag-add.chip-add { min-height: var(--target-min, 24px); height: 24px; }
 
 .meta-anchor { position: relative; }
 .edit-pop {
@@ -71,13 +68,18 @@
   color: var(--text);
   font: 13px/1.4 var(--sans);
 }
-.edit-field:focus { outline: none; box-shadow: 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent-ring); }
+.edit-field:focus { outline: 2px solid var(--focus-ring); outline-offset: 1px; box-shadow: 0 0 0 2px var(--reader); }
 .edit-suggest, .edit-tree {
   list-style: none;
   margin: 6px 0 0;
   padding: 0;
   max-height: 220px;
   overflow: auto;
+}
+.edit-tree-sub {
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 .edit-suggest button, .edit-tree button {
   width: 100%;

@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
@@ -16,9 +17,10 @@ import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
+import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
-import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
-import { Reader } from "./components/Reader"
+import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
+import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
@@ -404,34 +406,33 @@ export function App() {
   const appRef = useRef<HTMLDivElement>(null)
   const [resizingPane, setResizingPane] = useState<"sidebar" | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
+  const [ReaderMod, setReaderMod] = useState<typeof ReaderComponent | null>(null)
+  const [readerLoadError, setReaderLoadError] = useState<unknown | null>(null)
+  const [readerImportAttempt, setReaderImportAttempt] = useState(0)
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
 
-  if (gate === "onboarding") {
-    return <Onboarding preview={preview} onDone={() => setGate("main")} />
-  }
-
   const settingsVisible = settingsOpen.value
-  if (gate === "boot") {
-    return (
-      <div className="library-gate">
-        <p className="reader-empty-title">{t("openingLibrary")}</p>
-      </div>
-    )
-  }
 
-  if (startupInfo.standalone) {
-    return (
-      <>
-        <div ref={appRef} className="app standalone" data-vault-revision={vaultRevision.value}>
-          <Reader standalone />
-        </div>
-        <EditItemModal />
-        <CommandPalette />
-        <GlobalContextMenu />
-      </>
-    )
-  }
+  useEffect(() => {
+    if (!startupInfo.standalone || ReaderMod || readerLoadError) return
+    let cancelled = false
+    void import("./components/Reader")
+      .then((m) => {
+        if (!cancelled) {
+          setReaderLoadError(null)
+          setReaderMod(() => m.Reader)
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        console.error("[Quillore ErrorBoundary:Reader] Failed to load Reader", error)
+        setReaderLoadError(error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [ReaderMod, readerLoadError, readerImportAttempt])
 
   function beginResize(event: PointerEvent): void {
     if (event.button !== 0 || focusMode.value) return
@@ -466,66 +467,110 @@ export function App() {
     window.addEventListener("pointercancel", cleanup)
   }
 
-  const appClass = [
-    "app",
-    "browse",
-    focusMode.value ? "focus" : "",
-    resizingPane ? "resizing" : "",
-  ]
-    .filter(Boolean)
-    .join(" ")
+  let shell: ComponentChildren
+  if (gate === "onboarding") {
+    shell = <Onboarding preview={preview} onDone={() => setGate("main")} />
+  } else if (gate === "boot") {
+    shell = (
+      <div className="library-gate">
+        <p className="reader-empty-title">{t("openingLibrary")}</p>
+      </div>
+    )
+  } else if (startupInfo.standalone) {
+    shell = (
+      <>
+        <div ref={appRef} className="app standalone" data-vault-revision={vaultRevision.value}>
+          {readerLoadError ? (
+            <PaneErrorFallback
+              paneName="Reader"
+              error={readerLoadError}
+              onRetry={() => {
+                setReaderLoadError(null)
+                setReaderImportAttempt((attempt) => attempt + 1)
+              }}
+            />
+          ) : ReaderMod ? (
+            <ReaderMod standalone />
+          ) : (
+            <div className="library-gate">
+              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            </div>
+          )}
+        </div>
+        <EditItemModal />
+        <CommandPalette />
+        <GlobalContextMenu />
+      </>
+    )
+  } else {
+    const appClass = [
+      "app",
+      "browse",
+      focusMode.value ? "focus" : "",
+      resizingPane ? "resizing" : "",
+    ]
+      .filter(Boolean)
+      .join(" ")
 
-  const appStyle: Record<string, string> = {}
-  if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
+    const appStyle: Record<string, string> = {}
+    if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
 
-  const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
-  const getSidebarMax = () => Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, window.innerWidth - 480))
+    const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
+    const getSidebarMax = () => Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, window.innerWidth - 480))
+
+    shell = (
+      <>
+        <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
+          <Collections />
+          <PaneErrorBoundary paneName="TopicDesk">
+            <TopicDesk />
+          </PaneErrorBoundary>
+          <PaneResizer
+            className="pane-resizer resizer-sidebar"
+            active={resizingPane === "sidebar"}
+            label={t("resizeSidebar")}
+            title={t("resizeTitle")}
+            value={currentSidebarWidth}
+            min={SIDEBAR_WIDTH_MIN}
+            max={getSidebarMax()}
+            getMax={getSidebarMax}
+            step={16}
+            largeStep={64}
+            onChange={(next) => setSidebarWidth(next)}
+            onReset={() => setSidebarWidth(null)}
+            onPointerDown={beginResize}
+          />
+        </div>
+        {settingsVisible ? (
+          <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
+            <SettingsPanel />
+          </PaneErrorBoundary>
+        ) : null}
+        <AddItemModal />
+        <EditItemModal />
+        <CollectionModal />
+        <TagModal />
+        <ConflictsModal />
+        <CommandPalette />
+        <GlobalContextMenu />
+        <IngestQueuePill />
+        {externalDragActive.value && externalDragActive.value.target !== "attachment" ? (
+          <div className="external-drop-overlay" aria-hidden="true">
+            <div className="external-drop-card">
+              <FolderIcon size={28} />
+              <strong>{t("dropFilesHint")}</strong>
+              <span>{t("dropFilesSub")}</span>
+            </div>
+          </div>
+        ) : null}
+      </>
+    )
+  }
 
   return (
     <>
-      <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
-        <Collections />
-        <PaneErrorBoundary paneName="TopicDesk">
-          <TopicDesk />
-        </PaneErrorBoundary>
-        <PaneResizer
-          className="pane-resizer resizer-sidebar"
-          active={resizingPane === "sidebar"}
-          label={t("resizeSidebar")}
-          title={t("resizeTitle")}
-          value={currentSidebarWidth}
-          min={SIDEBAR_WIDTH_MIN}
-          max={getSidebarMax()}
-          getMax={getSidebarMax}
-          step={16}
-          largeStep={64}
-          onChange={(next) => setSidebarWidth(next)}
-          onReset={() => setSidebarWidth(null)}
-          onPointerDown={beginResize}
-        />
-      </div>
-      {settingsVisible ? (
-        <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
-          <SettingsPanel />
-        </PaneErrorBoundary>
-      ) : null}
-      <AddItemModal />
-      <EditItemModal />
-      <CollectionModal />
-      <TagModal />
-      <ConflictsModal />
-      <CommandPalette />
-      <GlobalContextMenu />
-      <IngestQueuePill />
-      {externalDragActive.value && externalDragActive.value.target !== "attachment" ? (
-        <div className="external-drop-overlay" aria-hidden="true">
-          <div className="external-drop-card">
-            <FolderIcon size={28} />
-            <strong>{t("dropFilesHint")}</strong>
-            <span>{t("dropFilesSub")}</span>
-          </div>
-        </div>
-      ) : null}
+      {shell}
+      <LiveAnnouncer />
     </>
   )
 }

@@ -232,6 +232,8 @@ export function AttachmentList({
             size="1"
             variant="soft"
             color={addingLink ? "indigo" : "gray"}
+            aria-expanded={addingLink}
+            aria-controls={`att-link-form-${item.key}`}
             onClick={() => setAddingLink((prev) => !prev)}
           >
             <GlobeIcon size={11} />
@@ -241,7 +243,7 @@ export function AttachmentList({
       </div>
 
       {addingLink ? (
-        <form className="att-inline-form" onSubmit={(e) => void submitLink(e)}>
+        <form id={`att-link-form-${item.key}`} className="att-inline-form" onSubmit={(e) => void submitLink(e)}>
           <TextField.Root
             size="1"
             type="url"

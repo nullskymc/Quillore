@@ -53,6 +53,7 @@ public final class DatabaseStore: Sendable {
         ("attachments", "last_read_zoom_mode", "TEXT"),
         ("attachments", "last_read_dest_y", "REAL"),
         ("attachments", "auto_crop", "INTEGER"),
+        ("attachments", "local_mtime", "INTEGER"),
     ]
 
     /// Runs `body` inside a read transaction on `library.sqlite`.
