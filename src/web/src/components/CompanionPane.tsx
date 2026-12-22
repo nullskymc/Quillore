@@ -152,15 +152,18 @@ export function CompanionPane({
         <div className="overview-pane scroll">
           <div className="overview-header">
             <div className="overview-title-row">
-              <h2
-                className="overview-title"
-                title={t("copy")}
-                onClick={() => {
-                  void copyToClipboard(item.title)
-                  showEditToast(t("copied"))
-                }}
-              >
-                {item.title}
+              <h2 className="overview-title">
+                <button
+                  type="button"
+                  className="overview-title-btn"
+                  title={t("copy")}
+                  onClick={() => {
+                    void copyToClipboard(item.title)
+                    showEditToast(t("copied"))
+                  }}
+                >
+                  {item.title}
+                </button>
               </h2>
               <IconButton
                 type="button"
@@ -169,6 +172,7 @@ export function CompanionPane({
                 color={starred ? "amber" : "gray"}
                 aria-pressed={starred}
                 title={starred ? t("unstarPaper") : t("starPaper")}
+                aria-label={starred ? t("unstarPaper") : t("starPaper")}
                 onClick={() => void updateItemState(item.key, { starred: !starred })}
               >
                 <StarIcon filled={starred} size={15} />

@@ -1173,6 +1173,11 @@ button.disclosure:hover { color: var(--text); }
   font-size: 15px;
   line-height: 1.35;
 }
+.palette-input:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
 
 .palette-input::placeholder {
   color: var(--text-3);
@@ -1731,10 +1736,22 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   line-height: 1.32;
   letter-spacing: -0.015em;
   color: var(--text);
+}
+.desk-insp-title-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: text;
 }
-.desk-insp-title:hover {
+.desk-insp-title-btn:hover {
   color: var(--accent-text);
 }
 .desk-insp-authors {
@@ -2468,6 +2485,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--raised);
   box-shadow: 0 0 0 1px var(--accent-ring);
 }
+.studio-page-form:focus-within {
+  box-shadow: 0 0 0 2px var(--accent-soft), inset 0 0 0 1px var(--accent-ring);
+}
 .pdf-page-input {
   width: 40px;
   border: 0;
@@ -2477,6 +2497,11 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+}
+.pdf-page-input:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+  border-radius: 4px;
 }
 .studio-page-total {
   font-size: 12px;
@@ -2662,10 +2687,22 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   line-height: 1.32;
   letter-spacing: -0.015em;
   color: var(--text);
+}
+.overview-title-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: text;
 }
-.overview-title:hover {
+.overview-title-btn:hover {
   color: var(--accent-text);
 }
 .overview-authors {

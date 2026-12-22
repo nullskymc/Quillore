@@ -236,11 +236,20 @@ function onKeyDown(event: KeyboardEvent): void {
         if (nextKey) {
           if (selected.length > 0) clearDeskSelection()
           deskActiveKey.value = nextKey
-          document.querySelector(`[data-paper-key="${nextKey}"]`)?.scrollIntoView({ block: "nearest" })
+          const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(nextKey) : nextKey
+          const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
+          if (nextEl) {
+            nextEl.scrollIntoView({ block: "nearest" })
+            nextEl.focus({ preventScroll: true })
+          }
         }
         return
       }
       if (event.key === "Enter") {
+        const target = event.target as HTMLElement | null
+        if (target?.closest("button, a, input, select, textarea, [role='button'], [role='link'], [role='menuitem'], [role='option']")) {
+          return
+        }
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
         const targetKey = deskActiveKey.value && keys.includes(deskActiveKey.value) ? deskActiveKey.value : keys[0]

@@ -239,6 +239,42 @@ function handleDeskItemClick(
   openPaperOrHit(item, hit)
 }
 
+function handleDeskItemKeyDown(
+  event: KeyboardEvent,
+  item: LibraryItem,
+  anySelected: boolean,
+  orderedKeys: string[],
+  hit?: SearchHit,
+): void {
+  if (event.altKey) return
+  if (event.key !== "Enter" && event.key !== " ") return
+  const target = event.target as HTMLElement | null
+  if (target?.closest("button, a, input")) return
+  event.preventDefault()
+  if (event.key === "Enter") {
+    openPaperOrHit(item, hit)
+    return
+  }
+  if (event.metaKey || event.ctrlKey) {
+    toggleDeskSelection(item.key)
+    return
+  }
+  if (event.shiftKey) {
+    rangeSelectDesk(item.key, orderedKeys)
+    return
+  }
+  if (deskInspectorOpen.value) {
+    if (anySelected) clearDeskSelection()
+    deskActiveKey.value = item.key
+    return
+  }
+  if (anySelected) {
+    setSingleDeskSelection(item.key)
+    return
+  }
+  openPaperOrHit(item, hit)
+}
+
 function PaperRow({
   item,
   selected,
@@ -271,6 +307,9 @@ function PaperRow({
   return (
     <div
       role="listitem"
+      tabIndex={0}
+      aria-selected={selected}
+      aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
         "paper-row",
@@ -288,6 +327,7 @@ function PaperRow({
         event.dataTransfer.effectAllowed = "copyMove"
       }}
       onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
+      onKeyDown={(event) => handleDeskItemKeyDown(event, item, anySelected, orderedKeys, hit)}
       onDblClick={(event) => {
         const target = event.target as HTMLElement | null
         if (target?.closest("button, a, input")) return
@@ -508,6 +548,9 @@ function MinimalCard({
 
   return (
     <article
+      tabIndex={0}
+      aria-selected={selected}
+      aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
         "minimal-card",
@@ -525,6 +568,7 @@ function MinimalCard({
         event.dataTransfer.effectAllowed = "copyMove"
       }}
       onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
+      onKeyDown={(event) => handleDeskItemKeyDown(event, item, anySelected, orderedKeys, hit)}
       onDblClick={(event) => {
         const target = event.target as HTMLElement | null
         if (target?.closest("button, a, input")) return
