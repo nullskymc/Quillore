@@ -132,43 +132,65 @@ DECLARE
     v_attachments JSONB := '[]'::jsonb;
     v_notes JSONB := '[]'::jsonb;
     v_annotations JSONB := '[]'::jsonb;
-    v_count INT := 0;
-    v_rec RECORD;
 BEGIN
-    FOR v_rec IN
-        SELECT entity, seq, row_data
-        FROM (
-            SELECT 'collections' AS entity, seq, to_jsonb(c)  - 'user_id' AS row_data FROM quillore.collections c  WHERE c.user_id = v_uid AND c.seq > v_since
-            UNION ALL
-            SELECT 'items'       AS entity, seq, to_jsonb(i)  - 'user_id' AS row_data FROM quillore.items i        WHERE i.user_id = v_uid AND i.seq > v_since
-            UNION ALL
-            SELECT 'attachments' AS entity, seq, to_jsonb(a)  - 'user_id' AS row_data FROM quillore.attachments a  WHERE a.user_id = v_uid AND a.seq > v_since
-            UNION ALL
-            SELECT 'notes'       AS entity, seq, to_jsonb(n)  - 'user_id' AS row_data FROM quillore.notes n        WHERE n.user_id = v_uid AND n.seq > v_since
-            UNION ALL
-            SELECT 'annotations' AS entity, seq, to_jsonb(an) - 'user_id' AS row_data FROM quillore.annotations an WHERE an.user_id = v_uid AND an.seq > v_since
-        ) combined
+    WITH combined AS (
+        (SELECT 'collections' AS entity, c.seq, to_jsonb(c)  - 'user_id' AS row_data
+         FROM quillore.collections c
+         WHERE c.user_id = v_uid AND c.seq > v_since
+         ORDER BY c.seq ASC
+         LIMIT v_limit + 1)
+        UNION ALL
+        (SELECT 'items'       AS entity, i.seq, to_jsonb(i)  - 'user_id' AS row_data
+         FROM quillore.items i
+         WHERE i.user_id = v_uid AND i.seq > v_since
+         ORDER BY i.seq ASC
+         LIMIT v_limit + 1)
+        UNION ALL
+        (SELECT 'attachments' AS entity, a.seq, to_jsonb(a)  - 'user_id' AS row_data
+         FROM quillore.attachments a
+         WHERE a.user_id = v_uid AND a.seq > v_since
+         ORDER BY a.seq ASC
+         LIMIT v_limit + 1)
+        UNION ALL
+        (SELECT 'notes'       AS entity, n.seq, to_jsonb(n)  - 'user_id' AS row_data
+         FROM quillore.notes n
+         WHERE n.user_id = v_uid AND n.seq > v_since
+         ORDER BY n.seq ASC
+         LIMIT v_limit + 1)
+        UNION ALL
+        (SELECT 'annotations' AS entity, an.seq, to_jsonb(an) - 'user_id' AS row_data
+         FROM quillore.annotations an
+         WHERE an.user_id = v_uid AND an.seq > v_since
+         ORDER BY an.seq ASC
+         LIMIT v_limit + 1)
+    ),
+    page AS (
+        SELECT
+            entity,
+            seq,
+            row_data,
+            ROW_NUMBER() OVER (ORDER BY seq ASC, entity ASC) AS rn
+        FROM combined
         ORDER BY seq ASC, entity ASC
         LIMIT v_limit + 1
-    LOOP
-        v_count := v_count + 1;
-        IF v_count > v_limit THEN
-            v_has_more := TRUE;
-            EXIT;
-        END IF;
-
-        IF v_rec.seq > v_next_seq THEN
-            v_next_seq := v_rec.seq;
-        END IF;
-
-        CASE v_rec.entity
-            WHEN 'collections' THEN v_collections := v_collections || jsonb_build_array(v_rec.row_data);
-            WHEN 'items'       THEN v_items       := v_items       || jsonb_build_array(v_rec.row_data);
-            WHEN 'attachments' THEN v_attachments := v_attachments || jsonb_build_array(v_rec.row_data);
-            WHEN 'notes'       THEN v_notes       := v_notes       || jsonb_build_array(v_rec.row_data);
-            WHEN 'annotations' THEN v_annotations := v_annotations || jsonb_build_array(v_rec.row_data);
-        END CASE;
-    END LOOP;
+    )
+    SELECT
+        COALESCE(MAX(seq) FILTER (WHERE rn <= v_limit), v_since),
+        COUNT(*) > v_limit,
+        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'collections'), '[]'::jsonb),
+        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'items'),       '[]'::jsonb),
+        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'attachments'), '[]'::jsonb),
+        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'notes'),       '[]'::jsonb),
+        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'annotations'), '[]'::jsonb)
+    INTO
+        v_next_seq,
+        v_has_more,
+        v_collections,
+        v_items,
+        v_attachments,
+        v_notes,
+        v_annotations
+    FROM page;
 
     RETURN jsonb_build_object(
         'schemaVersion', 2,

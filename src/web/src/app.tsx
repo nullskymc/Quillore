@@ -17,13 +17,14 @@ import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
 import { PaneResizer } from "./components/a11y/PaneResizer"
-import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
-import { Reader } from "./components/Reader"
+import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
+import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
+import { invokePdfController } from "./lib/pdfController"
 import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -273,19 +274,19 @@ function onKeyDown(event: KeyboardEvent): void {
     const k = event.key.toLowerCase()
     if (event.shiftKey && k === "a") {
       event.preventDefault()
-      if (bridgeAvailable()) {
-        void callBridge("pdf.setViewOptions", { areaSelectMode: !studioPdfState.value.areaSelectMode }).catch(() => {})
-      }
+      void invokePdfController("setViewOptions", (ctrl) =>
+        ctrl.setViewOptions({ areaSelectMode: !studioPdfState.value.areaSelectMode }),
+      )
       return
     }
     if (!event.shiftKey && (k === "[" || event.code === "BracketLeft")) {
       event.preventDefault()
-      if (bridgeAvailable()) void callBridge("pdf.goBack").catch(() => {})
+      void invokePdfController("goBack", (ctrl) => ctrl.goBack())
       return
     }
     if (!event.shiftKey && (k === "]" || event.code === "BracketRight")) {
       event.preventDefault()
-      if (bridgeAvailable()) void callBridge("pdf.goForward").catch(() => {})
+      void invokePdfController("goForward", (ctrl) => ctrl.goForward())
       return
     }
   }
@@ -403,8 +404,31 @@ export function App() {
   const appRef = useRef<HTMLDivElement>(null)
   const [resizingPane, setResizingPane] = useState<"sidebar" | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
+  const [ReaderMod, setReaderMod] = useState<typeof ReaderComponent | null>(null)
+  const [readerLoadError, setReaderLoadError] = useState<unknown | null>(null)
+  const [readerImportAttempt, setReaderImportAttempt] = useState(0)
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  useEffect(() => {
+    if (!startupInfo.standalone || ReaderMod || readerLoadError) return
+    let cancelled = false
+    void import("./components/Reader")
+      .then((m) => {
+        if (!cancelled) {
+          setReaderLoadError(null)
+          setReaderMod(() => m.Reader)
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        console.error("[Quillore ErrorBoundary:Reader] Failed to load Reader", error)
+        setReaderLoadError(error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [ReaderMod, readerLoadError, readerImportAttempt])
 
   if (gate === "onboarding") {
     return <Onboarding preview={preview} onDone={() => setGate("main")} />
@@ -423,7 +447,22 @@ export function App() {
     return (
       <>
         <div ref={appRef} className="app standalone" data-vault-revision={vaultRevision.value}>
-          <Reader standalone />
+          {readerLoadError ? (
+            <PaneErrorFallback
+              paneName="Reader"
+              error={readerLoadError}
+              onRetry={() => {
+                setReaderLoadError(null)
+                setReaderImportAttempt((attempt) => attempt + 1)
+              }}
+            />
+          ) : ReaderMod ? (
+            <ReaderMod standalone />
+          ) : (
+            <div className="library-gate">
+              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            </div>
+          )}
         </div>
         <EditItemModal />
         <CommandPalette />

@@ -48,7 +48,12 @@ public sealed class VectorMatrix
         using (var conn = db.OpenReadConnection())
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT chunk_id, item_key, embedding FROM chunks ORDER BY rowid";
+            cmd.CommandText = @"
+SELECT c.chunk_id, c.item_key, c.embedding
+FROM chunks c
+JOIN items i ON i.zotero_key = c.item_key
+WHERE i.trashed_at IS NULL
+ORDER BY c.rowid";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {

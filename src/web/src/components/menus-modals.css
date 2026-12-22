@@ -279,11 +279,10 @@
 .modal-input:focus,
 .modal-select:focus,
 .modal-textarea:focus {
-  outline: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
   background: var(--raised);
-  box-shadow:
-    0 0 0 3px var(--accent-soft),
-    inset 0 0 0 1px var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--reader);
 }
 
 .modal-input:disabled,
