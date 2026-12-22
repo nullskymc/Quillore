@@ -383,6 +383,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 inputMode="numeric"
                 className="studio-page-input"
                 value={pageDraft}
+                aria-label={t("goToPageLabel")}
                 title={t("pageInputHint")}
                 onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
                 onBlur={commitPageEdit}

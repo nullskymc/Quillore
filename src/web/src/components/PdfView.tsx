@@ -693,6 +693,7 @@ export function PdfView({
             size="1"
             type="text"
             className="pdf-find-field"
+            aria-label={t("findInPdfLabel")}
             placeholder={t("findPlaceholder")}
             value={findText}
             spellcheck={false}

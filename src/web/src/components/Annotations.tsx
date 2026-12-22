@@ -1,3 +1,4 @@
+import { useId } from "preact/hooks"
 import { t } from "../i18n"
 import { SyncIcon } from "./Icons"
 import "./annotations.css"
@@ -39,11 +40,17 @@ export function DownloadPanel({
   onRetry?: () => void
 }) {
   const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((completed / total) * 100))) : 0
+  const kickerId = useId()
+  const titleId = useId()
   return (
     <div className="pdf-dl">
       <div className="pdf-dl-card">
-        <div className="pdf-dl-kicker">{phase === "failed" ? t("downloadIncomplete") : t("downloadingFromCloud")}</div>
-        <p className="pdf-dl-title">{title || "PDF"}</p>
+        <div id={kickerId} className="pdf-dl-kicker">
+          {phase === "failed" ? t("downloadIncomplete") : t("downloadingFromCloud")}
+        </div>
+        <p id={titleId} className="pdf-dl-title">
+          {title || "PDF"}
+        </p>
         {phase === "failed" ? (
           <p className="pdf-dl-copy warn">{message || t("downloadFailed")}</p>
         ) : (
@@ -54,6 +61,7 @@ export function DownloadPanel({
             <div
               className={total > 0 ? "ann-progress" : "ann-progress indeterminate"}
               role="progressbar"
+              aria-labelledby={`${kickerId} ${titleId}`}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={percent}

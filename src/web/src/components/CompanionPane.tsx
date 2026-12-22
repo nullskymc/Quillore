@@ -1,4 +1,4 @@
-import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
+import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
 import { useEffect, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -18,6 +18,7 @@ import {
 } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { compactNoteLabel, NotionNoteEditor } from "./NotionNoteEditor"
 import { PaneErrorBoundary } from "./PaneErrorBoundary"
 
@@ -168,18 +169,16 @@ export function CompanionPane({
                   {item.title}
                 </button>
               </h2>
-              <IconButton
-                type="button"
+              <AccessibleIconButton
                 size="1"
                 variant={starred ? "soft" : "ghost"}
                 color={starred ? "amber" : "gray"}
                 aria-pressed={starred}
-                title={starred ? t("unstarPaper") : t("starPaper")}
-                aria-label={starred ? t("unstarPaper") : t("starPaper")}
+                label={starred ? t("unstarPaper") : t("starPaper")}
                 onClick={() => void updateItemState(item.key, { starred: !starred })}
               >
                 <StarIcon filled={starred} size={15} />
-              </IconButton>
+              </AccessibleIconButton>
             </div>
             {item.authors.length > 0 ? <p className="overview-authors">{authorFull(item.authors)}</p> : null}
             <div className="overview-source-row">
