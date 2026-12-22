@@ -832,7 +832,7 @@ function RemoteClientTab({
             >
               {busy === "test" ? t("remoteTesting") : t("remoteTestConn")}
             </button>
-            <span className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
+            <span role="status" className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
               {dirty ? t("unsavedChanges") : savedNotice ? t("configSynced") : ""}
             </span>
           </div>
