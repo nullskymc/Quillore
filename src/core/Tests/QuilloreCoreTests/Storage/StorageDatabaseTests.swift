@@ -122,9 +122,12 @@ final class StorageDatabaseTests: XCTestCase {
                 "idx_items_year",
                 "idx_items_cite_key",
                 "idx_items_arxiv",
+                "idx_collection_items_item",
                 "idx_attachments_parent",
                 "idx_attachments_sha256",
+                "idx_notes_parent",
                 "idx_annotations_attachment",
+                "idx_annotations_parent",
                 "idx_chunks_item",
                 "idx_chunks_attachment",
             ]
@@ -192,6 +195,44 @@ final class StorageDatabaseTests: XCTestCase {
                 sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH 'Tent'"
             )
             XCTAssertEqual(match, "8WZPBSM7")
+        }
+    }
+
+    func testCollectionItemsAndParentIndexesUsedByQueryPlanner() throws {
+        let databaseURL = try makeDatabaseURL()
+        let store = try DatabaseStore(path: databaseURL)
+        try store.applySchema()
+
+        try store.read { database in
+            let collectionPlan = try Row.fetchAll(
+                database,
+                sql: "EXPLAIN QUERY PLAN SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+                arguments: ["ITEMKEY1"]
+            ).map { $0["detail"] as String }
+            XCTAssertTrue(
+                collectionPlan.contains { $0.contains("idx_collection_items_item") },
+                "Expected idx_collection_items_item in query plan, got: \(collectionPlan)"
+            )
+
+            let notesPlan = try Row.fetchAll(
+                database,
+                sql: "EXPLAIN QUERY PLAN SELECT zotero_key FROM notes WHERE parent_item_key = ?",
+                arguments: ["ITEMKEY1"]
+            ).map { $0["detail"] as String }
+            XCTAssertTrue(
+                notesPlan.contains { $0.contains("idx_notes_parent") },
+                "Expected idx_notes_parent in query plan, got: \(notesPlan)"
+            )
+
+            let annotationsPlan = try Row.fetchAll(
+                database,
+                sql: "EXPLAIN QUERY PLAN SELECT zotero_key FROM annotations WHERE parent_item_key = ? ORDER BY zotero_key",
+                arguments: ["ITEMKEY1"]
+            ).map { $0["detail"] as String }
+            XCTAssertTrue(
+                annotationsPlan.contains { $0.contains("idx_annotations_parent") },
+                "Expected idx_annotations_parent in query plan, got: \(annotationsPlan)"
+            )
         }
     }
 
