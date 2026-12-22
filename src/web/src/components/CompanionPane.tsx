@@ -19,6 +19,7 @@ import {
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { compactNoteLabel, NotionNoteEditor } from "./NotionNoteEditor"
+import { PaneErrorBoundary } from "./PaneErrorBoundary"
 
 export { compactNoteLabel }
 
@@ -139,15 +140,17 @@ export function CompanionPane({
       </div>
 
       {activeTab === "notes" ? (
-        <NotionNoteEditor
-          item={item}
-          attachmentKey={attachmentKey}
-          currentPage={currentPage}
-          paneWidth={width}
-          onJumpPage={onJumpPage}
-          onFocusAnnotation={onFocusAnnotation}
-          onWikiTooltip={setWikiTooltip}
-        />
+        <PaneErrorBoundary key={activeTab} paneName="NotionNoteEditor">
+          <NotionNoteEditor
+            item={item}
+            attachmentKey={attachmentKey}
+            currentPage={currentPage}
+            paneWidth={width}
+            onJumpPage={onJumpPage}
+            onFocusAnnotation={onFocusAnnotation}
+            onWikiTooltip={setWikiTooltip}
+          />
+        </PaneErrorBoundary>
       ) : (
         <div className="overview-pane scroll">
           <div className="overview-header">

@@ -16,6 +16,7 @@ import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
+import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
 import { Reader } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
@@ -27,6 +28,7 @@ import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
   clearDeskSelection,
+  closeSettings,
   commandPaletteOpen,
   companionOpen,
   companionTab,
@@ -465,7 +467,9 @@ export function App() {
     <>
       <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
         <Collections />
-        <TopicDesk />
+        <PaneErrorBoundary paneName="TopicDesk">
+          <TopicDesk />
+        </PaneErrorBoundary>
         <div
           className={resizingPane === "sidebar" ? "pane-resizer resizer-sidebar active" : "pane-resizer resizer-sidebar"}
           role="separator"
@@ -476,7 +480,11 @@ export function App() {
           onDblClick={() => setSidebarWidth(null)}
         />
       </div>
-      {settingsVisible ? <SettingsPanel /> : null}
+      {settingsVisible ? (
+        <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
+          <SettingsPanel />
+        </PaneErrorBoundary>
+      ) : null}
       <AddItemModal />
       <EditItemModal />
       <CollectionModal />
