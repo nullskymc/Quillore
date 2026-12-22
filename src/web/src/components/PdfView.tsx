@@ -29,11 +29,13 @@ import {
   outlineSidebarOpen,
   pendingAnnotationKey,
   readerPage,
+  setOutlineSidebarOpen,
   settingsOpen,
   studioFindOpen,
   studioPdfState,
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
+import { invokePdfController } from "../lib/pdfController"
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { annotations } from "../annotations-state"
 import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
@@ -300,6 +302,7 @@ export function PdfView({
   const [PdfJsStageMod, setPdfJsStageMod] = useState<typeof PdfJsStageComponent | null>(null)
   const [pdfJsLoadError, setPdfJsLoadError] = useState<unknown | null>(null)
   const [pdfJsImportAttempt, setPdfJsImportAttempt] = useState(0)
+  const materializedKeysRef = useRef<Set<string>>(new Set())
   const current = studioPdfState.value.currentPage
 
   useEffect(() => {
@@ -370,17 +373,61 @@ export function PdfView({
 
   useEffect(() => {
     if (!attachment || demo) return
-    if (usePdfJs) {
-      setPhase("ready")
-      return
+    let cancelled = false
+
+    const runMaterialize = async (onComplete: () => void) => {
+      setPhase("downloading")
+      studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "downloading" }
+      setProgress({ completed: 0, total: 0 })
+      let failure = ""
+      setAttachmentDownloadListener((payload) => {
+        const event = parseDownloadEvent(payload)
+        if (!event || event.attachmentKey !== attachment.key) return
+        setProgress({ completed: event.bytesCompleted, total: event.totalBytes })
+        if (event.state === "failed") failure = event.message || t("downloadFailed")
+      })
+      try {
+        await materializeAttachment(attachment.key)
+        if (cancelled) return
+        materializedKeysRef.current.add(attachment.key)
+        onComplete()
+      } catch (error) {
+        if (cancelled) return
+        setMessage(failure || (error instanceof Error ? error.message : t("downloadFailed")))
+        setPhase("download-failed")
+        studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "download-failed" }
+      } finally {
+        setAttachmentDownloadListener(() => {})
+      }
     }
+
+    if (usePdfJs) {
+      const state = availability(attachment)
+      if (state === "local" || materializedKeysRef.current.has(attachment.key)) {
+        setPhase("ready")
+        return
+      }
+      if (state === "missing") {
+        setPhase("unavailable")
+        studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "unavailable" }
+        return
+      }
+      setMessage("")
+      setNotice("")
+      void runMaterialize(() => {
+        setPhase("ready")
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+
     if (!nativeAvailable) {
       setPhase("error")
       studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "error" }
       setMessage(t("pdfNeedsMacApp"))
       return
     }
-    let cancelled = false
     setPhase("loading")
     studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "loading" }
     setMessage("")
@@ -407,28 +454,9 @@ export function PdfView({
             studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "unavailable" }
             return
           }
-          setPhase("downloading")
-          studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "downloading" }
-          setProgress({ completed: 0, total: 0 })
-          let failure = ""
-          setAttachmentDownloadListener((payload) => {
-            const event = parseDownloadEvent(payload)
-            if (!event || event.attachmentKey !== attachment.key) return
-            setProgress({ completed: event.bytesCompleted, total: event.totalBytes })
-            if (event.state === "failed") failure = event.message || t("downloadFailed")
-          })
-          try {
-            await materializeAttachment(attachment.key)
-            if (cancelled) return
+          await runMaterialize(() => {
             setReloadToken((value) => value + 1)
-          } catch (error) {
-            if (cancelled) return
-            setMessage(failure || (error instanceof Error ? error.message : t("downloadFailed")))
-            setPhase("download-failed")
-            studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "download-failed" }
-          } finally {
-            setAttachmentDownloadListener(() => {})
-          }
+          })
           return
         }
 
@@ -494,21 +522,22 @@ export function PdfView({
   }, [phase, attachment?.key, nativePdfActive])
 
   useEffect(() => {
-    if (!nativePdfActive || phase !== "ready" || !initialPage) return
+    if (phase !== "ready" || !initialPage) return
     // One-shot: consume the jump so a later reopen or the same deep link again
     // does not snap back to this page.
     readerPage.value = null
-    void callBridge("pdf.goToPage", { page: initialPage }).catch(() => undefined)
-  }, [initialPage, attachment?.key, phase, nativePdfActive])
+    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(initialPage))
+  }, [initialPage, attachment?.key, phase])
 
   useEffect(() => {
     const annKey = pendingAnnotationKey.value
-    if (!nativePdfActive || phase !== "ready" || !annKey) return
+    if (phase !== "ready" || !annKey) return
     pendingAnnotationKey.value = null
-    void callBridge("pdf.focusAnnotation", { key: annKey }).catch(() => undefined)
-  }, [pendingAnnotationKey.value, attachment?.key, phase, nativePdfActive])
+    void invokePdfController("focusAnnotation", (ctrl) => ctrl.focusAnnotation(annKey))
+  }, [pendingAnnotationKey.value, attachment?.key, phase])
 
   useEffect(() => {
+    if (usePdfJs) return
     const onOpenFind = () => {
       studioFindOpen.value = true
       requestAnimationFrame(() => {
@@ -518,7 +547,7 @@ export function PdfView({
     }
     window.addEventListener("quillore:pdf-find", onOpenFind)
     return () => window.removeEventListener("quillore:pdf-find", onOpenFind)
-  }, [])
+  }, [usePdfJs])
 
   useEffect(() => {
     studioFindOpen.value = false
@@ -621,9 +650,9 @@ export function PdfView({
 
   function goToPage(target: number) {
     const total = studioPdfState.value.pageCount
-    if (!nativePdfActive || total === 0) return
+    if (total === 0) return
     const page = Math.min(total, Math.max(1, target))
-    void callBridge("pdf.goToPage", { page }).catch(() => undefined)
+    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(page))
   }
 
   if (!attachment) {
@@ -686,7 +715,7 @@ export function PdfView({
   return (
     <div className="pdf-view">
       {notice ? <div className="pdf-inline-notice">{notice}</div> : null}
-      {findOpen ? (
+      {!usePdfJs && findOpen ? (
         <div className="pdf-find-bar" role="search">
           <TextField.Root
             ref={findInputRef}
@@ -757,7 +786,7 @@ export function PdfView({
         </div>
       ) : null}
       <div className="pdf-body">
-        {phase === "ready" && outlineOpen ? (
+        {!usePdfJs && phase === "ready" && outlineOpen ? (
           <OutlineSidebar
             attachmentKey={attachment.key}
             items={outline}
@@ -767,7 +796,9 @@ export function PdfView({
           />
         ) : null}
         {usePdfJs ? (
-          pdfJsLoadError ? (
+          phase !== "ready" ? (
+            <div className="pdf-status-inline">{t("openingPdf")}</div>
+          ) : pdfJsLoadError ? (
             <PaneErrorFallback
               paneName="PdfJsStage"
               title={t("errorBoundaryPdfLoadTitle")}
@@ -788,6 +819,8 @@ export function PdfView({
                 findQuery={findText}
                 annotations={annotations.value}
                 highlightColor={color}
+                outlineOpen={outlineOpen}
+                onOutlineOpenChange={setOutlineSidebarOpen}
                 onStateChange={(next) => {
                   studioPdfState.value = { ...next, phase: "ready" }
                 }}
