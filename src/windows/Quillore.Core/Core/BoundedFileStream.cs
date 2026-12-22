@@ -181,6 +181,9 @@ public sealed class AssetRangeResponse : IDisposable
         Stream = null;
     }
 
+    public const string ExposeRangeHeaders =
+        "Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range";
+
     public static AssetRangeResponse NotFound(string originHeader) =>
         new(404, "Not Found", originHeader, null, 0);
 
@@ -250,7 +253,7 @@ public sealed class AssetRangeResponse : IDisposable
                 return new AssetRangeResponse(
                     416,
                     "Range Not Satisfiable",
-                    originHeader + $"Content-Range: bytes */{total}",
+                    originHeader + $"{ExposeRangeHeaders}\r\nContent-Range: bytes */{total}",
                     null,
                     0);
             }
@@ -260,7 +263,7 @@ public sealed class AssetRangeResponse : IDisposable
         }
 
         var len = total == 0 ? 0 : (end - start + 1);
-        var headers = originHeader + $"Content-Type: {contentType}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}";
+        var headers = originHeader + $"{ExposeRangeHeaders}\r\nContent-Type: {contentType}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}";
         if (status == 206)
         {
             headers += $"\r\nContent-Range: bytes {start}-{end}/{total}";
