@@ -16,6 +16,7 @@ import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
 import { Onboarding } from "./components/Onboarding"
+import { PaneResizer } from "./components/a11y/PaneResizer"
 import { PaneErrorBoundary } from "./components/PaneErrorBoundary"
 import { Reader } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
@@ -249,7 +250,11 @@ function onKeyDown(event: KeyboardEvent): void {
       }
       if (event.key === "Enter") {
         const target = event.target as HTMLElement | null
-        if (target?.closest("button, a, input, select, textarea, [role='button'], [role='link'], [role='menuitem'], [role='option']")) {
+        if (
+          target?.closest(
+            'button, a, input, select, textarea, summary, [role="separator"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"]',
+          )
+        ) {
           return
         }
         const keys = deskOrderedKeys.value
@@ -472,6 +477,9 @@ export function App() {
   const appStyle: Record<string, string> = {}
   if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
 
+  const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
+  const getSidebarMax = () => Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, window.innerWidth - 480))
+
   return (
     <>
       <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
@@ -479,14 +487,20 @@ export function App() {
         <PaneErrorBoundary paneName="TopicDesk">
           <TopicDesk />
         </PaneErrorBoundary>
-        <div
-          className={resizingPane === "sidebar" ? "pane-resizer resizer-sidebar active" : "pane-resizer resizer-sidebar"}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t("resizeSidebar")}
+        <PaneResizer
+          className="pane-resizer resizer-sidebar"
+          active={resizingPane === "sidebar"}
+          label={t("resizeSidebar")}
           title={t("resizeTitle")}
+          value={currentSidebarWidth}
+          min={SIDEBAR_WIDTH_MIN}
+          max={getSidebarMax()}
+          getMax={getSidebarMax}
+          step={16}
+          largeStep={64}
+          onChange={(next) => setSidebarWidth(next)}
+          onReset={() => setSidebarWidth(null)}
           onPointerDown={beginResize}
-          onDblClick={() => setSidebarWidth(null)}
         />
       </div>
       {settingsVisible ? (

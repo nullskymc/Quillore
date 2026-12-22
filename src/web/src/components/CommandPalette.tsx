@@ -312,9 +312,7 @@ export function CommandPalette() {
       return
     }
     if (event.key === "Enter") {
-      if (event.target instanceof HTMLElement && event.target !== inputRef.current && event.target.closest("button, a")) {
-        return
-      }
+      if (event.target !== inputRef.current) return
       const target = entries[safeActiveIndex]
       if (!target) return
       event.preventDefault()
@@ -340,9 +338,9 @@ export function CommandPalette() {
             ref={inputRef}
             type="text"
             role="combobox"
-            aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={PALETTE_LISTBOX_ID}
+            aria-expanded={entries.length > 0}
             aria-activedescendant={activeOptionId}
             className="palette-input"
             aria-label={t("commandPaletteSearchLabel")}
@@ -372,7 +370,13 @@ export function CommandPalette() {
           ) : null}
         </div>
 
-        <div id={PALETTE_LISTBOX_ID} role="listbox" aria-label={t("commandPaletteAria")} className="palette-results scroll" ref={listRef}>
+        <div
+          id={PALETTE_LISTBOX_ID}
+          className="palette-results scroll"
+          role="listbox"
+          aria-label={t("commandPaletteAria")}
+          ref={listRef}
+        >
           {loading && entries.length === 0 ? (
             <div className="palette-empty">{t("commandPaletteSearching")}</div>
           ) : error ? (
@@ -382,7 +386,7 @@ export function CommandPalette() {
           ) : (
             entries.map((entry, index) => {
               const isActive = index === safeActiveIndex
-              const optionId = paletteOptionId(entry)
+              const rowId = paletteOptionId(entry)
               const prevKind = index > 0 ? entries[index - 1]?.kind : null
               const showSection =
                 !trimmed && entry.kind !== prevKind
@@ -393,11 +397,14 @@ export function CommandPalette() {
 
               if (entry.kind === "action") {
                 return (
-                  <div key={`action-${entry.action.id}`}>
-                    {showSection ? <div className="palette-section">{showSection}</div> : null}
-                    <button
-                      id={optionId}
-                      type="button"
+                  <div key={`action-${entry.action.id}`} role="none">
+                    {showSection ? (
+                      <div className="palette-section" role="presentation">
+                        {showSection}
+                      </div>
+                    ) : null}
+                    <div
+                      id={rowId}
                       role="option"
                       aria-selected={isActive}
                       data-palette-index={index}
@@ -412,7 +419,7 @@ export function CommandPalette() {
                         <span className="palette-row-title">{entry.action.label}</span>
                       </span>
                       {entry.action.shortcut ? <kbd className="palette-kbd">{entry.action.shortcut}</kbd> : null}
-                    </button>
+                    </div>
                   </div>
                 )
               }
@@ -420,64 +427,62 @@ export function CommandPalette() {
               const { item, hit } = entry
               const meta = [authorShort(item.authors), item.year > 0 ? String(item.year) : "", item.venue].filter(Boolean).join(" · ")
               const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
+              const passages = hit?.passages ? hit.passages.filter((p) => p.page !== null).slice(0, 4) : []
 
               return (
-                <div key={`paper-${item.key}`}>
-                  {showSection ? <div className="palette-section">{showSection}</div> : null}
+                <div key={`paper-${item.key}`} role="none">
+                  {showSection ? (
+                    <div className="palette-section" role="presentation">
+                      {showSection}
+                    </div>
+                  ) : null}
                   <div
-                    id={optionId}
-                    role="option"
-                    aria-selected={isActive}
-                    tabIndex={0}
-                    data-palette-index={index}
-                    className={isActive ? "palette-row active" : "palette-row"}
+                    className={isActive ? "palette-row-wrapper active" : "palette-row-wrapper"}
                     onMouseMove={(event) => handleRowPointerMove(event, index)}
-                    onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
-                    onKeyDown={(event) => {
-                      if (event.key !== "Enter" && event.key !== " ") return
-                      const target = event.target as HTMLElement | null
-                      if (target?.closest("button, a, input")) return
-                      event.preventDefault()
-                      event.stopPropagation()
-                      executeEntry(entry, event.metaKey || event.ctrlKey)
-                    }}
                   >
-                    <span className="palette-row-icon">
-                      <DocIcon size={14} />
-                    </span>
-                    <span className="palette-row-body">
-                      <span className="palette-row-head">
-                        <span className="palette-row-title">{item.title}</span>
-                        {hit?.passages && hit.passages.length > 0 ? (
-                          <span className="palette-passages">
-                            {hit.passages
-                              .filter((p) => p.page !== null)
-                              .slice(0, 4)
-                              .map((passage, pIdx) => (
-                                <button
-                                  key={`${passage.page}-${pIdx}`}
-                                  type="button"
-                                  className="palette-page-pill"
-                                  title={passage.text}
-                                  onClick={(event) => {
-                                    event.stopPropagation()
-                                    close()
-                                    openSearchHit(hit, passage.page)
-                                  }}
-                                >
-                                  p.{passage.page}
-                                </button>
-                              ))}
-                          </span>
-                        ) : hit?.page ? (
-                          <span className="row-page">p.{hit.page}</span>
+                    <div
+                      id={rowId}
+                      role="option"
+                      aria-selected={isActive}
+                      data-palette-index={index}
+                      className="palette-row"
+                      onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
+                    >
+                      <span className="palette-row-icon">
+                        <DocIcon size={14} />
+                      </span>
+                      <span className="palette-row-body">
+                        <span className="palette-row-head">
+                          <span className="palette-row-title">{item.title}</span>
+                          {passages.length === 0 && hit?.page ? (
+                            <span className="row-page">p.{hit.page}</span>
+                          ) : null}
+                        </span>
+                        {meta ? <span className="palette-row-meta">{meta}</span> : null}
+                        {hasSnippet && hit?.snippet ? (
+                          <span className="palette-row-snippet">{renderSnippet(hit.snippet, parsedQuery.queryText || trimmed)}</span>
                         ) : null}
                       </span>
-                      {meta ? <span className="palette-row-meta">{meta}</span> : null}
-                      {hasSnippet && hit?.snippet ? (
-                        <span className="palette-row-snippet">{renderSnippet(hit.snippet, parsedQuery.queryText || trimmed)}</span>
-                      ) : null}
-                    </span>
+                    </div>
+                    {passages.length > 0 && hit ? (
+                      <div className="palette-passages">
+                        {passages.map((passage, pIdx) => (
+                          <button
+                            key={`${passage.page}-${pIdx}`}
+                            type="button"
+                            className="palette-page-pill"
+                            title={passage.text}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              close()
+                              openSearchHit(hit, passage.page)
+                            }}
+                          >
+                            p.{passage.page}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               )

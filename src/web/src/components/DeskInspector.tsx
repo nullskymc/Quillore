@@ -14,6 +14,7 @@ import {
 } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
+import { CopyableHeading } from "./a11y/CopyableHeading"
 import { compactNoteLabel } from "./CompanionPane"
 import { openContextMenuAt } from "./ContextMenu"
 import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
@@ -256,19 +257,14 @@ export function DeskInspector({
             </button>
           ) : null}
 
-          <h2 className="desk-insp-title">
-            <button
-              type="button"
-              className="desk-insp-title-btn"
-              title={t("copy")}
-              onClick={() => {
-                void copyToClipboard(item.title)
-                showEditToast(t("copied"))
-              }}
-            >
-              {item.title}
-            </button>
-          </h2>
+          <CopyableHeading
+            className="desk-insp-title"
+            text={item.title}
+            onCopy={() => {
+              void copyToClipboard(item.title)
+              showEditToast(t("copied"))
+            }}
+          />
 
           {item.authors.length > 0 ? <p className="desk-insp-authors">{authorFull(item.authors)}</p> : null}
 

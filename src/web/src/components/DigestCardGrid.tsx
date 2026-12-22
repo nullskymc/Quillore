@@ -249,37 +249,25 @@ function handleDeskItemClick(
 function handleDeskItemKeyDown(
   event: KeyboardEvent,
   item: LibraryItem,
-  anySelected: boolean,
   orderedKeys: string[],
   hit?: SearchHit,
 ): void {
-  if (event.altKey) return
-  if (event.key !== "Enter" && event.key !== " ") return
-  const target = event.target as HTMLElement | null
-  if (target?.closest("button, a, input")) return
-  event.preventDefault()
+  if (event.target !== event.currentTarget) return
+  if (event.altKey || event.metaKey || event.ctrlKey) return
   if (event.key === "Enter") {
+    event.preventDefault()
     openPaperOrHit(item, hit)
     return
   }
-  if (event.metaKey || event.ctrlKey) {
-    toggleDeskSelection(item.key)
-    return
+  if (event.key === " " || event.key === "Spacebar") {
+    event.preventDefault()
+    if (event.shiftKey) {
+      rangeSelectDesk(item.key, orderedKeys)
+    } else {
+      deskActiveKey.value = item.key
+      toggleDeskSelection(item.key)
+    }
   }
-  if (event.shiftKey) {
-    rangeSelectDesk(item.key, orderedKeys)
-    return
-  }
-  if (deskInspectorOpen.value) {
-    if (anySelected) clearDeskSelection()
-    deskActiveKey.value = item.key
-    return
-  }
-  if (anySelected) {
-    setSingleDeskSelection(item.key)
-    return
-  }
-  openPaperOrHit(item, hit)
 }
 
 function PaperRow({
@@ -315,7 +303,6 @@ function PaperRow({
     <div
       role="listitem"
       tabIndex={0}
-      aria-selected={selected}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
@@ -333,8 +320,13 @@ function PaperRow({
         event.dataTransfer.setData("application/x-quillore-item", item.key)
         event.dataTransfer.effectAllowed = "copyMove"
       }}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) {
+          deskActiveKey.value = item.key
+        }
+      }}
+      onKeyDown={(event) => handleDeskItemKeyDown(event, item, orderedKeys, hit)}
       onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
-      onKeyDown={(event) => handleDeskItemKeyDown(event, item, anySelected, orderedKeys, hit)}
       onDblClick={(event) => {
         const target = event.target as HTMLElement | null
         if (target?.closest("button, a, input")) return
@@ -556,7 +548,6 @@ function MinimalCard({
   return (
     <article
       tabIndex={0}
-      aria-selected={selected}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
@@ -574,8 +565,13 @@ function MinimalCard({
         event.dataTransfer.setData("application/x-quillore-item", item.key)
         event.dataTransfer.effectAllowed = "copyMove"
       }}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) {
+          deskActiveKey.value = item.key
+        }
+      }}
+      onKeyDown={(event) => handleDeskItemKeyDown(event, item, orderedKeys, hit)}
       onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
-      onKeyDown={(event) => handleDeskItemKeyDown(event, item, anySelected, orderedKeys, hit)}
       onDblClick={(event) => {
         const target = event.target as HTMLElement | null
         if (target?.closest("button, a, input")) return

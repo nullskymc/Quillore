@@ -249,8 +249,14 @@ kbd {
   transition: background 0.15s ease;
 }
 .pane-resizer:hover::after,
-.pane-resizer.active::after {
+.pane-resizer.active::after,
+.pane-resizer:focus-visible::after {
   background: var(--accent);
+}
+.pane-resizer:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -1px;
+  border-radius: 3px;
 }
 .resizer-sidebar { left: var(--sidebar-w); }
 
@@ -1214,6 +1220,31 @@ button.disclosure:hover { color: var(--text); }
   letter-spacing: 0.02em;
 }
 
+.palette-row-wrapper {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-radius: 8px;
+  transition: background-color 90ms ease;
+}
+
+.palette-row-wrapper.active {
+  background: var(--selected-row);
+}
+
+.palette-row-wrapper .palette-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.palette-row-wrapper.active .palette-row-icon {
+  color: var(--accent);
+}
+
+.palette-row-wrapper .palette-passages {
+  padding: 9px 10px 8px 0;
+}
+
 .palette-row {
   width: 100%;
   display: flex;
@@ -1671,8 +1702,15 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: transparent;
   transition: background var(--dur-fast) ease;
 }
-.desk-inspector-resizer:hover {
+.desk-inspector-resizer:hover,
+.desk-inspector-resizer.active,
+.desk-inspector-resizer:focus-visible {
   background: var(--accent-ring);
+}
+.desk-inspector-resizer:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 0;
+  border-radius: 2px;
 }
 .desk-inspector {
   flex: none;
@@ -1739,6 +1777,29 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   max-width: 100%;
   max-height: 148px;
   object-fit: contain;
+}
+.copyable-heading-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  user-select: text;
+}
+.copyable-heading-btn:hover {
+  color: var(--accent-text);
+}
+.copyable-heading-btn:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 .desk-insp-title {
   margin: 0;
@@ -2120,11 +2181,13 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   margin-top: 0;
 }
 .paper-row:hover .paper-row-indicator,
+.paper-row:focus-within .paper-row-indicator,
 .paper-row.selected .paper-row-indicator,
 .paper-row-slot:has(.digest-select-box.visible) .paper-row-indicator {
   opacity: 0;
 }
 .paper-row:hover .paper-row-slot .digest-select-box,
+.paper-row:focus-within .paper-row-slot .digest-select-box,
 .paper-row-slot .digest-select-box.checked,
 .paper-row-slot .digest-select-box.visible {
   opacity: 1;
@@ -2218,6 +2281,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   transition: background var(--dur-fast) ease;
 }
 .paper-row:hover .paper-row-open-btn,
+.paper-row:focus-within .paper-row-open-btn,
 .paper-row.focused .paper-row-open-btn {
   display: inline-flex;
   align-items: center;
@@ -2229,6 +2293,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 .minimal-card:hover .paper-row-open-btn,
+.minimal-card:focus-within .paper-row-open-btn,
 .minimal-card.focused .paper-row-open-btn {
   opacity: 1;
 }
@@ -2245,7 +2310,8 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   opacity: 0;
   transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
-.paper-row:hover .paper-row-star {
+.paper-row:hover .paper-row-star,
+.paper-row:focus-within .paper-row-star {
   display: inline-grid;
   opacity: 0.55;
 }
@@ -2301,7 +2367,9 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--raised);
 }
 .minimal-card:hover .digest-select-box,
-.minimal-card:hover .digest-star-btn {
+.minimal-card:focus-within .digest-select-box,
+.minimal-card:hover .digest-star-btn,
+.minimal-card:focus-within .digest-star-btn {
   opacity: 1;
 }
 .minimal-card:hover .digest-star-btn {
@@ -2610,8 +2678,14 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   transition: background var(--dur-fast) ease;
 }
 .companion-resizer:hover::after,
-.companion-resizer.active::after {
+.companion-resizer.active::after,
+.companion-resizer:focus-visible::after {
   background: var(--accent);
+}
+.companion-resizer:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -1px;
+  border-radius: 3px;
 }
 .companion-pane {
   flex: none;

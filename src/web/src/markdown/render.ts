@@ -18,7 +18,7 @@ const CODE_COPY_HTML =
 const codeBlockHTML = (label: string, text: string) =>
   `<div class="code-block" data-lang="${escapeHTML(label)}">` +
   `<div class="code-head"><span class="code-lang">${escapeHTML(label || "text")}</span>` +
-  `<button class="code-copy" type="button" tabindex="-1" title="${escapeHTML(t("copy"))}" aria-label="${escapeHTML(t("copy"))}"></button></div>` +
+  `<button class="code-copy" type="button" title="${escapeHTML(t("copy"))}" aria-label="${escapeHTML(t("copy"))}"></button></div>` +
   `<pre><code>${escapeHTML(text.replace(/\n$/, ""))}</code></pre></div>`
 
 // Jekyll/Hugo-style YAML at the very top of a file. The body must hold at
