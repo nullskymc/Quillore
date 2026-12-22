@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Quillore.Windows.Bridge;
 using Quillore.Windows.Core.Search;
 
 namespace Quillore.Windows.Core;
@@ -18,6 +19,7 @@ public sealed class VaultDatabase : IDisposable
     private readonly object _lock = new();
     private readonly object _versionLock = new();
     private SqliteConnection? _versionConn;
+    private long _localWriteGeneration;
     private volatile bool _disposed;
 
     public VaultDatabase(string vaultRoot)
@@ -43,8 +45,21 @@ public sealed class VaultDatabase : IDisposable
 
         _conn = new SqliteConnection(writeCs);
         _conn.Open();
+        if (_conn.Handle is not null)
+        {
+            SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, OnSqliteCommit, null);
+        }
         ApplySchema();
     }
+
+    private int OnSqliteCommit(object userData)
+    {
+        Interlocked.Increment(ref _localWriteGeneration);
+        return 0;
+    }
+
+    internal void IncrementWriteGeneration() =>
+        Interlocked.Increment(ref _localWriteGeneration);
 
     public SqliteConnection OpenReadConnection()
     {
@@ -81,6 +96,10 @@ public sealed class VaultDatabase : IDisposable
 
         lock (_lock)
         {
+            if (_conn.Handle is not null)
+            {
+                SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, null, null);
+            }
             _conn.Dispose();
             SqliteConnection.ClearPool(_conn);
         }
@@ -91,7 +110,22 @@ public sealed class VaultDatabase : IDisposable
 
     public string ResolveSafePath(string relPath)
     {
-        var normalized = relPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+        if (string.IsNullOrWhiteSpace(relPath))
+        {
+            throw new UnauthorizedAccessException("Path cannot be empty.");
+        }
+
+        if (relPath.StartsWith(@"\\", StringComparison.Ordinal)
+            || relPath.StartsWith("//", StringComparison.Ordinal)
+            || (relPath.Length >= 2 && relPath[1] == ':' && char.IsAsciiLetter(relPath[0])))
+        {
+            throw new UnauthorizedAccessException($"Absolute path escapes vault root: {relPath}");
+        }
+
+        var normalized = relPath
+            .Replace('\\', Path.DirectorySeparatorChar)
+            .Replace('/', Path.DirectorySeparatorChar)
+            .TrimStart(Path.DirectorySeparatorChar);
         var full = Path.GetFullPath(Path.Combine(VaultRoot, normalized));
         var rootWithSep = Path.EndsInDirectorySeparator(VaultRoot)
             ? VaultRoot
@@ -102,6 +136,9 @@ public sealed class VaultDatabase : IDisposable
         }
         return full;
     }
+
+    public string ResolveSafeFigurePath(string? annKey) =>
+        WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
 
     private void ApplySchema()
     {
@@ -401,6 +438,7 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
     public long GetDataVersion()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        long pragmaVersion;
         lock (_versionLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -408,8 +446,10 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
             using var cmd = _versionConn.CreateCommand();
             cmd.CommandText = "PRAGMA data_version";
             var val = cmd.ExecuteScalar();
-            return val is long l ? l : Convert.ToInt64(val ?? 0L);
+            pragmaVersion = val is long l ? l : Convert.ToInt64(val ?? 0L);
         }
+        long localGen = Interlocked.Read(ref _localWriteGeneration);
+        return ((pragmaVersion & 0x7FFFFFFFL) << 32) | (localGen & 0xFFFFFFFFL);
     }
 
     public string? GetPrimaryAttachmentKey(string itemKey)

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 
 namespace Quillore.Windows.Bridge;
 
@@ -8,6 +9,8 @@ namespace Quillore.Windows.Bridge;
 /// </summary>
 public static class CliPathInstaller
 {
+    private const string EnvironmentSubKey = "Environment";
+    private const string PathValueName = "Path";
     private const uint HwndBroadcast = 0xFFFF;
     private const uint WmSettingChange = 0x001A;
     private const uint SmtoAbortIfHung = 0x0002;
@@ -34,8 +37,8 @@ public static class CliPathInstaller
         var bundledPath = GetBundledCliPath();
         bool bundled = File.Exists(bundledPath);
 
-        var userEntries = SplitPath(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User));
-        var procEntries = SplitPath(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Process));
+        var userEntries = SplitPath(ReadUserPath());
+        var procEntries = SplitPath(Environment.GetEnvironmentVariable(PathValueName, EnvironmentVariableTarget.Process));
 
         bool inUser = ContainsDir(userEntries, cliDir);
         bool inProc = ContainsDir(procEntries, cliDir);
@@ -78,25 +81,16 @@ public static class CliPathInstaller
             throw new FileNotFoundException($"Bundled CLI not found at {bundledPath}");
         }
 
-        var userEntries = SplitPath(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User));
+        var rawUserPath = ReadUserPath();
+        var userEntries = SplitPath(rawUserPath);
         var otherCli = FindOtherQuilloreCli(userEntries, cliDir);
         if (otherCli is not null && !force)
         {
             throw new InvalidOperationException($"Another quillore.exe already exists in PATH: {otherCli}");
         }
 
-        var updated = new List<string>();
-        foreach (var entry in userEntries)
-        {
-            var norm = NormalizeDir(entry);
-            if (string.Equals(norm, cliDir, StringComparison.OrdinalIgnoreCase)) continue;
-            if (force && otherCli is not null && File.Exists(Path.Combine(norm, "quillore.exe"))) continue;
-            updated.Add(entry);
-        }
-        updated.Add(cliDir);
-
-        var newPath = string.Join(';', updated);
-        Environment.SetEnvironmentVariable("Path", newPath, EnvironmentVariableTarget.User);
+        var newPath = BuildInstalledPath(rawUserPath, cliDir, force);
+        WriteUserPath(newPath);
         BroadcastEnvironmentChange();
         return GetStatus();
     }
@@ -104,45 +98,147 @@ public static class CliPathInstaller
     public static object Uninstall()
     {
         var cliDir = NormalizeDir(GetBundledCliDir());
-        var userEntries = SplitPath(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User));
-        var updated = userEntries
-            .Where(e => !string.Equals(NormalizeDir(e), cliDir, StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        var rawUserPath = ReadUserPath();
+        var newPath = BuildUninstalledPath(rawUserPath, cliDir);
 
-        Environment.SetEnvironmentVariable("Path", string.Join(';', updated), EnvironmentVariableTarget.User);
+        WriteUserPath(newPath);
         BroadcastEnvironmentChange();
         return GetStatus();
     }
 
-    private static List<string> SplitPath(string? raw) =>
+    public static List<string> SplitPath(string? raw) =>
         (raw ?? "")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToList();
 
-    private static string NormalizeDir(string dir) =>
-        Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-    private static bool ContainsDir(IEnumerable<string> entries, string targetDir) =>
-        entries.Any(e =>
-        {
-            try { return string.Equals(NormalizeDir(e), targetDir, StringComparison.OrdinalIgnoreCase); }
-            catch { return false; }
-        });
-
-    private static string? FindOtherQuilloreCli(IEnumerable<string> entries, string currentCliDir)
+    public static string? TryNormalizeDir(string? dir, Func<string, string>? expandEnvironmentVariables = null)
     {
+        if (string.IsNullOrWhiteSpace(dir)) return null;
+
+        var trimmed = dir.Trim();
+        while (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            trimmed = trimmed[1..^1].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmed)) return null;
+
+        try
+        {
+            var expanded = (expandEnvironmentVariables ?? Environment.ExpandEnvironmentVariables)(trimmed);
+            if (string.IsNullOrWhiteSpace(expanded)) return null;
+            return Path.GetFullPath(expanded).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string BuildInstalledPath(
+        string? rawUserPath,
+        string cliDir,
+        bool force,
+        Func<string, string>? expandEnvironmentVariables = null)
+    {
+        var normalizedCliDir = TryNormalizeDir(cliDir, expandEnvironmentVariables) ?? cliDir;
+        var updated = new List<string>();
+        foreach (var entry in SplitPath(rawUserPath))
+        {
+            var norm = TryNormalizeDir(entry, expandEnvironmentVariables);
+            if (norm is not null && string.Equals(norm, normalizedCliDir, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            updated.Add(entry);
+        }
+
+        if (force)
+        {
+            updated.Insert(0, normalizedCliDir);
+        }
+        else
+        {
+            updated.Add(normalizedCliDir);
+        }
+
+        return string.Join(';', updated);
+    }
+
+    public static string BuildUninstalledPath(
+        string? rawUserPath,
+        string cliDir,
+        Func<string, string>? expandEnvironmentVariables = null)
+    {
+        var normalizedCliDir = TryNormalizeDir(cliDir, expandEnvironmentVariables) ?? cliDir;
+        var updated = SplitPath(rawUserPath)
+            .Where(e =>
+            {
+                var norm = TryNormalizeDir(e, expandEnvironmentVariables);
+                return norm is null || !string.Equals(norm, normalizedCliDir, StringComparison.OrdinalIgnoreCase);
+            })
+            .ToList();
+
+        return string.Join(';', updated);
+    }
+
+    public static bool ContainsDir(
+        IEnumerable<string> entries,
+        string targetDir,
+        Func<string, string>? expandEnvironmentVariables = null)
+    {
+        var normalizedTarget = TryNormalizeDir(targetDir, expandEnvironmentVariables) ?? targetDir;
+        return entries.Any(e =>
+        {
+            var norm = TryNormalizeDir(e, expandEnvironmentVariables);
+            return norm is not null && string.Equals(norm, normalizedTarget, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    public static string? FindOtherQuilloreCli(
+        IEnumerable<string> entries,
+        string currentCliDir,
+        Func<string, string>? expandEnvironmentVariables = null)
+    {
+        var normalizedCurrent = TryNormalizeDir(currentCliDir, expandEnvironmentVariables) ?? currentCliDir;
         foreach (var entry in entries)
         {
+            var norm = TryNormalizeDir(entry, expandEnvironmentVariables);
+            if (norm is null || string.Equals(norm, normalizedCurrent, StringComparison.OrdinalIgnoreCase)) continue;
             try
             {
-                var norm = NormalizeDir(entry);
-                if (string.Equals(norm, currentCliDir, StringComparison.OrdinalIgnoreCase)) continue;
                 var candidate = Path.Combine(norm, "quillore.exe");
                 if (File.Exists(candidate)) return candidate;
             }
             catch { }
         }
         return null;
+    }
+
+    private static string NormalizeDir(string dir) =>
+        TryNormalizeDir(dir) ?? Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private static string? ReadUserPath()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return Environment.GetEnvironmentVariable(PathValueName, EnvironmentVariableTarget.User);
+        }
+
+        using var key = Registry.CurrentUser.OpenSubKey(EnvironmentSubKey, writable: false);
+        return key?.GetValue(PathValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+    }
+
+    private static void WriteUserPath(string value)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Environment.SetEnvironmentVariable(PathValueName, value, EnvironmentVariableTarget.User);
+            return;
+        }
+
+        using var key = Registry.CurrentUser.CreateSubKey(EnvironmentSubKey, writable: true);
+        key.SetValue(PathValueName, value, RegistryValueKind.ExpandString);
     }
 
     private static void BroadcastEnvironmentChange()
@@ -154,7 +250,7 @@ public static class CliPathInstaller
                 new IntPtr(HwndBroadcast),
                 WmSettingChange,
                 UIntPtr.Zero,
-                "Environment",
+                EnvironmentSubKey,
                 SmtoAbortIfHung,
                 2000,
                 out _);

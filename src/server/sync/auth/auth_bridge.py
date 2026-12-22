@@ -86,12 +86,19 @@ def fetch_json(url: str, headers: dict[str, str] | None = None, timeout: float =
         return err.code, body
 
 
+def parse_allowed_client_ids(raw: str) -> set[str]:
+    return {c.strip() for c in raw.split(",") if c.strip()}
+
+
 def verify_google_access_token(
     access_token: str,
     allowed_client_ids: set[str],
     tokeninfo_url: str,
     drive_about_url: str,
 ) -> tuple[dict | None, str | None]:
+    if not allowed_client_ids:
+        return None, "allowed_client_ids_not_configured"
+
     qs = urllib.parse.urlencode({"access_token": access_token})
     status, info = fetch_json(f"{tokeninfo_url}?{qs}")
     if status != 200:
@@ -108,10 +115,13 @@ def verify_google_access_token(
     if DRIVE_FILE_SCOPE not in scopes:
         return None, "missing_drive_file_scope"
 
-    if allowed_client_ids:
-        aud = str(info.get("aud") or info.get("azp") or "").strip()
-        if aud not in allowed_client_ids:
-            return None, "client_id_not_allowed"
+    aud = str(info.get("aud") or "").strip()
+    azp = str(info.get("azp") or "").strip()
+    primary_client_id = aud or azp
+    if not primary_client_id or primary_client_id not in allowed_client_ids:
+        return None, "client_id_not_allowed"
+    if azp and azp not in allowed_client_ids:
+        return None, "client_id_not_allowed"
 
     about_status, about = fetch_json(
         drive_about_url,
@@ -231,19 +241,25 @@ def make_handler(
     return Handler
 
 
-def main() -> None:
-    jwt_secret = os.environ.get("PGRST_JWT_SECRET", "").strip()
+def load_config(env: dict[str, str] | os._Environ[str] = os.environ) -> tuple[str, set[str], str, str, str, int]:
+    jwt_secret = env.get("PGRST_JWT_SECRET", "").strip()
     if not jwt_secret:
         raise SystemExit("PGRST_JWT_SECRET is required")
-    allowed_raw = os.environ.get("ALLOWED_GOOGLE_CLIENT_IDS", "").strip()
-    allowed_client_ids = {c.strip() for c in allowed_raw.split(",") if c.strip()}
-    tokeninfo_url = os.environ.get("GOOGLE_TOKENINFO_URL", "https://www.googleapis.com/oauth2/v3/tokeninfo")
-    drive_about_url = os.environ.get(
+    allowed_client_ids = parse_allowed_client_ids(env.get("ALLOWED_GOOGLE_CLIENT_IDS", ""))
+    if not allowed_client_ids:
+        raise SystemExit("ALLOWED_GOOGLE_CLIENT_IDS is required")
+    tokeninfo_url = env.get("GOOGLE_TOKENINFO_URL", "https://www.googleapis.com/oauth2/v3/tokeninfo")
+    drive_about_url = env.get(
         "GOOGLE_DRIVE_ABOUT_URL",
         "https://www.googleapis.com/drive/v3/about?fields=user(permissionId,emailAddress,displayName)",
     )
-    host = os.environ.get("AUTH_HOST", "0.0.0.0")
-    port = int(os.environ.get("AUTH_PORT", "3457"))
+    host = env.get("AUTH_HOST", "0.0.0.0")
+    port = int(env.get("AUTH_PORT", "3457"))
+    return jwt_secret, allowed_client_ids, tokeninfo_url, drive_about_url, host, port
+
+
+def main() -> None:
+    jwt_secret, allowed_client_ids, tokeninfo_url, drive_about_url, host, port = load_config()
 
     server = ThreadingHTTPServer(
         (host, port),

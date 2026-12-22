@@ -26,6 +26,7 @@ import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
+import { invokePdfController } from "./lib/pdfController"
 import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -275,19 +276,19 @@ function onKeyDown(event: KeyboardEvent): void {
     const k = event.key.toLowerCase()
     if (event.shiftKey && k === "a") {
       event.preventDefault()
-      if (bridgeAvailable()) {
-        void callBridge("pdf.setViewOptions", { areaSelectMode: !studioPdfState.value.areaSelectMode }).catch(() => {})
-      }
+      void invokePdfController("setViewOptions", (ctrl) =>
+        ctrl.setViewOptions({ areaSelectMode: !studioPdfState.value.areaSelectMode }),
+      )
       return
     }
     if (!event.shiftKey && (k === "[" || event.code === "BracketLeft")) {
       event.preventDefault()
-      if (bridgeAvailable()) void callBridge("pdf.goBack").catch(() => {})
+      void invokePdfController("goBack", (ctrl) => ctrl.goBack())
       return
     }
     if (!event.shiftKey && (k === "]" || event.code === "BracketRight")) {
       event.preventDefault()
-      if (bridgeAvailable()) void callBridge("pdf.goForward").catch(() => {})
+      void invokePdfController("goForward", (ctrl) => ctrl.goForward())
       return
     }
   }
