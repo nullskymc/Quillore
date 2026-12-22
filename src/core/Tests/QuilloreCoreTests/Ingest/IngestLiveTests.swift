@@ -4,7 +4,7 @@ import QuilloreCore
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["QUILLORE_INGEST_LIVE"] == "1"))
 func ingestLiveArxivAndNatureDOI() async throws {
-    let transport = URLSessionHTTPTransport(timeout: 30, resourceTimeout: 60)
+    let transport = URLSessionHTTPTransport(timeout: 30, resourceTimeout: 60, hostValidator: .live)
     let service = IngestService(
         transport: transport,
         sleeper: TaskRetrySleeper(),
