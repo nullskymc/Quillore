@@ -1412,6 +1412,7 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
             if (p.TryGetProperty("coverAnnotationKey", out var cov))
             {
                 using var cmd = _conn.CreateCommand();
+                cmd.Transaction = tx;
                 cmd.CommandText = "UPDATE items SET cover_annotation_key = $c, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
                 var val = cov.ValueKind == JsonValueKind.String ? NullIfEmpty(cov.GetString()) : null;
                 cmd.Parameters.AddWithValue("$c", (object?)val ?? DBNull.Value);
@@ -1438,16 +1439,6 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 cmd.CommandText = "UPDATE items SET trashed_at = $tr, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
                 cmd.Parameters.AddWithValue("$tr", now);
                 cmd.Parameters.AddWithValue("$t", now);
-                cmd.Parameters.AddWithValue("$k", key);
-                cmd.ExecuteNonQuery();
-            }
-            if (p.TryGetProperty("coverAnnotationKey", out var cak))
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = "UPDATE items SET cover_annotation_key = $c, sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-                cmd.Parameters.AddWithValue("$c", cak.ValueKind == JsonValueKind.String ? cak.GetString()! : (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("$t", NowMs());
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
