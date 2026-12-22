@@ -19,6 +19,7 @@ Clients (HTTPS + Bearer JWT)
    ```sh
    POSTGRES_PASSWORD=<32-byte-random-hex>
    PGRST_JWT_SECRET=<32-byte-random-hex>
+   ALLOWED_GOOGLE_CLIENT_IDS=<comma-separated-google-oauth-client-ids>
    ```
 3. Ensure `init/00_roles.sh` and `backup.sh` are executable (`chmod +x`).
 4. Start the stack:
