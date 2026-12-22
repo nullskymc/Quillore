@@ -22,6 +22,8 @@ import {
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
+import { compactNoteLabel } from "./note-label"
+import "../markdown/markdown.css"
 import "./notion-note.css"
 
 type SlashCommand = {
@@ -39,10 +41,6 @@ type SlashCommand = {
 type ActiveTrigger =
   | { kind: "slash"; query: string; start: number }
   | { kind: "wiki"; query: string; start: number }
-
-export function compactNoteLabel(note: Note, paperTitle: string): string {
-  return MarkdownNoteDocument.compactLabel(note, paperTitle, t("notes"))
-}
 
 export function NotionNoteEditor({
   item,

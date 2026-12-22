@@ -15,7 +15,7 @@ import {
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
-import { compactNoteLabel } from "./CompanionPane"
+import { compactNoteLabel } from "./note-label"
 import { openContextMenuAt } from "./ContextMenu"
 import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
