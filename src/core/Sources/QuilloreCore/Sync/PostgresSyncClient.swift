@@ -67,26 +67,45 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     private let endpoint: URL
     private let googleTokens: any GoogleDriveAccessTokenProviding
     private let transport: any HTTPTransport
+    private let keychain: (any KeychainStore)?
     private let expiryLeeway: TimeInterval
     private var cachedJWT: String?
     private var expiresAt: Date?
+    private var loadedFromStore = false
+
+    private static let cacheAccount = "google-jwt"
+
+    private struct PersistedJWT: Codable {
+        var endpoint: String
+        var token: String
+        var expiresAt: TimeInterval
+    }
 
     public init(
         endpoint: URL,
         googleTokenProvider: any GoogleDriveAccessTokenProviding,
         transport: any HTTPTransport,
+        keychain: (any KeychainStore)? = nil,
         expiryLeeway: TimeInterval = 120
     ) {
         let trimmed = endpoint.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.endpoint = URL(string: trimmed) ?? endpoint
         self.googleTokens = googleTokenProvider
         self.transport = transport
+        self.keychain = keychain
         self.expiryLeeway = expiryLeeway
     }
 
     public func bearerToken(forceRefresh: Bool) async throws -> String {
-        if !forceRefresh, let cachedJWT, let expiresAt, expiresAt.timeIntervalSinceNow > expiryLeeway {
-            return cachedJWT
+        if !forceRefresh {
+            if !loadedFromStore {
+                loadPersistedJWTIfNeeded()
+            }
+            if let cachedJWT, let expiresAt, expiresAt.timeIntervalSinceNow > expiryLeeway {
+                return cachedJWT
+            }
+        } else {
+            clearCachedJWT()
         }
         let googleAccess = forceRefresh
             ? try await googleTokens.forceRefresh()
@@ -155,9 +174,52 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
             throw PostgresSyncError.invalidResponse("auth/google returned empty token")
         }
         let ttl = TimeInterval(max(60, decoded.expiresIn ?? 3600))
+        let expiry = Date().addingTimeInterval(ttl)
         cachedJWT = jwt
-        expiresAt = Date().addingTimeInterval(ttl)
+        expiresAt = expiry
+        loadedFromStore = true
+        persistJWT(jwt, expiresAt: expiry)
         return jwt
+    }
+
+    private func loadPersistedJWTIfNeeded() {
+        loadedFromStore = true
+        guard let keychain,
+              let raw = try? keychain.copyPassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount),
+              let data = raw.data(using: .utf8),
+              let record = try? JSONDecoder().decode(PersistedJWT.self, from: data),
+              record.endpoint == endpoint.absoluteString,
+              !record.token.isEmpty else {
+            return
+        }
+        let expiry = Date(timeIntervalSince1970: record.expiresAt)
+        guard expiry.timeIntervalSinceNow > expiryLeeway else {
+            return
+        }
+        cachedJWT = record.token
+        expiresAt = expiry
+    }
+
+    private func persistJWT(_ token: String, expiresAt: Date) {
+        guard let keychain else { return }
+        let record = PersistedJWT(
+            endpoint: endpoint.absoluteString,
+            token: token,
+            expiresAt: expiresAt.timeIntervalSince1970
+        )
+        guard let data = try? JSONEncoder().encode(record),
+              let raw = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? keychain.setPassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount, value: raw)
+    }
+
+    private func clearCachedJWT() {
+        cachedJWT = nil
+        expiresAt = nil
+        loadedFromStore = true
+        guard let keychain else { return }
+        try? keychain.deletePassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount)
     }
 }
 
@@ -458,7 +520,8 @@ public final class PostgresSyncClient: Sendable {
                 let provider = GoogleOAuthPostgresTokenProvider(
                     endpoint: url,
                     googleTokenProvider: googleProvider,
-                    transport: transport
+                    transport: transport,
+                    keychain: keychain
                 )
                 return PostgresSyncClient(baseURL: url, tokenProvider: provider, transport: transport, sleeper: sleeper)
             }

@@ -365,10 +365,12 @@ struct PostgresSyncTests {
 
         let transport = ExchangeMockTransport()
         let google = FakeGoogleTokens()
+        let keychain = InMemoryKeychain()
         let provider = GoogleOAuthPostgresTokenProvider(
             endpoint: URL(string: "https://quillore-sync.nullskymc.site")!,
             googleTokenProvider: google,
-            transport: transport
+            transport: transport,
+            keychain: keychain
         )
         let client = PostgresSyncClient(
             baseURL: URL(string: "https://quillore-sync.nullskymc.site")!,
@@ -385,6 +387,21 @@ struct PostgresSyncTests {
 
         // Cached JWT is reused on subsequent call (no extra /auth/google round-trip)
         _ = try await client.status()
+        #expect(transport.exchangeCount == 2)
+
+        // A new provider instance sharing the same keychain reuses the persisted JWT
+        let secondProvider = GoogleOAuthPostgresTokenProvider(
+            endpoint: URL(string: "https://quillore-sync.nullskymc.site")!,
+            googleTokenProvider: google,
+            transport: transport,
+            keychain: keychain
+        )
+        let secondClient = PostgresSyncClient(
+            baseURL: URL(string: "https://quillore-sync.nullskymc.site")!,
+            tokenProvider: secondProvider,
+            transport: transport
+        )
+        _ = try await secondClient.status()
         #expect(transport.exchangeCount == 2)
     }
 
