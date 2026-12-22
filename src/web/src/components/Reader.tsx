@@ -2,6 +2,7 @@ import { Button, IconButton, TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
+import { invokePdfController } from "../lib/pdfController"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
@@ -132,13 +133,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   function commitPageEdit() {
     setEditingPage(false)
     const num = Number.parseInt(pageDraft.trim(), 10)
-    if (!Number.isFinite(num) || num < 1 || !bridgeAvailable()) return
+    if (!Number.isFinite(num) || num < 1) return
     const clamped = pdfState.pageCount > 0 ? Math.min(pdfState.pageCount, num) : num
-    void callBridge("pdf.goToPage", { page: clamped }).catch(() => {})
+    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
 
   function openViewAndPaperMenu(event: MouseEvent) {
-    if (!pdfReady || !bridgeAvailable()) return
+    if (!pdfReady) return
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
     openContextMenuAt(
       rect.left,
@@ -147,43 +148,45 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         {
           type: "item",
           label: t("zoomIn"),
-          onSelect: () => void callBridge("pdf.zoom", { action: "in" }).catch(() => {}),
+          onSelect: () => void invokePdfController("zoom", (ctrl) => ctrl.zoom({ action: "in" })),
         },
         {
           type: "item",
           label: t("zoomOut"),
-          onSelect: () => void callBridge("pdf.zoom", { action: "out" }).catch(() => {}),
+          onSelect: () => void invokePdfController("zoom", (ctrl) => ctrl.zoom({ action: "out" })),
         },
         {
           type: "item",
           label: t("resetZoom100"),
           checked: pdfState.zoomMode === "manual" && Math.abs(pdfState.scale - 1) < 0.02,
-          onSelect: () => void callBridge("pdf.zoom", { mode: "actual" }).catch(() => {}),
+          onSelect: () => void invokePdfController("zoom", (ctrl) => ctrl.zoom({ mode: "actual" })),
         },
         {
           type: "item",
           label: t("fitWidth"),
           checked: pdfState.zoomMode === "fit-width",
-          onSelect: () => void callBridge("pdf.zoom", { mode: "fit-width" }).catch(() => {}),
+          onSelect: () => void invokePdfController("zoom", (ctrl) => ctrl.zoom({ mode: "fit-width" })),
         },
         {
           type: "item",
           label: t("fitPage"),
           checked: pdfState.zoomMode === "fit-page",
-          onSelect: () => void callBridge("pdf.zoom", { mode: "fit-page" }).catch(() => {}),
+          onSelect: () => void invokePdfController("zoom", (ctrl) => ctrl.zoom({ mode: "fit-page" })),
         },
         { type: "separator" },
         {
           type: "item",
           label: t("pdfDisplaySingle"),
           checked: pdfState.displayMode !== "twoUp",
-          onSelect: () => void callBridge("pdf.setViewOptions", { displayMode: "single" }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ displayMode: "single" })),
         },
         {
           type: "item",
           label: t("pdfDisplayTwoUp"),
           checked: pdfState.displayMode === "twoUp",
-          onSelect: () => void callBridge("pdf.setViewOptions", { displayMode: "twoUp" }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ displayMode: "twoUp" })),
         },
         { type: "separator" },
         {
@@ -191,37 +194,44 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           label: t("autoCropMargins"),
           checked: pdfState.autoCrop === true,
           onSelect: () =>
-            void callBridge("pdf.setViewOptions", { autoCrop: !(pdfState.autoCrop === true) }).catch(() => {}),
+            void invokePdfController("setViewOptions", (ctrl) =>
+              ctrl.setViewOptions({ autoCrop: !(pdfState.autoCrop === true) }),
+            ),
         },
         { type: "separator" },
         {
           type: "item",
           label: t("paperToneWarmMatte"),
           checked: pdfState.paperTone === "warmMatte" || !pdfState.paperTone,
-          onSelect: () => void callBridge("pdf.setViewOptions", { paperTone: "warmMatte" }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ paperTone: "warmMatte" })),
         },
         {
           type: "item",
           label: t("paperTonePureWhite"),
           checked: pdfState.paperTone === "pureWhite",
-          onSelect: () => void callBridge("pdf.setViewOptions", { paperTone: "pureWhite" }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ paperTone: "pureWhite" })),
         },
         {
           type: "item",
           label: t("paperToneSmartDark"),
           checked: pdfState.paperTone === "smartDark",
-          onSelect: () => void callBridge("pdf.setViewOptions", { paperTone: "smartDark" }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ paperTone: "smartDark" })),
         },
         { type: "separator" },
         {
           type: "item",
           label: t("rotateLeft"),
-          onSelect: () => void callBridge("pdf.setViewOptions", { rotateDelta: -90 }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ rotateDelta: -90 })),
         },
         {
           type: "item",
           label: t("rotateRight"),
-          onSelect: () => void callBridge("pdf.setViewOptions", { rotateDelta: 90 }).catch(() => {}),
+          onSelect: () =>
+            void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ rotateDelta: 90 })),
         },
       ],
     )
@@ -243,13 +253,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   }
 
   function jumpPage(page: number) {
-    if (!bridgeAvailable()) return
-    void callBridge("pdf.goToPage", { page }).catch(() => {})
+    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(page))
   }
 
   function focusAnnotation(ann: PdfAnnotation) {
-    if (!bridgeAvailable()) return
-    void callBridge("pdf.focusAnnotation", { key: ann.key }).catch(() => {})
+    void invokePdfController("focusAnnotation", (ctrl) => ctrl.focusAnnotation(ann.key))
   }
 
   function openCiteMenu(event: MouseEvent) {
@@ -357,7 +365,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               title={t("jumpBack")}
               aria-label={t("jumpBack")}
               disabled={!pdfReady || !pdfState.canGoBack}
-              onClick={() => void callBridge("pdf.goBack").catch(() => {})}
+              onClick={() => void invokePdfController("goBack", (ctrl) => ctrl.goBack())}
             >
               <ChevronLeftIcon size={13} />
             </IconButton>
@@ -369,7 +377,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               title={t("jumpForward")}
               aria-label={t("jumpForward")}
               disabled={!pdfReady || !pdfState.canGoForward}
-              onClick={() => void callBridge("pdf.goForward").catch(() => {})}
+              onClick={() => void invokePdfController("goForward", (ctrl) => ctrl.goForward())}
             >
               <ChevronRightIcon size={13} />
             </IconButton>
@@ -475,7 +483,9 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             aria-label={t("areaSelectTool")}
             disabled={!pdfReady}
             onClick={() =>
-              void callBridge("pdf.setViewOptions", { areaSelectMode: !pdfState.areaSelectMode }).catch(() => {})
+              void invokePdfController("setViewOptions", (ctrl) =>
+                ctrl.setViewOptions({ areaSelectMode: !pdfState.areaSelectMode }),
+              )
             }
           >
             <CropIcon size={14} />

@@ -361,16 +361,22 @@ public sealed class TextChunker
             while (start < total && char.IsWhiteSpace(trimmed[start])) start++;
             if (start >= total) break;
 
+            int minEnd = SnapForwardNotSplittingSurrogate(trimmed, start + 1, total);
             int low = start + 1;
             int high = total;
-            int bestEnd = low;
+            int bestEnd = minEnd;
             while (low <= high)
             {
                 int mid = low + (high - low) / 2;
-                var slice = trimmed[start..mid];
+                int probeEnd = SnapBackwardNotSplittingSurrogate(trimmed, mid);
+                if (probeEnd <= start)
+                {
+                    probeEnd = SnapForwardNotSplittingSurrogate(trimmed, mid, total);
+                }
+                var slice = trimmed[start..probeEnd];
                 if (CountTokens(slice) <= maxTokens)
                 {
-                    bestEnd = mid;
+                    bestEnd = Math.Max(bestEnd, probeEnd);
                     low = mid + 1;
                 }
                 else
@@ -393,7 +399,7 @@ public sealed class TextChunker
                     }
                 }
             }
-            end = Math.Max(start + 1, end);
+            end = Math.Min(total, Math.Max(minEnd, end));
 
             var piece = trimmed[start..end].Trim();
             if (piece.Length > 0) pieces.Add(piece);
@@ -407,10 +413,11 @@ public sealed class TextChunker
                 while (oLow <= oHigh)
                 {
                     int mid = oLow + (oHigh - oLow) / 2;
-                    var tail = trimmed[mid..end];
+                    int probeStart = SnapForwardNotSplittingSurrogate(trimmed, mid, end);
+                    var tail = trimmed[probeStart..end];
                     if (CountTokens(tail) <= overlapTokens)
                     {
-                        bestNextStart = mid;
+                        bestNextStart = Math.Min(bestNextStart, probeStart);
                         oHigh = mid - 1;
                     }
                     else
@@ -432,11 +439,11 @@ public sealed class TextChunker
                         }
                     }
                 }
-                start = Math.Max(start + 1, Math.Min(nextStart, end));
+                start = Math.Max(minEnd, Math.Min(nextStart, end));
             }
             else
             {
-                start = Math.Max(start + 1, end);
+                start = Math.Max(minEnd, end);
             }
         }
 
@@ -455,9 +462,15 @@ public sealed class TextChunker
         while (low <= high)
         {
             int mid = low + (high - low) / 2;
-            if (CountTokens(trimmed[..mid]) <= maxTokens)
+            int probeEnd = SnapBackwardNotSplittingSurrogate(trimmed, mid);
+            if (probeEnd <= 0)
             {
-                best = mid;
+                low = mid + 1;
+                continue;
+            }
+            if (CountTokens(trimmed[..probeEnd]) <= maxTokens)
+            {
+                best = Math.Max(best, probeEnd);
                 low = mid + 1;
             }
             else
@@ -495,9 +508,10 @@ public sealed class TextChunker
         while (low <= high)
         {
             int mid = low + (high - low) / 2;
-            if (CountTokens(trimmed[mid..]) <= maxTokens)
+            int probeStart = SnapForwardNotSplittingSurrogate(trimmed, mid, trimmed.Length);
+            if (CountTokens(trimmed[probeStart..]) <= maxTokens)
             {
-                best = mid;
+                best = Math.Min(best, probeStart);
                 high = mid - 1;
             }
             else

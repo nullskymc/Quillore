@@ -77,6 +77,15 @@ public static class HybridSearchEngine
         OnnxEmbedder? embedder,
         VectorMatrix? matrix,
         string? warning = null,
+        RrfConfig? config = null) =>
+        Search(db, request, (ITextEmbedder?)embedder, matrix, warning, config);
+
+    internal static SearchResponseDto Search(
+        VaultDatabase db,
+        SearchRequest request,
+        ITextEmbedder? embedder,
+        VectorMatrix? matrix,
+        string? warning = null,
         RrfConfig? config = null)
     {
         var cfg = config ?? new RrfConfig();
@@ -91,9 +100,6 @@ public static class HybridSearchEngine
 
         int limit = Math.Clamp(request.Top <= 0 ? 20 : request.Top, 1, 200);
         var yearRange = ParseYearRange(request.Year, request.YearSpec);
-        bool isFiltered = !string.IsNullOrWhiteSpace(request.CollectionKey)
-            || !string.IsNullOrWhiteSpace(request.Tag)
-            || yearRange.HasValue;
 
         var ftsMatch = SearchTextTokenizer.BuildFtsMatchQuery(cleaned);
         var fallbackKeywords = SearchTextTokenizer.ExtractQueryKeywords(cleaned);
@@ -107,7 +113,6 @@ public static class HybridSearchEngine
         var itemByKey = new Dictionary<string, ItemRow>(items.Count, StringComparer.Ordinal);
         foreach (var item in items) itemByKey[item.Key] = item;
         var allowedKeys = new HashSet<string>(itemByKey.Keys, StringComparer.Ordinal);
-        HashSet<string>? filterKeys = isFiltered ? allowedKeys : null;
 
         int passagePoolLimit = Math.Max(cfg.MaxPassagesPerPaper * 4, 12);
 
@@ -116,10 +121,10 @@ public static class HybridSearchEngine
         var bestDenseScore = new Dictionary<string, float>(StringComparer.Ordinal);
         var densePassagesByItem = new Dictionary<string, List<DensePassageCandidate>>(StringComparer.Ordinal);
 
-        if (mode != "lexical" && embedder is not null && matrix is not null && matrix.ContainsAnyChunk(filterKeys))
+        if (mode != "lexical" && embedder is not null && matrix is not null && matrix.ContainsAnyChunk(allowedKeys))
         {
             var queryVec = embedder.Embed(cleaned, EmbeddingPurpose.Query);
-            var topDensePapers = matrix.TopPapers(queryVec, filterKeys, cfg.DenseCandidateLimit, passagePoolLimit);
+            var topDensePapers = matrix.TopPapers(queryVec, allowedKeys, cfg.DenseCandidateLimit, passagePoolLimit);
 
             var allPassages = new List<ScoredChunkId>();
             foreach (var paper in topDensePapers) allPassages.AddRange(paper.Passages);
@@ -163,7 +168,7 @@ public static class HybridSearchEngine
 
         if (mode != "semantic" && ftsMatch is not null && TableExists(db, "fts_chunks"))
         {
-            var bodyChunks = FetchBodyBm25Chunks(db, ftsMatch, filterKeys, cfg.BodyCandidateLimit, passagePoolLimit);
+            var bodyChunks = FetchBodyBm25Chunks(db, ftsMatch, allowedKeys, cfg.BodyCandidateLimit, passagePoolLimit);
             var bestBody = new Dictionary<string, double>(StringComparer.Ordinal);
             var order = new List<string>();
 
@@ -267,10 +272,10 @@ public static class HybridSearchEngine
         {
             if (!itemByKey.TryGetValue(key, out var item)) continue;
             double denseCosine = bestDenseScore.TryGetValue(key, out var ds) ? ds : 0.0;
-            bool hasMetaMatch = metaPaperRank.ContainsKey(key);
+            bool hasLexicalMatch = metaPaperRank.ContainsKey(key) || bodyPaperRank.ContainsKey(key);
 
             if (mode == "semantic" && denseThreshold > 0 && denseCosine < denseThreshold) continue;
-            if (mode == "hybrid" && topDense > 0 && denseThreshold > 0 && !hasMetaMatch && denseCosine < denseThreshold) continue;
+            if (mode == "hybrid" && topDense > 0 && denseThreshold > 0 && !hasLexicalMatch && denseCosine < denseThreshold) continue;
 
             double denseContrib = densePaperRank.TryGetValue(key, out var dr) ? cfg.DenseWeight / (cfg.K + dr) : 0.0;
             double bodyContrib = bodyPaperRank.TryGetValue(key, out var br) ? cfg.BodyBm25Weight / (cfg.K + br) : 0.0;

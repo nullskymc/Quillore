@@ -116,13 +116,15 @@ public static partial class OnnxEmbeddingContract
         var overrideUrl = Environment.GetEnvironmentVariable("QUILLORE_MODEL_URL")?.Trim();
         if (!string.IsNullOrEmpty(overrideUrl)
             && Uri.TryCreate(overrideUrl, UriKind.Absolute, out var uri)
-            && uri.Scheme is "https" or "http" or "file")
+            && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             return overrideUrl.TrimEnd('/');
         }
 
         var hfEndpoint = Environment.GetEnvironmentVariable("HF_ENDPOINT")?.Trim();
-        if (!string.IsNullOrEmpty(hfEndpoint))
+        if (!string.IsNullOrEmpty(hfEndpoint)
+            && Uri.TryCreate(hfEndpoint, UriKind.Absolute, out var hfUri)
+            && string.Equals(hfUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             return $"{hfEndpoint.TrimEnd('/')}/{HuggingFaceRepo}/resolve/main";
         }

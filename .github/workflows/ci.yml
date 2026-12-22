@@ -60,6 +60,10 @@ jobs:
         working-directory: src/server/oauth-broker
         run: python3 -m unittest test_broker.py -v
 
+      - name: Run SyncServer auth bridge tests
+        working-directory: src/server/sync/auth
+        run: python3 -m unittest test_auth_bridge.py -v
+
   native:
     name: QuilloreCore Swift tests
     runs-on: xcode-27
