@@ -182,7 +182,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
           <section className="ob-step">
             <h1 className="ob-title">Quillore</h1>
             <p className="ob-sub">{t("onboardingWelcomeSub")}</p>
-            {error ? <p className="ob-error">{error}</p> : null}
+            {error ? <p className="ob-error" role="alert">{error}</p> : null}
             <div className="ob-actions">
               <button type="button" className="settings-primary" onClick={() => void signInAndRestore()} disabled={busy}>
                 {busy ? t("connecting") : t("onboardingSignInRestore")}
@@ -209,7 +209,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
             <p className="ob-meta">
               {locationEmpty ? t("folderEmptyReady") : t("folderNotEmptyWarn")} · {formatBytes(freeBytes)}
             </p>
-            {error ? <p className="ob-error">{error}</p> : null}
+            {error ? <p className="ob-error" role="alert">{error}</p> : null}
             <div className="ob-actions">
               <button type="button" className="tool-btn" onClick={() => go("welcome")} disabled={busy}>
                 {t("back")}
@@ -230,7 +230,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
           <section className="ob-step">
             <h2 className="ob-title">{t("connectGoogleDriveTitle")}</h2>
             <p className="ob-sub">{t("connectGoogleDriveSub")}</p>
-            {error ? <p className="ob-error">{error}</p> : null}
+            {error ? <p className="ob-error" role="alert">{error}</p> : null}
             <div className="ob-actions">
               <button type="button" className="tool-btn" onClick={() => onDone()} disabled={busy}>
                 {t("skipForNow")}

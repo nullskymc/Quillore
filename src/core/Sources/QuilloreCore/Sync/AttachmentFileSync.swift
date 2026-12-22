@@ -60,6 +60,8 @@ public struct AttachmentFileSyncReport: Codable, Equatable, Sendable {
 
 /// Uploads, renames, discovers, downloads, and evicts attachment files for one vault.
 public enum AttachmentFileSync {
+    static let maxConcurrentTransfers = 4
+
     public static func run(
         vaultRoot: URL,
         store blobStore: any BlobStore,
@@ -78,45 +80,80 @@ public enum AttachmentFileSync {
         let onDemand = cachePolicy == "on_demand"
         let now = Int64(clock.now().timeIntervalSince1970.rounded())
 
-        for row in try AttachmentCatalog.fetch(library) {
+        var rows = try AttachmentCatalog.fetch(library)
+
+        let uploadRows = rows.filter { isSyncableFile($0) && ($0.localState == "present" || $0.localState == "dirty") }
+        let uploadResults = await runBounded(uploadRows) { index, row in
             do {
-                if try await uploadIfNeeded(row, library: library, blobStore: blobStore, dryRun: dryRun, now: now, report: &report, changed: &changed) {
-                    mutated = true
-                }
+                return try await uploadIfNeeded(row, order: index, library: library, blobStore: blobStore, dryRun: dryRun, now: now)
             } catch {
-                report.failed.append(failure(row.key, "upload", error))
+                return TransferItemResult(order: index, failures: [failure(row.key, "upload", error)])
             }
         }
-
-        for row in try AttachmentCatalog.fetch(library) {
-            do {
-                if try await moveIfNeeded(row, library: library, blobStore: blobStore, dryRun: dryRun, now: now, report: &report, changed: &changed) {
-                    mutated = true
-                }
-            } catch {
-                report.failed.append(failure(row.key, "move", error))
-            }
+        if merge(uploadResults, into: &report, changed: &changed) {
+            mutated = true
+            rows = try AttachmentCatalog.fetch(library)
         }
 
-        for row in try AttachmentCatalog.fetch(library) {
+        let moveRows = rows.filter {
+            isSyncableFile($0)
+                && $0.remoteObjectKey != nil
+                && $0.remoteObjectKey != $0.relPath
+                && !AttachmentCatalog.blank($0.remoteBackend)
+        }
+        let moveResults = await runBounded(moveRows) { index, row in
             do {
-                if try await discoverIfNeeded(row, library: library, blobStore: blobStore, dryRun: dryRun, now: now, report: &report) {
-                    mutated = true
-                }
+                return try await moveIfNeeded(row, order: index, library: library, blobStore: blobStore, dryRun: dryRun, now: now)
             } catch {
-                report.failed.append(failure(row.key, "discover", error))
+                return TransferItemResult(order: index, failures: [failure(row.key, "move", error)])
             }
+        }
+        if merge(moveResults, into: &report, changed: &changed) {
+            mutated = true
+            rows = try AttachmentCatalog.fetch(library)
+        }
+
+        let discoverRows = rows.filter {
+            isSyncableFile($0)
+                && $0.localState == "missing"
+                && AttachmentCatalog.blank($0.remoteBackend)
+                && AttachmentCatalog.blank($0.remoteObjectKey)
+        }
+        let discoverResults = await runBounded(discoverRows) { index, row in
+            do {
+                return try await discoverIfNeeded(row, order: index, library: library, blobStore: blobStore, dryRun: dryRun, now: now)
+            } catch {
+                return TransferItemResult(order: index, failures: [failure(row.key, "discover", error)])
+            }
+        }
+        if merge(discoverResults, into: &report, changed: &changed) {
+            mutated = true
+            rows = try AttachmentCatalog.fetch(library)
         }
 
         if !onDemand {
-            for row in try AttachmentCatalog.fetch(library) {
+            let downloadRows = rows.filter {
+                isSyncableFile($0)
+                    && $0.localState == "missing"
+                    && (!AttachmentCatalog.blank($0.remoteBackend) || !AttachmentCatalog.blank($0.remoteObjectKey))
+            }
+            let downloadResults = await runBounded(downloadRows) { index, row in
                 do {
-                    if try await downloadIfNeeded(row, vaultRoot: vaultRoot, library: library, blobStore: blobStore, dryRun: dryRun, now: now, report: &report, changed: &changed) {
-                        mutated = true
-                    }
+                    return try await downloadIfNeeded(
+                        row,
+                        order: index,
+                        vaultRoot: vaultRoot,
+                        library: library,
+                        blobStore: blobStore,
+                        dryRun: dryRun,
+                        now: now
+                    )
                 } catch {
-                    report.failed.append(failure(row.key, "download", error))
+                    return TransferItemResult(order: index, failures: [failure(row.key, "download", error)])
                 }
+            }
+            if merge(downloadResults, into: &report, changed: &changed) {
+                mutated = true
             }
         }
 
@@ -147,6 +184,76 @@ public enum AttachmentFileSync {
         return report
     }
 
+    private struct TransferItemResult: Sendable {
+        var order: Int
+        var uploaded: Int = 0
+        var downloaded: Int = 0
+        var moved: Int = 0
+        var discovered: Int = 0
+        var mutated: Bool = false
+        var changedKey: String?
+        var failures: [AttachmentFileFailure] = []
+    }
+
+    private static func runBounded<Item: Sendable>(
+        _ items: [Item],
+        maxConcurrency: Int = maxConcurrentTransfers,
+        operation: @escaping @Sendable (Int, Item) async -> TransferItemResult
+    ) async -> [TransferItemResult] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        return await withTaskGroup(of: TransferItemResult.self) { group in
+            var results: [TransferItemResult] = []
+            results.reserveCapacity(items.count)
+            var nextIndex = 0
+
+            while nextIndex < limit {
+                let index = nextIndex
+                let item = items[index]
+                group.addTask {
+                    await operation(index, item)
+                }
+                nextIndex += 1
+            }
+
+            while let result = await group.next() {
+                results.append(result)
+                if nextIndex < items.count {
+                    let index = nextIndex
+                    let item = items[index]
+                    group.addTask {
+                        await operation(index, item)
+                    }
+                    nextIndex += 1
+                }
+            }
+
+            return results.sorted { $0.order < $1.order }
+        }
+    }
+
+    private static func merge(
+        _ results: [TransferItemResult],
+        into report: inout AttachmentFileSyncReport,
+        changed: inout Set<String>
+    ) -> Bool {
+        var phaseMutated = false
+        for result in results {
+            report.uploaded += result.uploaded
+            report.downloaded += result.downloaded
+            report.moved += result.moved
+            report.discovered += result.discovered
+            if result.mutated {
+                phaseMutated = true
+            }
+            if let key = result.changedKey {
+                changed.insert(key)
+            }
+            report.failed.append(contentsOf: result.failures)
+        }
+        return phaseMutated
+    }
+
     static func isSyncableFile(_ row: AttachmentRecord) -> Bool {
         !row.relPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -158,24 +265,45 @@ public enum AttachmentFileSync {
 
     private static func uploadIfNeeded(
         _ row: AttachmentRecord,
+        order: Int,
         library: LibraryStore,
         blobStore: any BlobStore,
         dryRun: Bool,
-        now: Int64,
-        report: inout AttachmentFileSyncReport,
-        changed: inout Set<String>
-    ) async throws -> Bool {
-        guard isSyncableFile(row) else { return false }
-        guard row.localState == "present" || row.localState == "dirty" else { return false }
+        now: Int64
+    ) async throws -> TransferItemResult {
+        guard isSyncableFile(row) else { return TransferItemResult(order: order) }
+        guard row.localState == "present" || row.localState == "dirty" else { return TransferItemResult(order: order) }
         let file = try VaultLayout(root: library.vaultRoot).url(relativePath: row.relPath)
-        guard FileManager.default.fileExists(atPath: file.storagePath) else { return false }
-        let digest = try ContentHash.sha256Hex(file: file)
+        guard FileManager.default.fileExists(atPath: file.storagePath) else { return TransferItemResult(order: order) }
+
+        let metadata = try AttachmentBytes.fileMetadata(file)
         let backendMissing = AttachmentCatalog.blank(row.remoteBackend)
+        if row.localState == "present",
+           !backendMissing,
+           !AttachmentCatalog.blank(row.sha256),
+           let storedSize = row.sizeBytes,
+           storedSize == metadata.sizeBytes,
+           let storedMtime = row.localMtime,
+           let currentMtime = metadata.mtimeMillis,
+           storedMtime == currentMtime {
+            return TransferItemResult(order: order)
+        }
+
+        let digest = try ContentHash.sha256Hex(file: file)
         let shaDiffers = !AttachmentCatalog.sameHash(row.sha256, digest)
-        guard backendMissing || shaDiffers else { return false }
+        guard backendMissing || shaDiffers else {
+            if !dryRun && (row.localMtime != metadata.mtimeMillis || row.sizeBytes != metadata.sizeBytes) {
+                try AttachmentCatalog.updateLocalMetadata(
+                    library,
+                    key: row.key,
+                    sizeBytes: metadata.sizeBytes,
+                    localMtime: metadata.mtimeMillis
+                )
+            }
+            return TransferItemResult(order: order)
+        }
         if dryRun {
-            report.uploaded += 1
-            return false
+            return TransferItemResult(order: order, uploaded: 1)
         }
         let descriptor = try await blobStore.put(
             localURL: file,
@@ -185,59 +313,63 @@ public enum AttachmentFileSync {
             onProgress: nil
         )
         let previousKey = row.remoteObjectKey
+        let persistedSize = descriptor.sizeBytes > 0 ? descriptor.sizeBytes : metadata.sizeBytes
         try AttachmentCatalog.markUploaded(
             library,
             key: row.key,
             descriptor: descriptor,
             backend: blobStore.backendKind,
             sha256: digest,
+            sizeBytes: persistedSize,
+            localMtime: metadata.mtimeMillis,
             now: now
         )
+        var failures: [AttachmentFileFailure] = []
         if let previousKey, previousKey != row.relPath {
             do {
                 if try await blobStore.stat(objectKey: previousKey, providerId: row.remoteProviderId) != nil {
                     try await blobStore.delete(objectKey: previousKey, providerId: row.remoteProviderId)
                 }
             } catch {
-                report.failed.append(failure(row.key, "upload", error))
+                failures.append(failure(row.key, "upload", error))
             }
         }
-        report.uploaded += 1
-        if shaDiffers {
-            changed.insert(row.key)
-        }
-        return true
+        return TransferItemResult(
+            order: order,
+            uploaded: 1,
+            mutated: true,
+            changedKey: shaDiffers ? row.key : nil,
+            failures: failures
+        )
     }
 
     private static func moveIfNeeded(
         _ row: AttachmentRecord,
+        order: Int,
         library: LibraryStore,
         blobStore: any BlobStore,
         dryRun: Bool,
-        now: Int64,
-        report: inout AttachmentFileSyncReport,
-        changed: inout Set<String>
-    ) async throws -> Bool {
-        guard isSyncableFile(row) else { return false }
-        guard let remoteKey = row.remoteObjectKey, remoteKey != row.relPath else { return false }
-        guard !AttachmentCatalog.blank(row.remoteBackend) else { return false }
+        now: Int64
+    ) async throws -> TransferItemResult {
+        guard isSyncableFile(row) else { return TransferItemResult(order: order) }
+        guard let remoteKey = row.remoteObjectKey, remoteKey != row.relPath else { return TransferItemResult(order: order) }
+        guard !AttachmentCatalog.blank(row.remoteBackend) else { return TransferItemResult(order: order) }
         let existing = try await blobStore.stat(objectKey: remoteKey, providerId: row.remoteProviderId)
         if dryRun {
             if existing == nil {
-                report.uploaded += 1
+                return TransferItemResult(order: order, uploaded: 1)
             } else {
-                report.moved += 1
+                return TransferItemResult(order: order, moved: 1)
             }
-            return false
         }
         if existing != nil {
             let descriptor = try await blobStore.move(from: remoteKey, providerId: row.remoteProviderId, to: row.relPath)
             try AttachmentCatalog.markMoved(library, key: row.key, descriptor: descriptor, now: now)
-            report.moved += 1
-            return true
+            return TransferItemResult(order: order, moved: 1, mutated: true)
         }
         let file = try VaultLayout(root: library.vaultRoot).url(relativePath: row.relPath)
-        guard FileManager.default.fileExists(atPath: file.storagePath) else { return false }
+        guard FileManager.default.fileExists(atPath: file.storagePath) else { return TransferItemResult(order: order) }
+        let metadata = try AttachmentBytes.fileMetadata(file)
         let digest = try ContentHash.sha256Hex(file: file)
         let descriptor = try await blobStore.put(
             localURL: file,
@@ -247,19 +379,23 @@ public enum AttachmentFileSync {
             onProgress: nil
         )
         let previous = row.sha256
+        let persistedSize = descriptor.sizeBytes > 0 ? descriptor.sizeBytes : metadata.sizeBytes
         try AttachmentCatalog.markUploaded(
             library,
             key: row.key,
             descriptor: descriptor,
             backend: blobStore.backendKind,
             sha256: digest,
+            sizeBytes: persistedSize,
+            localMtime: metadata.mtimeMillis,
             now: now
         )
-        report.uploaded += 1
-        if !AttachmentCatalog.sameHash(previous, digest) {
-            changed.insert(row.key)
-        }
-        return true
+        return TransferItemResult(
+            order: order,
+            uploaded: 1,
+            mutated: true,
+            changedKey: !AttachmentCatalog.sameHash(previous, digest) ? row.key : nil
+        )
     }
 
     static func discoverRemoteDescriptor(
@@ -299,45 +435,41 @@ public enum AttachmentFileSync {
 
     private static func discoverIfNeeded(
         _ row: AttachmentRecord,
+        order: Int,
         library: LibraryStore,
         blobStore: any BlobStore,
         dryRun: Bool,
-        now: Int64,
-        report: inout AttachmentFileSyncReport
-    ) async throws -> Bool {
-        guard isSyncableFile(row) else { return false }
-        guard row.localState == "missing" else { return false }
-        guard AttachmentCatalog.blank(row.remoteBackend) && AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
-        guard let descriptor = try await discoverRemoteDescriptor(for: row, blobStore: blobStore) else { return false }
+        now: Int64
+    ) async throws -> TransferItemResult {
+        guard isSyncableFile(row) else { return TransferItemResult(order: order) }
+        guard row.localState == "missing" else { return TransferItemResult(order: order) }
+        guard AttachmentCatalog.blank(row.remoteBackend) && AttachmentCatalog.blank(row.remoteObjectKey) else { return TransferItemResult(order: order) }
+        guard let descriptor = try await discoverRemoteDescriptor(for: row, blobStore: blobStore) else { return TransferItemResult(order: order) }
         if dryRun {
-            report.discovered += 1
-            return false
+            return TransferItemResult(order: order, discovered: 1)
         }
         try AttachmentCatalog.markDiscovered(library, key: row.key, descriptor: descriptor, backend: blobStore.backendKind, now: now)
-        report.discovered += 1
-        return true
+        return TransferItemResult(order: order, discovered: 1, mutated: true)
     }
 
     private static func downloadIfNeeded(
         _ row: AttachmentRecord,
+        order: Int,
         vaultRoot: URL,
         library: LibraryStore,
         blobStore: any BlobStore,
         dryRun: Bool,
-        now: Int64,
-        report: inout AttachmentFileSyncReport,
-        changed: inout Set<String>
-    ) async throws -> Bool {
-        guard isSyncableFile(row) else { return false }
-        guard row.localState == "missing" else { return false }
-        guard !AttachmentCatalog.blank(row.remoteBackend) || !AttachmentCatalog.blank(row.remoteObjectKey) else { return false }
+        now: Int64
+    ) async throws -> TransferItemResult {
+        guard isSyncableFile(row) else { return TransferItemResult(order: order) }
+        guard row.localState == "missing" else { return TransferItemResult(order: order) }
+        guard !AttachmentCatalog.blank(row.remoteBackend) || !AttachmentCatalog.blank(row.remoteObjectKey) else { return TransferItemResult(order: order) }
         let objectKey = AttachmentCatalog.blank(row.remoteObjectKey) ? row.relPath : row.remoteObjectKey!
         if dryRun {
-            report.downloaded += 1
-            return false
+            return TransferItemResult(order: order, downloaded: 1)
         }
         let file = try VaultLayout(root: vaultRoot).url(relativePath: row.relPath)
-        let descriptor = try await AttachmentBytes.download(
+        let downloaded = try await AttachmentBytes.download(
             blobStore: blobStore,
             objectKey: objectKey,
             providerId: row.remoteProviderId,
@@ -345,20 +477,17 @@ public enum AttachmentFileSync {
             expectedSHA256: row.sha256,
             onProgress: nil
         )
-        let digest = try ContentHash.sha256Hex(file: file)
-        let size = try AttachmentBytes.fileSize(file)
         try AttachmentCatalog.markDownloaded(
             library,
             key: row.key,
-            descriptor: descriptor,
+            descriptor: downloaded.descriptor,
             backend: blobStore.backendKind,
-            sha256: digest,
-            size: size,
+            sha256: downloaded.sha256,
+            size: downloaded.sizeBytes,
+            localMtime: downloaded.localMtime,
             now: now
         )
-        report.downloaded += 1
-        changed.insert(row.key)
-        return true
+        return TransferItemResult(order: order, downloaded: 1, mutated: true, changedKey: row.key)
     }
 
     private static func evictIfNeeded(
@@ -404,21 +533,31 @@ public enum AttachmentFileSync {
         now: Int64,
         report: inout AttachmentFileSyncReport
     ) async throws -> Bool {
-        var moved = false
-        for row in try AttachmentCatalog.fetch(library) {
+        let rows = try AttachmentCatalog.fetch(library).filter {
+            $0.remoteObjectKey != nil
+                && $0.remoteObjectKey != $0.relPath
+                && !AttachmentCatalog.blank($0.remoteBackend)
+        }
+        let results = await runBounded(rows) { index, row in
             do {
-                guard let remoteKey = row.remoteObjectKey, remoteKey != row.relPath else { continue }
-                guard !AttachmentCatalog.blank(row.remoteBackend) else { continue }
-                guard try await blobStore.stat(objectKey: remoteKey, providerId: row.remoteProviderId) != nil else { continue }
+                guard let remoteKey = row.remoteObjectKey, remoteKey != row.relPath else {
+                    return TransferItemResult(order: index)
+                }
+                guard !AttachmentCatalog.blank(row.remoteBackend) else {
+                    return TransferItemResult(order: index)
+                }
+                guard try await blobStore.stat(objectKey: remoteKey, providerId: row.remoteProviderId) != nil else {
+                    return TransferItemResult(order: index)
+                }
                 let descriptor = try await blobStore.move(from: remoteKey, providerId: row.remoteProviderId, to: row.relPath)
                 try AttachmentCatalog.markMoved(library, key: row.key, descriptor: descriptor, now: now)
-                report.moved += 1
-                moved = true
+                return TransferItemResult(order: index, moved: 1, mutated: true)
             } catch {
-                report.failed.append(failure(row.key, "move", error))
+                return TransferItemResult(order: index, failures: [failure(row.key, "move", error)])
             }
         }
-        return moved
+        var ignored = Set<String>()
+        return merge(results, into: &report, changed: &ignored)
     }
 
     private static func localPDFBytes(_ rows: [AttachmentRecord], vaultRoot: URL) throws -> Int64 {
@@ -484,6 +623,7 @@ struct AttachmentRecord: Sendable, Equatable {
     var relPath: String
     var sha256: String?
     var sizeBytes: Int64?
+    var localMtime: Int64?
     var localState: String
     var remoteBackend: String?
     var remoteObjectKey: String?
@@ -500,7 +640,7 @@ enum AttachmentCatalog {
                 db,
                 sql: """
                 SELECT zotero_key, parent_item_key, filename, title, content_type, rel_path, sha256, size_bytes,
-                       local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
+                       local_mtime, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
                        zotero_link_mode, last_accessed_at
                 FROM attachments
                 ORDER BY zotero_key
@@ -515,7 +655,7 @@ enum AttachmentCatalog {
                 db,
                 sql: """
                 SELECT zotero_key, parent_item_key, filename, title, content_type, rel_path, sha256, size_bytes,
-                       local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
+                       local_mtime, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
                        zotero_link_mode, last_accessed_at
                 FROM attachments
                 WHERE zotero_key = ?
@@ -531,6 +671,8 @@ enum AttachmentCatalog {
         descriptor: BlobDescriptor,
         backend: String,
         sha256: String,
+        sizeBytes: Int64? = nil,
+        localMtime: Int64? = nil,
         now: Int64
     ) throws {
         try library.database.write { db in
@@ -544,6 +686,7 @@ enum AttachmentCatalog {
                     remote_etag = ?,
                     sha256 = ?,
                     size_bytes = ?,
+                    local_mtime = ?,
                     sync_state = 'dirty',
                     updated_at = ?
                 WHERE zotero_key = ?
@@ -554,10 +697,25 @@ enum AttachmentCatalog {
                     descriptor.providerId,
                     descriptor.etag,
                     sha256.lowercased(),
-                    descriptor.sizeBytes,
+                    sizeBytes ?? descriptor.sizeBytes,
+                    localMtime,
                     now,
                     key,
                 ]
+            )
+        }
+    }
+
+    static func updateLocalMetadata(
+        _ library: LibraryStore,
+        key: String,
+        sizeBytes: Int64,
+        localMtime: Int64?
+    ) throws {
+        try library.database.write { db in
+            try db.execute(
+                sql: "UPDATE attachments SET size_bytes = ?, local_mtime = ? WHERE zotero_key = ?",
+                arguments: [sizeBytes, localMtime, key]
             )
         }
     }
@@ -619,6 +777,7 @@ enum AttachmentCatalog {
         backend: String,
         sha256: String,
         size: Int64,
+        localMtime: Int64? = nil,
         now: Int64
     ) throws {
         try library.database.write { db in
@@ -632,6 +791,7 @@ enum AttachmentCatalog {
                     remote_etag = COALESCE(?, remote_etag),
                     sha256 = ?,
                     size_bytes = ?,
+                    local_mtime = ?,
                     last_accessed_at = ?,
                     updated_at = ?
                 WHERE zotero_key = ?
@@ -643,6 +803,7 @@ enum AttachmentCatalog {
                     descriptor.etag,
                     sha256.lowercased(),
                     size,
+                    localMtime,
                     now,
                     now,
                     key,
@@ -654,7 +815,7 @@ enum AttachmentCatalog {
     static func markMissing(_ library: LibraryStore, key: String, now: Int64) throws {
         try library.database.write { db in
             try db.execute(
-                sql: "UPDATE attachments SET local_state = 'missing', updated_at = ? WHERE zotero_key = ?",
+                sql: "UPDATE attachments SET local_state = 'missing', local_mtime = NULL, updated_at = ? WHERE zotero_key = ?",
                 arguments: [now, key]
             )
         }
@@ -714,6 +875,7 @@ enum AttachmentCatalog {
             relPath: row["rel_path"],
             sha256: row["sha256"],
             sizeBytes: row["size_bytes"],
+            localMtime: row["local_mtime"],
             localState: row["local_state"],
             remoteBackend: row["remote_backend"],
             remoteObjectKey: row["remote_object_key"],
@@ -725,6 +887,18 @@ enum AttachmentCatalog {
     }
 }
 
+struct LocalFileMetadata: Sendable, Equatable {
+    var sizeBytes: Int64
+    var mtimeMillis: Int64?
+}
+
+struct DownloadedAttachment: Sendable, Equatable {
+    var descriptor: BlobDescriptor
+    var sha256: String
+    var sizeBytes: Int64
+    var localMtime: Int64?
+}
+
 enum AttachmentBytes {
     static func download(
         blobStore: any BlobStore,
@@ -733,7 +907,7 @@ enum AttachmentBytes {
         destination: URL,
         expectedSHA256: String?,
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?
-    ) async throws -> BlobDescriptor {
+    ) async throws -> DownloadedAttachment {
         if VaultGuard.isProductionVault(url: destination) || VaultGuard.isProductionVault(url: destination.deletingLastPathComponent()) {
             throw BlobStoreError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
@@ -747,19 +921,26 @@ enum AttachmentBytes {
                 to: partial,
                 onProgress: onProgress
             )
-            let actual = try ContentHash.sha256Hex(file: partial)
+            let remoteDigest = descriptor.sha256?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actual: String
+            if let remoteDigest, !remoteDigest.isEmpty {
+                actual = remoteDigest.lowercased()
+            } else {
+                actual = try ContentHash.sha256Hex(file: partial).lowercased()
+            }
             if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty,
                actual.caseInsensitiveCompare(expected) != .orderedSame {
                 try? FileManager.default.removeItem(at: partial)
                 throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: expected.lowercased(), actual: actual)
             }
-            if let remote = descriptor.sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty,
-               actual.caseInsensitiveCompare(remote) != .orderedSame {
-                try? FileManager.default.removeItem(at: partial)
-                throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: remote.lowercased(), actual: actual)
-            }
             try commit(partial, to: destination)
-            return descriptor
+            let metadata = try fileMetadata(destination)
+            return DownloadedAttachment(
+                descriptor: descriptor,
+                sha256: actual,
+                sizeBytes: metadata.sizeBytes,
+                localMtime: metadata.mtimeMillis
+            )
         } catch {
             try? FileManager.default.removeItem(at: partial)
             throw error
@@ -791,6 +972,15 @@ enum AttachmentBytes {
     static func fileSize(_ url: URL) throws -> Int64 {
         let values = try url.resourceValues(forKeys: [.fileSizeKey])
         return Int64(values.fileSize ?? 0)
+    }
+
+    static func fileMetadata(_ url: URL) throws -> LocalFileMetadata {
+        var fresh = url
+        fresh.removeAllCachedResourceValues()
+        let values = try fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = Int64(values.fileSize ?? 0)
+        let mtime = values.contentModificationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        return LocalFileMetadata(sizeBytes: size, mtimeMillis: mtime)
     }
 
     private static func commit(_ partial: URL, to destination: URL) throws {

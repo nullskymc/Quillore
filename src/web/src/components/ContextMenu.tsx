@@ -53,11 +53,65 @@ type MenuState = {
   x: number
   y: number
   items: ContextMenuItem[]
+  triggerElement: HTMLElement | null
 }
 
 const menuState = signal<MenuState | null>(null)
 
 export const contextMenuOpen = computed(() => menuState.value !== null)
+
+export function isContextMenuItemDisabled(item: ContextMenuItem): boolean {
+  if (item.type === "separator") return true
+  const hasSubmenu = Boolean(item.children && item.children.length > 0)
+  return item.disabled === true || (!hasSubmenu && !item.onSelect)
+}
+
+export function findFirstEnabledIndex(items: ContextMenuItem[]): number {
+  for (let i = 0; i < items.length; i += 1) {
+    if (!isContextMenuItemDisabled(items[i]!)) return i
+  }
+  return -1
+}
+
+export function findLastEnabledIndex(items: ContextMenuItem[]): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (!isContextMenuItemDisabled(items[i]!)) return i
+  }
+  return -1
+}
+
+export function findNextEnabledIndex(
+  items: ContextMenuItem[],
+  currentIndex: number,
+  direction: 1 | -1,
+): number {
+  const len = items.length
+  if (len === 0) return -1
+  const start = currentIndex < 0 || currentIndex >= len ? (direction === 1 ? -1 : len) : currentIndex
+  for (let step = 1; step <= len; step += 1) {
+    const idx = (start + direction * step + len * 2) % len
+    if (!isContextMenuItemDisabled(items[idx]!)) return idx
+  }
+  return -1
+}
+
+export function getContextMenuItemRole(
+  item: Extract<ContextMenuItem, { type: "item" }>,
+): "menuitem" | "menuitemcheckbox" {
+  return item.checked !== undefined ? "menuitemcheckbox" : "menuitem"
+}
+
+function captureTriggerElement(): HTMLElement | null {
+  if (typeof document === "undefined") return null
+  const active = document.activeElement as (HTMLElement & { closest?: (selector: string) => Element | null }) | null
+  if (!active || typeof active.focus !== "function") {
+    return menuState.value?.triggerElement ?? null
+  }
+  if (typeof active.closest === "function" && active.closest(".ctx-menu")) {
+    return menuState.value?.triggerElement ?? null
+  }
+  return active
+}
 
 function normalizeItems(items: ContextMenuItem[]): ContextMenuItem[] {
   const cleaned: ContextMenuItem[] = []
@@ -126,6 +180,7 @@ export function openContextMenuAt(x: number, y: number, items: ContextMenuItem[]
     menuState.value = null
     return
   }
+  const triggerElement = captureTriggerElement()
   if (bridgeAvailable()) {
     menuState.value = null
     const callbacks = new Map<string, () => void>()
@@ -141,7 +196,7 @@ export function openContextMenuAt(x: number, y: number, items: ContextMenuItem[]
         }
       })
       .catch(() => {
-        menuState.value = { x, y, items: normalized }
+        menuState.value = { x, y, items: normalized, triggerElement }
       })
     return
   }
@@ -149,6 +204,7 @@ export function openContextMenuAt(x: number, y: number, items: ContextMenuItem[]
     x,
     y,
     items: normalized,
+    triggerElement,
   }
 }
 
@@ -158,8 +214,17 @@ export function openContextMenu(event: MouseEvent, items: ContextMenuItem[]): vo
   openContextMenuAt(event.clientX, event.clientY, items)
 }
 
-export function closeContextMenu(): void {
+export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
+  const prev = menuState.value
   menuState.value = null
+  if (!options?.restoreFocus) return
+  const trigger = prev?.triggerElement
+  if (!trigger || !trigger.isConnected) return
+  const active = typeof document !== "undefined" ? (document.activeElement as (Element & { closest?: (selector: string) => Element | null }) | null) : null
+  if (active && typeof active.closest === "function" && active.closest('[role="dialog"]')) {
+    return
+  }
+  trigger.focus()
 }
 
 function clampRootPosition(x: number, y: number, width: number, height: number): { left: number; top: number } {
@@ -199,34 +264,199 @@ function clampSubmenuPosition(anchor: DOMRect, width: number, height: number): {
   return { left, top }
 }
 
+type OpenSubState = {
+  index: number
+  rect: DOMRect
+  focusNonce: number
+}
+
+function createMenuKeyDownHandler({
+  items,
+  activeIndex,
+  setActiveIndex,
+  itemRefs,
+  openSub,
+  setOpenSub,
+  clearSubCloseTimer,
+  isSubmenu,
+  onSelectItem,
+  onRequestClose,
+  onDismissMenu,
+}: {
+  items: ContextMenuItem[]
+  activeIndex: number
+  setActiveIndex: (index: number) => void
+  itemRefs: { current: Array<HTMLButtonElement | null> }
+  openSub: OpenSubState | null
+  setOpenSub: (next: OpenSubState | null) => void
+  clearSubCloseTimer: () => void
+  isSubmenu: boolean
+  onSelectItem: () => void
+  onRequestClose?: () => void
+  onDismissMenu: () => void
+}) {
+  const focusItemAt = (index: number) => {
+    setActiveIndex(index)
+    if (openSub && openSub.index !== index) {
+      clearSubCloseTimer()
+      setOpenSub(null)
+    }
+    itemRefs.current[index]?.focus()
+  }
+
+  const openSubmenuAt = (index: number) => {
+    const item = items[index]
+    if (!item || item.type !== "item") return
+    const hasSubmenu = Boolean(item.children && item.children.length > 0)
+    if (!hasSubmenu || isContextMenuItemDisabled(item)) return
+    const btn = itemRefs.current[index]
+    if (!btn) return
+    clearSubCloseTimer()
+    const nextNonce = openSub && openSub.index === index ? openSub.focusNonce + 1 : 1
+    setOpenSub({ index, rect: btn.getBoundingClientRect(), focusNonce: nextNonce })
+  }
+
+  return (event: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
+    if (event.isComposing) return
+    switch (event.key) {
+      case "ArrowDown": {
+        event.preventDefault()
+        event.stopPropagation()
+        const next = findNextEnabledIndex(items, activeIndex, 1)
+        if (next >= 0) focusItemAt(next)
+        break
+      }
+      case "ArrowUp": {
+        event.preventDefault()
+        event.stopPropagation()
+        const prev = findNextEnabledIndex(items, activeIndex, -1)
+        if (prev >= 0) focusItemAt(prev)
+        break
+      }
+      case "Home": {
+        event.preventDefault()
+        event.stopPropagation()
+        const first = findFirstEnabledIndex(items)
+        if (first >= 0) focusItemAt(first)
+        break
+      }
+      case "End": {
+        event.preventDefault()
+        event.stopPropagation()
+        const last = findLastEnabledIndex(items)
+        if (last >= 0) focusItemAt(last)
+        break
+      }
+      case "ArrowRight": {
+        event.preventDefault()
+        event.stopPropagation()
+        if (activeIndex >= 0) openSubmenuAt(activeIndex)
+        break
+      }
+      case "ArrowLeft": {
+        event.preventDefault()
+        event.stopPropagation()
+        if (isSubmenu) {
+          onRequestClose?.()
+        } else if (openSub) {
+          clearSubCloseTimer()
+          setOpenSub(null)
+        }
+        break
+      }
+      case "Escape": {
+        event.preventDefault()
+        event.stopPropagation()
+        if (isSubmenu) {
+          onRequestClose?.()
+        } else {
+          onDismissMenu()
+        }
+        break
+      }
+      case "Tab": {
+        event.stopPropagation()
+        onDismissMenu()
+        break
+      }
+      case "Enter":
+      case " ": {
+        event.preventDefault()
+        event.stopPropagation()
+        if (activeIndex < 0) return
+        const item = items[activeIndex]
+        if (!item || item.type !== "item" || isContextMenuItemDisabled(item)) return
+        const hasSubmenu = Boolean(item.children && item.children.length > 0)
+        if (hasSubmenu) {
+          openSubmenuAt(activeIndex)
+          return
+        }
+        if (item.onSelect) {
+          onSelectItem()
+          item.onSelect()
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+}
+
 function Submenu({
   items,
   anchorRect,
+  focusNonce,
   onSelectItem,
+  onRequestClose,
+  onDismissMenu,
   onMouseEnterMenu,
   onMouseLeaveMenu,
 }: {
   items: ContextMenuItem[]
   anchorRect: DOMRect
+  focusNonce: number
   onSelectItem: () => void
+  onRequestClose: () => void
+  onDismissMenu: () => void
   onMouseEnterMenu: () => void
   onMouseLeaveMenu: () => void
 }): JSX.Element {
   const subRef = useRef<HTMLDivElement>(null)
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const closeTimerRef = useRef<number>(0)
-  const [openSub, setOpenSub] = useState<{ index: number; rect: DOMRect } | null>(null)
-  const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
-    left: anchorRect.right - 4,
-    top: anchorRect.top - 5,
-  }))
+  const [activeIndex, setActiveIndex] = useState<number>(() => findFirstEnabledIndex(items))
+  const [openSub, setOpenSub] = useState<OpenSubState | null>(null)
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+  const lastFocusedNonceRef = useRef<number>(0)
 
   useLayoutEffect(() => {
     setOpenSub(null)
+    setActiveIndex(findFirstEnabledIndex(items))
+    lastFocusedNonceRef.current = 0
     const el = subRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
-    setPos(clampSubmenuPosition(anchorRect, rect.width, rect.height))
+    const clamped = clampSubmenuPosition(anchorRect, rect.width, rect.height)
+    const offsetParent = el.offsetParent as HTMLElement | null
+    const parentRect = offsetParent ? offsetParent.getBoundingClientRect() : null
+    setPos({
+      left: clamped.left - (parentRect?.left ?? 0),
+      top: clamped.top - (parentRect?.top ?? 0),
+    })
   }, [anchorRect, items])
+
+  useEffect(() => {
+    if (focusNonce <= 0 || !pos || lastFocusedNonceRef.current === focusNonce) return
+    lastFocusedNonceRef.current = focusNonce
+    const firstEnabled = findFirstEnabledIndex(items)
+    setActiveIndex(firstEnabled)
+    if (firstEnabled >= 0) {
+      itemRefs.current[firstEnabled]?.focus()
+    } else {
+      subRef.current?.focus()
+    }
+  }, [focusNonce, items, pos])
 
   useEffect(() => () => window.clearTimeout(closeTimerRef.current), [])
 
@@ -247,12 +477,32 @@ function Submenu({
   const openSubTarget = openSub ? items[openSub.index] : undefined
   const openSubChildren = openSubTarget?.type === "item" ? openSubTarget.children : undefined
 
+  const handleKeyDown = createMenuKeyDownHandler({
+    items,
+    activeIndex,
+    setActiveIndex,
+    itemRefs,
+    openSub,
+    setOpenSub,
+    clearSubCloseTimer,
+    isSubmenu: true,
+    onSelectItem,
+    onRequestClose,
+    onDismissMenu,
+  })
+
   return (
     <div
       ref={subRef}
       className="ctx-menu ctx-submenu"
       role="menu"
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      tabIndex={-1}
+      style={
+        pos
+          ? { left: `${pos.left}px`, top: `${pos.top}px` }
+          : { left: "0px", top: "0px", visibility: "hidden" as const }
+      }
+      onKeyDown={handleKeyDown}
       onMouseEnter={() => {
         clearSubCloseTimer()
         onMouseEnterMenu()
@@ -265,35 +515,66 @@ function Submenu({
     >
       {items.map((item, index) => {
         if (item.type === "separator") {
+          itemRefs.current[index] = null
           return <div key={`sep-${index}`} className="ctx-sep" role="separator" />
         }
         const hasSubmenu = Boolean(item.children && item.children.length > 0)
         const isSubOpen = openSub?.index === index
-        const disabled = item.disabled === true || (!hasSubmenu && !item.onSelect)
+        const disabled = isContextMenuItemDisabled(item)
+        const role = getContextMenuItemRole(item)
+        const tabIndex = disabled ? -1 : index === activeIndex ? 0 : -1
         const className = ["ctx-item", item.danger ? "danger" : "", isSubOpen ? "active" : ""].filter(Boolean).join(" ")
         return (
           <button
             key={`${item.label}-${index}`}
+            ref={(el) => {
+              itemRefs.current[index] = el
+            }}
             type="button"
-            role="menuitem"
+            role={role}
+            tabIndex={tabIndex}
+            aria-checked={item.checked !== undefined ? Boolean(item.checked) : undefined}
             aria-haspopup={hasSubmenu ? "menu" : undefined}
             aria-expanded={hasSubmenu ? isSubOpen : undefined}
             className={className}
             disabled={disabled}
+            onFocus={() => {
+              if (!disabled) setActiveIndex(index)
+            }}
             onMouseEnter={(event) => {
               clearSubCloseTimer()
-              if (disabled || !hasSubmenu) {
+              if (disabled) {
+                setOpenSub(null)
+                return
+              }
+              setActiveIndex(index)
+              if (!hasSubmenu) {
                 setOpenSub(null)
                 return
               }
               const rect = event.currentTarget.getBoundingClientRect()
-              setOpenSub({ index, rect })
+              setOpenSub((prev) =>
+                prev && prev.index === index ? { ...prev, rect } : { index, rect, focusNonce: 0 },
+              )
             }}
             onMouseLeave={() => {
               if (hasSubmenu) scheduleSubClose()
             }}
-            onClick={() => {
-              if (disabled || hasSubmenu || !item.onSelect) return
+            onClick={(event) => {
+              if (disabled) return
+              if (hasSubmenu) {
+                clearSubCloseTimer()
+                setActiveIndex(index)
+                if (isSubOpen && openSub && openSub.focusNonce > 0) {
+                  setOpenSub(null)
+                } else {
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  const nextNonce = openSub && openSub.index === index ? openSub.focusNonce + 1 : 1
+                  setOpenSub({ index, rect, focusNonce: nextNonce })
+                }
+                return
+              }
+              if (!item.onSelect) return
               onSelectItem()
               item.onSelect()
             }}
@@ -307,6 +588,10 @@ function Submenu({
               </span>
             ) : item.shortcut ? (
               <span className="ctx-item-right">{item.shortcut}</span>
+            ) : item.checked === true ? (
+              <span className="ctx-item-right" aria-hidden="true">
+                ✓
+              </span>
             ) : null}
           </button>
         )
@@ -315,7 +600,16 @@ function Submenu({
         <Submenu
           items={openSubChildren}
           anchorRect={openSub.rect}
+          focusNonce={openSub.focusNonce}
           onSelectItem={onSelectItem}
+          onRequestClose={() => {
+            const parentIndex = openSub.index
+            clearSubCloseTimer()
+            setOpenSub(null)
+            setActiveIndex(parentIndex)
+            itemRefs.current[parentIndex]?.focus()
+          }}
+          onDismissMenu={onDismissMenu}
           onMouseEnterMenu={() => {
             clearSubCloseTimer()
             onMouseEnterMenu()
@@ -333,19 +627,36 @@ function Submenu({
 export function GlobalContextMenu(): JSX.Element | null {
   const current = menuState.value
   const rootRef = useRef<HTMLDivElement>(null)
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const focusedMenuRef = useRef<MenuState | null>(null)
   const closeTimerRef = useRef<number>(0)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
-  const [openSub, setOpenSub] = useState<{ index: number; rect: DOMRect } | null>(null)
+  const [activeIndex, setActiveIndex] = useState<number>(-1)
+  const [openSub, setOpenSub] = useState<OpenSubState | null>(null)
 
   useLayoutEffect(() => {
     setOpenSub(null)
     if (!current || !rootRef.current) {
       setPos(null)
+      setActiveIndex(-1)
+      focusedMenuRef.current = null
       return
     }
+    setActiveIndex(findFirstEnabledIndex(current.items))
     const rect = rootRef.current.getBoundingClientRect()
     setPos(clampRootPosition(current.x, current.y, rect.width, rect.height))
   }, [current])
+
+  useEffect(() => {
+    if (!current || !pos || focusedMenuRef.current === current) return
+    focusedMenuRef.current = current
+    const firstEnabled = findFirstEnabledIndex(current.items)
+    if (firstEnabled >= 0) {
+      itemRefs.current[firstEnabled]?.focus()
+    } else {
+      rootRef.current?.focus()
+    }
+  }, [current, pos])
 
   useEffect(() => {
     if (!current) return
@@ -356,9 +667,11 @@ export function GlobalContextMenu(): JSX.Element | null {
     }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        const target = event.target as Node | null
+        if (target && rootRef.current?.contains(target)) return
         event.preventDefault()
         event.stopPropagation()
-        closeContextMenu()
+        closeContextMenu({ restoreFocus: true })
       }
     }
     const handleDismiss = () => {
@@ -403,47 +716,93 @@ export function GlobalContextMenu(): JSX.Element | null {
   const openSubTarget = openSub ? current.items[openSub.index] : undefined
   const openSubChildren = openSubTarget?.type === "item" ? openSubTarget.children : undefined
 
+  const handleDismissMenu = () => closeContextMenu({ restoreFocus: true })
+
+  const handleKeyDown = createMenuKeyDownHandler({
+    items: current.items,
+    activeIndex,
+    setActiveIndex,
+    itemRefs,
+    openSub,
+    setOpenSub,
+    clearSubCloseTimer,
+    isSubmenu: false,
+    onSelectItem: () => closeContextMenu(),
+    onDismissMenu: handleDismissMenu,
+  })
+
   return (
     <div
       ref={rootRef}
       className="ctx-menu"
       role="menu"
+      tabIndex={-1}
       style={rootStyle}
+      onKeyDown={handleKeyDown}
       onContextMenu={(event) => event.preventDefault()}
     >
       {current.items.map((item, index) => {
         if (item.type === "separator") {
+          itemRefs.current[index] = null
           return <div key={`sep-${index}`} className="ctx-sep" role="separator" />
         }
         const hasSubmenu = Boolean(item.children && item.children.length > 0)
         const isSubOpen = openSub?.index === index
-        const disabled = item.disabled === true || (!hasSubmenu && !item.onSelect)
+        const disabled = isContextMenuItemDisabled(item)
+        const role = getContextMenuItemRole(item)
+        const tabIndex = disabled ? -1 : index === activeIndex ? 0 : -1
         const className = ["ctx-item", item.danger ? "danger" : "", isSubOpen ? "active" : ""].filter(Boolean).join(" ")
 
         return (
           <button
             key={`${item.label}-${index}`}
+            ref={(el) => {
+              itemRefs.current[index] = el
+            }}
             type="button"
-            role="menuitem"
+            role={role}
+            tabIndex={tabIndex}
+            aria-checked={item.checked !== undefined ? Boolean(item.checked) : undefined}
             aria-haspopup={hasSubmenu ? "menu" : undefined}
             aria-expanded={hasSubmenu ? isSubOpen : undefined}
             className={className}
             disabled={disabled}
+            onFocus={() => {
+              if (!disabled) setActiveIndex(index)
+            }}
             onMouseEnter={(event) => {
               clearSubCloseTimer()
-              if (disabled || !hasSubmenu) {
+              if (disabled) {
+                setOpenSub(null)
+                return
+              }
+              setActiveIndex(index)
+              if (!hasSubmenu) {
                 setOpenSub(null)
                 return
               }
               const rect = event.currentTarget.getBoundingClientRect()
-              setOpenSub({ index, rect })
+              setOpenSub((prev) =>
+                prev && prev.index === index ? { ...prev, rect } : { index, rect, focusNonce: 0 },
+              )
             }}
             onMouseLeave={() => {
               if (hasSubmenu) scheduleSubClose()
             }}
-            onClick={() => {
+            onClick={(event) => {
               if (disabled) return
-              if (hasSubmenu) return
+              if (hasSubmenu) {
+                clearSubCloseTimer()
+                setActiveIndex(index)
+                if (isSubOpen && openSub && openSub.focusNonce > 0) {
+                  setOpenSub(null)
+                } else {
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  const nextNonce = openSub && openSub.index === index ? openSub.focusNonce + 1 : 1
+                  setOpenSub({ index, rect, focusNonce: nextNonce })
+                }
+                return
+              }
               closeContextMenu()
               item.onSelect?.()
             }}
@@ -457,6 +816,10 @@ export function GlobalContextMenu(): JSX.Element | null {
               </span>
             ) : item.shortcut ? (
               <span className="ctx-item-right">{item.shortcut}</span>
+            ) : item.checked === true ? (
+              <span className="ctx-item-right" aria-hidden="true">
+                ✓
+              </span>
             ) : null}
           </button>
         )
@@ -465,7 +828,16 @@ export function GlobalContextMenu(): JSX.Element | null {
         <Submenu
           items={openSubChildren}
           anchorRect={openSub.rect}
+          focusNonce={openSub.focusNonce}
           onSelectItem={() => closeContextMenu()}
+          onRequestClose={() => {
+            const parentIndex = openSub.index
+            clearSubCloseTimer()
+            setOpenSub(null)
+            setActiveIndex(parentIndex)
+            itemRefs.current[parentIndex]?.focus()
+          }}
+          onDismissMenu={handleDismissMenu}
           onMouseEnterMenu={clearSubCloseTimer}
           onMouseLeaveMenu={scheduleSubClose}
         />

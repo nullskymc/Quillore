@@ -17,6 +17,7 @@ import {
   standaloneMode,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { RadioGroup } from "./AriaPrimitives"
 import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
 
@@ -350,23 +351,23 @@ export function CommandPalette() {
             onInput={(event: TargetedEvent<HTMLInputElement>) => setInput(event.currentTarget.value)}
           />
           {!isCommandOnly ? (
-            <div className="segmented palette-modes" role="radiogroup" aria-label={t("searchModeAria")}>
-              {modes.map((entry) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === entry.id}
-                  className={mode === entry.id ? "segment active" : "segment"}
-                  onClick={() => {
-                    setMode(entry.id)
-                    inputRef.current?.focus()
-                  }}
-                >
-                  {t(entry.labelKey)}
-                </button>
-              ))}
-            </div>
+            <RadioGroup
+              label={t("searchModeAria")}
+              value={mode}
+              className="segmented palette-modes"
+              optionClassName="segment"
+              activeOptionClassName="segment active"
+              options={modes.map((entry) => ({
+                id: entry.id,
+                content: t(entry.labelKey),
+              }))}
+              onChange={(next, source) => {
+                setMode(next)
+                if (source === "pointer") {
+                  inputRef.current?.focus()
+                }
+              }}
+            />
           ) : null}
         </div>
 
@@ -378,11 +379,11 @@ export function CommandPalette() {
           ref={listRef}
         >
           {loading && entries.length === 0 ? (
-            <div className="palette-empty">{t("commandPaletteSearching")}</div>
+            <div className="palette-empty" role="status">{t("commandPaletteSearching")}</div>
           ) : error ? (
             <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (
-            <div className="palette-empty">{t("commandPaletteNoResults")}</div>
+            <div className="palette-empty" role="status">{t("commandPaletteNoResults")}</div>
           ) : (
             entries.map((entry, index) => {
               const isActive = index === safeActiveIndex

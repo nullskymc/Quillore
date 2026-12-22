@@ -16,7 +16,7 @@ import {
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
-import { compactNoteLabel } from "./CompanionPane"
+import { compactNoteLabel } from "./note-label"
 import { openContextMenuAt } from "./ContextMenu"
 import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
@@ -332,7 +332,7 @@ export function DeskInspector({
                     <RefreshIcon size={12} />
                     <span>{refreshing ? t("refreshMetaChecking") : t("refreshPublishedMeta")}</span>
                   </Button>
-                  {refreshNote ? <p className="icp-refresh-note">{refreshNote}</p> : null}
+                  {refreshNote ? <p className="icp-refresh-note" role="status">{refreshNote}</p> : null}
                   {refreshPreview ? (
                     <div className="icp-refresh-preview">
                       <div className="icp-refresh-head">

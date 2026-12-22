@@ -16,6 +16,7 @@ import type {
   SearchIndexProgress,
   SearchIndexStatus,
 } from "../../types"
+import { TabList, TabPanel } from "../AriaPrimitives"
 import {
   CheckIcon,
   CopyIcon,
@@ -158,68 +159,72 @@ export function SearchSection({
 
   return (
     <div className="settings-stack">
-      <div className="s-subtabs" role="tablist" aria-label={t("settingsSearch")}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "local"}
-          className={subTab === "local" ? "s-subtab active" : "s-subtab"}
-          onClick={() => setSubTab("local")}
-        >
-          <SparklesIcon size={14} />
-          <span>{t("searchTabLocal")}</span>
-          {localInstalled ? <span className="s-subtab-dot ok" aria-hidden="true" /> : null}
-        </button>
+      <TabList
+        idPrefix="settings-search"
+        label={t("settingsSearch")}
+        value={subTab}
+        className="s-subtabs"
+        tabClassName="s-subtab"
+        activeTabClassName="s-subtab active"
+        options={[
+          {
+            id: "local",
+            content: (
+              <>
+                <SparklesIcon size={14} />
+                <span>{t("searchTabLocal")}</span>
+                {localInstalled ? <span className="s-subtab-dot ok" aria-hidden="true" /> : null}
+              </>
+            ),
+          },
+          {
+            id: "client",
+            content: (
+              <>
+                <GlobeIcon size={14} />
+                <span>{t("searchTabClient")}</span>
+                {clientEnabled ? <span className="s-subtab-dot accent" aria-hidden="true" /> : null}
+              </>
+            ),
+          },
+          {
+            id: "host",
+            content: (
+              <>
+                <ServerIcon size={14} />
+                <span>{t("searchTabHost")}</span>
+                {hostRunning ? <span className="s-subtab-dot ok" aria-hidden="true" /> : null}
+              </>
+            ),
+          },
+        ]}
+        onChange={setSubTab}
+      />
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "client"}
-          className={subTab === "client" ? "s-subtab active" : "s-subtab"}
-          onClick={() => setSubTab("client")}
-        >
-          <GlobeIcon size={14} />
-          <span>{t("searchTabClient")}</span>
-          {clientEnabled ? <span className="s-subtab-dot accent" aria-hidden="true" /> : null}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "host"}
-          className={subTab === "host" ? "s-subtab active" : "s-subtab"}
-          onClick={() => setSubTab("host")}
-        >
-          <ServerIcon size={14} />
-          <span>{t("searchTabHost")}</span>
-          {hostRunning ? <span className="s-subtab-dot ok" aria-hidden="true" /> : null}
-        </button>
-      </div>
-
-      {subTab === "local" ? (
+      <TabPanel idPrefix="settings-search" tabId="local" active={subTab === "local"} className="settings-stack">
         <LocalModelTab
           locked={locked}
           isWindows={false}
           status={modelStatus}
           onStatusChange={onModelStatusChange}
         />
-      ) : null}
+      </TabPanel>
 
-      {subTab === "client" ? (
+      <TabPanel idPrefix="settings-search" tabId="client" active={subTab === "client"} className="settings-stack">
         <RemoteClientTab
           locked={locked}
           snapshot={remoteSnapshot}
           onSnapshotChange={onRemoteSnapshotChange}
         />
-      ) : null}
+      </TabPanel>
 
-      {subTab === "host" ? (
+      <TabPanel idPrefix="settings-search" tabId="host" active={subTab === "host"} className="settings-stack">
         <HostServiceTab
           locked={locked}
           snapshot={remoteSnapshot}
           onSnapshotChange={onRemoteSnapshotChange}
         />
-      ) : null}
+      </TabPanel>
     </div>
   )
 }
@@ -737,10 +742,13 @@ function RemoteClientTab({
               </label>
 
               <div className="s-form-grid-token" style={{ marginTop: "12px" }}>
-                <label className="s-field">
-                  <span className="s-field-label">{t("remoteTokenLabel")}</span>
+                <div className="s-field">
+                  <label htmlFor="remote-search-token" className="s-field-label">
+                    {t("remoteTokenLabel")}
+                  </label>
                   <div className="s-input-row">
                     <input
+                      id="remote-search-token"
                       type={revealToken ? "text" : "password"}
                       className="s-input mono"
                       value={tokenInput}
@@ -784,7 +792,7 @@ function RemoteClientTab({
                       </button>
                     ) : null}
                   </div>
-                </label>
+                </div>
 
                 <label className="s-field">
                   <span className="s-field-label">{t("remoteTimeoutLabel")}</span>
@@ -832,7 +840,7 @@ function RemoteClientTab({
             >
               {busy === "test" ? t("remoteTesting") : t("remoteTestConn")}
             </button>
-            <span className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
+            <span role="status" className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
               {dirty ? t("unsavedChanges") : savedNotice ? t("configSynced") : ""}
             </span>
           </div>

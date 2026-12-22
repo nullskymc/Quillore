@@ -52,6 +52,7 @@ public sealed class BoundedFileStreamTests : IDisposable
         Assert.Equal(200, resp.StatusCode);
         Assert.Equal("OK", resp.ReasonPhrase);
         Assert.Equal(4096, resp.ContentLength);
+        Assert.Contains("Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range", resp.Headers);
         Assert.Contains("Content-Type: application/pdf", resp.Headers);
         Assert.Contains("Accept-Ranges: bytes", resp.Headers);
         Assert.Contains("Content-Length: 4096", resp.Headers);
@@ -75,6 +76,7 @@ public sealed class BoundedFileStreamTests : IDisposable
         Assert.Equal(206, resp.StatusCode);
         Assert.Equal("Partial Content", resp.ReasonPhrase);
         Assert.Equal(1500, resp.ContentLength);
+        Assert.Contains("Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range", resp.Headers);
         Assert.Contains("Content-Length: 1500", resp.Headers);
         Assert.Contains("Content-Range: bytes 1000-2499/10000", resp.Headers);
         Assert.NotNull(resp.Stream);
@@ -131,6 +133,7 @@ public sealed class BoundedFileStreamTests : IDisposable
         using var resp = AssetRangeResponse.PrepareFileResponse(path, "GET", "bytes=300-400", "application/pdf", origin);
         Assert.Equal(416, resp.StatusCode);
         Assert.Equal("Range Not Satisfiable", resp.ReasonPhrase);
+        Assert.Contains("Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range", resp.Headers);
         Assert.Contains("Content-Range: bytes */256", resp.Headers);
         Assert.Null(resp.Stream);
     }
@@ -144,12 +147,14 @@ public sealed class BoundedFileStreamTests : IDisposable
         using var resp = AssetRangeResponse.PrepareFileResponse(path, "HEAD", null, "application/pdf", origin);
         Assert.Equal(200, resp.StatusCode);
         Assert.Equal(2048, resp.ContentLength);
+        Assert.Contains("Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range", resp.Headers);
         Assert.Contains("Content-Length: 2048", resp.Headers);
         Assert.Null(resp.Stream);
 
         using var rangeHead = AssetRangeResponse.PrepareFileResponse(path, "HEAD", "bytes=0-1023", "application/pdf", origin);
         Assert.Equal(206, rangeHead.StatusCode);
         Assert.Equal(1024, rangeHead.ContentLength);
+        Assert.Contains("Access-Control-Expose-Headers: Accept-Ranges, Content-Length, Content-Range", rangeHead.Headers);
         Assert.Contains("Content-Range: bytes 0-1023/2048", rangeHead.Headers);
         Assert.Null(rangeHead.Stream);
     }

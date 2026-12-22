@@ -56,7 +56,7 @@ export default defineConfig(({ command }) => ({
     outDir: "dist",
     emptyOutDir: true,
     target: "safari18",
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     modulePreload: { polyfill: false },
     assetsInlineLimit: 0,
   },

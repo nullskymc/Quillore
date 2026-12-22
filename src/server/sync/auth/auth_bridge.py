@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 AUTH_GOOGLE_PATH = "/auth/google"
 HEALTH_PATH = "/health"
 JWT_TTL_SECONDS = 3600
+MAX_BODY = 8 * 1024
 RATE_LIMIT = 30
 RATE_WINDOW = 60.0
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
@@ -86,12 +87,19 @@ def fetch_json(url: str, headers: dict[str, str] | None = None, timeout: float =
         return err.code, body
 
 
+def parse_allowed_client_ids(raw: str) -> set[str]:
+    return {c.strip() for c in raw.split(",") if c.strip()}
+
+
 def verify_google_access_token(
     access_token: str,
     allowed_client_ids: set[str],
     tokeninfo_url: str,
     drive_about_url: str,
 ) -> tuple[dict | None, str | None]:
+    if not allowed_client_ids:
+        return None, "allowed_client_ids_not_configured"
+
     qs = urllib.parse.urlencode({"access_token": access_token})
     status, info = fetch_json(f"{tokeninfo_url}?{qs}")
     if status != 200:
@@ -108,10 +116,13 @@ def verify_google_access_token(
     if DRIVE_FILE_SCOPE not in scopes:
         return None, "missing_drive_file_scope"
 
-    if allowed_client_ids:
-        aud = str(info.get("aud") or info.get("azp") or "").strip()
-        if aud not in allowed_client_ids:
-            return None, "client_id_not_allowed"
+    aud = str(info.get("aud") or "").strip()
+    azp = str(info.get("azp") or "").strip()
+    primary_client_id = aud or azp
+    if not primary_client_id or primary_client_id not in allowed_client_ids:
+        return None, "client_id_not_allowed"
+    if azp and azp not in allowed_client_ids:
+        return None, "client_id_not_allowed"
 
     about_status, about = fetch_json(
         drive_about_url,
@@ -181,6 +192,26 @@ def make_handler(
             if not limiter.allow(ip):
                 self.send_json(429, {"error": "rate_limited"})
                 return
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self.send_json(415, {"error": "unsupported_media_type"})
+                return
+            if self.headers.get("Transfer-Encoding"):
+                self.send_json(411, {"error": "length_required"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_json(400, {"error": "invalid_content_length"})
+                return
+            if length < 0:
+                self.send_json(400, {"error": "invalid_content_length"})
+                return
+            if length > MAX_BODY:
+                self.send_json(413, {"error": "payload_too_large"})
+                return
+            if length > 0:
+                self.rfile.read(length)
             auth_header = self.headers.get("Authorization", "")
             if not auth_header.lower().startswith("bearer "):
                 self.send_json(401, {"error": "missing_bearer_token"})
@@ -203,7 +234,13 @@ def make_handler(
                 return
 
             if err or not identity:
-                self.send_json(401, {"error": err or "unauthorized"})
+                if err == "client_id_not_allowed":
+                    status_code = 403
+                elif err == "allowed_client_ids_not_configured":
+                    status_code = 500
+                else:
+                    status_code = 401
+                self.send_json(status_code, {"error": err or "unauthorized"})
                 return
 
             now = int(time.time())
@@ -231,19 +268,25 @@ def make_handler(
     return Handler
 
 
-def main() -> None:
-    jwt_secret = os.environ.get("PGRST_JWT_SECRET", "").strip()
+def load_config(env: dict[str, str] | os._Environ[str] = os.environ) -> tuple[str, set[str], str, str, str, int]:
+    jwt_secret = env.get("PGRST_JWT_SECRET", "").strip()
     if not jwt_secret:
         raise SystemExit("PGRST_JWT_SECRET is required")
-    allowed_raw = os.environ.get("ALLOWED_GOOGLE_CLIENT_IDS", "").strip()
-    allowed_client_ids = {c.strip() for c in allowed_raw.split(",") if c.strip()}
-    tokeninfo_url = os.environ.get("GOOGLE_TOKENINFO_URL", "https://www.googleapis.com/oauth2/v3/tokeninfo")
-    drive_about_url = os.environ.get(
+    allowed_client_ids = parse_allowed_client_ids(env.get("ALLOWED_GOOGLE_CLIENT_IDS", ""))
+    if not allowed_client_ids:
+        raise SystemExit("ALLOWED_GOOGLE_CLIENT_IDS is required")
+    tokeninfo_url = env.get("GOOGLE_TOKENINFO_URL", "https://www.googleapis.com/oauth2/v3/tokeninfo")
+    drive_about_url = env.get(
         "GOOGLE_DRIVE_ABOUT_URL",
         "https://www.googleapis.com/drive/v3/about?fields=user(permissionId,emailAddress,displayName)",
     )
-    host = os.environ.get("AUTH_HOST", "0.0.0.0")
-    port = int(os.environ.get("AUTH_PORT", "3457"))
+    host = env.get("AUTH_HOST", "0.0.0.0")
+    port = int(env.get("AUTH_PORT", "3457"))
+    return jwt_secret, allowed_client_ids, tokeninfo_url, drive_about_url, host, port
+
+
+def main() -> None:
+    jwt_secret, allowed_client_ids, tokeninfo_url, drive_about_url, host, port = load_config()
 
     server = ThreadingHTTPServer(
         (host, port),

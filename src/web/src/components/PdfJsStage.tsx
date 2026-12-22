@@ -3,27 +3,42 @@ import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
 import { t } from "../i18n"
+import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import {
+  clearActivePdfController,
+  createPdfJsController,
+  setActivePdfController,
+  type PdfViewOptionsPatch,
+  type PdfZoomCommand,
+} from "../lib/pdfController"
+import {
   clampScale,
   clientRectsToPdfPointRects,
+  computeFitPageScale,
   computeFitWidthScale,
   computeRenderWindow,
+  createNavigationHistory,
   findMatchesAcrossPages,
   formatZoomPercent,
   MAX_PDF_SCALE,
   MIN_PDF_SCALE,
   normalizePdfOutline,
+  normalizeRotation,
   pickActivePage,
+  recordHistoryJump,
+  stepHistoryBack,
+  stepHistoryForward,
   stepMatchIndex,
   stepScale,
+  type PdfNavigationHistory,
   type PdfOutlineItem,
   type PdfPageTextEntry,
   type PdfSearchMatch,
 } from "../lib/pdfJsHelpers"
 import { pdfPointsToUnitRects, unitRectToViewportPx } from "../lib/pdfMode"
-import type { PdfFindResult, PdfStateEvent } from "../types"
+import type { PaperTone, PdfDisplayMode, PdfFindResult, PdfStateEvent, PdfZoomMode } from "../types"
 
 type PdfJsStageProps = {
   attachmentKey: string
@@ -33,6 +48,8 @@ type PdfJsStageProps = {
   findQuery: string
   annotations: PdfAnnotation[]
   highlightColor?: string
+  outlineOpen?: boolean
+  onOutlineOpenChange?: (open: boolean) => void
   onStateChange: (state: PdfStateEvent) => void
   onFindResult: (result: PdfFindResult) => void
   onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
@@ -102,9 +119,11 @@ type PdfJsPageProps = {
   doc: any
   pageNum: number
   scale: number
+  rotation: 0 | 90 | 180 | 270
   shouldRender: boolean
   defaultDims: PageDimensions
   annotations: PdfAnnotation[]
+  focusedAnnotationKey: string | null
   findQuery: string
   activeMatchIndexInPage: number | null
   onMeasured: (pageNum: number, dims: PageDimensions) => void
@@ -117,9 +136,11 @@ function PdfJsPage({
   doc,
   pageNum,
   scale,
+  rotation,
   shouldRender,
   defaultDims,
   annotations,
+  focusedAnnotationKey,
   findQuery,
   activeMatchIndexInPage,
   onMeasured,
@@ -132,8 +153,11 @@ function PdfJsPage({
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
   const [rendered, setRendered] = useState(false)
 
-  const viewportWidth = Math.max(1, Math.round(dims.pdfWidth * scale))
-  const viewportHeight = Math.max(1, Math.round(dims.pdfHeight * scale))
+  const rotated = rotation === 90 || rotation === 270
+  const displayPdfWidth = rotated ? dims.pdfHeight : dims.pdfWidth
+  const displayPdfHeight = rotated ? dims.pdfWidth : dims.pdfHeight
+  const viewportWidth = Math.max(1, Math.round(displayPdfWidth * scale))
+  const viewportHeight = Math.max(1, Math.round(displayPdfHeight * scale))
 
   useEffect(() => {
     if (!shouldRender || !doc || !pdfjs) {
@@ -153,7 +177,7 @@ function PdfJsPage({
         setDims(nextDims)
         onMeasured(pageNum, nextDims)
 
-        const viewport = page.getViewport({ scale })
+        const viewport = page.getViewport({ scale, rotation })
         const canvas = canvasRef.current
         if (!canvas || cancelled) return
         const ctx = canvas.getContext("2d")
@@ -211,7 +235,7 @@ function PdfJsPage({
         // ignore cancellation errors
       }
     }
-  }, [shouldRender, doc, pdfjs, pageNum, scale])
+  }, [shouldRender, doc, pdfjs, pageNum, scale, rotation])
 
   useEffect(() => {
     const textEl = textLayerRef.current
@@ -284,7 +308,11 @@ function PdfJsPage({
                 return (
                   <div
                     key={ann.key + "-" + idx}
-                    className="pdf-js-highlight"
+                    data-annotation-key={ann.key}
+                    className={
+                      "pdf-js-highlight" +
+                      (focusedAnnotationKey === ann.key ? " is-focused" : "")
+                    }
                     title={ann.text || undefined}
                     style={{
                       position: "absolute",
@@ -366,6 +394,8 @@ export function PdfJsStage({
   findQuery: externalFindQuery,
   annotations,
   highlightColor: initialHighlightColor,
+  outlineOpen: controlledOutlineOpen,
+  onOutlineOpenChange,
   onStateChange,
   onFindResult,
   onSelectRect,
@@ -379,6 +409,9 @@ export function PdfJsStage({
   const textExtractPromiseRef = useRef<Promise<PdfPageTextEntry[]> | null>(null)
   const docRef = useRef<any>(null)
   const pdfjsRef = useRef<any>(null)
+  const pendingPageRef = useRef<number | null>(null)
+  const pendingAnnotationKeyRef = useRef<string | null>(null)
+  const focusTimerRef = useRef<number | null>(null)
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading")
   const [errorMsg, setErrorMsg] = useState("")
@@ -386,12 +419,28 @@ export function PdfJsStage({
   const [currentPage, setCurrentPage] = useState(Math.max(1, initialPage))
   const [pageInput, setPageInput] = useState(String(Math.max(1, initialPage)))
   const [defaultDims, setDefaultDims] = useState<PageDimensions>({ pdfWidth: 612, pdfHeight: 792 })
-  const [fitWidth, setFitWidth] = useState(true)
+  const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
   const [scale, setScale] = useState(() => clampScale(initialScaleProp || 1))
+  const [displayMode, setDisplayMode] = useState<PdfDisplayMode>("single")
+  const [autoCrop, setAutoCrop] = useState(false)
+  const [paperTone, setPaperTone] = useState<PaperTone>("warmMatte")
+  const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(0)
+  const [areaSelectMode, setAreaSelectMode] = useState(false)
+  const [navHistory, setNavHistory] = useState<PdfNavigationHistory>(() => createNavigationHistory())
+  const [focusedAnnotationKey, setFocusedAnnotationKey] = useState<string | null>(null)
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([Math.max(1, initialPage)]))
 
   const [outline, setOutline] = useState<PdfOutlineItem[]>([])
-  const [outlineOpen, setOutlineOpen] = useState(false)
+  const [internalOutlineOpen, setInternalOutlineOpen] = useState(false)
+  const outlineOpen = controlledOutlineOpen ?? internalOutlineOpen
+  const setOutlineOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(outlineOpen) : next
+      if (onOutlineOpenChange) onOutlineOpenChange(resolved)
+      else setInternalOutlineOpen(resolved)
+    },
+    [outlineOpen, onOutlineOpenChange],
+  )
 
   const [localFindQuery, setLocalFindQuery] = useState(externalFindQuery)
   const [matches, setMatches] = useState<PdfSearchMatch[]>([])
@@ -401,6 +450,27 @@ export function PdfJsStage({
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null)
   const [selectedColor, setSelectedColor] = useState<string>(initialHighlightColor || ZOTERO_COLORS[0])
   const [savingHighlight, setSavingHighlight] = useState(false)
+
+  const stateRef = useRef({
+    status,
+    pageCount,
+    currentPage,
+    defaultDims,
+    rotation,
+    displayMode,
+    annotations,
+    navHistory,
+  })
+  stateRef.current = {
+    status,
+    pageCount,
+    currentPage,
+    defaultDims,
+    rotation,
+    displayMode,
+    annotations,
+    navHistory,
+  }
 
   useEffect(() => {
     if (initialHighlightColor) setSelectedColor(initialHighlightColor)
@@ -414,10 +484,28 @@ export function PdfJsStage({
     setPageInput(String(currentPage))
   }, [currentPage])
 
+  const computeEffectiveDims = useCallback((pageNum: number, rot: 0 | 90 | 180 | 270): PageDimensions => {
+    const raw = pageDimsRef.current.get(pageNum) ?? stateRef.current.defaultDims
+    return rot === 90 || rot === 270
+      ? { pdfWidth: raw.pdfHeight, pdfHeight: raw.pdfWidth }
+      : raw
+  }, [])
+
   const scrollToPage = useCallback(
-    (targetPage: number, behavior: ScrollBehavior = "smooth") => {
-      if (pageCount <= 0) return
-      const clamped = Math.min(pageCount, Math.max(1, Math.floor(targetPage)))
+    (
+      targetPage: number,
+      behavior: ScrollBehavior = "smooth",
+      opts?: { recordHistory?: boolean },
+    ) => {
+      const { pageCount: total, currentPage: fromPage } = stateRef.current
+      if (total <= 0) {
+        pendingPageRef.current = targetPage
+        return
+      }
+      const clamped = Math.min(total, Math.max(1, Math.floor(targetPage)))
+      if (opts?.recordHistory !== false && clamped !== fromPage) {
+        setNavHistory((prev) => recordHistoryJump(prev, fromPage, clamped))
+      }
       setCurrentPage(clamped)
       setVisiblePages((prev) => {
         const next = new Set(prev)
@@ -429,8 +517,115 @@ export function PdfJsStage({
         el.scrollIntoView({ behavior, block: "start" })
       }
     },
-    [pageCount],
+    [],
   )
+
+  const focusAnnotationByKey = useCallback(
+    (key: string) => {
+      const { status: currentStatus, annotations: list } = stateRef.current
+      if (currentStatus !== "ready") {
+        pendingAnnotationKeyRef.current = key
+        return
+      }
+      const match = list.find((a) => a.key === key)
+      if (!match) return
+      const targetPage = match.pageIndex + 1
+      scrollToPage(targetPage, "smooth", { recordHistory: true })
+      setFocusedAnnotationKey(key)
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current)
+      }
+      focusTimerRef.current = window.setTimeout(() => {
+        setFocusedAnnotationKey((curr) => (curr === key ? null : curr))
+        focusTimerRef.current = null
+      }, 2400)
+      requestAnimationFrame(() => {
+        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key
+        const el = viewportRef.current?.querySelector<HTMLElement>(`[data-annotation-key="${escaped}"]`)
+        el?.scrollIntoView({ behavior: "smooth", block: "center" })
+      })
+    },
+    [scrollToPage],
+  )
+
+  // Register unified PdfController for this PdfJsStage instance
+  useEffect(() => {
+    const controller = createPdfJsController({
+      goToPage: (page) => {
+        scrollToPage(page, "smooth", { recordHistory: true })
+      },
+      zoom: (command: PdfZoomCommand) => {
+        if ("action" in command) {
+          setZoomMode("manual")
+          setScale((s) => stepScale(s, command.action))
+          return
+        }
+        if (command.mode === "actual") {
+          setZoomMode("manual")
+          setScale(1)
+          return
+        }
+        setZoomMode(command.mode)
+        const el = viewportRef.current
+        if (el) {
+          const { currentPage: page, rotation: rot, displayMode: mode } = stateRef.current
+          const dims = computeEffectiveDims(page, rot)
+          const availW = mode === "twoUp" ? Math.max(160, (el.clientWidth - 64) / 2) : el.clientWidth
+          if (command.mode === "fit-width") {
+            setScale(computeFitWidthScale(availW, dims.pdfWidth))
+          } else {
+            setScale(computeFitPageScale(availW, el.clientHeight, dims.pdfWidth, dims.pdfHeight))
+          }
+        }
+      },
+      setViewOptions: (options: PdfViewOptionsPatch) => {
+        if (options.displayMode === "single" || options.displayMode === "twoUp") {
+          setDisplayMode(options.displayMode)
+        }
+        if (typeof options.autoCrop === "boolean") {
+          setAutoCrop(options.autoCrop)
+        }
+        if (
+          options.paperTone === "warmMatte" ||
+          options.paperTone === "pureWhite" ||
+          options.paperTone === "smartDark"
+        ) {
+          setPaperTone(options.paperTone)
+        }
+        if (typeof options.rotateDelta === "number" && Number.isFinite(options.rotateDelta)) {
+          setRotation((prev) => normalizeRotation(prev + options.rotateDelta!))
+        }
+        if (typeof options.areaSelectMode === "boolean") {
+          setAreaSelectMode(options.areaSelectMode)
+        }
+      },
+      focusAnnotation: (key: string) => {
+        focusAnnotationByKey(key)
+      },
+      goBack: () => {
+        const { navHistory: hist, currentPage: curr } = stateRef.current
+        const stepped = stepHistoryBack(hist, curr)
+        if (stepped.targetPage === null) return
+        setNavHistory(stepped.history)
+        scrollToPage(stepped.targetPage, "smooth", { recordHistory: false })
+      },
+      goForward: () => {
+        const { navHistory: hist, currentPage: curr } = stateRef.current
+        const stepped = stepHistoryForward(hist, curr)
+        if (stepped.targetPage === null) return
+        setNavHistory(stepped.history)
+        scrollToPage(stepped.targetPage, "smooth", { recordHistory: false })
+      },
+    })
+    setActivePdfController(controller)
+    return () => {
+      clearActivePdfController(controller)
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current)
+        focusTimerRef.current = null
+      }
+    }
+  }, [computeEffectiveDims, focusAnnotationByKey, scrollToPage])
 
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
@@ -442,6 +637,10 @@ export function PdfJsStage({
     setMatches([])
     setActiveMatchIdx(-1)
     setPendingSelection(null)
+    setNavHistory(createNavigationHistory())
+    setFocusedAnnotationKey(null)
+    pendingPageRef.current = null
+    pendingAnnotationKeyRef.current = null
     pageTextsRef.current = null
     textExtractPromiseRef.current = null
     pageDimsRef.current.clear()
@@ -503,10 +702,22 @@ export function PdfJsStage({
 
         if (!cancelled) {
           setStatus("ready")
-          if (clamped > 1) {
+          const target = pendingPageRef.current ?? clamped
+          pendingPageRef.current = null
+          const targetClamped = Math.min(Math.max(1, Math.floor(target)), pdf.numPages)
+          if (targetClamped !== clamped) {
+            setCurrentPage(targetClamped)
+            setVisiblePages(new Set([targetClamped]))
+          }
+          if (targetClamped > 1) {
             requestAnimationFrame(() => {
-              slotElementsRef.current.get(clamped)?.scrollIntoView({ behavior: "auto", block: "start" })
+              slotElementsRef.current.get(targetClamped)?.scrollIntoView({ behavior: "auto", block: "start" })
             })
+          }
+          if (pendingAnnotationKeyRef.current) {
+            const key = pendingAnnotationKeyRef.current
+            pendingAnnotationKeyRef.current = null
+            requestAnimationFrame(() => focusAnnotationByKey(key))
           }
         }
       } catch (err) {
@@ -526,20 +737,25 @@ export function PdfJsStage({
     }
   }, [attachmentKey])
 
-  // Keep fit-width synced with viewport container resizes
+  // Keep fit-width / fit-page synced with viewport container resizes
   useEffect(() => {
-    if (!fitWidth || status !== "ready") return
+    if ((zoomMode !== "fit-width" && zoomMode !== "fit-page") || status !== "ready") return
     const el = viewportRef.current
     if (!el) return
     const updateFit = () => {
-      const refDims = pageDimsRef.current.get(currentPage) ?? defaultDims
-      setScale(computeFitWidthScale(el.clientWidth, refDims.pdfWidth))
+      const dims = computeEffectiveDims(currentPage, rotation)
+      const availW = displayMode === "twoUp" ? Math.max(160, (el.clientWidth - 64) / 2) : el.clientWidth
+      if (zoomMode === "fit-width") {
+        setScale(computeFitWidthScale(availW, dims.pdfWidth))
+      } else {
+        setScale(computeFitPageScale(availW, el.clientHeight, dims.pdfWidth, dims.pdfHeight))
+      }
     }
     updateFit()
     const observer = new ResizeObserver(updateFit)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [fitWidth, status, defaultDims, currentPage])
+  }, [zoomMode, status, defaultDims, currentPage, rotation, displayMode, computeEffectiveDims])
 
   // Emit state updates to parent PdfView
   useEffect(() => {
@@ -548,17 +764,29 @@ export function PdfJsStage({
       currentPage,
       pageCount,
       scale,
-      fitMode: fitWidth,
-      zoomMode: fitWidth ? "fit-width" : "manual",
-      canGoBack: currentPage > 1,
-      canGoForward: currentPage < pageCount,
-      autoCrop: false,
-      paperTone: "warmMatte",
-      displayMode: "single",
-      areaSelectMode: false,
-      rotation: 0,
+      fitMode: zoomMode !== "manual",
+      zoomMode,
+      canGoBack: navHistory.back.length > 0,
+      canGoForward: navHistory.forward.length > 0,
+      autoCrop,
+      paperTone,
+      displayMode,
+      areaSelectMode,
+      rotation,
     })
-  }, [status, currentPage, pageCount, scale, fitWidth])
+  }, [
+    status,
+    currentPage,
+    pageCount,
+    scale,
+    zoomMode,
+    navHistory,
+    autoCrop,
+    paperTone,
+    displayMode,
+    areaSelectMode,
+    rotation,
+  ])
 
   // IntersectionObserver for lazy page rendering & live current-page tracking
   useEffect(() => {
@@ -598,17 +826,24 @@ export function PdfJsStage({
     return () => observer.disconnect()
   }, [status, pageCount, scale])
 
-  // Ctrl+F / Cmd+F keyboard shortcut to focus toolbar search input
+  // Ctrl+F / Cmd+F keyboard shortcut and reader topbar find event to focus toolbar search input
   useEffect(() => {
+    const focusFind = () => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault()
-        findInputRef.current?.focus()
-        findInputRef.current?.select()
+        focusFind()
       }
     }
     window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
+    window.addEventListener("quillore:pdf-find", focusFind)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("quillore:pdf-find", focusFind)
+    }
   }, [])
 
   // Extract all page texts once on demand for full-document Find
@@ -677,6 +912,13 @@ export function PdfJsStage({
       window.clearTimeout(timer)
     }
   }, [localFindQuery, status, ensureAllPageTexts])
+
+  useEffect(() => {
+    const q = localFindQuery.trim()
+    if (!q || status !== "ready" || searching) return
+    const message = matches.length > 0 ? `${activeMatchIdx + 1} / ${matches.length}` : t("findNoMatches")
+    announcePolite(message, ANNOUNCE_DEBOUNCE_MS)
+  }, [localFindQuery, status, searching, matches.length, activeMatchIdx])
 
   const stepFind = (direction: "next" | "prev") => {
     if (matches.length === 0) return
@@ -760,7 +1002,14 @@ export function PdfJsStage({
   }
 
   return (
-    <div className="pdf-js-stage" data-renderer="pdfjs">
+    <div
+      className="pdf-js-stage"
+      data-renderer="pdfjs"
+      data-paper-tone={paperTone}
+      data-display-mode={displayMode}
+      data-auto-crop={autoCrop ? "true" : "false"}
+      data-area-select={areaSelectMode ? "true" : "false"}
+    >
       <div className="pdf-js-toolbar" role="toolbar" aria-label="PDF controls">
         <div className="pdf-js-toolbar-group">
           <button
@@ -821,7 +1070,7 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={scale <= MIN_PDF_SCALE}
             onClick={() => {
-              setFitWidth(false)
+              setZoomMode("manual")
               setScale((s) => stepScale(s, "out"))
             }}
             title="Zoom out"
@@ -835,7 +1084,7 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={scale >= MAX_PDF_SCALE}
             onClick={() => {
-              setFitWidth(false)
+              setZoomMode("manual")
               setScale((s) => stepScale(s, "in"))
             }}
             title="Zoom in"
@@ -845,9 +1094,9 @@ export function PdfJsStage({
           </button>
           <button
             type="button"
-            className={"pdf-js-btn" + (fitWidth ? " is-active" : "")}
-            aria-pressed={fitWidth}
-            onClick={() => setFitWidth((f) => !f)}
+            className={"pdf-js-btn" + (zoomMode === "fit-width" ? " is-active" : "")}
+            aria-pressed={zoomMode === "fit-width"}
+            onClick={() => setZoomMode((m) => (m === "fit-width" ? "manual" : "fit-width"))}
             title="Fit to page width"
           >
             Fit Width
@@ -926,7 +1175,7 @@ export function PdfJsStage({
       </div>
 
       {status === "error" ? (
-        <div className="pdf-status-inline">{errorMsg || "Unable to render PDF"}</div>
+        <div className="pdf-status-inline" role="alert">{errorMsg || "Unable to render PDF"}</div>
       ) : (
         <div className="pdf-js-body">
           {outlineOpen ? (
@@ -957,7 +1206,7 @@ export function PdfJsStage({
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (
-              <div className="pdf-status-inline">Loading PDF…</div>
+              <div className="pdf-status-inline" role="status">Loading PDF…</div>
             ) : (
               Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
                 <PdfJsPage
@@ -966,9 +1215,11 @@ export function PdfJsStage({
                   doc={docRef.current}
                   pageNum={p}
                   scale={scale}
+                  rotation={rotation}
                   shouldRender={renderedPages.has(p)}
                   defaultDims={pageDimsRef.current.get(p) ?? defaultDims}
                   annotations={annotationsByPage.get(p) ?? []}
+                  focusedAnnotationKey={focusedAnnotationKey}
                   findQuery={localFindQuery}
                   activeMatchIndexInPage={activeMatch?.page === p ? activeMatch.indexInPage : null}
                   onMeasured={handleMeasured}

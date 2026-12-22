@@ -37,13 +37,15 @@ export function HighlightColorPicker({
             key={option.hex}
             type="button"
             className={isSelected ? `${swatchClassName} ${selectedSwatchClassName}` : swatchClassName}
-            style={{ backgroundColor: option.hex }}
+            style={{ "--swatch-color": option.hex } as Record<string, string>}
             aria-label={swatchLabel}
             title={swatchLabel}
             aria-pressed={isSelected}
             disabled={disabled}
             onClick={() => onSelect(option.hex)}
-          />
+          >
+            <span className="pdf-js-swatch-dot" style={{ backgroundColor: option.hex }} aria-hidden="true" />
+          </button>
         )
       })}
     </div>
