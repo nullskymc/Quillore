@@ -70,6 +70,7 @@ public static class ProxySettings
         var handler = new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
         };
 
         if (string.Equals(normalizedProxy, "direct", StringComparison.OrdinalIgnoreCase))
