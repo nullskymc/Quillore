@@ -1,4 +1,4 @@
-import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
+import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
 import { useEffect, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -10,6 +10,7 @@ import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
 import {
+  CloseIcon,
   ExternalIcon,
   InfoIcon,
   NoteIcon,
@@ -39,6 +40,9 @@ export function CompanionPane({
   attachmentKey,
   currentPage = null,
   width = COMPANION_WIDTH_DEFAULT,
+  open,
+  isDrawer = false,
+  onClose,
   onJumpPage,
   onFocusAnnotation,
 }: {
@@ -46,10 +50,13 @@ export function CompanionPane({
   attachmentKey: string | null
   currentPage?: number | null
   width?: number
+  open?: boolean
+  isDrawer?: boolean
+  onClose?: () => void
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
 }) {
-  const isOpen = companionOpen.value
+  const isOpen = open ?? companionOpen.value
   const activeTab = companionTab.value
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
@@ -139,7 +146,14 @@ export function CompanionPane({
   const extEntry = primaryExternalEntry(item)
 
   return (
-    <aside className="companion-pane" style={{ width: `${width}px` }} aria-label={t("companionToggle")}>
+    <aside
+      className={isDrawer ? "companion-pane is-drawer" : "companion-pane"}
+      style={{ width: `${width}px` }}
+      role={isDrawer ? "dialog" : undefined}
+      aria-modal={isDrawer ? true : undefined}
+      aria-label={t("companionToggle")}
+      tabIndex={isDrawer ? -1 : undefined}
+    >
       <div className="companion-tabs">
         <SegmentedControl.Root
           size="1"
@@ -161,6 +175,20 @@ export function CompanionPane({
             </span>
           </SegmentedControl.Item>
         </SegmentedControl.Root>
+        {isDrawer && onClose ? (
+          <IconButton
+            type="button"
+            size="1"
+            variant="ghost"
+            color="gray"
+            className="companion-drawer-close"
+            title={`${t("close")} (Esc)`}
+            aria-label={t("close")}
+            onClick={onClose}
+          >
+            <CloseIcon size={14} />
+          </IconButton>
+        ) : null}
       </div>
 
       {activeTab === "notes" ? (
