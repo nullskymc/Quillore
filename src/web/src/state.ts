@@ -200,6 +200,17 @@ export const deskInspectorRatio = signal<number>(
 )
 export const deskActiveKey = signal<string | null>(null)
 export const deskOrderedKeys = signal<string[]>([])
+export const deskOrderedKeyIndex = computed<Map<string, number>>(() => {
+  const keys = deskOrderedKeys.value
+  const map = new Map<string, number>()
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    if (k !== undefined && !map.has(k)) {
+      map.set(k, i)
+    }
+  }
+  return map
+})
 export const deskInspectorTab = signal<DeskInspectorTab>(
   readEnum("quillore.deskInspectorTab", ["abstract", "notes"], "abstract"),
 )
@@ -207,6 +218,8 @@ export const browseScrollTop = signal(0)
 export const deskFilterText = signal("")
 export const deskYearFilter = signal<number | null>(null)
 export const selectedItemKeys = signal<string[]>([])
+export const selectedItemKeySet = computed<Set<string>>(() => new Set(selectedItemKeys.value))
+export const hasDeskSelection = computed<boolean>(() => selectedItemKeys.value.length > 0)
 const lastClickedItemKey = signal<string | null>(null)
 
 function setDeskInspectorOpen(next: boolean): void {
@@ -270,8 +283,9 @@ export function rangeSelectDesk(itemKey: string, orderedKeys: string[]): void {
     setSingleDeskSelection(itemKey)
     return
   }
-  const a = orderedKeys.indexOf(anchor)
-  const b = orderedKeys.indexOf(itemKey)
+  const indexMap = orderedKeys === deskOrderedKeys.value ? deskOrderedKeyIndex.value : null
+  const a = indexMap ? (indexMap.get(anchor) ?? -1) : orderedKeys.indexOf(anchor)
+  const b = indexMap ? (indexMap.get(itemKey) ?? -1) : orderedKeys.indexOf(itemKey)
   if (a < 0 || b < 0) {
     setSingleDeskSelection(itemKey)
     return

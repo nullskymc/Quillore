@@ -1,6 +1,8 @@
+import { effect } from "@preact/signals"
 import { IconButton, SegmentedControl } from "@radix-ui/themes"
-import type { JSX } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import type { JSX, RefObject } from "preact"
+import { memo } from "preact/compat"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
@@ -21,10 +23,10 @@ import {
   deskYearFilter,
   focusMode,
   groupBy,
+  hasDeskSelection,
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
-  selectedItemKeys,
   selectedTags,
   setDeskInspectorRatio,
   setDeskView,
@@ -140,7 +142,51 @@ function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
   return groups
 }
 
-export function TopicDesk(): JSX.Element {
+function DeskInspectorPane({
+  workspaceRef,
+  itemByKey,
+  fallbackItem,
+  onStartResize,
+}: {
+  workspaceRef: RefObject<HTMLDivElement>
+  itemByKey: Map<string, LibraryItem>
+  fallbackItem: LibraryItem | null
+  onStartResize: (event: PointerEvent) => void
+}): JSX.Element {
+  const activeKey = deskActiveKey.value
+  const activePreviewItem = (activeKey ? itemByKey.get(activeKey) : undefined) ?? fallbackItem
+  const inspectorRatio = deskInspectorRatio.value
+
+  useLayoutEffect(() => {
+    workspaceRef.current?.style.setProperty(
+      "--desk-inspector-w",
+      `${Math.round(inspectorRatio * 1000) / 10}%`,
+    )
+  }, [inspectorRatio, workspaceRef])
+
+  return (
+    <>
+      <PaneResizer
+        className="desk-inspector-resizer"
+        label={t("resizeInspector")}
+        title={t("resizeTitle")}
+        value={Math.round(inspectorRatio * 100)}
+        min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
+        max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
+        step={2}
+        largeStep={8}
+        invertHorizontal
+        valueText={`${Math.round(inspectorRatio * 100)}%`}
+        onChange={(pct) => setDeskInspectorRatio(pct / 100)}
+        onReset={resetDeskInspectorRatio}
+        onPointerDown={onStartResize}
+      />
+      <DeskInspector item={activePreviewItem} />
+    </>
+  )
+}
+
+export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const collectionKey = selectedCollectionKey.value
   const activeTags = selectedTags.value
   const activeTagsKey = activeTags.join("\u0000")
@@ -153,7 +199,6 @@ export function TopicDesk(): JSX.Element {
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
   const inspectorOpen = deskInspectorOpen.value
-  const inspectorRatio = deskInspectorRatio.value
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -285,57 +330,92 @@ export function TopicDesk(): JSX.Element {
 
   const groups = useMemo(() => groupDeskItems(filteredItems, currentGroupBy), [filteredItems, currentGroupBy])
   const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((i) => i.key)), [groups])
+  const itemByKey = useMemo(() => {
+    const map = new Map<string, LibraryItem>()
+    for (const item of filteredItems) {
+      map.set(item.key, item)
+    }
+    return map
+  }, [filteredItems])
+  const firstItem = filteredItems[0] ?? null
+  const firstItemKey = firstItem?.key ?? null
 
   useEffect(() => {
     deskOrderedKeys.value = orderedKeys
   }, [orderedKeys])
 
-  const activePreviewItem = useMemo(() => {
-    const activeKey = deskActiveKey.value
-    if (activeKey) {
-      const matched = filteredItems.find((item) => item.key === activeKey)
-      if (matched) return matched
-    }
-    return filteredItems[0] ?? null
-  }, [filteredItems, deskActiveKey.value])
+  useEffect(() => {
+    return effect(() => {
+      scrollRef.current?.classList.toggle("has-batch-bar", hasDeskSelection.value)
+    })
+  }, [])
 
   useEffect(() => () => inspectorDragCleanupRef.current?.(), [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollRef.current
     if (el && browseScrollTop.value > 0) {
       el.scrollTop = browseScrollTop.value
     }
   }, [])
 
-  function startInspectorResize(event: PointerEvent): void {
+  const startInspectorResize = useCallback((event: PointerEvent): void => {
     if (event.button !== 0) return
     event.preventDefault()
     inspectorDragCleanupRef.current?.()
-    const containerWidth = workspaceRef.current?.getBoundingClientRect().width ?? 0
+    const workspaceEl = workspaceRef.current
+    const containerWidth = workspaceEl?.getBoundingClientRect().width ?? 0
     if (containerWidth <= 0) return
     const startX = event.clientX
     const startWidth = deskInspectorRatio.value * containerWidth
+    let latestRatio = deskInspectorRatio.value
+    let moved = false
+    let rafId = 0
     document.body.style.cursor = "col-resize"
+
+    const applyRatioStyle = (ratio: number) => {
+      workspaceEl?.style.setProperty("--desk-inspector-w", `${Math.round(ratio * 1000) / 10}%`)
+    }
 
     const onMove = (moveEvent: PointerEvent) => {
       const delta = startX - moveEvent.clientX
-      setDeskInspectorRatio((startWidth + delta) / containerWidth)
+      const raw = (startWidth + delta) / containerWidth
+      const clamped = Math.min(DESK_INSPECTOR_RATIO_MAX, Math.max(DESK_INSPECTOR_RATIO_MIN, raw))
+      latestRatio = Math.round(clamped * 1000) / 1000
+      moved = true
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0
+          applyRatioStyle(latestRatio)
+        })
+      }
     }
 
-    const cleanup = () => {
+    const detach = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener("pointermove", onMove)
-      window.removeEventListener("pointerup", cleanup)
-      window.removeEventListener("pointercancel", cleanup)
+      window.removeEventListener("pointerup", onEnd)
+      window.removeEventListener("pointercancel", onEnd)
       document.body.style.cursor = ""
       inspectorDragCleanupRef.current = null
     }
 
-    inspectorDragCleanupRef.current = cleanup
+    const onEnd = () => {
+      detach()
+      if (moved) {
+        applyRatioStyle(latestRatio)
+        setDeskInspectorRatio(latestRatio)
+      }
+    }
+
+    inspectorDragCleanupRef.current = detach
     window.addEventListener("pointermove", onMove)
-    window.addEventListener("pointerup", cleanup)
-    window.addEventListener("pointercancel", cleanup)
-  }
+    window.addEventListener("pointerup", onEnd)
+    window.addEventListener("pointercancel", onEnd)
+  }, [])
 
   const sortLabel =
     currentSortBy === "year"
@@ -450,7 +530,6 @@ export function TopicDesk(): JSX.Element {
   }
 
   const sidebarCollapsed = focusMode.value
-  const hasBatchBar = selectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
       ? t("deskFilterAllPlaceholder")
@@ -675,7 +754,7 @@ export function TopicDesk(): JSX.Element {
 
           <div
             ref={scrollRef}
-            className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
+            className="desk-body scroll"
             onScroll={(event) => {
               browseScrollTop.value = event.currentTarget.scrollTop
             }}
@@ -694,7 +773,9 @@ export function TopicDesk(): JSX.Element {
                 <MinimalPaperGrid
                   groups={groups}
                   orderedKeys={orderedKeys}
-                  activeKey={activePreviewItem?.key ?? null}
+                  itemByKey={itemByKey}
+                  firstItemKey={firstItemKey}
+                  scrollRef={scrollRef}
                   hitByKey={hitByKey}
                   searchQuery={trimmedSearch}
                 />
@@ -702,7 +783,9 @@ export function TopicDesk(): JSX.Element {
                 <PaperRowList
                   groups={groups}
                   orderedKeys={orderedKeys}
-                  activeKey={activePreviewItem?.key ?? null}
+                  itemByKey={itemByKey}
+                  firstItemKey={firstItemKey}
+                  scrollRef={scrollRef}
                   hitByKey={hitByKey}
                   searchQuery={trimmedSearch}
                 />
@@ -714,29 +797,14 @@ export function TopicDesk(): JSX.Element {
         </div>
 
         {inspectorOpen && filteredItems.length > 0 ? (
-          <>
-            <PaneResizer
-              className="desk-inspector-resizer"
-              label={t("resizeInspector")}
-              title={t("resizeTitle")}
-              value={Math.round(inspectorRatio * 100)}
-              min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
-              max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
-              step={2}
-              largeStep={8}
-              invertHorizontal
-              valueText={`${Math.round(inspectorRatio * 100)}%`}
-              onChange={(pct) => setDeskInspectorRatio(pct / 100)}
-              onReset={resetDeskInspectorRatio}
-              onPointerDown={startInspectorResize}
-            />
-            <DeskInspector
-              item={activePreviewItem}
-              style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
-            />
-          </>
+          <DeskInspectorPane
+            workspaceRef={workspaceRef}
+            itemByKey={itemByKey}
+            fallbackItem={firstItem}
+            onStartResize={startInspectorResize}
+          />
         ) : null}
       </div>
     </main>
   )
-}
+})
