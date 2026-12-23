@@ -363,6 +363,7 @@ button.disclosure:hover { color: var(--text); }
   position: fixed;
   z-index: var(--z-popover);
   width: 300px;
+  max-width: calc(100vw - 24px);
   max-height: min(440px, calc(100vh - 28px));
   display: flex;
   flex-direction: column;
@@ -2912,7 +2913,7 @@ a.wiki-link:hover {
   position: fixed;
   z-index: var(--z-popover);
   width: 280px;
-  transform: translateY(-100%);
+  max-width: calc(100vw - 24px);
   padding: 10px 12px;
   border-radius: var(--radius-3);
   background: var(--raised-strong);
@@ -3001,7 +3002,7 @@ a.wiki-link:hover {
   white-space: nowrap;
 }
 .ingest-drawer {
-  width: 340px;
+  width: min(340px, calc(100vw - 24px));
   max-height: 280px;
   display: flex;
   flex-direction: column;
