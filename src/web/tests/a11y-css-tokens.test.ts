@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
 const WEB_SRC = resolve(import.meta.dirname, "../src")
+const mainTsx = readFileSync(resolve(WEB_SRC, "main.tsx"), "utf8")
+const radixThemeCss = readFileSync(resolve(WEB_SRC, "ui/radix-theme.css"), "utf8")
 const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
+const markdownCss = readFileSync(resolve(WEB_SRC, "markdown/markdown.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
+const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 const liveMarkdownCss = readFileSync(resolve(WEB_SRC, "components/live-markdown.css"), "utf8")
 const editingCss = readFileSync(resolve(WEB_SRC, "components/editing.css"), "utf8")
 const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
@@ -189,4 +193,44 @@ test("compact interactive controls enforce 24x24 CSS px minimum pointer targets"
   const pdfOutlineToggle = extractBlock(readerInspectorCss, ".pdf-outline-toggle {")
   assert.match(pdfOutlineToggle, /min-width:\s*var\(--target-min,\s*24px\)/)
   assert.match(pdfOutlineToggle, /min-height:\s*var\(--target-min,\s*24px\)/)
+})
+
+test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce --target-min", () => {
+  assert.match(mainTsx, /<Theme[\s\S]*scaling="100%"/, "AppTheme must configure <Theme scaling=\"100%\">")
+
+  const ghostIconBtn = extractBlock(radixThemeCss, ".radix-themes .rt-IconButton.rt-variant-ghost {")
+  assert.match(ghostIconBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(ghostIconBtn, /min-height:\s*var\(--target-min\)/)
+
+  const ghostBtn = extractBlock(radixThemeCss, ".radix-themes .rt-Button.rt-variant-ghost {")
+  assert.match(ghostBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(ghostBtn, /min-height:\s*var\(--target-min\)/)
+
+  const codeCopy = extractBlock(markdownCss, ".md .code-copy {")
+  assert.match(codeCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(codeCopy, /min-height:\s*var\(--target-min\)/)
+
+  const mathCopy = extractBlock(markdownCss, ".md .math-copy {")
+  assert.match(mathCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(mathCopy, /min-height:\s*var\(--target-min\)/)
+
+  const notionCopy = extractBlock(notionNoteCss, ".notion-workspace .notion-copy-btn {")
+  assert.match(notionCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(notionCopy, /min-height:\s*var\(--target-min\)/)
+
+  const switchBtn = extractBlock(settingsCss, ".s-switch {")
+  assert.match(switchBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(switchBtn, /min-height:\s*var\(--target-min\)/)
+
+  const paneResizer = extractBlock(stylesCss, "\n.pane-resizer {")
+  assert.match(paneResizer, /min-width:\s*var\(--target-min\)/)
+  assert.match(paneResizer, /min-height:\s*var\(--target-min\)/)
+
+  const digestSelectBox = extractBlock(stylesCss, ".digest-select-box {")
+  assert.match(digestSelectBox, /min-width:\s*var\(--target-min\)/)
+  assert.match(digestSelectBox, /min-height:\s*var\(--target-min\)/)
+
+  const tagBtn = extractBlock(stylesCss, "button.tag {")
+  assert.match(tagBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(tagBtn, /min-height:\s*var\(--target-min\)/)
 })
