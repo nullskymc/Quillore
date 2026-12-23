@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
-import { t } from "../i18n"
+import { locale, t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { getPdfAssetBase } from "../lib/assetUrl"
@@ -330,7 +330,7 @@ function PdfJsPage({
           <div
             ref={textLayerRef}
             className="pdf-js-text-layer textLayer"
-            aria-label={`PDF page ${pageNum} text`}
+            aria-label={t("pdfPageTextAria", pageNum)}
           />
         </div>
       ) : (
@@ -1010,17 +1010,17 @@ export function PdfJsStage({
       data-auto-crop={autoCrop ? "true" : "false"}
       data-area-select={areaSelectMode ? "true" : "false"}
     >
-      <div className="pdf-js-toolbar" role="toolbar" aria-label="PDF controls">
+      <div className="pdf-js-toolbar" role="toolbar" aria-label={t("pdfControlsAria")}>
         <div className="pdf-js-toolbar-group">
           <button
             type="button"
             className={"pdf-js-btn" + (outlineOpen ? " is-active" : "")}
             disabled={status !== "ready"}
             onClick={() => setOutlineOpen((o) => !o)}
-            title="Toggle Table of Contents"
+            title={outlineOpen ? t("hideOutline") : t("showOutline")}
             aria-pressed={outlineOpen}
           >
-            TOC{outline.length > 0 ? ` (${outline.length})` : ""}
+            {t("outline")}{outline.length > 0 ? ` (${outline.length})` : ""}
           </button>
         </div>
 
@@ -1030,15 +1030,15 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={currentPage <= 1}
             onClick={() => scrollToPage(currentPage - 1)}
-            title="Previous page"
+            title={t("pdfPrevPageTitle")}
           >
-            Prev
+            {t("pdfPrevPageShort")}
           </button>
           <div className="pdf-js-page-jump">
             <input
               type="text"
               inputMode="numeric"
-              aria-label="Current page"
+              aria-label={t("pdfCurrentPageAria")}
               className="pdf-js-page-input"
               value={pageInput}
               disabled={pageCount === 0}
@@ -1058,9 +1058,9 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={pageCount === 0 || currentPage >= pageCount}
             onClick={() => scrollToPage(currentPage + 1)}
-            title="Next page"
+            title={t("pdfNextPageTitle")}
           >
-            Next
+            {t("pdfNextPageShort")}
           </button>
         </div>
 
@@ -1073,8 +1073,8 @@ export function PdfJsStage({
               setZoomMode("manual")
               setScale((s) => stepScale(s, "out"))
             }}
-            title="Zoom out"
-            aria-label="Zoom out"
+            title={t("zoomOut")}
+            aria-label={t("zoomOut")}
           >
             -
           </button>
@@ -1087,8 +1087,8 @@ export function PdfJsStage({
               setZoomMode("manual")
               setScale((s) => stepScale(s, "in"))
             }}
-            title="Zoom in"
-            aria-label="Zoom in"
+            title={t("zoomIn")}
+            aria-label={t("zoomIn")}
           >
             +
           </button>
@@ -1097,9 +1097,9 @@ export function PdfJsStage({
             className={"pdf-js-btn" + (zoomMode === "fit-width" ? " is-active" : "")}
             aria-pressed={zoomMode === "fit-width"}
             onClick={() => setZoomMode((m) => (m === "fit-width" ? "manual" : "fit-width"))}
-            title="Fit to page width"
+            title={t("pdfFitWidthTitle")}
           >
-            Fit Width
+            {t("fitWidth")}
           </button>
         </div>
 
@@ -1108,8 +1108,8 @@ export function PdfJsStage({
             ref={findInputRef}
             type="search"
             className="pdf-js-find-input"
-            placeholder="Find in PDF (Ctrl+F)"
-            aria-label="Find in PDF"
+            placeholder={t("pdfFindPlaceholder")}
+            aria-label={t("findInPdfLabel")}
             value={localFindQuery}
             onInput={(e) => setLocalFindQuery((e.currentTarget as HTMLInputElement).value)}
             onKeyDown={(e) => {
@@ -1136,8 +1136,8 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={matches.length === 0}
             onClick={() => stepFind("prev")}
-            title="Previous match"
-            aria-label="Previous match"
+            title={t("pdfPrevMatch")}
+            aria-label={t("pdfPrevMatch")}
           >
             &lt;
           </button>
@@ -1146,8 +1146,8 @@ export function PdfJsStage({
             className="pdf-js-btn"
             disabled={matches.length === 0}
             onClick={() => stepFind("next")}
-            title="Next match"
-            aria-label="Next match"
+            title={t("pdfNextMatch")}
+            aria-label={t("pdfNextMatch")}
           >
             &gt;
           </button>
@@ -1168,31 +1168,37 @@ export function PdfJsStage({
               disabled={savingHighlight}
               onClick={() => void handleCreateHighlight()}
             >
-              {savingHighlight ? "Saving..." : "Highlight"}
+              {savingHighlight ? t("saving") : t("highlight")}
             </button>
           </div>
         ) : null}
       </div>
 
       {status === "error" ? (
-        <div className="pdf-status-inline" role="alert">{errorMsg || "Unable to render PDF"}</div>
+        <div
+          className="pdf-status-inline"
+          role="alert"
+          lang={errorMsg && locale.value === "zh" ? "en" : undefined}
+        >
+          {errorMsg || t("pdfRenderError")}
+        </div>
       ) : (
         <div className="pdf-js-body">
           {outlineOpen ? (
-            <aside className="pdf-js-outline-drawer" aria-label="PDF table of contents">
+            <aside className="pdf-js-outline-drawer" aria-label={t("pdfOutlineAria")}>
               <div className="pdf-js-outline-header">
-                <span>Contents</span>
+                <span>{t("pdfOutlineHeading")}</span>
                 <button
                   type="button"
                   className="pdf-js-btn"
                   onClick={() => setOutlineOpen(false)}
-                  aria-label="Close outline"
+                  aria-label={t("pdfCloseOutlineAria")}
                 >
                   ×
                 </button>
               </div>
               {outline.length === 0 ? (
-                <div className="pdf-js-outline-empty">No outline available</div>
+                <div className="pdf-js-outline-empty">{t("noOutlineInPdf")}</div>
               ) : (
                 <OutlineTree
                   items={outline}
@@ -1206,7 +1212,7 @@ export function PdfJsStage({
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (
-              <div className="pdf-status-inline" role="status">Loading PDF…</div>
+              <div className="pdf-status-inline" role="status">{t("pdfLoading")}</div>
             ) : (
               Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
                 <PdfJsPage

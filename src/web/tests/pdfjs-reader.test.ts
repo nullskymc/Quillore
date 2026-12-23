@@ -15,6 +15,21 @@ import {
   stepScale,
 } from "../src/lib/pdfJsHelpers.ts"
 import { pdfPointsToUnitRects, unitRectToViewportPx } from "../src/lib/pdfMode.ts"
+import type { MessageKey } from "../src/i18n.ts"
+
+if (typeof globalThis.window === "undefined") {
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+      },
+    },
+  })
+}
+
+const { languagePref, t } = await import("../src/i18n.ts")
 
 test("zoom helpers clamp within 50%-300%, step cleanly, and compute fit-width", () => {
   assert.equal(clampScale(0.1), MIN_PDF_SCALE)
@@ -139,4 +154,61 @@ test("normalizePdfOutline resolves nested destinations and tolerates missing/fai
     },
     { title: "Untitled", page: null, children: [] },
   ])
+})
+
+test("PdfJsStage i18n keys resolve to non-empty localized text in zh-Hans and en", () => {
+  const prevLang = languagePref.value
+  const newKeys: readonly MessageKey[] = [
+    "pdfControlsAria",
+    "pdfPageTextAria",
+    "pdfPrevPageTitle",
+    "pdfPrevPageShort",
+    "pdfNextPageTitle",
+    "pdfNextPageShort",
+    "pdfCurrentPageAria",
+    "pdfFitWidthTitle",
+    "pdfFindPlaceholder",
+    "pdfPrevMatch",
+    "pdfNextMatch",
+    "pdfRenderError",
+    "pdfOutlineAria",
+    "pdfOutlineHeading",
+    "pdfCloseOutlineAria",
+    "pdfLoading",
+  ]
+  const reusedKeys: readonly MessageKey[] = [
+    "zoomOut",
+    "zoomIn",
+    "fitWidth",
+    "findInPdfLabel",
+    "saving",
+    "highlight",
+    "hideOutline",
+    "showOutline",
+    "outline",
+    "noOutlineInPdf",
+  ]
+
+  try {
+    languagePref.value = "en"
+    const enValues = new Map<MessageKey, string>()
+    for (const key of [...newKeys, ...reusedKeys]) {
+      const value = key === "pdfPageTextAria" ? t(key, 3) : t(key)
+      assert.ok(value.trim().length > 0, `Expected non-empty en label for ${key}`)
+      assert.notEqual(value, key, `Expected translated en label for ${key}`)
+      enValues.set(key, value)
+    }
+    assert.equal(t("pdfPageTextAria", 3), "PDF page 3 text")
+
+    languagePref.value = "zh-Hans"
+    for (const key of [...newKeys, ...reusedKeys]) {
+      const value = key === "pdfPageTextAria" ? t(key, 3) : t(key)
+      assert.ok(value.trim().length > 0, `Expected non-empty zh-Hans label for ${key}`)
+      assert.notEqual(value, key, `Expected translated zh-Hans label for ${key}`)
+      assert.notEqual(value, enValues.get(key), `Expected distinct zh-Hans translation for ${key}`)
+    }
+    assert.equal(t("pdfPageTextAria", 3), "PDF 第 3 页文本")
+  } finally {
+    languagePref.value = prevLang
+  }
 })
