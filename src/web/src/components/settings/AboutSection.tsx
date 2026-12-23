@@ -1,19 +1,36 @@
 import { t, type MessageKey } from "../../i18n"
+import { detectPlatform, formatShortcutKeys, type PlatformName, type ShortcutToken } from "../../lib/platform"
 import { BooksIcon } from "../Icons"
 import { CopyIconButton, displayText, FactRow, SettingsGroup, StatusPill } from "./SettingsPrimitives"
 
-const navShortcuts: { keys: string[]; labelKey: MessageKey }[] = [
-  { keys: ["⌘", "K"], labelKey: "shortcutSearch" },
+export function aboutConfigPaths(platform: PlatformName = detectPlatform()): {
+  configPath: string
+  credentialsPath: string
+} {
+  if (platform === "windows") {
+    return {
+      configPath: "%LOCALAPPDATA%\\Quillore\\config.json",
+      credentialsPath: "%LOCALAPPDATA%\\Quillore\\credentials.dpapi.json",
+    }
+  }
+  return {
+    configPath: "~/.config/quillore/config.json",
+    credentialsPath: "~/.config/quillore/credentials.json",
+  }
+}
+
+const navShortcuts: { keys: ShortcutToken[]; labelKey: MessageKey }[] = [
+  { keys: ["mod", "K"], labelKey: "shortcutSearch" },
   { keys: ["↑", "↓"], labelKey: "shortcutSelectPaper" },
-  { keys: ["⌘", "N"], labelKey: "shortcutAddItem" },
-  { keys: ["⌘", ","], labelKey: "shortcutSettings" },
+  { keys: ["mod", "N"], labelKey: "shortcutAddItem" },
+  { keys: ["mod", ","], labelKey: "shortcutSettings" },
 ]
 
-const readerShortcuts: { keys: string[]; labelKey: MessageKey }[] = [
-  { keys: ["⌘", "\\"], labelKey: "shortcutFocus" },
-  { keys: ["⌘", "1–4"], labelKey: "shortcutTabs" },
-  { keys: ["⌘", "W"], labelKey: "shortcutCloseTab" },
-  { keys: ["⌘", "⇧", "[ ]"], labelKey: "shortcutSwitchTabs" },
+const readerShortcuts: { keys: ShortcutToken[]; labelKey: MessageKey }[] = [
+  { keys: ["mod", "\\"], labelKey: "shortcutFocus" },
+  { keys: ["mod", "1–4"], labelKey: "shortcutTabs" },
+  { keys: ["mod", "W"], labelKey: "shortcutCloseTab" },
+  { keys: ["mod", "shift", "[ ]"], labelKey: "shortcutSwitchTabs" },
 ]
 
 export function AboutSection({
@@ -29,6 +46,8 @@ export function AboutSection({
   buildDate?: string | null
   inApp: boolean
 }) {
+  const platform = detectPlatform()
+  const { configPath, credentialsPath } = aboutConfigPaths(platform)
   const versionText = inApp ? displayText(version) : "dev"
   const badgeText = inApp && version ? (build ? `v${version} (${build})` : `v${version}`) : versionText
   const buildCommitValue = [build ? `build ${build}` : "", commit ?? ""].filter(Boolean).join(" · ")
@@ -80,15 +99,15 @@ export function AboutSection({
           <dl className="s-facts">
             <FactRow
               label={t("aboutConfigFile")}
-              value="~/.config/quillore/config.json"
+              value={configPath}
               mono
-              action={<CopyIconButton value="~/.config/quillore/config.json" />}
+              action={<CopyIconButton value={configPath} />}
             />
             <FactRow
               label={t("aboutCredentialsFile")}
-              value="~/.config/quillore/credentials.json"
+              value={credentialsPath}
               mono
-              action={<CopyIconButton value="~/.config/quillore/credentials.json" />}
+              action={<CopyIconButton value={credentialsPath} />}
             />
           </dl>
         </div>
@@ -103,7 +122,7 @@ export function AboutSection({
                 <li key={item.labelKey}>
                   <span>{t(item.labelKey)}</span>
                   <span className="s-shortcut-keys">
-                    {item.keys.map((key) => (
+                    {formatShortcutKeys(item.keys, platform).map((key) => (
                       <kbd key={key}>{key}</kbd>
                     ))}
                   </span>
@@ -119,7 +138,7 @@ export function AboutSection({
                 <li key={item.labelKey}>
                   <span>{t(item.labelKey)}</span>
                   <span className="s-shortcut-keys">
-                    {item.keys.map((key) => (
+                    {formatShortcutKeys(item.keys, platform).map((key) => (
                       <kbd key={key}>{key}</kbd>
                     ))}
                   </span>

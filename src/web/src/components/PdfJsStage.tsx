@@ -21,9 +21,6 @@ import {
   computeRenderWindow,
   createNavigationHistory,
   findMatchesAcrossPages,
-  formatZoomPercent,
-  MAX_PDF_SCALE,
-  MIN_PDF_SCALE,
   normalizePdfOutline,
   normalizeRotation,
   pickActivePage,
@@ -52,6 +49,7 @@ type PdfJsStageProps = {
   onOutlineOpenChange?: (open: boolean) => void
   onStateChange: (state: PdfStateEvent) => void
   onFindResult: (result: PdfFindResult) => void
+  onRegisterFindStepper?: (step: ((direction: "next" | "prev") => void) | null) => void
   onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
 }
 
@@ -330,7 +328,7 @@ function PdfJsPage({
           <div
             ref={textLayerRef}
             className="pdf-js-text-layer textLayer"
-            aria-label={`PDF page ${pageNum} text`}
+            aria-label={t("pdfPageTextAria", pageNum)}
           />
         </div>
       ) : (
@@ -398,10 +396,10 @@ export function PdfJsStage({
   onOutlineOpenChange,
   onStateChange,
   onFindResult,
+  onRegisterFindStepper,
   onSelectRect,
 }: PdfJsStageProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null)
-  const findInputRef = useRef<HTMLInputElement | null>(null)
   const slotElementsRef = useRef<Map<number, HTMLDivElement>>(new Map())
   const intersectionRatiosRef = useRef<Map<number, number>>(new Map())
   const pageDimsRef = useRef<Map<number, PageDimensions>>(new Map())
@@ -417,15 +415,12 @@ export function PdfJsStage({
   const [errorMsg, setErrorMsg] = useState("")
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(Math.max(1, initialPage))
-  const [pageInput, setPageInput] = useState(String(Math.max(1, initialPage)))
   const [defaultDims, setDefaultDims] = useState<PageDimensions>({ pdfWidth: 612, pdfHeight: 792 })
   const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
   const [scale, setScale] = useState(() => clampScale(initialScaleProp || 1))
   const [displayMode, setDisplayMode] = useState<PdfDisplayMode>("single")
-  const [autoCrop, setAutoCrop] = useState(false)
   const [paperTone, setPaperTone] = useState<PaperTone>("warmMatte")
   const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(0)
-  const [areaSelectMode, setAreaSelectMode] = useState(false)
   const [navHistory, setNavHistory] = useState<PdfNavigationHistory>(() => createNavigationHistory())
   const [focusedAnnotationKey, setFocusedAnnotationKey] = useState<string | null>(null)
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([Math.max(1, initialPage)]))
@@ -479,10 +474,6 @@ export function PdfJsStage({
   useEffect(() => {
     setLocalFindQuery(externalFindQuery)
   }, [externalFindQuery])
-
-  useEffect(() => {
-    setPageInput(String(currentPage))
-  }, [currentPage])
 
   const computeEffectiveDims = useCallback((pageNum: number, rot: 0 | 90 | 180 | 270): PageDimensions => {
     const raw = pageDimsRef.current.get(pageNum) ?? stateRef.current.defaultDims
@@ -582,9 +573,6 @@ export function PdfJsStage({
         if (options.displayMode === "single" || options.displayMode === "twoUp") {
           setDisplayMode(options.displayMode)
         }
-        if (typeof options.autoCrop === "boolean") {
-          setAutoCrop(options.autoCrop)
-        }
         if (
           options.paperTone === "warmMatte" ||
           options.paperTone === "pureWhite" ||
@@ -594,9 +582,6 @@ export function PdfJsStage({
         }
         if (typeof options.rotateDelta === "number" && Number.isFinite(options.rotateDelta)) {
           setRotation((prev) => normalizeRotation(prev + options.rotateDelta!))
-        }
-        if (typeof options.areaSelectMode === "boolean") {
-          setAreaSelectMode(options.areaSelectMode)
         }
       },
       focusAnnotation: (key: string) => {
@@ -768,10 +753,10 @@ export function PdfJsStage({
       zoomMode,
       canGoBack: navHistory.back.length > 0,
       canGoForward: navHistory.forward.length > 0,
-      autoCrop,
+      autoCrop: false,
       paperTone,
       displayMode,
-      areaSelectMode,
+      areaSelectMode: false,
       rotation,
     })
   }, [
@@ -781,10 +766,8 @@ export function PdfJsStage({
     scale,
     zoomMode,
     navHistory,
-    autoCrop,
     paperTone,
     displayMode,
-    areaSelectMode,
     rotation,
   ])
 
@@ -826,23 +809,18 @@ export function PdfJsStage({
     return () => observer.disconnect()
   }, [status, pageCount, scale])
 
-  // Ctrl+F / Cmd+F keyboard shortcut and reader topbar find event to focus toolbar search input
+  // Ctrl+F / Cmd+F keyboard shortcut opens the unified find bar in PdfView
   useEffect(() => {
-    const focusFind = () => {
-      findInputRef.current?.focus()
-      findInputRef.current?.select()
-    }
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+      if (event.defaultPrevented) return
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault()
-        focusFind()
+        window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
       }
     }
     window.addEventListener("keydown", onKeyDown)
-    window.addEventListener("quillore:pdf-find", focusFind)
     return () => {
       window.removeEventListener("keydown", onKeyDown)
-      window.removeEventListener("quillore:pdf-find", focusFind)
     }
   }, [])
 
@@ -920,20 +898,30 @@ export function PdfJsStage({
     announcePolite(message, ANNOUNCE_DEBOUNCE_MS)
   }, [localFindQuery, status, searching, matches.length, activeMatchIdx])
 
-  const stepFind = (direction: "next" | "prev") => {
-    if (matches.length === 0) return
-    const nextIdx = stepMatchIndex(activeMatchIdx, matches.length, direction)
-    if (nextIdx < 0) return
-    setActiveMatchIdx(nextIdx)
-    const match = matches[nextIdx]
-    scrollToPage(match.page)
-    onFindResult({
-      query: localFindQuery,
-      current: nextIdx + 1,
-      total: matches.length,
-      page: match.page,
-    })
-  }
+  const stepFind = useCallback(
+    (direction: "next" | "prev") => {
+      if (matches.length === 0) return
+      const nextIdx = stepMatchIndex(activeMatchIdx, matches.length, direction)
+      if (nextIdx < 0) return
+      setActiveMatchIdx(nextIdx)
+      const match = matches[nextIdx]
+      scrollToPage(match.page)
+      onFindResult({
+        query: localFindQuery,
+        current: nextIdx + 1,
+        total: matches.length,
+        page: match.page,
+      })
+    },
+    [activeMatchIdx, localFindQuery, matches, onFindResult, scrollToPage],
+  )
+
+  useEffect(() => {
+    onRegisterFindStepper?.(stepFind)
+    return () => {
+      onRegisterFindStepper?.(null)
+    }
+  }, [onRegisterFindStepper, stepFind])
 
   const handleCreateHighlight = async (colorOverride?: string) => {
     if (!pendingSelection || savingHighlight) return
@@ -992,207 +980,58 @@ export function PdfJsStage({
 
   const activeMatch = activeMatchIdx >= 0 && activeMatchIdx < matches.length ? matches[activeMatchIdx] : null
 
-  const commitPageInput = () => {
-    const parsed = Number.parseInt(pageInput.trim(), 10)
-    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= pageCount) {
-      scrollToPage(parsed)
-    } else {
-      setPageInput(String(currentPage))
-    }
-  }
-
   return (
     <div
       className="pdf-js-stage"
       data-renderer="pdfjs"
       data-paper-tone={paperTone}
       data-display-mode={displayMode}
-      data-auto-crop={autoCrop ? "true" : "false"}
-      data-area-select={areaSelectMode ? "true" : "false"}
+      data-auto-crop="false"
+      data-area-select="false"
     >
-      <div className="pdf-js-toolbar" role="toolbar" aria-label="PDF controls">
-        <div className="pdf-js-toolbar-group">
-          <button
-            type="button"
-            className={"pdf-js-btn" + (outlineOpen ? " is-active" : "")}
-            disabled={status !== "ready"}
-            onClick={() => setOutlineOpen((o) => !o)}
-            title="Toggle Table of Contents"
-            aria-pressed={outlineOpen}
-          >
-            TOC{outline.length > 0 ? ` (${outline.length})` : ""}
-          </button>
-        </div>
-
-        <div className="pdf-js-toolbar-group">
-          <button
-            type="button"
-            className="pdf-js-btn"
-            disabled={currentPage <= 1}
-            onClick={() => scrollToPage(currentPage - 1)}
-            title="Previous page"
-          >
-            Prev
-          </button>
-          <div className="pdf-js-page-jump">
-            <input
-              type="text"
-              inputMode="numeric"
-              aria-label="Current page"
-              className="pdf-js-page-input"
-              value={pageInput}
-              disabled={pageCount === 0}
-              onInput={(e) => setPageInput((e.currentTarget as HTMLInputElement).value)}
-              onBlur={commitPageInput}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault()
-                  commitPageInput()
-                }
-              }}
-            />
-            <span className="pdf-js-page-total">/ {pageCount || "—"}</span>
-          </div>
-          <button
-            type="button"
-            className="pdf-js-btn"
-            disabled={pageCount === 0 || currentPage >= pageCount}
-            onClick={() => scrollToPage(currentPage + 1)}
-            title="Next page"
-          >
-            Next
-          </button>
-        </div>
-
-        <div className="pdf-js-toolbar-group">
-          <button
-            type="button"
-            className="pdf-js-btn"
-            disabled={scale <= MIN_PDF_SCALE}
-            onClick={() => {
-              setZoomMode("manual")
-              setScale((s) => stepScale(s, "out"))
-            }}
-            title="Zoom out"
-            aria-label="Zoom out"
-          >
-            -
-          </button>
-          <span className="pdf-js-zoom-readout">{formatZoomPercent(scale)}</span>
-          <button
-            type="button"
-            className="pdf-js-btn"
-            disabled={scale >= MAX_PDF_SCALE}
-            onClick={() => {
-              setZoomMode("manual")
-              setScale((s) => stepScale(s, "in"))
-            }}
-            title="Zoom in"
-            aria-label="Zoom in"
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className={"pdf-js-btn" + (zoomMode === "fit-width" ? " is-active" : "")}
-            aria-pressed={zoomMode === "fit-width"}
-            onClick={() => setZoomMode((m) => (m === "fit-width" ? "manual" : "fit-width"))}
-            title="Fit to page width"
-          >
-            Fit Width
-          </button>
-        </div>
-
-        <div className="pdf-js-toolbar-group pdf-js-find-group">
-          <input
-            ref={findInputRef}
-            type="search"
-            className="pdf-js-find-input"
-            placeholder="Find in PDF (Ctrl+F)"
-            aria-label="Find in PDF"
-            value={localFindQuery}
-            onInput={(e) => setLocalFindQuery((e.currentTarget as HTMLInputElement).value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault()
-                stepFind(e.shiftKey ? "prev" : "next")
-              } else if (e.key === "Escape") {
-                e.preventDefault()
-                setLocalFindQuery("")
-              }
-            }}
+      {pendingSelection ? (
+        <div
+          className="pdf-js-highlight-bar"
+          role="toolbar"
+          aria-label={t("highlightSelectionAria")}
+        >
+          <HighlightColorPicker
+            className="pdf-js-swatch-group"
+            label={t("highlightColorPickerAria")}
+            selectedColor={selectedColor}
+            disabled={savingHighlight}
+            onSelect={(color) => void handleCreateHighlight(color)}
           />
-          {localFindQuery.trim() ? (
-            <span className="pdf-js-find-count">
-              {searching
-                ? "..."
-                : matches.length > 0
-                  ? `${activeMatchIdx + 1} / ${matches.length}`
-                  : "0 / 0"}
-            </span>
-          ) : null}
           <button
             type="button"
-            className="pdf-js-btn"
-            disabled={matches.length === 0}
-            onClick={() => stepFind("prev")}
-            title="Previous match"
-            aria-label="Previous match"
+            className="pdf-js-btn is-active"
+            disabled={savingHighlight}
+            onClick={() => void handleCreateHighlight()}
           >
-            &lt;
-          </button>
-          <button
-            type="button"
-            className="pdf-js-btn"
-            disabled={matches.length === 0}
-            onClick={() => stepFind("next")}
-            title="Next match"
-            aria-label="Next match"
-          >
-            &gt;
+            {savingHighlight ? t("saving") : t("highlightAction")}
           </button>
         </div>
-
-        {pendingSelection ? (
-          <div className="pdf-js-toolbar-group pdf-js-highlight-group">
-            <HighlightColorPicker
-              className="pdf-js-swatch-group"
-              label={t("highlightColorPickerAria")}
-              selectedColor={selectedColor}
-              disabled={savingHighlight}
-              onSelect={(color) => void handleCreateHighlight(color)}
-            />
-            <button
-              type="button"
-              className="pdf-js-btn is-active"
-              disabled={savingHighlight}
-              onClick={() => void handleCreateHighlight()}
-            >
-              {savingHighlight ? "Saving..." : "Highlight"}
-            </button>
-          </div>
-        ) : null}
-      </div>
+      ) : null}
 
       {status === "error" ? (
-        <div className="pdf-status-inline" role="alert">{errorMsg || "Unable to render PDF"}</div>
+        <div className="pdf-status-inline" role="alert">{errorMsg || t("pdfRenderError")}</div>
       ) : (
         <div className="pdf-js-body">
           {outlineOpen ? (
-            <aside className="pdf-js-outline-drawer" aria-label="PDF table of contents">
+            <aside className="pdf-js-outline-drawer" aria-label={t("docOutlineAria")}>
               <div className="pdf-js-outline-header">
-                <span>Contents</span>
+                <span>{t("outline")}</span>
                 <button
                   type="button"
                   className="pdf-js-btn"
                   onClick={() => setOutlineOpen(false)}
-                  aria-label="Close outline"
+                  aria-label={t("hideOutline")}
                 >
                   ×
                 </button>
               </div>
               {outline.length === 0 ? (
-                <div className="pdf-js-outline-empty">No outline available</div>
+                <div className="pdf-js-outline-empty">{t("noOutlineInPdf")}</div>
               ) : (
                 <OutlineTree
                   items={outline}
@@ -1206,7 +1045,7 @@ export function PdfJsStage({
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (
-              <div className="pdf-status-inline" role="status">Loading PDF…</div>
+              <div className="pdf-status-inline" role="status">{t("openingPdf")}</div>
             ) : (
               Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
                 <PdfJsPage

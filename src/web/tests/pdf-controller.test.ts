@@ -17,6 +17,7 @@ const {
   createNativePdfController,
   createPdfJsController,
   getPdfController,
+  getPdfControllerCapabilities,
   invokePdfController,
   setActivePdfController,
   setPdfControllerErrorReporter,
@@ -44,6 +45,7 @@ test("NativePdfController delegates all 6 commands to existing pdf.* bridge RPCs
   })
 
   assert.equal(ctrl.kind, "native-pdfkit")
+  assert.deepEqual(ctrl.capabilities, { autoCrop: true, areaSelect: true })
   await ctrl.goToPage(7)
   await ctrl.zoom({ action: "in" })
   await ctrl.zoom({ mode: "fit-page" })
@@ -90,6 +92,7 @@ test("PdfJsController routes all 6 commands directly to PdfJsStage handlers", as
   })
 
   assert.equal(ctrl.kind, "pdfjs")
+  assert.deepEqual(ctrl.capabilities, { autoCrop: false, areaSelect: false })
   await ctrl.goToPage(4)
   await ctrl.zoom({ action: "out" })
   await ctrl.zoom({ mode: "actual" })
@@ -146,6 +149,42 @@ test("getPdfController resolves native-pdfkit on macOS, null on Windows before m
 
   clearActivePdfController(second)
   assert.equal(getPdfController({ platform: "windows", nativeBridgeAvailable: true }), null)
+})
+
+test("getPdfControllerCapabilities reports true on native-pdfkit and false on PDF.js/unmounted hosts", () => {
+  setActivePdfController(null)
+
+  assert.deepEqual(
+    getPdfControllerCapabilities({ platform: "macos", nativeBridgeAvailable: true }),
+    { autoCrop: true, areaSelect: true },
+  )
+  assert.deepEqual(
+    getPdfControllerCapabilities({ platform: "windows", nativeBridgeAvailable: true }),
+    { autoCrop: false, areaSelect: false },
+  )
+  assert.deepEqual(
+    getPdfControllerCapabilities({ platform: "linux", nativeBridgeAvailable: false }),
+    { autoCrop: false, areaSelect: false },
+  )
+
+  const noop = () => {}
+  const pdfJsCtrl = createPdfJsController({
+    goToPage: noop,
+    zoom: noop,
+    setViewOptions: noop,
+    focusAnnotation: noop,
+    goBack: noop,
+    goForward: noop,
+  })
+  setActivePdfController(pdfJsCtrl)
+  try {
+    assert.deepEqual(
+      getPdfControllerCapabilities({ platform: "windows", nativeBridgeAvailable: true }),
+      { autoCrop: false, areaSelect: false },
+    )
+  } finally {
+    clearActivePdfController(pdfJsCtrl)
+  }
 })
 
 test("invokePdfController reports real controller errors instead of silently swallowing them", async () => {

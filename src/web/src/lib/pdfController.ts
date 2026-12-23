@@ -14,8 +14,14 @@ export type PdfViewOptionsPatch = {
   areaSelectMode?: boolean
 }
 
+export type PdfControllerCapabilities = {
+  readonly autoCrop: boolean
+  readonly areaSelect: boolean
+}
+
 export interface PdfController {
   readonly kind: "native-pdfkit" | "pdfjs"
+  readonly capabilities: PdfControllerCapabilities
   goToPage(page: number): Promise<void>
   zoom(command: PdfZoomCommand): Promise<void>
   setViewOptions(options: PdfViewOptionsPatch): Promise<void>
@@ -47,6 +53,10 @@ export function createNativePdfController(
 ): PdfController {
   return {
     kind: "native-pdfkit",
+    capabilities: {
+      autoCrop: true,
+      areaSelect: true,
+    },
     async goToPage(page: number): Promise<void> {
       await invoke("pdf.goToPage", { page })
     },
@@ -75,6 +85,10 @@ export function createNativePdfController(
 export function createPdfJsController(handlers: PdfJsControllerHandlers): PdfController {
   return {
     kind: "pdfjs",
+    capabilities: {
+      autoCrop: false,
+      areaSelect: false,
+    },
     async goToPage(page: number): Promise<void> {
       await handlers.goToPage(page)
     },
@@ -97,6 +111,10 @@ export function createPdfJsController(handlers: PdfJsControllerHandlers): PdfCon
 }
 
 const defaultNativeController = createNativePdfController()
+const UNSUPPORTED_CAPABILITIES: PdfControllerCapabilities = {
+  autoCrop: false,
+  areaSelect: false,
+}
 let registeredController: PdfController | null = null
 
 export function setActivePdfController(controller: PdfController | null): void {
@@ -126,6 +144,13 @@ export function getPdfController(opts?: {
     return defaultNativeController
   }
   return null
+}
+
+export function getPdfControllerCapabilities(opts?: {
+  platform?: string
+  nativeBridgeAvailable?: boolean
+}): PdfControllerCapabilities {
+  return getPdfController(opts)?.capabilities ?? UNSUPPORTED_CAPABILITIES
 }
 
 export type PdfControllerErrorReporter = (action: string, error: unknown) => void

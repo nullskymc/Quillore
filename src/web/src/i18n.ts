@@ -1,6 +1,9 @@
 import { computed, effect, signal } from "@preact/signals"
 import { bridgeAvailable, callBridge } from "./bridge"
+import { detectPlatform, formatShortcut, type PlatformName } from "./lib/platform"
 import type { AppLocale, LanguagePref } from "./types"
+
+type MessageEntry = string | ((platform: PlatformName) => string)
 
 const LANGUAGE_STORAGE_KEY = "quillore.language"
 
@@ -111,10 +114,10 @@ const zh = {
   resizeTitle: "拖动调整宽度，双击恢复默认",
   copyTitleAria: "复制标题：{0}",
   showSidebar: "显示侧栏",
-  showSidebarShortcut: "显示侧栏 (⌘\\)",
+  showSidebarShortcut: (p: PlatformName) => `显示侧栏 (${formatShortcut(["mod", "\\"], p)})`,
   hideSidebar: "收起侧栏",
-  hideSidebarShortcut: "收起侧栏 (⌘\\)",
-  focusModeShortcut: "专注阅读 (⌘\\)",
+  hideSidebarShortcut: (p: PlatformName) => `收起侧栏 (${formatShortcut(["mod", "\\"], p)})`,
+  focusModeShortcut: (p: PlatformName) => `专注阅读 (${formatShortcut(["mod", "\\"], p)})`,
 
   // Virtual collections & library labels
   allPapers: "全部文献",
@@ -184,11 +187,11 @@ const zh = {
   renameCollection: "重命名分类",
   addItemDots: "新增文献…",
   addItem: "新增文献",
-  addItemShortcut: "新增文献 (⌘N)",
+  addItemShortcut: (p: PlatformName) => `新增文献 (${formatShortcut(["mod", "N"], p)})`,
   includeSubcollections: "含子分类",
   includeSubcollectionsActiveTitle: "已包含子分类文献（点击仅显示当前分类直属文献）",
   includeSubcollectionsInactiveTitle: "仅显示当前分类直属文献（点击包含子分类）",
-  settingsTitleShortcut: "设置 (⌘,)",
+  settingsTitleShortcut: (p: PlatformName) => `设置 (${formatShortcut(["mod", ","], p)})`,
   settings: "设置",
 
   // Item list & search
@@ -562,8 +565,10 @@ const zh = {
   modelInstalledManaged: "已安装（按需托管）",
   modelInstalledExternal: "已安装（外部目录）",
   modelNotInstalled: "未安装（当前仅使用关键词检索）",
-  modelIntro: "语义检索使用 Apple Neural Engine 运行本地 Qwen3-Embedding 模型（可选按需下载，不占用安装包体积）。未安装时 ⌘K 检索会自动降级为关键词检索。",
-  modelIntroOnnx: "语义检索使用 ONNX Runtime 在本机运行 Qwen3-Embedding-0.6B 模型（支持 DirectML GPU 加速与 CPU 自动回退，可选按需下载）。未安装时 ⌘K 检索会自动降级为关键词检索。",
+  modelIntro: (p: PlatformName) =>
+    `语义检索使用 Apple Neural Engine 运行本地 Qwen3-Embedding 模型（可选按需下载，不占用安装包体积）。未安装时 ${formatShortcut(["mod", "K"], p)} 检索会自动降级为关键词检索。`,
+  modelIntroOnnx: (p: PlatformName) =>
+    `语义检索使用 ONNX Runtime 在本机运行 Qwen3-Embedding-0.6B 模型（支持 DirectML GPU 加速与 CPU 自动回退，可选按需下载）。未安装时 ${formatShortcut(["mod", "K"], p)} 检索会自动降级为关键词检索。`,
   modelLabel: "模型",
   neuralEngineLabel: "神经网络引擎",
   onnxRuntimeLabel: "ONNX Runtime",
@@ -653,11 +658,11 @@ const zh = {
   commandPaletteActionSync: "立即同步文献库",
   commandPaletteActionFocus: "切换专注阅读模式",
   commandPaletteActionSettings: "打开偏好设置",
-  findInPdf: "页内查找 (⌘F)",
+  findInPdf: (p: PlatformName) => `页内查找 (${formatShortcut(["mod", "F"], p)})`,
   findPlaceholder: "在 PDF 中查找…",
   findNoMatches: "无匹配",
-  findPrev: "上一处 (⇧↩)",
-  findNext: "下一处 (↩)",
+  findPrev: (p: PlatformName) => `上一处 (${formatShortcut(["shift", "enter"], p)})`,
+  findNext: (p: PlatformName) => `下一处 (${formatShortcut(["enter"], p)})`,
   findClose: "关闭查找 (Esc)",
   onboardingWelcomeSub: "本地优先的学术文献库、PDF 精读与 Markdown 笔记工作台。",
   createNewLibrary: "新建文献库",
@@ -734,10 +739,11 @@ const zh = {
   paperToneSmartDark: "智能反色深空",
   rotateLeft: "向左旋转 90°",
   rotateRight: "向右旋转 90°",
-  areaSelectTool: "矩形框选截图 (⇧⌘A / 按住 ⌥ 拖拽)",
-  jumpBack: "后退至跳转前位置 (⌘[)",
-  jumpForward: "前进 (⌘])",
-  companionToggle: "切换伴读栏 (⌘\\)",
+  areaSelectTool: (p: PlatformName) =>
+    `矩形框选截图 (${formatShortcut(["mod", "shift", "A"], p)} / 按住 ${formatShortcut(["option"], p)} 拖拽)`,
+  jumpBack: (p: PlatformName) => `后退至跳转前位置 (${formatShortcut(["mod", "["], p)})`,
+  jumpForward: (p: PlatformName) => `前进 (${formatShortcut(["mod", "]"], p)})`,
+  companionToggle: (p: PlatformName) => `切换伴读栏 (${formatShortcut(["mod", "\\"], p)})`,
   annotationStream: "批注流",
   companionTabOverview: "概览",
   quickCite: "引用",
@@ -833,13 +839,13 @@ const zh = {
   fmtHeading2: "二级标题",
   fmtHeading3: "三级标题",
   fmtBold: "加粗",
-  fmtBoldTitle: "加粗 (⌘B)",
+  fmtBoldTitle: (p: PlatformName) => `加粗 (${formatShortcut(["mod", "B"], p)})`,
   fmtItalic: "斜体",
-  fmtItalicTitle: "斜体 (⌘I)",
+  fmtItalicTitle: (p: PlatformName) => `斜体 (${formatShortcut(["mod", "I"], p)})`,
   fmtStrikethrough: "删除线",
-  fmtStrikethroughTitle: "删除线 (⌘⇧X)",
+  fmtStrikethroughTitle: (p: PlatformName) => `删除线 (${formatShortcut(["mod", "shift", "X"], p)})`,
   fmtInlineCode: "行内代码",
-  fmtInlineCodeTitle: "行内代码 (⌘E)",
+  fmtInlineCodeTitle: (p: PlatformName) => `行内代码 (${formatShortcut(["mod", "E"], p)})`,
   fmtBulletList: "无序列表",
   fmtNumberedList: "有序列表",
   fmtChecklist: "待办清单",
@@ -850,11 +856,15 @@ const zh = {
   fmtCitePaper: "引用库内文献",
   fmtCitePaperTitle: "引用库内文献 [[CiteKey]]",
   fmtInsertPageLink: "插入第 {0} 页跳转链接",
-} as const
+  pdfPageTextAria: "第 {0} 页 PDF 文本",
+  pdfRenderError: "无法渲染 PDF",
+  highlightSelectionAria: "高亮选中文本",
+  highlightAction: "高亮",
+} satisfies Record<string, MessageEntry>
 
 export type MessageKey = keyof typeof zh
 
-const en: Record<MessageKey, string> = {
+const en: Record<MessageKey, MessageEntry> = {
   // Common
   cancel: "Cancel",
   close: "Close",
@@ -882,10 +892,10 @@ const en: Record<MessageKey, string> = {
   resizeTitle: "Drag to resize, double-click to reset",
   copyTitleAria: "Copy title: {0}",
   showSidebar: "Show sidebar",
-  showSidebarShortcut: "Show sidebar (⌘\\)",
+  showSidebarShortcut: (p: PlatformName) => `Show sidebar (${formatShortcut(["mod", "\\"], p)})`,
   hideSidebar: "Hide sidebar",
-  hideSidebarShortcut: "Hide sidebar (⌘\\)",
-  focusModeShortcut: "Focus mode (⌘\\)",
+  hideSidebarShortcut: (p: PlatformName) => `Hide sidebar (${formatShortcut(["mod", "\\"], p)})`,
+  focusModeShortcut: (p: PlatformName) => `Focus mode (${formatShortcut(["mod", "\\"], p)})`,
 
   // Virtual collections & library labels
   allPapers: "All Papers",
@@ -955,11 +965,11 @@ const en: Record<MessageKey, string> = {
   renameCollection: "Rename Collection",
   addItemDots: "Add Paper…",
   addItem: "Add Paper",
-  addItemShortcut: "Add Paper (⌘N)",
+  addItemShortcut: (p: PlatformName) => `Add Paper (${formatShortcut(["mod", "N"], p)})`,
   includeSubcollections: "Subcollections",
   includeSubcollectionsActiveTitle: "Including subcollections (click to show direct items only)",
   includeSubcollectionsInactiveTitle: "Direct items only (click to include subcollections)",
-  settingsTitleShortcut: "Settings (⌘,)",
+  settingsTitleShortcut: (p: PlatformName) => `Settings (${formatShortcut(["mod", ","], p)})`,
   settings: "Settings",
 
   // Item list & search
@@ -1333,8 +1343,10 @@ const en: Record<MessageKey, string> = {
   modelInstalledManaged: "Installed (Managed)",
   modelInstalledExternal: "Installed (External)",
   modelNotInstalled: "Not installed (keyword search only)",
-  modelIntro: "Semantic search runs a local Qwen3-Embedding model on Apple Neural Engine (optional on-demand download). Without it, ⌘K search uses keyword matching.",
-  modelIntroOnnx: "Semantic search runs Qwen3-Embedding-0.6B locally via ONNX Runtime (DirectML GPU acceleration with automatic CPU fallback; optional on-demand download). Without it, ⌘K search uses keyword matching.",
+  modelIntro: (p: PlatformName) =>
+    `Semantic search runs a local Qwen3-Embedding model on Apple Neural Engine (optional on-demand download). Without it, ${formatShortcut(["mod", "K"], p)} search uses keyword matching.`,
+  modelIntroOnnx: (p: PlatformName) =>
+    `Semantic search runs Qwen3-Embedding-0.6B locally via ONNX Runtime (DirectML GPU acceleration with automatic CPU fallback; optional on-demand download). Without it, ${formatShortcut(["mod", "K"], p)} search uses keyword matching.`,
   modelLabel: "Model",
   neuralEngineLabel: "Neural Engine",
   onnxRuntimeLabel: "ONNX Runtime",
@@ -1424,11 +1436,11 @@ const en: Record<MessageKey, string> = {
   commandPaletteActionSync: "Sync Library Now",
   commandPaletteActionFocus: "Toggle Focus Mode",
   commandPaletteActionSettings: "Open Preferences",
-  findInPdf: "Find in PDF (⌘F)",
+  findInPdf: (p: PlatformName) => `Find in PDF (${formatShortcut(["mod", "F"], p)})`,
   findPlaceholder: "Find in PDF…",
   findNoMatches: "No matches",
-  findPrev: "Previous Match (⇧↩)",
-  findNext: "Next Match (↩)",
+  findPrev: (p: PlatformName) => `Previous Match (${formatShortcut(["shift", "enter"], p)})`,
+  findNext: (p: PlatformName) => `Next Match (${formatShortcut(["enter"], p)})`,
   findClose: "Close Find (Esc)",
   onboardingWelcomeSub: "Local-first academic library, PDF studio, and Markdown notes workspace.",
   createNewLibrary: "Create New Library",
@@ -1505,10 +1517,11 @@ const en: Record<MessageKey, string> = {
   paperToneSmartDark: "Smart Dark",
   rotateLeft: "Rotate Left 90°",
   rotateRight: "Rotate Right 90°",
-  areaSelectTool: "Area Figure Crop (⇧⌘A / Hold ⌥ + Drag)",
-  jumpBack: "Jump Back (⌘[)",
-  jumpForward: "Jump Forward (⌘])",
-  companionToggle: "Toggle Companion Pane (⌘\\)",
+  areaSelectTool: (p: PlatformName) =>
+    `Area Figure Crop (${formatShortcut(["mod", "shift", "A"], p)} / Hold ${formatShortcut(["option"], p)} + Drag)`,
+  jumpBack: (p: PlatformName) => `Jump Back (${formatShortcut(["mod", "["], p)})`,
+  jumpForward: (p: PlatformName) => `Jump Forward (${formatShortcut(["mod", "]"], p)})`,
+  companionToggle: (p: PlatformName) => `Toggle Companion Pane (${formatShortcut(["mod", "\\"], p)})`,
   annotationStream: "Annotations",
   companionTabOverview: "Overview",
   quickCite: "Cite",
@@ -1604,13 +1617,13 @@ const en: Record<MessageKey, string> = {
   fmtHeading2: "Heading 2",
   fmtHeading3: "Heading 3",
   fmtBold: "Bold",
-  fmtBoldTitle: "Bold (⌘B)",
+  fmtBoldTitle: (p: PlatformName) => `Bold (${formatShortcut(["mod", "B"], p)})`,
   fmtItalic: "Italic",
-  fmtItalicTitle: "Italic (⌘I)",
+  fmtItalicTitle: (p: PlatformName) => `Italic (${formatShortcut(["mod", "I"], p)})`,
   fmtStrikethrough: "Strikethrough",
-  fmtStrikethroughTitle: "Strikethrough (⌘⇧X)",
+  fmtStrikethroughTitle: (p: PlatformName) => `Strikethrough (${formatShortcut(["mod", "shift", "X"], p)})`,
   fmtInlineCode: "Inline code",
-  fmtInlineCodeTitle: "Inline code (⌘E)",
+  fmtInlineCodeTitle: (p: PlatformName) => `Inline code (${formatShortcut(["mod", "E"], p)})`,
   fmtBulletList: "Bullet list",
   fmtNumberedList: "Numbered list",
   fmtChecklist: "Checklist",
@@ -1621,15 +1634,28 @@ const en: Record<MessageKey, string> = {
   fmtCitePaper: "Cite paper",
   fmtCitePaperTitle: "Cite paper [[CiteKey]]",
   fmtInsertPageLink: "Insert link to PDF page {0}",
+  pdfPageTextAria: "PDF page {0} text",
+  pdfRenderError: "Unable to render PDF",
+  highlightSelectionAria: "Highlight selected text",
+  highlightAction: "Highlight",
 }
 
-export function t(key: MessageKey, ...args: (string | number)[]): string {
+export function tForPlatform(
+  key: MessageKey,
+  platform: PlatformName,
+  ...args: (string | number)[]
+): string {
   const table = locale.value === "zh" ? zh : en
-  let s: string = table[key] ?? en[key] ?? key
+  const entry: MessageEntry | undefined = table[key] ?? en[key]
+  let s: string = typeof entry === "function" ? entry(platform) : (entry ?? key)
   args.forEach((arg, idx) => {
     s = s.replaceAll(`{${idx}}`, String(arg))
   })
   return s
+}
+
+export function t(key: MessageKey, ...args: (string | number)[]): string {
+  return tForPlatform(key, detectPlatform(), ...args)
 }
 
 export function intlLocale(): string {

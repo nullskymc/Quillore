@@ -10,7 +10,7 @@ import {
   setBridgeTransport,
 } from "../src/lib/transport.ts"
 import { citeUrl, figureUrl, getAssetBase, isCiteUrl, isOpenItemUrl, openItemUrl, setAssetBase, citeKeyFromUrl } from "../src/lib/assetUrl.ts"
-import { detectPlatform, initPlatformAttributes } from "../src/lib/platform.ts"
+import { detectPlatform, formatShortcut, formatShortcutKeys, initPlatformAttributes } from "../src/lib/platform.ts"
 
 const webkitHost = () => {
   const posted: unknown[] = []
@@ -138,4 +138,27 @@ test("initPlatformAttributes sets data-platform and preserves existing attribute
   initPlatformAttributes(preset, { platform: "Win32" })
   assert.equal(preset.dataset.platform, "linux")
   assert.equal(preset.dataset.nativeVibrancy, "true")
+})
+
+test("formatShortcut and formatShortcutKeys map modifiers across macOS, Windows, and Linux", () => {
+  assert.equal(formatShortcut(["mod", "K"], "macos"), "⌘K")
+  assert.equal(formatShortcut(["mod", "K"], "windows"), "Ctrl+K")
+  assert.equal(formatShortcut(["mod", "K"], "linux"), "Ctrl+K")
+
+  assert.equal(formatShortcut(["primary", "shift", "A"], "macos"), "⌘⇧A")
+  assert.equal(formatShortcut(["primary", "shift", "A"], "windows"), "Ctrl+Shift+A")
+  assert.equal(formatShortcut(["primary", "shift", "A"], "linux"), "Ctrl+Shift+A")
+
+  assert.equal(formatShortcut(["option"], "macos"), "⌥")
+  assert.equal(formatShortcut(["option"], "windows"), "Alt")
+  assert.equal(formatShortcut(["alt"], "linux"), "Alt")
+
+  assert.equal(formatShortcut(["shift", "enter"], "macos"), "⇧↩")
+  assert.equal(formatShortcut(["shift", "enter"], "windows"), "Shift+Enter")
+  assert.equal(formatShortcut(["shift", "enter"], "linux"), "Shift+Enter")
+
+  assert.deepEqual(formatShortcutKeys(["mod", "shift", "[ ]"], "macos"), ["⌘", "⇧", "[ ]"])
+  assert.deepEqual(formatShortcutKeys(["mod", "shift", "[ ]"], "windows"), ["Ctrl", "Shift", "[ ]"])
+  assert.deepEqual(formatShortcutKeys(["mod", "shift", "[ ]"], "linux"), ["Ctrl", "Shift", "[ ]"])
+  assert.deepEqual(formatShortcutKeys(["↑", "↓"], "windows"), ["↑", "↓"])
 })
