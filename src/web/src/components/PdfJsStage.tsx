@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
+import { showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
@@ -944,7 +945,7 @@ export function PdfJsStage({
       if (onSelectRect && pendingSelection.rects.length > 0) {
         onSelectRect(pendingSelection.pageNum - 1, pendingSelection.rects[0], pendingSelection.text)
       }
-      await createAnnotation({
+      const created = await createAnnotation({
         attachmentKey,
         parentItemKey,
         color: chosenColor,
@@ -954,8 +955,14 @@ export function PdfJsStage({
         rects: pendingSelection.rects,
         pageHeight: pendingSelection.pageHeight,
       })
+      if (!created) {
+        showEditToast(t("operationFailed"))
+        return
+      }
       window.getSelection()?.removeAllRanges()
       setPendingSelection(null)
+    } catch (error) {
+      showEditToast(error instanceof Error && error.message ? error.message : t("operationFailed"))
     } finally {
       setSavingHighlight(false)
     }

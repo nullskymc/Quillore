@@ -29,7 +29,7 @@ import {
   toggleIncludeSubcollections,
   trashedCount,
 } from "../library"
-import { libraryPhase, vaultName } from "../library-data"
+import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
 import { DisclosureButton } from "./AriaPrimitives"
 import {
   accountStatus,
@@ -118,30 +118,40 @@ function SyncStatusBlock({
   count,
   version,
 }: {
-  phase: string
+  phase: LibraryPhase
   count: number
   version: string | null
 }) {
   const status = syncStatus.value
+  const errorMessage = libraryError.value
   const dot =
-    status.state === "syncing"
-      ? "sync-dot syncing"
-      : status.conflicts > 0
-        ? "sync-dot conflict"
-        : status.state === "error"
-          ? "sync-dot bad"
-          : status.state === "idle"
-            ? "sync-dot live"
-            : "sync-dot"
-  const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
-  const librarySub =
-    phase === "ready"
-      ? formatItemCount(count)
+    phase === "error"
+      ? "sync-dot bad"
+      : status.state === "syncing"
+        ? "sync-dot syncing"
+        : status.conflicts > 0
+          ? "sync-dot conflict"
+          : status.state === "error"
+            ? "sync-dot bad"
+            : status.state === "idle"
+              ? "sync-dot live"
+              : "sync-dot"
+  const title =
+    phase === "ready" || phase === "error"
+      ? vaultName.value || t("libraryDefaultName")
       : phase === "loading"
-        ? t("libraryDefaultName")
-        : version
-          ? `Quillore ${version}`
-          : t("libraryNotConnected")
+        ? t("loadingStatus")
+        : t("sampleData")
+  const librarySub =
+    phase === "error"
+      ? errorMessage || t("operationFailed")
+      : phase === "ready"
+        ? formatItemCount(count)
+        : phase === "loading"
+          ? t("libraryDefaultName")
+          : version
+            ? `Quillore ${version}`
+            : t("libraryNotConnected")
   const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
   const when =
     status.state === "syncing"

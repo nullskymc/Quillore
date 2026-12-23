@@ -12,9 +12,12 @@ export const collectionsSignal = signal<Collection[]>(liveAtStart ? [] : sampleC
 /** Top-level items, including every attachment and note. */
 export const itemsSignal = signal<LibraryItem[]>(liveAtStart ? [] : sampleItems)
 
-type LibraryPhase = "sample" | "loading" | "ready" | "unconfigured"
+export type LibraryPhase = "sample" | "loading" | "ready" | "unconfigured" | "error"
 
 export const libraryPhase = signal<LibraryPhase>(liveAtStart ? "loading" : "sample")
+
+/** Last transient error message from a failed library refresh, or null when healthy. */
+export const libraryError = signal<string | null>(null)
 
 /** Last path component of the connected vault. */
 export const vaultName = signal("")

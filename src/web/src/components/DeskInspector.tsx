@@ -1,6 +1,6 @@
 import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
 import type { JSX } from "preact"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
@@ -57,10 +57,19 @@ export function DeskInspector({
   const [applying, setApplying] = useState(false)
   const [refreshPreview, setRefreshPreview] = useState<RefreshPreview | null>(null)
   const [refreshNote, setRefreshNote] = useState<string | null>(null)
+  const metadataReqSeqRef = useRef(0)
+  const activeItemKeyRef = useRef(item.key)
+  activeItemKeyRef.current = item.key
 
   useEffect(() => {
+    metadataReqSeqRef.current += 1
+    setRefreshing(false)
+    setApplying(false)
     setRefreshPreview(null)
     setRefreshNote(null)
+    return () => {
+      metadataReqSeqRef.current += 1
+    }
   }, [item.key])
 
   const isTrashed = item.trashedAt != null
@@ -136,14 +145,17 @@ export function DeskInspector({
       showEditToast(t("runInApp"))
       return
     }
+    const targetKey = item.key
+    const seq = ++metadataReqSeqRef.current
     setRefreshing(true)
     setRefreshNote(null)
     setRefreshPreview(null)
     try {
-      const result = (await callBridge("items.refreshMetadata", { itemKey: item.key, apply: false }, 25000)) as {
+      const result = (await callBridge("items.refreshMetadata", { itemKey: targetKey, apply: false }, 25000)) as {
         changes?: MetadataDiff[]
         source?: string
       }
+      if (metadataReqSeqRef.current !== seq || activeItemKeyRef.current !== targetKey) return
       const changes = Array.isArray(result?.changes) ? result.changes : []
       if (changes.length === 0) {
         setRefreshNote(t("refreshMetaNoChanges"))
@@ -151,27 +163,36 @@ export function DeskInspector({
         setRefreshPreview({ source: result?.source ?? "Crossref / arXiv", changes })
       }
     } catch (error) {
+      if (metadataReqSeqRef.current !== seq || activeItemKeyRef.current !== targetKey) return
       setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
     } finally {
-      setRefreshing(false)
+      if (metadataReqSeqRef.current === seq && activeItemKeyRef.current === targetKey) {
+        setRefreshing(false)
+      }
     }
   }
 
   async function applyPublishedMetadata(): Promise<void> {
     if (!item || !bridgeAvailable()) return
+    const targetKey = item.key
+    const seq = ++metadataReqSeqRef.current
     setApplying(true)
     try {
-      const applied = (await callBridge("items.refreshMetadata", { itemKey: item.key, apply: true }, 25000)) as {
+      const applied = (await callBridge("items.refreshMetadata", { itemKey: targetKey, apply: true }, 25000)) as {
         delta?: unknown
       }
       if (applied?.delta) applyLibraryDelta(applied.delta)
+      if (metadataReqSeqRef.current !== seq || activeItemKeyRef.current !== targetKey) return
       setRefreshPreview(null)
       setRefreshNote(t("refreshMetaApplied"))
       showEditToast(t("refreshMetaApplied"))
     } catch (error) {
+      if (metadataReqSeqRef.current !== seq || activeItemKeyRef.current !== targetKey) return
       setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
     } finally {
-      setApplying(false)
+      if (metadataReqSeqRef.current === seq && activeItemKeyRef.current === targetKey) {
+        setApplying(false)
+      }
     }
   }
 

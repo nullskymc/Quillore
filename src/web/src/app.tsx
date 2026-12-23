@@ -28,7 +28,7 @@ import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { invokePdfController } from "./lib/pdfController"
-import { libraryPhase } from "./library-data"
+import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
@@ -304,6 +304,13 @@ function onboardingPreview(): string | null {
   return value && value.trim() ? value : null
 }
 
+export function resolveBootGate(phase: LibraryPhase, preview: string | null): "boot" | "onboarding" | "main" {
+  if (preview) return "onboarding"
+  if (phase === "loading") return "boot"
+  if (phase === "unconfigured") return "onboarding"
+  return "main"
+}
+
 export function App() {
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown)
@@ -392,17 +399,12 @@ export function App() {
     }
   }, [phase, revision])
 
-  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() => {
-    if (preview) return "onboarding"
-    if (libraryPhase.value === "loading") return "boot"
-    if (libraryPhase.value === "unconfigured") return "onboarding"
-    return "main"
-  })
+  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() => resolveBootGate(libraryPhase.value, preview))
 
   useEffect(() => {
     if (preview || gate !== "boot") return
     if (phase === "loading") return
-    setGate(phase === "unconfigured" ? "onboarding" : "main")
+    setGate(resolveBootGate(phase, preview))
   }, [phase, gate, preview])
 
   const appRef = useRef<HTMLDivElement>(null)
