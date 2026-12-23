@@ -27,8 +27,8 @@ public sealed partial class MainWindow : Window
     private const string AssetHost = "quillore-asset.local";
 
     private readonly DpapiCredentialStore _credentials = new();
-    private readonly S3BlobClient _blobs = new();
-    private readonly OnnxSearchService _search = new();
+    private readonly S3BlobClient _blobs;
+    private readonly OnnxSearchService _search;
     private readonly GoogleDriveClient _google;
     private readonly VaultSessionCoordinator _vault;
     private readonly RpcDispatcher _rpc;
@@ -47,6 +47,14 @@ public sealed partial class MainWindow : Window
         TrySetMicaBackdrop();
 
         _startQuery = startQuery;
+        var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
+        if (!string.IsNullOrWhiteSpace(savedProxy))
+        {
+            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
+
+        _blobs = new S3BlobClient();
+        _search = new OnnxSearchService();
         _google = new GoogleDriveClient(_credentials);
         _vault = new VaultSessionCoordinator(vaultDir);
         _rpc = new RpcDispatcher(

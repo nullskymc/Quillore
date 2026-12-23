@@ -683,6 +683,36 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.Equal(3, _host.LastContextMenuItems.Count);
     }
 
+    [Fact]
+    public async Task BlobConfig_MasksProxyCredentialsAndPreservesRawSecretWhenOmitted()
+    {
+        var previous = ProxySettings.Current;
+        try
+        {
+            var saved = await CallOkAsync("settings.saveBlobConfig", new
+            {
+                proxyURL = "http://alice:p%40ss%3Asecret@127.0.0.1:7890",
+            });
+            Assert.Equal("http://***:***@127.0.0.1:7890", saved.GetProperty("proxyURL").GetString());
+            Assert.Equal("http://alice:p%40ss%3Asecret@127.0.0.1:7890", _credentials.Get(ProxySettings.Service, ProxySettings.Account));
+
+            // Subsequent unrelated save omitting proxyURL must keep the stored credential intact.
+            var afterUnrelated = await CallOkAsync("settings.saveBlobConfig", new
+            {
+                postgresSyncURL = "https://sync.example.test",
+            });
+            Assert.Equal("http://***:***@127.0.0.1:7890", afterUnrelated.GetProperty("proxyURL").GetString());
+            Assert.Equal("http://alice:p%40ss%3Asecret@127.0.0.1:7890", _credentials.Get(ProxySettings.Service, ProxySettings.Account));
+
+            var loaded = await CallOkAsync("settings.blobConfig");
+            Assert.Equal("http://***:***@127.0.0.1:7890", loaded.GetProperty("proxyURL").GetString());
+        }
+        finally
+        {
+            ProxySettings.Configure(previous);
+        }
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _store = new();
