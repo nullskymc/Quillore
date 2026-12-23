@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var pgToken = ""
     @State private var pgTestResult = ""
     @State private var testingPG = false
+    @State private var savingPG = false
 
     @State private var s3Endpoint = ""
     @State private var s3Region = "auto"
@@ -16,6 +17,8 @@ struct SettingsView: View {
     @State private var s3Prefix = ""
     @State private var s3AccessKey = ""
     @State private var s3SecretKey = ""
+    @State private var savingS3 = false
+    @State private var clearingCache = false
     @State private var message = ""
 
     var body: some View {
@@ -50,15 +53,20 @@ struct SettingsView: View {
 
                         Spacer()
 
-                        Button("Save") {
-                            do {
-                                try model.savePostgresConfig(endpoint: pgURL, token: pgToken, clearToken: false)
-                                pgToken = ""
-                                message = "Saved PostgreSQL config"
-                            } catch {
-                                message = error.localizedDescription
+                        Button(savingPG ? "Saving…" : "Save") {
+                            Task {
+                                savingPG = true
+                                defer { savingPG = false }
+                                do {
+                                    try await model.savePostgresConfig(endpoint: pgURL, token: pgToken, clearToken: false)
+                                    pgToken = ""
+                                    message = "Saved PostgreSQL config"
+                                } catch {
+                                    message = error.localizedDescription
+                                }
                             }
                         }
+                        .disabled(savingPG)
                     }
 
                     if !pgTestResult.isEmpty {
@@ -85,23 +93,28 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                     SecureField("Access Key ID", text: $s3AccessKey)
                     SecureField("Secret Access Key", text: $s3SecretKey)
-                    Button("Save S3 / R2 Settings") {
-                        do {
-                            try model.saveS3Config(
-                                endpoint: s3Endpoint,
-                                region: s3Region,
-                                bucket: s3Bucket,
-                                prefix: s3Prefix,
-                                accessKey: s3AccessKey,
-                                secretKey: s3SecretKey
-                            )
-                            s3AccessKey = ""
-                            s3SecretKey = ""
-                            message = "Saved S3/R2 config"
-                        } catch {
-                            message = error.localizedDescription
+                    Button(savingS3 ? "Saving…" : "Save S3 / R2 Settings") {
+                        Task {
+                            savingS3 = true
+                            defer { savingS3 = false }
+                            do {
+                                try await model.saveS3Config(
+                                    endpoint: s3Endpoint,
+                                    region: s3Region,
+                                    bucket: s3Bucket,
+                                    prefix: s3Prefix,
+                                    accessKey: s3AccessKey,
+                                    secretKey: s3SecretKey
+                                )
+                                s3AccessKey = ""
+                                s3SecretKey = ""
+                                message = "Saved S3/R2 config"
+                            } catch {
+                                message = error.localizedDescription
+                            }
                         }
                     }
+                    .disabled(savingS3)
                 }
 
                 Section("Offline PDF Cache") {
@@ -111,14 +124,19 @@ struct SettingsView: View {
                         Text(ByteCountFormatter.string(fromByteCount: model.localCacheBytes, countStyle: .file))
                             .foregroundStyle(.secondary)
                     }
-                    Button("Clear Cached PDFs", role: .destructive) {
-                        do {
-                            try model.clearPDFCache()
-                            message = "Cleared PDF cache"
-                        } catch {
-                            message = error.localizedDescription
+                    Button(clearingCache ? "Clearing…" : "Clear Cached PDFs", role: .destructive) {
+                        Task {
+                            clearingCache = true
+                            defer { clearingCache = false }
+                            do {
+                                try await model.clearPDFCache()
+                                message = "Cleared PDF cache"
+                            } catch {
+                                message = error.localizedDescription
+                            }
                         }
                     }
+                    .disabled(clearingCache)
                 }
 
                 if !message.isEmpty {
@@ -134,13 +152,13 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .onAppear {
+            .task {
                 pgURL = model.config.postgresSyncURL ?? ""
-                let svc = S3BlobStore.keychainService
-                s3Endpoint = (try? model.keychain.copyPassword(service: svc, account: "endpoint")) ?? ""
-                s3Region = (try? model.keychain.copyPassword(service: svc, account: "region")) ?? "auto"
-                s3Bucket = (try? model.keychain.copyPassword(service: svc, account: "bucket")) ?? ""
-                s3Prefix = (try? model.keychain.copyPassword(service: svc, account: "keyPrefix")) ?? ""
+                let settings = await model.loadS3Settings()
+                s3Endpoint = settings.endpoint
+                s3Region = settings.region
+                s3Bucket = settings.bucket
+                s3Prefix = settings.prefix
             }
         }
     }

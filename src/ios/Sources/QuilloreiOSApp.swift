@@ -1,5 +1,4 @@
 import Foundation
-import GRDB
 import Observation
 import QuilloreCore
 import SwiftUI
@@ -33,9 +32,12 @@ final class LibraryModel {
     let vaultRoot: URL
     let keychain: any KeychainStore = SecurityKeychain()
     private let transport: any HTTPTransport = URLSessionHTTPTransport()
+    private let backgroundStore: LibraryBackgroundStore
 
     var collections: [AppCollection] = []
     var items: [AppLibraryItem] = []
+    var searchHitKeys: Set<String>?
+    var annotationsByAttachment: [String: [StoredAnnotation]] = [:]
     var isSyncing = false
     var syncStatusText = "Ready"
     var lastError: String?
@@ -44,18 +46,23 @@ final class LibraryModel {
     var config: VaultBlobConfig = VaultBlobConfig()
     var postgresTokenConfigured = false
 
+    private var activeSearchQuery = ""
+    private var searchGeneration: UInt64 = 0
+    private var readingProgressSequence: UInt64 = 0
+
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        vaultRoot = docs.appendingPathComponent("QuilloreVault", isDirectory: true)
+        let root = docs.appendingPathComponent("QuilloreVault", isDirectory: true)
+        vaultRoot = root
+        backgroundStore = LibraryBackgroundStore(vaultRoot: root, keychain: keychain)
     }
 
     func bootstrap() async {
         do {
-            try FileManager.default.createDirectory(at: vaultRoot, withIntermediateDirectories: true)
-            _ = try LibraryStore(vaultRoot: vaultRoot)
-            reloadConfig()
-            reloadSnapshot()
+            let result = try await backgroundStore.bootstrap()
+            applyConfig(result.config)
+            applySnapshot(result.snapshot)
             if config.postgresSyncURL != nil && postgresTokenConfigured {
                 await syncNow()
             }
@@ -64,38 +71,51 @@ final class LibraryModel {
         }
     }
 
-    func reloadConfig() {
-        config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
-        postgresTokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
-        localCacheBytes = Self.computeCacheBytes(vaultRoot: vaultRoot)
+    func reloadConfig() async {
+        let cfg = await backgroundStore.loadConfig()
+        applyConfig(cfg)
     }
 
-    func reloadSnapshot() {
+    func reloadSnapshot() async {
         do {
-            let store = try LibraryStore(vaultRoot: vaultRoot)
-            let snap = try store.appSnapshot()
-            collections = snap.collections
-            items = snap.items.filter { $0.trashedAt == nil }
-            lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? 0
-            localCacheBytes = Self.computeCacheBytes(vaultRoot: vaultRoot)
+            let snapshot = try await backgroundStore.loadSnapshot()
+            applySnapshot(snapshot)
+            await refreshActiveSearchIfNeeded()
         } catch {
             lastError = error.localizedDescription
         }
     }
 
-    func searchItemKeys(query: String) -> Set<String>? {
+    func clearSearch() {
+        searchGeneration &+= 1
+        activeSearchQuery = ""
+        searchHitKeys = nil
+    }
+
+    func updateSearch(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let ftsQuery = SearchTextTokenizer.ftsMatchQuery(from: trimmed) else { return nil }
-        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return nil }
-        let hits = (try? store.database.read { db in
-            try String.fetchAll(
-                db,
-                sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH ? LIMIT 200",
-                arguments: [ftsQuery]
-            )
-        }) ?? []
-        return Set(hits)
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        activeSearchQuery = trimmed
+        guard !trimmed.isEmpty else {
+            searchHitKeys = nil
+            return
+        }
+        let hits = await backgroundStore.searchItemKeys(query: trimmed)
+        guard !Task.isCancelled, generation == searchGeneration else { return }
+        searchHitKeys = hits
+    }
+
+    func cachedAnnotations(attachmentKey: String) -> [StoredAnnotation] {
+        annotationsByAttachment[attachmentKey] ?? []
+    }
+
+    @discardableResult
+    func loadAnnotations(attachmentKey: String) async -> [StoredAnnotation] {
+        let loaded = await backgroundStore.listAnnotations(attachmentKey: attachmentKey)
+        guard !Task.isCancelled else { return annotationsByAttachment[attachmentKey] ?? loaded }
+        annotationsByAttachment[attachmentKey] = loaded
+        return loaded
     }
 
     func syncNow() async {
@@ -104,20 +124,23 @@ final class LibraryModel {
             syncStatusText = "PG sync not configured"
             return
         }
-        guard let token = try? PostgresSyncCredentials.loadToken(from: keychain), !token.isEmpty else {
+        isSyncing = true
+        defer { isSyncing = false }
+        guard let token = await backgroundStore.loadPostgresToken(), !token.isEmpty else {
             syncStatusText = "Missing JWT token"
             return
         }
-        isSyncing = true
         lastError = nil
         syncStatusText = "Syncing…"
-        defer { isSyncing = false }
         do {
-            let client = try PostgresSyncClient(endpoint: endpoint, token: token, transport: transport)
-            let pulled = try await PostgresMetadataSync.pull(vaultRoot: vaultRoot, client: client)
-            let pushed = try await PostgresMetadataSync.push(vaultRoot: vaultRoot, client: client)
-            reloadSnapshot()
-            syncStatusText = "seq \(pushed.localSeq) · ↓\(pulled.pulled.total) ↑\(pushed.pushed)"
+            let result = try await backgroundStore.sync(
+                endpoint: endpoint,
+                token: token,
+                transport: transport
+            )
+            applySnapshot(result.snapshot)
+            await refreshActiveSearchIfNeeded()
+            syncStatusText = "seq \(result.pushed.localSeq) · ↓\(result.pulled.pulled.total) ↑\(result.pushed.pushed)"
         } catch {
             lastError = error.localizedDescription
             syncStatusText = "Sync failed"
@@ -125,36 +148,30 @@ final class LibraryModel {
     }
 
     func materializePDF(attachmentKey: String) async throws -> URL {
-        let cfg = try VaultBlobConfig.load(vaultRoot: vaultRoot)
-        let blob = try await BlobStoreFactory.make(
-            vaultRoot: vaultRoot,
-            config: cfg,
-            transport: transport,
-            keychain: keychain
+        let result = try await backgroundStore.materializePDF(
+            attachmentKey: attachmentKey,
+            transport: transport
         )
-        let materializer = AttachmentMaterializer(vaultRoot: vaultRoot, store: blob)
-        let url = try await materializer.materialize(attachmentKey: attachmentKey, onProgress: nil)
-        reloadSnapshot()
-        return url
+        applySnapshot(result.snapshot)
+        return result.url
     }
 
     func saveNote(itemKey: String, noteKey: String?, markdown: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
-        _ = try store.saveNote(itemKey: itemKey, noteKey: noteKey, markdown: markdown)
-        reloadSnapshot()
+        let snapshot = try await backgroundStore.saveNote(
+            itemKey: itemKey,
+            noteKey: noteKey,
+            markdown: markdown
+        )
+        applySnapshot(snapshot)
+        await refreshActiveSearchIfNeeded()
         await syncNow()
     }
 
     func deleteNote(noteKey: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
-        try store.deleteNote(noteKey: noteKey)
-        reloadSnapshot()
+        let snapshot = try await backgroundStore.deleteNote(noteKey: noteKey)
+        applySnapshot(snapshot)
+        await refreshActiveSearchIfNeeded()
         await syncNow()
-    }
-
-    func listAnnotations(attachmentKey: String) -> [StoredAnnotation] {
-        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return [] }
-        return (try? AnnotationStore(library: store).list(attachmentKey: attachmentKey)) ?? []
     }
 
     func createHighlight(
@@ -166,105 +183,124 @@ final class LibraryModel {
         text: String?,
         color: String
     ) async throws -> StoredAnnotation {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
-        let ann = try AnnotationStore(library: store).create(
+        let result = try await backgroundStore.createHighlight(
             attachmentKey: attachmentKey,
-            type: "highlight",
-            color: color,
+            parentItemKey: parentItemKey,
             pageIndex: pageIndex,
             rects: rects,
+            pageHeight: pageHeight,
             text: text,
-            comment: nil,
-            pageLabel: String(pageIndex + 1),
-            pageHeight: pageHeight
+            color: color
         )
-        reloadSnapshot()
+        annotationsByAttachment[attachmentKey] = result.annotations
+        applySnapshot(result.snapshot)
         await syncNow()
-        return ann
+        return result.annotation
     }
 
-    func deleteAnnotation(key: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
-        try AnnotationStore(library: store).delete(key: key)
-        reloadSnapshot()
+    func deleteAnnotation(key: String, attachmentKey: String? = nil) async throws {
+        let result = try await backgroundStore.deleteAnnotation(
+            key: key,
+            attachmentKey: attachmentKey
+        )
+        if let attachmentKey, let updated = result.annotations {
+            annotationsByAttachment[attachmentKey] = updated
+        } else {
+            for existingKey in Array(annotationsByAttachment.keys) {
+                annotationsByAttachment[existingKey]?.removeAll { $0.key == key }
+            }
+        }
+        applySnapshot(result.snapshot)
         await syncNow()
     }
 
-    func recordReadingPage(attachmentKey: String, page: Int, markDirty: Bool) {
-        try? ReadingProgressRecorder.record(
-            vaultRoot: vaultRoot,
+    func scheduleReadingPage(attachmentKey: String, page: Int) {
+        readingProgressSequence &+= 1
+        let sequence = readingProgressSequence
+        Task {
+            await backgroundStore.scheduleReadingPage(
+                attachmentKey: attachmentKey,
+                page: page,
+                sequence: sequence
+            )
+        }
+    }
+
+    func flushReadingPage(attachmentKey: String, page: Int, markDirty: Bool) async {
+        readingProgressSequence &+= 1
+        let sequence = readingProgressSequence
+        await backgroundStore.flushReadingPage(
             attachmentKey: attachmentKey,
             page: page,
-            markDirty: markDirty
+            markDirty: markDirty,
+            sequence: sequence
         )
     }
 
-    func savePostgresConfig(endpoint: String, token: String, clearToken: Bool) throws {
-        if clearToken {
-            try PostgresSyncCredentials.deleteToken(from: keychain)
-        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try PostgresSyncCredentials.saveToken(token, to: keychain)
-        }
-        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
-        let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.postgresSyncURL = cleaned.isEmpty ? nil : cleaned
-        try updated.save(vaultRoot: vaultRoot)
-        reloadConfig()
+    func loadS3Settings() async -> S3SettingsValues {
+        await backgroundStore.loadS3Settings()
+    }
+
+    func savePostgresConfig(endpoint: String, token: String, clearToken: Bool) async throws {
+        let cfg = try await backgroundStore.savePostgresConfig(
+            endpoint: endpoint,
+            token: token,
+            clearToken: clearToken
+        )
+        applyConfig(cfg)
     }
 
     func testPostgresConnection(endpoint: String, token: String) async throws -> PostgresSyncStatus {
-        let resolvedURL = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
-        let inputToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedToken = inputToken.isEmpty ? (savedToken ?? "") : inputToken
-        let client = try PostgresSyncClient(endpoint: resolvedURL, token: resolvedToken, transport: transport)
-        return try await client.status()
+        try await backgroundStore.testPostgresConnection(
+            endpoint: endpoint,
+            token: token,
+            transport: transport
+        )
     }
 
-    func saveS3Config(endpoint: String, region: String, bucket: String, prefix: String, accessKey: String, secretKey: String) throws {
-        let svc = S3BlobStore.keychainService
-        try keychain.setPassword(service: svc, account: "endpoint", value: endpoint.trimmingCharacters(in: .whitespacesAndNewlines))
-        try keychain.setPassword(service: svc, account: "region", value: region.trimmingCharacters(in: .whitespacesAndNewlines))
-        try keychain.setPassword(service: svc, account: "bucket", value: bucket.trimmingCharacters(in: .whitespacesAndNewlines))
-        try keychain.setPassword(service: svc, account: "keyPrefix", value: prefix.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !accessKey.isEmpty {
-            try keychain.setPassword(service: svc, account: "accessKeyId", value: accessKey)
-        }
-        if !secretKey.isEmpty {
-            try keychain.setPassword(service: svc, account: "secretAccessKey", value: secretKey)
-        }
-        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
-        updated.activeBlobBackend = "s3"
-        updated.cachePolicy = "on_demand"
-        try updated.save(vaultRoot: vaultRoot)
-        reloadConfig()
+    func saveS3Config(
+        endpoint: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+        accessKey: String,
+        secretKey: String
+    ) async throws {
+        let cfg = try await backgroundStore.saveS3Config(
+            endpoint: endpoint,
+            region: region,
+            bucket: bucket,
+            prefix: prefix,
+            accessKey: accessKey,
+            secretKey: secretKey
+        )
+        applyConfig(cfg)
     }
 
-    func clearPDFCache() throws {
-        let libDir = vaultRoot.appendingPathComponent("library", isDirectory: true)
-        if FileManager.default.fileExists(atPath: libDir.path) {
-            try FileManager.default.removeItem(at: libDir)
-        }
-        let store = try LibraryStore(vaultRoot: vaultRoot)
-        try store.database.write { db in
-            try db.execute(sql: "UPDATE attachments SET local_state = 'missing'")
-        }
-        reloadSnapshot()
+    func clearPDFCache() async throws {
+        let snapshot = try await backgroundStore.clearPDFCache()
+        applySnapshot(snapshot)
     }
 
-    private static func computeCacheBytes(vaultRoot: URL) -> Int64 {
-        let libDir = vaultRoot.appendingPathComponent("library", isDirectory: true)
-        guard let enumerator = FileManager.default.enumerator(
-            at: libDir,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
-        ) else { return 0 }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  values.isRegularFile == true,
-                  let size = values.fileSize else { continue }
-            total += Int64(size)
-        }
-        return total
+    private func applyConfig(_ cfg: LibraryConfigSnapshot) {
+        config = cfg.config
+        postgresTokenConfigured = cfg.postgresTokenConfigured
+        localCacheBytes = cfg.localCacheBytes
+    }
+
+    private func applySnapshot(_ snapshot: LibraryDataSnapshot) {
+        collections = snapshot.collections
+        items = snapshot.items
+        lastSeq = snapshot.lastSeq
+        localCacheBytes = snapshot.localCacheBytes
+    }
+
+    private func refreshActiveSearchIfNeeded() async {
+        let query = activeSearchQuery
+        guard !query.isEmpty else { return }
+        let generation = searchGeneration
+        let hits = await backgroundStore.searchItemKeys(query: query)
+        guard !Task.isCancelled, generation == searchGeneration else { return }
+        searchHitKeys = hits
     }
 }

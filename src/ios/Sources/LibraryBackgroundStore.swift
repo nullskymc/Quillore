@@ -1,0 +1,385 @@
+import Foundation
+import GRDB
+import QuilloreCore
+
+struct LibraryConfigSnapshot: Sendable {
+    let config: VaultBlobConfig
+    let postgresTokenConfigured: Bool
+    let localCacheBytes: Int64
+}
+
+struct LibraryDataSnapshot: Sendable {
+    let collections: [AppCollection]
+    let items: [AppLibraryItem]
+    let lastSeq: Int64
+    let localCacheBytes: Int64
+}
+
+struct LibraryBootstrapResult: Sendable {
+    let config: LibraryConfigSnapshot
+    let snapshot: LibraryDataSnapshot
+}
+
+struct LibrarySyncResult: Sendable {
+    let pulled: BlobMetadataSyncReport
+    let pushed: BlobMetadataSyncReport
+    let snapshot: LibraryDataSnapshot
+}
+
+struct HighlightCreationResult: Sendable {
+    let annotation: StoredAnnotation
+    let annotations: [StoredAnnotation]
+    let snapshot: LibraryDataSnapshot
+}
+
+struct AnnotationDeletionResult: Sendable {
+    let annotations: [StoredAnnotation]?
+    let snapshot: LibraryDataSnapshot
+}
+
+struct S3SettingsValues: Sendable {
+    let endpoint: String
+    let region: String
+    let bucket: String
+    let prefix: String
+}
+
+/// Dedicated background actor owning a single reused `LibraryStore` and all SQLite,
+/// filesystem, and Keychain I/O for the iOS app.
+actor LibraryBackgroundStore {
+    let vaultRoot: URL
+    private let keychain: any KeychainStore
+    private var cachedStore: LibraryStore?
+
+    private struct PendingReadingProgress: Sendable {
+        var page: Int
+        var markDirty: Bool
+    }
+
+    private var pendingReadingProgress: [String: PendingReadingProgress] = [:]
+    private var latestReadingProgressSequence: [String: UInt64] = [:]
+    private var readingProgressFlushTasks: [String: Task<Void, Never>] = [:]
+    private static let readingProgressDebounceNanoseconds: UInt64 = 350_000_000
+
+    init(vaultRoot: URL, keychain: any KeychainStore) {
+        self.vaultRoot = vaultRoot
+        self.keychain = keychain
+    }
+
+    private func openStore() throws -> LibraryStore {
+        if let cachedStore {
+            return cachedStore
+        }
+        try FileManager.default.createDirectory(at: vaultRoot, withIntermediateDirectories: true)
+        let store = try LibraryStore(vaultRoot: vaultRoot)
+        cachedStore = store
+        return store
+    }
+
+    func bootstrap() throws -> LibraryBootstrapResult {
+        let store = try openStore()
+        let cacheBytes = computeCacheBytes()
+        let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
+        let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let snap = try store.appSnapshot()
+        let activeItems = snap.items.filter { $0.trashedAt == nil }
+        let lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? 0
+
+        return LibraryBootstrapResult(
+            config: LibraryConfigSnapshot(
+                config: config,
+                postgresTokenConfigured: tokenConfigured,
+                localCacheBytes: cacheBytes
+            ),
+            snapshot: LibraryDataSnapshot(
+                collections: snap.collections,
+                items: activeItems,
+                lastSeq: lastSeq,
+                localCacheBytes: cacheBytes
+            )
+        )
+    }
+
+    func loadConfig() -> LibraryConfigSnapshot {
+        let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
+        let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let cacheBytes = computeCacheBytes()
+        return LibraryConfigSnapshot(
+            config: config,
+            postgresTokenConfigured: tokenConfigured,
+            localCacheBytes: cacheBytes
+        )
+    }
+
+    func loadSnapshot() throws -> LibraryDataSnapshot {
+        let store = try openStore()
+        let snap = try store.appSnapshot()
+        let activeItems = snap.items.filter { $0.trashedAt == nil }
+        let lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? 0
+        let cacheBytes = computeCacheBytes()
+        return LibraryDataSnapshot(
+            collections: snap.collections,
+            items: activeItems,
+            lastSeq: lastSeq,
+            localCacheBytes: cacheBytes
+        )
+    }
+
+    func loadPostgresToken() -> String? {
+        try? PostgresSyncCredentials.loadToken(from: keychain)
+    }
+
+    func loadS3Settings() -> S3SettingsValues {
+        let svc = S3BlobStore.keychainService
+        let endpoint = (try? keychain.copyPassword(service: svc, account: "endpoint")) ?? ""
+        let region = (try? keychain.copyPassword(service: svc, account: "region")) ?? "auto"
+        let bucket = (try? keychain.copyPassword(service: svc, account: "bucket")) ?? ""
+        let prefix = (try? keychain.copyPassword(service: svc, account: "keyPrefix")) ?? ""
+        return S3SettingsValues(endpoint: endpoint, region: region, bucket: bucket, prefix: prefix)
+    }
+
+    func searchItemKeys(query: String) -> Set<String>? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let ftsQuery = SearchTextTokenizer.ftsMatchQuery(from: trimmed) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        guard let store = try? openStore() else { return nil }
+        let hits = (try? store.database.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT item_key FROM fts_items WHERE fts_items MATCH ? LIMIT 200",
+                arguments: [ftsQuery]
+            )
+        }) ?? []
+        return Set(hits)
+    }
+
+    func listAnnotations(attachmentKey: String) -> [StoredAnnotation] {
+        guard !Task.isCancelled else { return [] }
+        guard let store = try? openStore() else { return [] }
+        return (try? AnnotationStore(library: store).list(attachmentKey: attachmentKey)) ?? []
+    }
+
+    func sync(
+        endpoint: String,
+        token: String,
+        transport: any HTTPTransport
+    ) async throws -> LibrarySyncResult {
+        let client = try PostgresSyncClient(endpoint: endpoint, token: token, transport: transport)
+        let pulled = try await PostgresMetadataSync.pull(vaultRoot: vaultRoot, client: client)
+        let pushed = try await PostgresMetadataSync.push(vaultRoot: vaultRoot, client: client)
+        let snapshot = try loadSnapshot()
+        return LibrarySyncResult(pulled: pulled, pushed: pushed, snapshot: snapshot)
+    }
+
+    func materializePDF(
+        attachmentKey: String,
+        transport: any HTTPTransport
+    ) async throws -> (url: URL, snapshot: LibraryDataSnapshot) {
+        let cfg = try VaultBlobConfig.load(vaultRoot: vaultRoot)
+        let blob = try await BlobStoreFactory.make(
+            vaultRoot: vaultRoot,
+            config: cfg,
+            transport: transport,
+            keychain: keychain
+        )
+        let materializer = AttachmentMaterializer(vaultRoot: vaultRoot, store: blob)
+        let url = try await materializer.materialize(attachmentKey: attachmentKey, onProgress: nil)
+        let snapshot = try loadSnapshot()
+        return (url: url, snapshot: snapshot)
+    }
+
+    func saveNote(itemKey: String, noteKey: String?, markdown: String) throws -> LibraryDataSnapshot {
+        let store = try openStore()
+        _ = try store.saveNote(itemKey: itemKey, noteKey: noteKey, markdown: markdown)
+        return try loadSnapshot()
+    }
+
+    func deleteNote(noteKey: String) throws -> LibraryDataSnapshot {
+        let store = try openStore()
+        try store.deleteNote(noteKey: noteKey)
+        return try loadSnapshot()
+    }
+
+    func createHighlight(
+        attachmentKey: String,
+        parentItemKey: String,
+        pageIndex: Int,
+        rects: [[Double]],
+        pageHeight: Double,
+        text: String?,
+        color: String
+    ) throws -> HighlightCreationResult {
+        let store = try openStore()
+        let annotationStore = AnnotationStore(library: store)
+        let ann = try annotationStore.create(
+            attachmentKey: attachmentKey,
+            type: "highlight",
+            color: color,
+            pageIndex: pageIndex,
+            rects: rects,
+            text: text,
+            comment: nil,
+            pageLabel: String(pageIndex + 1),
+            pageHeight: pageHeight
+        )
+        let updatedAnnotations = (try? annotationStore.list(attachmentKey: attachmentKey)) ?? []
+        let snapshot = try loadSnapshot()
+        return HighlightCreationResult(
+            annotation: ann,
+            annotations: updatedAnnotations,
+            snapshot: snapshot
+        )
+    }
+
+    func deleteAnnotation(key: String, attachmentKey: String?) throws -> AnnotationDeletionResult {
+        let store = try openStore()
+        let annotationStore = AnnotationStore(library: store)
+        try annotationStore.delete(key: key)
+        let updatedAnnotations = attachmentKey.map {
+            (try? annotationStore.list(attachmentKey: $0)) ?? []
+        }
+        let snapshot = try loadSnapshot()
+        return AnnotationDeletionResult(annotations: updatedAnnotations, snapshot: snapshot)
+    }
+
+    func scheduleReadingPage(attachmentKey: String, page: Int, sequence: UInt64) {
+        if let existingSeq = latestReadingProgressSequence[attachmentKey], sequence < existingSeq {
+            return
+        }
+        latestReadingProgressSequence[attachmentKey] = sequence
+        let previousMarkDirty = pendingReadingProgress[attachmentKey]?.markDirty ?? false
+        pendingReadingProgress[attachmentKey] = PendingReadingProgress(
+            page: page,
+            markDirty: previousMarkDirty
+        )
+        readingProgressFlushTasks[attachmentKey]?.cancel()
+        readingProgressFlushTasks[attachmentKey] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.readingProgressDebounceNanoseconds)
+            guard !Task.isCancelled else { return }
+            await self?.flushPendingReadingProgress(
+                attachmentKey: attachmentKey,
+                expectedSequence: sequence
+            )
+        }
+    }
+
+    func flushReadingPage(attachmentKey: String, page: Int, markDirty: Bool, sequence: UInt64) {
+        let effectivePage: Int
+        if let existingSeq = latestReadingProgressSequence[attachmentKey], sequence < existingSeq {
+            effectivePage = pendingReadingProgress[attachmentKey]?.page ?? page
+        } else {
+            latestReadingProgressSequence[attachmentKey] = sequence
+            effectivePage = page
+        }
+        let previousMarkDirty = pendingReadingProgress[attachmentKey]?.markDirty ?? false
+        readingProgressFlushTasks[attachmentKey]?.cancel()
+        readingProgressFlushTasks.removeValue(forKey: attachmentKey)
+        pendingReadingProgress.removeValue(forKey: attachmentKey)
+        writeReadingProgress(
+            attachmentKey: attachmentKey,
+            page: effectivePage,
+            markDirty: markDirty || previousMarkDirty
+        )
+    }
+
+    func savePostgresConfig(endpoint: String, token: String, clearToken: Bool) throws -> LibraryConfigSnapshot {
+        if clearToken {
+            try PostgresSyncCredentials.deleteToken(from: keychain)
+        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try PostgresSyncCredentials.saveToken(token, to: keychain)
+        }
+        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
+        let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.postgresSyncURL = cleaned.isEmpty ? nil : cleaned
+        try updated.save(vaultRoot: vaultRoot)
+        return loadConfig()
+    }
+
+    func testPostgresConnection(
+        endpoint: String,
+        token: String,
+        transport: any HTTPTransport
+    ) async throws -> PostgresSyncStatus {
+        let resolvedURL = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
+        let inputToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedToken = inputToken.isEmpty ? (savedToken ?? "") : inputToken
+        let client = try PostgresSyncClient(endpoint: resolvedURL, token: resolvedToken, transport: transport)
+        return try await client.status()
+    }
+
+    func saveS3Config(
+        endpoint: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+        accessKey: String,
+        secretKey: String
+    ) throws -> LibraryConfigSnapshot {
+        let svc = S3BlobStore.keychainService
+        try keychain.setPassword(service: svc, account: "endpoint", value: endpoint.trimmingCharacters(in: .whitespacesAndNewlines))
+        try keychain.setPassword(service: svc, account: "region", value: region.trimmingCharacters(in: .whitespacesAndNewlines))
+        try keychain.setPassword(service: svc, account: "bucket", value: bucket.trimmingCharacters(in: .whitespacesAndNewlines))
+        try keychain.setPassword(service: svc, account: "keyPrefix", value: prefix.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !accessKey.isEmpty {
+            try keychain.setPassword(service: svc, account: "accessKeyId", value: accessKey)
+        }
+        if !secretKey.isEmpty {
+            try keychain.setPassword(service: svc, account: "secretAccessKey", value: secretKey)
+        }
+        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
+        updated.activeBlobBackend = "s3"
+        updated.cachePolicy = "on_demand"
+        try updated.save(vaultRoot: vaultRoot)
+        return loadConfig()
+    }
+
+    func clearPDFCache() throws -> LibraryDataSnapshot {
+        let libDir = vaultRoot.appendingPathComponent("library", isDirectory: true)
+        if FileManager.default.fileExists(atPath: libDir.path) {
+            try FileManager.default.removeItem(at: libDir)
+        }
+        let store = try openStore()
+        try store.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'missing'")
+        }
+        return try loadSnapshot()
+    }
+
+    private func flushPendingReadingProgress(attachmentKey: String, expectedSequence: UInt64) {
+        guard latestReadingProgressSequence[attachmentKey] == expectedSequence else { return }
+        guard let pending = pendingReadingProgress.removeValue(forKey: attachmentKey) else { return }
+        readingProgressFlushTasks.removeValue(forKey: attachmentKey)
+        writeReadingProgress(
+            attachmentKey: attachmentKey,
+            page: pending.page,
+            markDirty: pending.markDirty
+        )
+    }
+
+    private func writeReadingProgress(attachmentKey: String, page: Int, markDirty: Bool) {
+        try? ReadingProgressRecorder.record(
+            vaultRoot: vaultRoot,
+            attachmentKey: attachmentKey,
+            page: page,
+            markDirty: markDirty
+        )
+    }
+
+    private func computeCacheBytes() -> Int64 {
+        let libDir = vaultRoot.appendingPathComponent("library", isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: libDir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else { continue }
+            total += Int64(size)
+        }
+        return total
+    }
+}
