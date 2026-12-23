@@ -10,6 +10,7 @@ const liveMarkdownCss = readFileSync(resolve(WEB_SRC, "components/live-markdown.
 const editingCss = readFileSync(resolve(WEB_SRC, "components/editing.css"), "utf8")
 const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
 const readerInspectorCss = readFileSync(resolve(WEB_SRC, "components/reader-inspector.css"), "utf8")
+const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 
 type Rgb = [number, number, number]
 
@@ -156,6 +157,11 @@ test("global focus ring and all 4 inputs/editors use high-contrast --focus-ring 
   const cmFocused = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-editor.cm-focused,")
   assert.doesNotMatch(cmFocused, /outline:\s*(none|0)/)
   assert.match(cmFocused, /var\(--focus-ring\)/)
+
+  const copyFieldCodeFocus = extractBlock(settingsCss, ".s-copy-field code:focus-visible {")
+  assert.match(copyFieldCodeFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+  assert.match(copyFieldCodeFocus, /outline-offset:\s*2px/)
+  assert.match(copyFieldCodeFocus, /box-shadow:\s*inset 0 0 0 0\.5px var\(--hairline\),\s*0 0 0 2px var\(--reader\)/)
 })
 
 test("compact interactive controls enforce 24x24 CSS px minimum pointer targets", () => {
