@@ -46,6 +46,13 @@
   gap: 6px;
 }
 
+.att-list .att-inline-error {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--danger);
+}
+
 .att-list .att-drop-banner {
   font-size: 11.5px;
   color: var(--accent);

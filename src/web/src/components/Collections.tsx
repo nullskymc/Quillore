@@ -30,7 +30,7 @@ import {
   trashedCount,
 } from "../library"
 import { libraryPhase, vaultName } from "../library-data"
-import { DisclosureButton } from "./AriaPrimitives"
+import { DisclosureButton, FilterChip } from "./AriaPrimitives"
 import {
   accountStatus,
   clearTagFilters,
@@ -428,17 +428,17 @@ function SidebarTagPanel() {
       {activeTags.length > 0 ? (
         <div className="tag-panel-active-row">
           {activeTags.map((tag) => (
-            <button
+            <FilterChip
               key={tag}
-              type="button"
               className="tag-filter active"
               style={{ "--tag-hue": tagHue(tag) }}
+              removeLabel={t("removeTagFilterAria", tag)}
+              title={t("removeTagFilterAria", tag)}
+              iconSize={9}
               onClick={() => toggleTagFilter(tag)}
-              title={tag}
             >
               <span className="tag-filter-name">{tag}</span>
-              <CloseIcon size={9} />
-            </button>
+            </FilterChip>
           ))}
         </div>
       ) : null}

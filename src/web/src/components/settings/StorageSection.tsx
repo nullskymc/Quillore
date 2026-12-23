@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useId, useRef, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
 import { RadioGroup } from "../AriaPrimitives"
 import { BooksIcon, CloudIcon, FolderIcon, StorageIcon } from "../Icons"
 import {
+  FormField,
   InlineBanner,
   presentError,
   SettingRow,
@@ -53,6 +54,7 @@ export function StorageSection({
   const [busy, setBusy] = useState<"save" | "pick" | null>(null)
   const [savedNotice, setSavedNotice] = useState(false)
   const savedTimerRef = useRef<number | null>(null)
+  const errorId = useId()
 
   const dirty =
     normCurrent.activeBlobBackend !== normSaved.activeBlobBackend ||
@@ -198,28 +200,34 @@ export function StorageSection({
       {backend === "local" ? (
         <SettingsGroup title={t("storageLocalDir")}>
           <div className="s-card s-card-pad">
-            <label className="s-field">
-              <span className="s-field-label">{t("storageLocalDirDesc")}</span>
-              <div className="s-input-row">
-                <input
-                  className="s-input mono"
-                  value={settings.localBlobPath ?? ""}
-                  placeholder="/Volumes/NAS/QuilloreBlobs"
-                  disabled={locked}
-                  spellcheck={false}
-                  onInput={(event) => patch({ localBlobPath: (event.currentTarget as HTMLInputElement).value })}
-                />
-                <button
-                  type="button"
-                  className="tool-btn"
-                  disabled={locked || busy !== null}
-                  onClick={() => void pickDirectory()}
-                >
-                  <FolderIcon size={13} />
-                  {busy === "pick" ? t("choosing") : t("chooseFolderDots")}
-                </button>
-              </div>
-            </label>
+            <FormField
+              label={t("storageLocalDirDesc")}
+              invalid={Boolean(error)}
+              describedBy={error ? errorId : undefined}
+            >
+              {(controlProps) => (
+                <div className="s-input-row">
+                  <input
+                    {...controlProps}
+                    className="s-input mono"
+                    value={settings.localBlobPath ?? ""}
+                    placeholder="/Volumes/NAS/QuilloreBlobs"
+                    disabled={locked}
+                    spellcheck={false}
+                    onInput={(event) => patch({ localBlobPath: (event.currentTarget as HTMLInputElement).value })}
+                  />
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    disabled={locked || busy !== null}
+                    onClick={() => void pickDirectory()}
+                  >
+                    <FolderIcon size={13} />
+                    {busy === "pick" ? t("choosing") : t("chooseFolderDots")}
+                  </button>
+                </div>
+              )}
+            </FormField>
           </div>
         </SettingsGroup>
       ) : null}
@@ -273,6 +281,8 @@ export function StorageSection({
                     placeholder="∞"
                     value={settings.maxCacheGB ?? ""}
                     disabled={locked}
+                    aria-invalid={error ? "true" : undefined}
+                    aria-describedby={error ? errorId : undefined}
                     onInput={(event) => {
                       const raw = (event.currentTarget as HTMLInputElement).value
                       patch({ maxCacheGB: raw === "" ? null : Number(raw) })
@@ -286,7 +296,7 @@ export function StorageSection({
         </SettingsGroup>
       ) : null}
 
-      {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+      {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
 
       <div className="s-savebar">
         <span className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
