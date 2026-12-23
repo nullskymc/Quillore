@@ -683,6 +683,153 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.Equal(3, _host.LastContextMenuItems.Count);
     }
 
+    [Theory]
+    [InlineData(@"C:\vault\payload.exe")]
+    [InlineData(@"C:\vault\payload.EXE")]
+    [InlineData(@"C:\vault\payload.bat")]
+    [InlineData(@"C:\vault\payload.cmd")]
+    [InlineData(@"C:\vault\payload.CMD")]
+    [InlineData(@"C:\vault\payload.com")]
+    [InlineData(@"C:\vault\payload.ps1")]
+    [InlineData(@"C:\vault\payload.psm1")]
+    [InlineData(@"C:\vault\payload.psd1")]
+    [InlineData(@"C:\vault\payload.vbs")]
+    [InlineData(@"C:\vault\payload.vbe")]
+    [InlineData(@"C:\vault\payload.js")]
+    [InlineData(@"C:\vault\payload.jse")]
+    [InlineData(@"C:\vault\payload.wsf")]
+    [InlineData(@"C:\vault\payload.wsh")]
+    [InlineData(@"C:\vault\payload.hta")]
+    [InlineData(@"C:\vault\payload.lnk")]
+    [InlineData(@"C:\vault\payload.scr")]
+    [InlineData(@"C:\vault\payload.msi")]
+    [InlineData(@"C:\vault\payload.msp")]
+    [InlineData(@"C:\vault\payload.mst")]
+    [InlineData(@"C:\vault\payload.pif")]
+    [InlineData(@"C:\vault\payload.cpl")]
+    [InlineData(@"C:\vault\payload.reg")]
+    [InlineData(@"C:\vault\payload.inf")]
+    [InlineData(@"C:\vault\payload.msc")]
+    [InlineData(@"C:\vault\payload.jar")]
+    [InlineData(@"C:\vault\payload.jnlp")]
+    [InlineData(@"C:\vault\payload.appref-ms")]
+    [InlineData(@"C:\vault\payload.url")]
+    [InlineData(@"C:\vault\payload.scf")]
+    [InlineData(@"C:\vault\payload.sh")]
+    [InlineData(@"C:\vault\payload.command")]
+    [InlineData(@"C:\vault\payload.py")]
+    [InlineData(@"C:\vault\payload.rb")]
+    [InlineData(@"C:\vault\payload.pl")]
+    [InlineData(@"C:\vault\payload.php")]
+    [InlineData(@"C:\vault\payload.iso")]
+    [InlineData(@"C:\vault\payload.img")]
+    [InlineData(@"C:\vault\payload.vhd")]
+    [InlineData(@"C:\vault\payload.vhdx")]
+    [InlineData(@"C:\vault\payload.cab")]
+    [InlineData(@"C:\vault\payload.chm")]
+    [InlineData(@"C:\vault\payload.application")]
+    [InlineData(@"C:\vault\payload.gadget")]
+    [InlineData(@"C:\vault\payload.vb")]
+    [InlineData(@"C:\vault\payload.vba")]
+    [InlineData(@"C:\vault\payload.cmd.")]
+    [InlineData(@"C:\vault\payload.bat   ")]
+    [InlineData(@"C:\vault\payload.exe. . ")]
+    [InlineData(@"C:\vault\README")]
+    [InlineData(@"C:\vault\noext.")]
+    [InlineData(@"C:\vault\.hidden")]
+    [InlineData(@"C:\vault\notes.pdf:evil.exe")]
+    [InlineData(@"C:\vault\notes.pdf:$DATA")]
+    [InlineData(@"\\?\C:\vault\notes.pdf:stream")]
+    [InlineData("/tmp/vault/notes.pdf:stream")]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void SafeFileOpenPolicy_BlocksUnsafePaths(string path)
+    {
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(path));
+    }
+
+    [Theory]
+    [InlineData(@"C:\vault\paper.pdf")]
+    [InlineData(@"C:\vault\PAPER.PDF")]
+    [InlineData(@"\\?\C:\vault\paper.pdf")]
+    [InlineData(@"C:\vault\notes.txt")]
+    [InlineData(@"C:\vault\README.md")]
+    [InlineData(@"C:\vault\diagram.png")]
+    [InlineData(@"C:\vault\manuscript.docx")]
+    [InlineData("/tmp/vault/paper.pdf")]
+    public void SafeFileOpenPolicy_AllowsSafeDocumentExtensions(string path)
+    {
+        Assert.False(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(path));
+    }
+
+    [Fact]
+    public void SafeFileOpenPolicy_InspectsSymlinkTargetsAndFailsClosedOnLoops()
+    {
+        var linkDir = Path.Combine(_tempRoot, "symlinks");
+        Directory.CreateDirectory(linkDir);
+
+        var unsafeTarget = Path.Combine(linkDir, "runner.cmd");
+        File.WriteAllText(unsafeTarget, "@echo test\r\n");
+
+        var safeTarget = Path.Combine(linkDir, "real.pdf");
+        File.WriteAllText(safeTarget, "%PDF-1.4\n");
+
+        var linkToUnsafe = Path.Combine(linkDir, "disguised.pdf");
+        var linkToSafe = Path.Combine(linkDir, "safe-link.pdf");
+        var danglingToUnsafe = Path.Combine(linkDir, "dangling.pdf");
+        var loopA = Path.Combine(linkDir, "loop-a.pdf");
+        var loopB = Path.Combine(linkDir, "loop-b.pdf");
+
+        try
+        {
+            File.CreateSymbolicLink(linkToUnsafe, unsafeTarget);
+            File.CreateSymbolicLink(linkToSafe, safeTarget);
+            File.CreateSymbolicLink(danglingToUnsafe, Path.Combine(linkDir, "missing.bat"));
+            File.CreateSymbolicLink(loopA, loopB);
+            File.CreateSymbolicLink(loopB, loopA);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Windows environments without Developer Mode / SeCreateSymbolicLinkPrivilege
+            // cannot create symlinks in unprivileged test runs.
+            return;
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToUnsafe));
+        Assert.False(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToSafe));
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(danglingToUnsafe));
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(loopA));
+    }
+
+    [Fact]
+    public async Task AttachmentsOpen_RevealsDisguisedCmdAttachmentInsteadOfLaunching()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Attachment Policy Paper" }))
+            .GetProperty("itemKey").GetString()!;
+
+        var stagingDir = Path.Combine(_tempRoot, "staging-unsafe");
+        Directory.CreateDirectory(stagingDir);
+        var inertCmd = Path.Combine(stagingDir, "inert_marker.cmd");
+        File.WriteAllText(inertCmd, "@echo QUIL_MARKER\r\n");
+
+        _host.NextFilePaths = new[] { inertCmd };
+        var addRes = await CallOkAsync("attachments.addFile", new { itemKey });
+        var attachmentKey = addRes.GetProperty("attachmentKey").GetString()!;
+        await CallOkAsync("attachments.rename", new { attachmentKey, title = "Notes.pdf" });
+
+        var openRes = await CallOkAsync("attachments.open", new { attachmentKey });
+        Assert.False(openRes.GetProperty("opened").GetBoolean());
+        Assert.True(openRes.GetProperty("revealed").GetBoolean());
+        Assert.Equal("file", openRes.GetProperty("kind").GetString());
+        Assert.Empty(_host.OpenedLocalFiles);
+        Assert.Single(_host.RevealedPaths);
+        Assert.EndsWith("inert_marker.cmd", _host.RevealedPaths[0], StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _store = new();
