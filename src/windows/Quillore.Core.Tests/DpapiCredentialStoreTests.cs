@@ -265,4 +265,71 @@ public sealed class DpapiCredentialStoreTests : IDisposable
             Assert.Equal(value, store.Get("mp-service", account));
         }
     }
+
+    [Fact]
+    public void Load_CorruptJson_BacksUpFileAndReturnsEmptyStore()
+    {
+        var storePath = Path.Combine(_tempDir, "corrupt.dpapi.json");
+        const string corruptPayload = "{ \"svc\": { \"acct\": \"not-closed-json";
+        File.WriteAllText(storePath, corruptPayload);
+
+        var (protect, unprotect) = CreateTestProtector();
+        var store = new DpapiCredentialStore(storePath, protect, unprotect);
+
+        // Must not throw; returns null and backs up the corrupt file.
+        Assert.Null(store.Get("svc", "acct"));
+
+        var backups = Directory.GetFiles(_tempDir, "corrupt.dpapi.json.corrupt-*.bak");
+        Assert.Single(backups);
+        Assert.Equal(corruptPayload, File.ReadAllText(backups[0]));
+
+        // Store must now be usable for new writes and reads.
+        store.Set("svc", "acct", "fresh-secret");
+        Assert.Equal("fresh-secret", store.Get("svc", "acct"));
+    }
+
+    [Fact]
+    public void Get_InvalidBase64_RemovesUnreadableEntryAndReturnsNull()
+    {
+        var storePath = Path.Combine(_tempDir, "bad-base64.dpapi.json");
+        var (protect, unprotect) = CreateTestProtector();
+        var store = new DpapiCredentialStore(storePath, protect, unprotect);
+
+        store.Set("svc", "good", "valid-secret");
+
+        // Inject an invalid base64 entry alongside the valid entry.
+        var map = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(storePath))!;
+        map["svc"]["broken"] = "%%%not-valid-base64%%%";
+        File.WriteAllText(storePath, JsonSerializer.Serialize(map));
+
+        Assert.Null(store.Get("svc", "broken"));
+
+        // Broken entry should be removed on disk while the valid entry remains intact.
+        var after = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(storePath))!;
+        Assert.False(after["svc"].ContainsKey("broken"));
+        Assert.Equal("valid-secret", store.Get("svc", "good"));
+    }
+
+    [Fact]
+    public void Get_CryptographicExceptionOnUnprotect_RemovesUnreadableEntryAndReturnsNull()
+    {
+        var storePath = Path.Combine(_tempDir, "crypto-fail.dpapi.json");
+        var (protect, unprotect) = CreateTestProtector();
+        var store = new DpapiCredentialStore(storePath, protect, unprotect);
+
+        store.Set("svc", "valid", "still-readable");
+
+        // Write ciphertext encrypted with an unknown key/entropy so both ApplicationEntropy and null-entropy unprotect fail.
+        var foreignCipher = protect(Encoding.UTF8.GetBytes("old-profile-secret"), Encoding.UTF8.GetBytes("different-windows-profile-key"));
+        var map = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(storePath))!;
+        map["svc"]["stale"] = Convert.ToBase64String(foreignCipher);
+        File.WriteAllText(storePath, JsonSerializer.Serialize(map));
+
+        Assert.Null(store.Get("svc", "stale"));
+
+        // Unreadable entry should be removed on disk while other entries remain intact.
+        var after = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(storePath))!;
+        Assert.False(after["svc"].ContainsKey("stale"));
+        Assert.Equal("still-readable", store.Get("svc", "valid"));
+    }
 }
