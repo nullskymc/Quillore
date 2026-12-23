@@ -74,6 +74,17 @@ public sealed class PostgresSyncClient
         int count = 0;
         var dirtyFts = new HashSet<string>();
 
+        var attachmentExistsByRelPath = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var att in changes.GetProperty("attachments").EnumerateArray())
+        {
+            if (IsDeleted(att)) continue;
+            var rel = Str(att, "rel_path") ?? "";
+            if (string.IsNullOrEmpty(rel) || attachmentExistsByRelPath.ContainsKey(rel)) continue;
+            var existsLocally = false;
+            try { existsLocally = File.Exists(_db.ResolveSafePath(rel)); } catch { }
+            attachmentExistsByRelPath[rel] = existsLocally;
+        }
+
         lock (_db.SyncRoot)
         {
             using var tx = _db.Connection.BeginTransaction();
@@ -175,8 +186,9 @@ WHERE items.sync_state NOT IN ('dirty', 'local')",
                 else
                 {
                     var rel = Str(att, "rel_path") ?? "";
-                    var existsLocally = false;
-                    try { existsLocally = !string.IsNullOrEmpty(rel) && File.Exists(_db.ResolveSafePath(rel)); } catch { }
+                    var existsLocally = !string.IsNullOrEmpty(rel)
+                        && attachmentExistsByRelPath.TryGetValue(rel, out var exists)
+                        && exists;
                     Exec(tx, @"
 INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop, version, sync_state, updated_at)
 SELECT $k, $pk, $fn, $ct, $rp, $sh, $sz, $pc, $ls, $rb, $rk, $rp2, $re, $lm, $ti, $ur, $lp, $lrp, $lrs, $lrz, $lrd, $ac, $v, 'synced', $ua
@@ -293,7 +305,7 @@ WHERE annotations.sync_state NOT IN ('dirty', 'local')",
                 if (affected > 0 && !string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
             }
 
-            foreach (var ik in dirtyFts) _db.RefreshFtsItem(tx, ik);
+            _db.RefreshFtsItems(tx, dirtyFts);
 
             Exec(tx, @"
 INSERT INTO sync_state (key, value, updated_at) VALUES ('pg_last_seq', $v, $t)
@@ -404,28 +416,65 @@ ORDER BY zotero_key";
                 }
             }
 
-            foreach (var it in dirtyItems)
+            var collectionsByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var tagsByItem = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+
+            for (int offset = 0; offset < dirtyItems.Count; offset += VaultDatabase.SqliteInChunkSize)
             {
-                var collectionKeys = new List<string>();
-                using (var colCmd = _db.Connection.CreateCommand())
+                var chunkCount = Math.Min(VaultDatabase.SqliteInChunkSize, dirtyItems.Count - offset);
+                var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+                void BindChunkKeys(SqliteCommand cmd)
                 {
-                    colCmd.CommandText = "SELECT collection_key FROM collection_items WHERE item_key = $k ORDER BY collection_key";
-                    colCmd.Parameters.AddWithValue("$k", it.Key);
-                    using var cr = colCmd.ExecuteReader();
-                    while (cr.Read()) collectionKeys.Add(cr.GetString(0));
+                    for (int i = 0; i < chunkCount; i++)
+                    {
+                        cmd.Parameters.AddWithValue($"$k{i}", dirtyItems[offset + i].Key);
+                    }
                 }
 
-                var tags = new List<object>();
+                using (var colCmd = _db.Connection.CreateCommand())
+                {
+                    colCmd.CommandText = $"SELECT item_key, collection_key FROM collection_items WHERE item_key IN ({inClause}) ORDER BY item_key, collection_key";
+                    BindChunkKeys(colCmd);
+                    using var cr = colCmd.ExecuteReader();
+                    while (cr.Read())
+                    {
+                        var ik = cr.GetString(0);
+                        if (!collectionsByItem.TryGetValue(ik, out var list))
+                        {
+                            list = new List<string>();
+                            collectionsByItem[ik] = list;
+                        }
+                        list.Add(cr.GetString(1));
+                    }
+                }
+
                 using (var tagCmd = _db.Connection.CreateCommand())
                 {
-                    tagCmd.CommandText = "SELECT tag_name, tag_type FROM item_tags WHERE item_key = $k ORDER BY tag_name";
-                    tagCmd.Parameters.AddWithValue("$k", it.Key);
+                    tagCmd.CommandText = $"SELECT item_key, tag_name, tag_type FROM item_tags WHERE item_key IN ({inClause}) ORDER BY item_key, tag_name";
+                    BindChunkKeys(tagCmd);
                     using var tr = tagCmd.ExecuteReader();
                     while (tr.Read())
                     {
-                        tags.Add(new { name = tr.GetString(0), type = tr.GetInt32(1) });
+                        var ik = tr.GetString(0);
+                        if (!tagsByItem.TryGetValue(ik, out var list))
+                        {
+                            list = new List<object>();
+                            tagsByItem[ik] = list;
+                        }
+                        list.Add(new { name = tr.GetString(1), type = tr.GetInt32(2) });
                     }
                 }
+            }
+
+            foreach (var it in dirtyItems)
+            {
+                IReadOnlyList<string> collectionKeys = collectionsByItem.TryGetValue(it.Key, out var ckList)
+                    ? ckList
+                    : Array.Empty<string>();
+                IReadOnlyList<object> tags = tagsByItem.TryGetValue(it.Key, out var tagList)
+                    ? tagList
+                    : Array.Empty<object>();
 
                 pushedUpdatedAt[("items", it.Key)] = it.UpdatedAt;
                 muts.Add(new

@@ -472,6 +472,150 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
         ins.ExecuteNonQuery();
     }
 
+    internal const int SqliteInChunkSize = 500;
+
+    public void RefreshFtsItems(SqliteTransaction? tx, IReadOnlyCollection<string> itemKeys)
+    {
+        ArgumentNullException.ThrowIfNull(itemKeys);
+        if (itemKeys.Count == 0) return;
+
+        var uniqueKeys = new List<string>(itemKeys.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in itemKeys)
+        {
+            if (seen.Add(key)) uniqueKeys.Add(key);
+        }
+
+        for (int offset = 0; offset < uniqueKeys.Count; offset += SqliteInChunkSize)
+        {
+            var chunkCount = Math.Min(SqliteInChunkSize, uniqueKeys.Count - offset);
+            var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+            void BindChunkKeys(SqliteCommand cmd)
+            {
+                for (int i = 0; i < chunkCount; i++)
+                {
+                    cmd.Parameters.AddWithValue($"$k{i}", uniqueKeys[offset + i]);
+                }
+            }
+
+            using (var del = _conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = $"DELETE FROM fts_items WHERE item_key IN ({inClause})";
+                BindChunkKeys(del);
+                del.ExecuteNonQuery();
+            }
+
+            var itemsInChunk = new List<(string Key, string Title, string CreatorsJson, string Abstract)>(chunkCount);
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = $"SELECT zotero_key, title, creators_json, abstract FROM items WHERE zotero_key IN ({inClause})";
+                BindChunkKeys(sel);
+                using var r = sel.ExecuteReader();
+                while (r.Read())
+                {
+                    itemsInChunk.Add((
+                        Key: r.GetString(0),
+                        Title: r.GetString(1),
+                        CreatorsJson: r.IsDBNull(2) ? "[]" : r.GetString(2),
+                        Abstract: r.IsDBNull(3) ? "" : r.GetString(3)));
+                }
+            }
+
+            if (itemsInChunk.Count == 0) continue;
+
+            var notesPartsByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            using (var ns = _conn.CreateCommand())
+            {
+                ns.Transaction = tx;
+                ns.CommandText = $"SELECT parent_item_key, markdown FROM notes WHERE parent_item_key IN ({inClause})";
+                BindChunkKeys(ns);
+                using var r = ns.ExecuteReader();
+                while (r.Read())
+                {
+                    var pk = r.GetString(0);
+                    if (!notesPartsByItem.TryGetValue(pk, out var parts))
+                    {
+                        parts = new List<string>();
+                        notesPartsByItem[pk] = parts;
+                    }
+                    parts.Add(r.GetString(1));
+                }
+            }
+
+            using (var ans = _conn.CreateCommand())
+            {
+                ans.Transaction = tx;
+                ans.CommandText = $"SELECT parent_item_key, text, comment FROM annotations WHERE parent_item_key IN ({inClause})";
+                BindChunkKeys(ans);
+                using var r = ans.ExecuteReader();
+                while (r.Read())
+                {
+                    var pk = r.GetString(0);
+                    var hasText = !r.IsDBNull(1);
+                    var hasComment = !r.IsDBNull(2);
+                    if (!hasText && !hasComment) continue;
+                    if (!notesPartsByItem.TryGetValue(pk, out var parts))
+                    {
+                        parts = new List<string>();
+                        notesPartsByItem[pk] = parts;
+                    }
+                    if (hasText) parts.Add(r.GetString(1));
+                    if (hasComment) parts.Add(r.GetString(2));
+                }
+            }
+
+            var tagsByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            using (var ts = _conn.CreateCommand())
+            {
+                ts.Transaction = tx;
+                ts.CommandText = $"SELECT item_key, tag_name FROM item_tags WHERE item_key IN ({inClause})";
+                BindChunkKeys(ts);
+                using var r = ts.ExecuteReader();
+                while (r.Read())
+                {
+                    var ik = r.GetString(0);
+                    if (!tagsByItem.TryGetValue(ik, out var tags))
+                    {
+                        tags = new List<string>();
+                        tagsByItem[ik] = tags;
+                    }
+                    tags.Add(r.GetString(1));
+                }
+            }
+
+            using var ins = _conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = @"
+INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
+VALUES ($k, $ti, $cr, $ab, $no, $ta)";
+            var pKey = ins.Parameters.Add("$k", SqliteType.Text);
+            var pTitle = ins.Parameters.Add("$ti", SqliteType.Text);
+            var pCreators = ins.Parameters.Add("$cr", SqliteType.Text);
+            var pAbstract = ins.Parameters.Add("$ab", SqliteType.Text);
+            var pNotes = ins.Parameters.Add("$no", SqliteType.Text);
+            var pTags = ins.Parameters.Add("$ta", SqliteType.Text);
+            ins.Prepare();
+
+            foreach (var item in itemsInChunk)
+            {
+                var creators = ExtractCreatorNames(item.CreatorsJson);
+                notesPartsByItem.TryGetValue(item.Key, out var notesParts);
+                tagsByItem.TryGetValue(item.Key, out var tags);
+
+                pKey.Value = item.Key;
+                pTitle.Value = SearchTextTokenizer.TokenizeForIndex(item.Title);
+                pCreators.Value = SearchTextTokenizer.TokenizeForIndex(string.Join(" ", creators));
+                pAbstract.Value = SearchTextTokenizer.TokenizeForIndex(item.Abstract);
+                pNotes.Value = SearchTextTokenizer.TokenizeForIndex(notesParts is null ? "" : string.Join("\n", notesParts));
+                pTags.Value = SearchTextTokenizer.TokenizeForIndex(tags is null ? "" : string.Join(" ", tags));
+                ins.ExecuteNonQuery();
+            }
+        }
+    }
+
     public long GetDataVersion()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
