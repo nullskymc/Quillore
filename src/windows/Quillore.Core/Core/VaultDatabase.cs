@@ -2050,6 +2050,21 @@ FROM items WHERE zotero_key = $k";
         string remoteContent,
         long updatedAt);
 
+    public int CountPendingSyncChanges()
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT
+  (SELECT COUNT(*) FROM collections WHERE sync_state IN ('dirty', 'local')) +
+  (SELECT COUNT(*) FROM items WHERE sync_state IN ('dirty', 'local')) +
+  (SELECT COUNT(*) FROM attachments WHERE sync_state IN ('dirty', 'local')) +
+  (SELECT COUNT(*) FROM notes WHERE sync_state IN ('dirty', 'local')) +
+  (SELECT COUNT(*) FROM annotations WHERE sync_state IN ('dirty', 'local')) +
+  (SELECT COUNT(*) FROM sync_outbox WHERE operation = 'delete' AND (last_error IS NULL OR last_error NOT LIKE 'conflict:%'))";
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+    }
+
     public List<SyncConflictEntry> ListConflicts()
     {
         var entries = new List<SyncConflictEntry>();
@@ -2071,9 +2086,7 @@ ORDER BY id ASC";
                 var op = r.GetString(3);
                 var payload = r.IsDBNull(4) ? "{}" : r.GetString(4);
                 var lastErr = r.IsDBNull(5) ? "" : r.GetString(5);
-                var remoteMsg = lastErr.StartsWith("conflict:", StringComparison.OrdinalIgnoreCase)
-                    ? lastErr["conflict:".Length..].Trim()
-                    : lastErr.Trim();
+                var (remoteSummary, remoteContent, _) = ParseConflictError(lastErr);
                 var createdAt = r.GetInt64(6);
                 entries.Add(new SyncConflictEntry(
                     id: $"outbox:{rowId}",
@@ -2082,9 +2095,9 @@ ORDER BY id ASC";
                     itemKey: entityType == "item" ? entityKey : "",
                     title: LookupEntityTitle(conn, entityType, entityKey) ?? entityKey,
                     localSummary: $"{entityType} {op}",
-                    remoteSummary: remoteMsg,
+                    remoteSummary: remoteSummary,
                     localContent: payload,
-                    remoteContent: remoteMsg,
+                    remoteContent: remoteContent,
                     updatedAt: createdAt));
             }
         }
@@ -2094,7 +2107,15 @@ ORDER BY id ASC";
         {
             cmd.CommandText = @"
 SELECT i.zotero_key, i.title, i.folder_rel_path,
-       EXISTS(SELECT 1 FROM notes n WHERE n.parent_item_key = i.zotero_key AND n.sync_state = 'conflict') AS has_flag
+       EXISTS(
+         SELECT 1 FROM notes n
+         WHERE n.parent_item_key = i.zotero_key
+           AND n.sync_state = 'conflict'
+           AND NOT EXISTS(
+             SELECT 1 FROM sync_outbox o
+             WHERE o.entity_type = 'note' AND o.entity_key = n.zotero_key AND o.last_error LIKE 'conflict:%'
+           )
+       ) AS has_flag
 FROM items i
 WHERE i.trashed_at IS NULL
 ORDER BY i.zotero_key";
@@ -2179,32 +2200,159 @@ ORDER BY i.zotero_key";
             lock (_lock)
             {
                 using var tx = _conn.BeginTransaction();
+                string? entityType = null;
+                string? entityKey = null;
+                string? operation = null;
+                string? lastError = null;
+                using (var sel = _conn.CreateCommand())
+                {
+                    sel.Transaction = tx;
+                    sel.CommandText = "SELECT entity_type, entity_key, operation, last_error FROM sync_outbox WHERE id = $id";
+                    sel.Parameters.AddWithValue("$id", rowId);
+                    using var r = sel.ExecuteReader();
+                    if (r.Read())
+                    {
+                        entityType = r.GetString(0);
+                        entityKey = r.GetString(1);
+                        operation = r.GetString(2);
+                        lastError = r.IsDBNull(3) ? null : r.GetString(3);
+                    }
+                }
+
+                if (entityType is null || entityKey is null || operation is null)
+                {
+                    tx.Commit();
+                    return;
+                }
+
+                var (_, _, serverRow) = ParseConflictError(lastError ?? "");
+                long serverSeq = 0;
+                long serverUpdatedAt = 0;
+                if (serverRow.HasValue && serverRow.Value.ValueKind == JsonValueKind.Object)
+                {
+                    if (serverRow.Value.TryGetProperty("seq", out var sq) && sq.ValueKind == JsonValueKind.Number)
+                        serverSeq = sq.GetInt64();
+                    if (serverRow.Value.TryGetProperty("updated_at", out var ua) && ua.ValueKind == JsonValueKind.Number)
+                        serverUpdatedAt = ua.GetInt64();
+                }
+
+                var table = SqliteTableForEntityType(entityType);
+                var resolveNow = NowMs();
+                var nextUpdatedAt = Math.Max(resolveNow, serverUpdatedAt + 1);
+                var dirtyFts = new HashSet<string>(StringComparer.Ordinal);
+
                 if (strategy == "keepRemote")
                 {
-                    using var del = _conn.CreateCommand();
-                    del.Transaction = tx;
-                    del.CommandText = "DELETE FROM sync_outbox WHERE id = $id";
-                    del.Parameters.AddWithValue("$id", rowId);
-                    del.ExecuteNonQuery();
-                }
-                else
-                {
-                    var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-                    using var upd = _conn.CreateCommand();
-                    upd.Transaction = tx;
-                    if (strategy == "merged" && !string.IsNullOrWhiteSpace(mergedContent))
+                    using (var del = _conn.CreateCommand())
                     {
-                        upd.CommandText = "UPDATE sync_outbox SET payload_json = $p, write_token = $wt, last_error = NULL WHERE id = $id";
-                        upd.Parameters.AddWithValue("$p", mergedContent);
+                        del.Transaction = tx;
+                        del.CommandText = "DELETE FROM sync_outbox WHERE id = $id";
+                        del.Parameters.AddWithValue("$id", rowId);
+                        del.ExecuteNonQuery();
+                    }
+
+                    bool appliedServerRow = serverRow.HasValue
+                        && PostgresSyncClient.ApplyServerRow(this, tx, entityType, serverRow.Value, dirtyFts);
+
+                    if (!appliedServerRow && table is not null)
+                    {
+                        using var upd = _conn.CreateCommand();
+                        upd.Transaction = tx;
+                        upd.CommandText = $"UPDATE {table} SET sync_state = 'synced' WHERE zotero_key = $k AND sync_state = 'conflict'";
+                        upd.Parameters.AddWithValue("$k", entityKey);
+                        upd.ExecuteNonQuery();
+                    }
+                }
+                else if (strategy == "keepLocal")
+                {
+                    if (operation == "delete")
+                    {
+                        var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                        using var upd = _conn.CreateCommand();
+                        upd.Transaction = tx;
+                        upd.CommandText = "UPDATE sync_outbox SET write_token = $wt, last_error = NULL, created_at = $t WHERE id = $id";
+                        upd.Parameters.AddWithValue("$wt", newToken);
+                        upd.Parameters.AddWithValue("$t", nextUpdatedAt);
+                        upd.Parameters.AddWithValue("$id", rowId);
+                        upd.ExecuteNonQuery();
+                    }
+                    else if (table is not null)
+                    {
+                        using (var upd = _conn.CreateCommand())
+                        {
+                            upd.Transaction = tx;
+                            upd.CommandText = $"UPDATE {table} SET sync_state = 'dirty', version = MAX(version, $seq), updated_at = $t WHERE zotero_key = $k";
+                            upd.Parameters.AddWithValue("$seq", serverSeq);
+                            upd.Parameters.AddWithValue("$t", nextUpdatedAt);
+                            upd.Parameters.AddWithValue("$k", entityKey);
+                            upd.ExecuteNonQuery();
+                        }
+                        using (var del = _conn.CreateCommand())
+                        {
+                            del.Transaction = tx;
+                            del.CommandText = "DELETE FROM sync_outbox WHERE id = $id";
+                            del.Parameters.AddWithValue("$id", rowId);
+                            del.ExecuteNonQuery();
+                        }
                     }
                     else
                     {
+                        var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                        using var upd = _conn.CreateCommand();
+                        upd.Transaction = tx;
                         upd.CommandText = "UPDATE sync_outbox SET write_token = $wt, last_error = NULL WHERE id = $id";
+                        upd.Parameters.AddWithValue("$wt", newToken);
+                        upd.Parameters.AddWithValue("$id", rowId);
+                        upd.ExecuteNonQuery();
                     }
-                    upd.Parameters.AddWithValue("$wt", newToken);
-                    upd.Parameters.AddWithValue("$id", rowId);
-                    upd.ExecuteNonQuery();
                 }
+                else // strategy == "merged"
+                {
+                    if (table is not null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(mergedContent))
+                        {
+                            ApplyMergedContentToEntity(tx, entityType, entityKey, mergedContent, dirtyFts);
+                        }
+
+                        using (var upd = _conn.CreateCommand())
+                        {
+                            upd.Transaction = tx;
+                            upd.CommandText = $"UPDATE {table} SET sync_state = 'dirty', version = MAX(version, $seq), updated_at = $t WHERE zotero_key = $k";
+                            upd.Parameters.AddWithValue("$seq", serverSeq);
+                            upd.Parameters.AddWithValue("$t", nextUpdatedAt);
+                            upd.Parameters.AddWithValue("$k", entityKey);
+                            upd.ExecuteNonQuery();
+                        }
+                        using (var del = _conn.CreateCommand())
+                        {
+                            del.Transaction = tx;
+                            del.CommandText = "DELETE FROM sync_outbox WHERE id = $id";
+                            del.Parameters.AddWithValue("$id", rowId);
+                            del.ExecuteNonQuery();
+                        }
+                    }
+                    else
+                    {
+                        var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                        using var upd = _conn.CreateCommand();
+                        upd.Transaction = tx;
+                        if (!string.IsNullOrWhiteSpace(mergedContent))
+                        {
+                            upd.CommandText = "UPDATE sync_outbox SET payload_json = $p, write_token = $wt, last_error = NULL WHERE id = $id";
+                            upd.Parameters.AddWithValue("$p", mergedContent);
+                        }
+                        else
+                        {
+                            upd.CommandText = "UPDATE sync_outbox SET write_token = $wt, last_error = NULL WHERE id = $id";
+                        }
+                        upd.Parameters.AddWithValue("$wt", newToken);
+                        upd.Parameters.AddWithValue("$id", rowId);
+                        upd.ExecuteNonQuery();
+                    }
+                }
+
+                foreach (var ik in dirtyFts) RefreshFtsItem(tx, ik);
                 tx.Commit();
             }
             return;
@@ -2334,6 +2482,341 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
         return (added, rules);
     }
 
+    private static string? SqliteTableForEntityType(string entityType) => entityType switch
+    {
+        "collection" => "collections",
+        "item" => "items",
+        "attachment" => "attachments",
+        "note" => "notes",
+        "annotation" => "annotations",
+        _ => null,
+    };
+
+    private static (string Summary, string RemoteContent, JsonElement? ServerRow) ParseConflictError(string lastError)
+    {
+        var raw = lastError.StartsWith("conflict:", StringComparison.OrdinalIgnoreCase)
+            ? lastError["conflict:".Length..].Trim()
+            : lastError.Trim();
+
+        if (raw.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    var reason = root.TryGetProperty("reason", out var rEl) && rEl.ValueKind == JsonValueKind.String
+                        ? rEl.GetString() ?? "conflict"
+                        : "conflict";
+                    if (root.TryGetProperty("serverRow", out var srEl) && srEl.ValueKind == JsonValueKind.Object)
+                    {
+                        var cloned = srEl.Clone();
+                        return (reason, cloned.GetRawText(), cloned);
+                    }
+                    return (reason, raw, null);
+                }
+            }
+            catch (JsonException) { }
+        }
+
+        return (raw, raw, null);
+    }
+
+    private void ApplyMergedContentToEntity(SqliteTransaction tx, string entityType, string entityKey, string mergedContent, HashSet<string> dirtyFts)
+    {
+        JsonElement root = default;
+        bool isJsonObject = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(mergedContent);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                root = doc.RootElement.Clone();
+                isJsonObject = true;
+            }
+        }
+        catch (JsonException) { }
+
+        if (!isJsonObject)
+        {
+            if (entityType == "note")
+            {
+                using var upd = _conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE notes SET markdown = $md WHERE zotero_key = $k";
+                upd.Parameters.AddWithValue("$md", mergedContent);
+                upd.Parameters.AddWithValue("$k", entityKey);
+                upd.ExecuteNonQuery();
+                AddNoteParentToFts(tx, entityKey, dirtyFts);
+                return;
+            }
+            throw new RpcException("Merged content must be a valid JSON object.", "invalidFormat");
+        }
+
+        switch (entityType)
+        {
+            case "collection":
+            {
+                var sets = new List<string>();
+                var args = new List<(string, object?)>();
+                if (root.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+                {
+                    sets.Add("name = $name");
+                    args.Add(("$name", nEl.GetString() ?? ""));
+                }
+                if (root.TryGetProperty("parent_key", out var pEl))
+                {
+                    sets.Add("parent_key = $pk");
+                    args.Add(("$pk", pEl.ValueKind == JsonValueKind.String ? pEl.GetString() : null));
+                }
+                ExecUpdateColumns(tx, "collections", entityKey, sets, args);
+                break;
+            }
+            case "item":
+            {
+                var sets = new List<string>();
+                var args = new List<(string, object?)>();
+                void StrField(string prop, string col)
+                {
+                    if (!root.TryGetProperty(prop, out var el)) return;
+                    sets.Add($"{col} = ${col}");
+                    args.Add(($"${col}", el.ValueKind == JsonValueKind.String ? el.GetString() : null));
+                }
+                StrField("item_type", "item_type");
+                StrField("title", "title");
+                StrField("date_raw", "date_raw");
+                StrField("venue", "venue");
+                StrField("doi", "doi");
+                StrField("arxiv_id", "arxiv_id");
+                StrField("url", "url");
+                StrField("abstract", "abstract");
+                StrField("cite_key", "cite_key");
+                StrField("folder_rel_path", "folder_rel_path");
+                StrField("extra", "extra");
+                StrField("read_status", "read_status");
+                StrField("cover_annotation_key", "cover_annotation_key");
+                StrField("primary_attachment_key", "primary_attachment_key");
+                if (root.TryGetProperty("creators_json", out var crEl) && crEl.ValueKind != JsonValueKind.Null)
+                {
+                    sets.Add("creators_json = $creators_json");
+                    args.Add(("$creators_json", crEl.ValueKind == JsonValueKind.String ? crEl.GetString() : crEl.GetRawText()));
+                }
+                if (root.TryGetProperty("raw_zotero_json", out var rzEl) && rzEl.ValueKind != JsonValueKind.Null)
+                {
+                    sets.Add("raw_zotero_json = $raw_zotero_json");
+                    args.Add(("$raw_zotero_json", rzEl.ValueKind == JsonValueKind.String ? rzEl.GetString() : rzEl.GetRawText()));
+                }
+                if (root.TryGetProperty("year", out var yrEl))
+                {
+                    sets.Add("year = $year");
+                    args.Add(("$year", yrEl.ValueKind == JsonValueKind.Number ? yrEl.GetInt32() : (object?)null));
+                }
+                if (root.TryGetProperty("starred", out var stEl))
+                {
+                    sets.Add("starred = $starred");
+                    args.Add(("$starred", stEl.ValueKind == JsonValueKind.True || (stEl.ValueKind == JsonValueKind.Number && stEl.GetInt32() != 0) ? 1 : 0));
+                }
+                if (root.TryGetProperty("trashed_at", out var trEl))
+                {
+                    sets.Add("trashed_at = $trashed_at");
+                    args.Add(("$trashed_at", trEl.ValueKind == JsonValueKind.Number ? trEl.GetInt64() : (object?)null));
+                }
+                ExecUpdateColumns(tx, "items", entityKey, sets, args);
+
+                if (root.TryGetProperty("collection_keys", out var cks) && cks.ValueKind == JsonValueKind.Array)
+                {
+                    using (var del = _conn.CreateCommand())
+                    {
+                        del.Transaction = tx;
+                        del.CommandText = "DELETE FROM collection_items WHERE item_key = $k";
+                        del.Parameters.AddWithValue("$k", entityKey);
+                        del.ExecuteNonQuery();
+                    }
+                    foreach (var ck in cks.EnumerateArray())
+                    {
+                        var ckStr = ck.GetString();
+                        if (string.IsNullOrEmpty(ckStr)) continue;
+                        using var ins = _conn.CreateCommand();
+                        ins.Transaction = tx;
+                        ins.CommandText = "INSERT OR IGNORE INTO collection_items (collection_key, item_key) SELECT zotero_key, $ik FROM collections WHERE zotero_key = $ck";
+                        ins.Parameters.AddWithValue("$ik", entityKey);
+                        ins.Parameters.AddWithValue("$ck", ckStr);
+                        ins.ExecuteNonQuery();
+                    }
+                }
+
+                if (root.TryGetProperty("tags", out var tgs) && tgs.ValueKind == JsonValueKind.Array)
+                {
+                    using (var del = _conn.CreateCommand())
+                    {
+                        del.Transaction = tx;
+                        del.CommandText = "DELETE FROM item_tags WHERE item_key = $k";
+                        del.Parameters.AddWithValue("$k", entityKey);
+                        del.ExecuteNonQuery();
+                    }
+                    foreach (var t in tgs.EnumerateArray())
+                    {
+                        string? tName = t.ValueKind == JsonValueKind.String ? t.GetString() : (t.TryGetProperty("name", out var nv) ? nv.GetString() : null);
+                        int tType = t.ValueKind == JsonValueKind.Object && t.TryGetProperty("type", out var tv) ? tv.GetInt32() : 0;
+                        if (string.IsNullOrEmpty(tName)) continue;
+                        using (var insT = _conn.CreateCommand())
+                        {
+                            insT.Transaction = tx;
+                            insT.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($n)";
+                            insT.Parameters.AddWithValue("$n", tName);
+                            insT.ExecuteNonQuery();
+                        }
+                        using (var insIt = _conn.CreateCommand())
+                        {
+                            insIt.Transaction = tx;
+                            insIt.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $n, $ty)";
+                            insIt.Parameters.AddWithValue("$ik", entityKey);
+                            insIt.Parameters.AddWithValue("$n", tName);
+                            insIt.Parameters.AddWithValue("$ty", tType);
+                            insIt.ExecuteNonQuery();
+                        }
+                    }
+                }
+
+                dirtyFts.Add(entityKey);
+                break;
+            }
+            case "attachment":
+            {
+                var sets = new List<string>();
+                var args = new List<(string, object?)>();
+                void StrField(string prop, string col)
+                {
+                    if (!root.TryGetProperty(prop, out var el)) return;
+                    sets.Add($"{col} = ${col}");
+                    args.Add(($"${col}", el.ValueKind == JsonValueKind.String ? el.GetString() : null));
+                }
+                StrField("filename", "filename");
+                StrField("content_type", "content_type");
+                StrField("rel_path", "rel_path");
+                StrField("sha256", "sha256");
+                StrField("remote_backend", "remote_backend");
+                StrField("remote_object_key", "remote_object_key");
+                StrField("remote_provider_id", "remote_provider_id");
+                StrField("remote_etag", "remote_etag");
+                StrField("zotero_link_mode", "zotero_link_mode");
+                StrField("title", "title");
+                StrField("url", "url");
+                StrField("linked_path", "linked_path");
+                StrField("last_read_zoom_mode", "last_read_zoom_mode");
+                if (root.TryGetProperty("size_bytes", out var szEl))
+                {
+                    sets.Add("size_bytes = $size_bytes");
+                    args.Add(("$size_bytes", szEl.ValueKind == JsonValueKind.Number ? szEl.GetInt64() : (object?)null));
+                }
+                if (root.TryGetProperty("page_count", out var pcEl))
+                {
+                    sets.Add("page_count = $page_count");
+                    args.Add(("$page_count", pcEl.ValueKind == JsonValueKind.Number ? pcEl.GetInt32() : (object?)null));
+                }
+                if (root.TryGetProperty("last_read_page", out var lrpEl))
+                {
+                    sets.Add("last_read_page = $last_read_page");
+                    args.Add(("$last_read_page", lrpEl.ValueKind == JsonValueKind.Number ? lrpEl.GetInt32() : (object?)null));
+                }
+                if (root.TryGetProperty("last_read_scale", out var lrsEl))
+                {
+                    sets.Add("last_read_scale = $last_read_scale");
+                    args.Add(("$last_read_scale", lrsEl.ValueKind == JsonValueKind.Number ? lrsEl.GetDouble() : (object?)null));
+                }
+                if (root.TryGetProperty("last_read_dest_y", out var lrdEl))
+                {
+                    sets.Add("last_read_dest_y = $last_read_dest_y");
+                    args.Add(("$last_read_dest_y", lrdEl.ValueKind == JsonValueKind.Number ? lrdEl.GetDouble() : (object?)null));
+                }
+                if (root.TryGetProperty("auto_crop", out var acEl))
+                {
+                    sets.Add("auto_crop = $auto_crop");
+                    args.Add(("$auto_crop", acEl.ValueKind == JsonValueKind.True ? 1 : (acEl.ValueKind == JsonValueKind.False ? 0 : (object?)null)));
+                }
+                ExecUpdateColumns(tx, "attachments", entityKey, sets, args);
+                break;
+            }
+            case "note":
+            {
+                var sets = new List<string>();
+                var args = new List<(string, object?)>();
+                if (root.TryGetProperty("title", out var tEl))
+                {
+                    sets.Add("title = $title");
+                    args.Add(("$title", tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : null));
+                }
+                if (root.TryGetProperty("markdown", out var mEl))
+                {
+                    sets.Add("markdown = $markdown");
+                    args.Add(("$markdown", mEl.ValueKind == JsonValueKind.String ? mEl.GetString() ?? "" : ""));
+                }
+                if (root.TryGetProperty("html_raw", out var hEl))
+                {
+                    sets.Add("html_raw = $html_raw");
+                    args.Add(("$html_raw", hEl.ValueKind == JsonValueKind.String ? hEl.GetString() : null));
+                }
+                ExecUpdateColumns(tx, "notes", entityKey, sets, args);
+                AddNoteParentToFts(tx, entityKey, dirtyFts);
+                break;
+            }
+            case "annotation":
+            {
+                var sets = new List<string>();
+                var args = new List<(string, object?)>();
+                void StrField(string prop, string col)
+                {
+                    if (!root.TryGetProperty(prop, out var el)) return;
+                    sets.Add($"{col} = ${col}");
+                    args.Add(($"${col}", el.ValueKind == JsonValueKind.String ? el.GetString() : null));
+                }
+                StrField("annotation_type", "annotation_type");
+                StrField("color", "color");
+                StrField("text", "text");
+                StrField("comment", "comment");
+                StrField("sort_index", "sort_index");
+                if (root.TryGetProperty("page_index", out var piEl) && piEl.ValueKind == JsonValueKind.Number)
+                {
+                    sets.Add("page_index = $page_index");
+                    args.Add(("$page_index", piEl.GetInt32()));
+                }
+                if (root.TryGetProperty("position_json", out var poEl) && poEl.ValueKind != JsonValueKind.Null)
+                {
+                    sets.Add("position_json = $position_json");
+                    args.Add(("$position_json", poEl.ValueKind == JsonValueKind.String ? poEl.GetString() : poEl.GetRawText()));
+                }
+                ExecUpdateColumns(tx, "annotations", entityKey, sets, args);
+                using var sel = _conn.CreateCommand();
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT parent_item_key FROM annotations WHERE zotero_key = $k";
+                sel.Parameters.AddWithValue("$k", entityKey);
+                if (sel.ExecuteScalar() is string pk && !string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
+                break;
+            }
+        }
+    }
+
+    private void AddNoteParentToFts(SqliteTransaction tx, string noteKey, HashSet<string> dirtyFts)
+    {
+        using var sel = _conn.CreateCommand();
+        sel.Transaction = tx;
+        sel.CommandText = "SELECT parent_item_key FROM notes WHERE zotero_key = $k";
+        sel.Parameters.AddWithValue("$k", noteKey);
+        if (sel.ExecuteScalar() is string pk && !string.IsNullOrEmpty(pk)) dirtyFts.Add(pk);
+    }
+
+    private void ExecUpdateColumns(SqliteTransaction tx, string table, string entityKey, List<string> sets, List<(string Name, object? Value)> args)
+    {
+        if (sets.Count == 0) return;
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"UPDATE {table} SET {string.Join(", ", sets)} WHERE zotero_key = $zotero_key";
+        foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$zotero_key", entityKey);
+        cmd.ExecuteNonQuery();
+    }
+
     private static string? LookupEntityTitle(SqliteConnection conn, string entityType, string entityKey)
     {
         using var cmd = conn.CreateCommand();
@@ -2342,6 +2825,8 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
             "item" => "SELECT title FROM items WHERE zotero_key = $k",
             "collection" => "SELECT name FROM collections WHERE zotero_key = $k",
             "note" => "SELECT title FROM notes WHERE zotero_key = $k",
+            "attachment" => "SELECT COALESCE(NULLIF(title, ''), filename) FROM attachments WHERE zotero_key = $k",
+            "annotation" => "SELECT COALESCE(NULLIF(comment, ''), text) FROM annotations WHERE zotero_key = $k",
             _ => "",
         };
         if (string.IsNullOrEmpty(cmd.CommandText)) return entityKey;

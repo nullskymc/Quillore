@@ -665,6 +665,126 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     }
 
     [Fact]
+    public async Task SyncRunNow_SerializesConcurrentCallsPerVaultAndReportsLiveStatusAndPendingCount()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "sync-lock-vault");
+        Directory.CreateDirectory(vaultDir);
+
+        int inFlight = 0;
+        int maxInFlight = 0;
+        int syncPushCalls = 0;
+        var firstSyncEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSync = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var http = new HttpClient(new AsyncDelegateHttpMessageHandler(async (req, _) =>
+        {
+            var current = Interlocked.Increment(ref inFlight);
+            try
+            {
+                int prevMax;
+                do
+                {
+                    prevMax = Volatile.Read(ref maxInFlight);
+                    if (current <= prevMax) break;
+                }
+                while (Interlocked.CompareExchange(ref maxInFlight, current, prevMax) != prevMax);
+
+                var path = req.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/rpc/sync_push"))
+                {
+                    var callNum = Interlocked.Increment(ref syncPushCalls);
+                    if (callNum == 1)
+                    {
+                        firstSyncEntered.TrySetResult();
+                        await releaseFirstSync.Task.ConfigureAwait(false);
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(new
+                        {
+                            schemaVersion = 2,
+                            serverSeq = 5L,
+                            applied = Array.Empty<object>(),
+                            conflicts = Array.Empty<object>(),
+                        }), Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        schemaVersion = 2,
+                        sinceSeq = 0L,
+                        nextSeq = 5L,
+                        hasMore = false,
+                        changes = new
+                        {
+                            collections = Array.Empty<object>(),
+                            items = Array.Empty<object>(),
+                            attachments = Array.Empty<object>(),
+                            notes = Array.Empty<object>(),
+                            annotations = Array.Empty<object>(),
+                        },
+                    }), Encoding.UTF8, "application/json"),
+                };
+            }
+            finally
+            {
+                Interlocked.Decrement(ref inFlight);
+            }
+        }));
+
+        using var vault = new VaultSessionCoordinator(vaultDir, http);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(RpcDispatcher.PgService, "jwt", "test-jwt");
+        using var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(creds);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        var rpc = new RpcDispatcher(vault, creds, new S3BlobClient(), search, google, host, http);
+
+        async Task<JsonElement> CallAsync(string method, object? parameters = null)
+        {
+            var req = parameters is null
+                ? JsonSerializer.Serialize(new { id = "r", method })
+                : JsonSerializer.Serialize(new { id = "r", method, @params = parameters });
+            var env = await rpc.HandleMessageAsync(req);
+            Assert.True(env.response.ok, $"RPC '{method}' failed: {env.response.error?.message}");
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(env.response.result));
+            return doc.RootElement.Clone();
+        }
+
+        // Create a dirty item and verify sync.status reports real pending count
+        await CallAsync("items.create", new { title = "Pending Paper" });
+        var beforeStatus = await CallAsync("sync.status");
+        Assert.Equal("idle", beforeStatus.GetProperty("state").GetString());
+        Assert.Equal(1, beforeStatus.GetProperty("pending").GetInt32());
+
+        // Start first sync (blocks inside rpc/sync_push)
+        var syncTask1 = CallAsync("sync.runNow");
+        await firstSyncEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While sync 1 is active, sync.status must report state == "syncing" and pending == 1
+        var duringStatus = await CallAsync("sync.status");
+        Assert.Equal("syncing", duringStatus.GetProperty("state").GetString());
+        Assert.Equal(1, duringStatus.GetProperty("pending").GetInt32());
+
+        // Trigger overlapping sync 2 on the same vault; it must wait on the per-vault SemaphoreSlim
+        var syncTask2 = CallAsync("sync.runNow");
+        await Task.Delay(50);
+        Assert.Equal(1, Volatile.Read(ref maxInFlight));
+        Assert.False(syncTask2.IsCompleted);
+
+        // Release sync 1 and await both
+        releaseFirstSync.TrySetResult();
+        await Task.WhenAll(syncTask1, syncTask2);
+
+        Assert.Equal(1, Volatile.Read(ref maxInFlight));
+        var afterStatus = await CallAsync("sync.status");
+        Assert.Equal("idle", afterStatus.GetProperty("state").GetString());
+    }
+
+    [Fact]
     public async Task SystemShowContextMenu_DelegatesToHostAdapter()
     {
         _host.NextContextMenuSelection = "menu-item-2";
@@ -774,5 +894,18 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
+    }
+
+    private sealed class AsyncDelegateHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
+
+        public AsyncDelegateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        {
+            _handler = handler;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            _handler(request, cancellationToken);
     }
 }
