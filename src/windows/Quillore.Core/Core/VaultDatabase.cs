@@ -302,7 +302,9 @@ CREATE TABLE IF NOT EXISTS attachment_index (
     attachment_key TEXT PRIMARY KEY REFERENCES attachments(zotero_key) ON DELETE CASCADE,
     content_sha256 TEXT NOT NULL,
     embedder_id TEXT NOT NULL,
-    indexed_at INTEGER NOT NULL
+    indexed_at INTEGER NOT NULL,
+    file_size_bytes INTEGER,
+    file_mtime_ms INTEGER
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(
@@ -364,6 +366,48 @@ PRAGMA user_version = {CurrentSchemaVersion};
             }
             tx.Commit();
         }
+
+        EnsureAttachmentIndexMetadataColumns();
+    }
+
+    private void EnsureAttachmentIndexMetadataColumns()
+    {
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var infoCmd = _conn.CreateCommand())
+        {
+            infoCmd.CommandText = "PRAGMA table_info(attachment_index);";
+            using var reader = infoCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                columns.Add(reader.GetString(1));
+            }
+        }
+
+        bool needsFileSize = !columns.Contains("file_size_bytes");
+        bool needsFileMtime = !columns.Contains("file_mtime_ms");
+        if (!needsFileSize && !needsFileMtime)
+        {
+            return;
+        }
+
+        using var tx = _conn.BeginTransaction();
+        if (needsFileSize)
+        {
+            using var alter = _conn.CreateCommand();
+            alter.Transaction = tx;
+            alter.CommandText = "ALTER TABLE attachment_index ADD COLUMN file_size_bytes INTEGER;";
+            alter.ExecuteNonQuery();
+        }
+
+        if (needsFileMtime)
+        {
+            using var alter = _conn.CreateCommand();
+            alter.Transaction = tx;
+            alter.CommandText = "ALTER TABLE attachment_index ADD COLUMN file_mtime_ms INTEGER;";
+            alter.ExecuteNonQuery();
+        }
+
+        tx.Commit();
     }
 
     public SqliteConnection Connection => _conn;
