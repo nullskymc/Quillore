@@ -16,6 +16,20 @@ import {
 } from "../src/lib/pdfJsHelpers.ts"
 import { pdfPointsToUnitRects, unitRectToViewportPx } from "../src/lib/pdfMode.ts"
 
+if (typeof globalThis.window === "undefined") {
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+      },
+    },
+  })
+}
+
+const { languagePref, t } = await import("../src/i18n.ts")
+
 test("zoom helpers clamp within 50%-300%, step cleanly, and compute fit-width", () => {
   assert.equal(clampScale(0.1), MIN_PDF_SCALE)
   assert.equal(clampScale(5.5), MAX_PDF_SCALE)
@@ -139,4 +153,47 @@ test("normalizePdfOutline resolves nested destinations and tolerates missing/fai
     },
     { title: "Untitled", page: null, children: [] },
   ])
+})
+
+test("PdfJsStage i18n keys return non-empty localized text in zh-Hans and en", () => {
+  const prevLang = languagePref.value
+  const pdfJsKeys = [
+    "pdfControlsAria",
+    "pdfPageTextAria",
+    "pdfPrevPageTitle",
+    "pdfPrevPageShort",
+    "pdfNextPageTitle",
+    "pdfNextPageShort",
+    "pdfCurrentPageAria",
+    "pdfFitWidthTitle",
+    "pdfFindPlaceholder",
+    "pdfPrevMatch",
+    "pdfNextMatch",
+    "pdfRenderError",
+    "pdfOutlineAria",
+    "pdfOutlineHeading",
+    "pdfCloseOutlineAria",
+    "pdfLoading",
+  ] as const
+
+  try {
+    languagePref.value = "en"
+    const enValues = new Map<string, string>()
+    for (const key of pdfJsKeys) {
+      const value = key === "pdfPageTextAria" ? t(key, 3) : t(key)
+      assert.ok(value.trim().length > 0, `Expected non-empty en text for ${key}`)
+      enValues.set(key, value)
+    }
+    assert.equal(enValues.get("pdfPageTextAria"), "PDF page 3 text")
+
+    languagePref.value = "zh-Hans"
+    for (const key of pdfJsKeys) {
+      const value = key === "pdfPageTextAria" ? t(key, 3) : t(key)
+      assert.ok(value.trim().length > 0, `Expected non-empty zh-Hans text for ${key}`)
+      assert.notEqual(value, enValues.get(key), `Expected zh-Hans text for ${key} to differ from en`)
+    }
+    assert.ok(t("pdfPageTextAria", 3).includes("3"))
+  } finally {
+    languagePref.value = prevLang
+  }
 })
