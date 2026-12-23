@@ -31,7 +31,6 @@ import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { CompanionPane } from "./CompanionPane"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
-import { EditToast } from "./EditToast"
 import {
   ChevronIcon,
   ChevronLeftIcon,
@@ -629,8 +628,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           </PaneErrorBoundary>
         ) : null}
       </div>
-
-      <EditToast />
     </main>
   )
 }

@@ -30,11 +30,30 @@ type CollectionModalState =
   | { mode: "rename"; collection: Collection }
   | null
 
+export type ConfirmDialogOptions = {
+  title: string
+  message: string
+  confirmLabel?: string
+  cancelLabel?: string
+  danger?: boolean
+}
+
+export type ConfirmDialogState = {
+  id: number
+  title: string
+  message: string
+  confirmLabel: string
+  cancelLabel: string
+  danger: boolean
+}
+
 export const addItemModalOpen = signal(false)
 export const addItemDefaultCollection = signal<string | null>(null)
 export const editItemTarget = signal<LibraryItem | null>(null)
 export const collectionModalState = signal<CollectionModalState>(null)
 export const tagModalState = signal<{ mode: "rename" | "merge"; tag: string } | null>(null)
+export const batchTagModalItemKeys = signal<string[] | null>(null)
+export const confirmDialogState = signal<ConfirmDialogState | null>(null)
 export const lastEditError = signal<string | null>(null)
 
 export const editModalOpen = computed(
@@ -42,7 +61,9 @@ export const editModalOpen = computed(
     addItemModalOpen.value ||
     editItemTarget.value !== null ||
     collectionModalState.value !== null ||
-    tagModalState.value !== null,
+    tagModalState.value !== null ||
+    batchTagModalItemKeys.value !== null ||
+    confirmDialogState.value !== null,
 )
 
 export function anyEditModalOpen(): boolean {
@@ -104,6 +125,49 @@ export function openTagModal(mode: "rename" | "merge", tag: string): void {
 export function closeTagModal(): void {
   tagModalState.value = null
   lastEditError.value = null
+}
+
+export function openBatchTagModal(itemKeys: string[]): void {
+  const keys = [...new Set(itemKeys.filter(Boolean))]
+  if (keys.length === 0) return
+  closeContextMenu()
+  lastEditError.value = null
+  batchTagModalItemKeys.value = keys
+}
+
+export function closeBatchTagModal(): void {
+  batchTagModalItemKeys.value = null
+  lastEditError.value = null
+}
+
+let nextConfirmId = 1
+let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null
+
+export function requestConfirm(options: ConfirmDialogOptions): Promise<boolean> {
+  closeContextMenu()
+  if (pendingConfirmResolve) {
+    const previousResolve = pendingConfirmResolve
+    pendingConfirmResolve = null
+    previousResolve(false)
+  }
+  return new Promise<boolean>((resolve) => {
+    pendingConfirmResolve = resolve
+    confirmDialogState.value = {
+      id: nextConfirmId++,
+      title: options.title,
+      message: options.message,
+      confirmLabel: options.confirmLabel ?? t("delete"),
+      cancelLabel: options.cancelLabel ?? t("cancel"),
+      danger: options.danger ?? true,
+    }
+  })
+}
+
+export function resolveConfirmDialog(confirmed: boolean): void {
+  const resolve = pendingConfirmResolve
+  pendingConfirmResolve = null
+  confirmDialogState.value = null
+  resolve?.(confirmed)
 }
 
 type OrganizePatch = {
@@ -191,26 +255,65 @@ export async function appendExcerptToNote(
   }
 }
 
-let toastTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+export const DEFAULT_TOAST_DURATION_MS = 2000
+export const UNDO_TOAST_DURATION_MS = 6000
 
-export function dismissEditToast(): void {
+let toastTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+let toastRemainingMs = 0
+let toastStartedAt = 0
+let toastPaused = false
+
+function clearToastTimer(): void {
   if (toastTimer !== undefined) {
     globalThis.clearTimeout(toastTimer)
     toastTimer = undefined
   }
+}
+
+function scheduleToastDismiss(delayMs: number): void {
+  clearToastTimer()
+  toastRemainingMs = Math.max(0, delayMs)
+  toastStartedAt = Date.now()
+  toastPaused = false
+  toastTimer = globalThis.setTimeout(() => {
+    toastTimer = undefined
+    toastRemainingMs = 0
+    toastStartedAt = 0
+    toastPaused = false
+    editToast.value = null
+  }, toastRemainingMs)
+}
+
+export function dismissEditToast(): void {
+  clearToastTimer()
+  toastRemainingMs = 0
+  toastStartedAt = 0
+  toastPaused = false
   editToast.value = null
 }
 
-export function showEditToast(message: string, undo?: () => void, duration = 2000): void {
+export function pauseEditToast(): void {
+  if (!editToast.value || toastPaused || toastTimer === undefined) return
+  const elapsed = Math.max(0, Date.now() - toastStartedAt)
+  toastRemainingMs = Math.max(0, toastRemainingMs - elapsed)
+  clearToastTimer()
+  toastPaused = true
+}
+
+export function resumeEditToast(): void {
+  if (!editToast.value || !toastPaused) return
+  if (toastRemainingMs <= 0) {
+    dismissEditToast()
+    return
+  }
+  scheduleToastDismiss(toastRemainingMs)
+}
+
+export function showEditToast(message: string, undo?: () => void, duration?: number): void {
+  const resolvedDuration = duration ?? (undo ? UNDO_TOAST_DURATION_MS : DEFAULT_TOAST_DURATION_MS)
   editToast.value = undo ? { message, undo } : { message }
   announcePolite(message)
-  if (toastTimer !== undefined) {
-    globalThis.clearTimeout(toastTimer)
-  }
-  toastTimer = globalThis.setTimeout(() => {
-    toastTimer = undefined
-    editToast.value = null
-  }, duration)
+  scheduleToastDismiss(resolvedDuration)
 }
 
 export function knownTags(): string[] {
@@ -458,7 +561,9 @@ export async function trashItems(itemKeys: string[]): Promise<void> {
   if (!bridgeAvailable()) {
     itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
     clearDeskSelection()
-    showEditToast(t("movedToTrashCount", keys.length))
+    showEditToast(t("movedToTrashCount", keys.length), () => {
+      void restoreItems(keys)
+    })
     return
   }
   try {
@@ -499,7 +604,17 @@ export async function restoreItems(itemKeys: string[]): Promise<void> {
 export async function purgeItems(itemKeys: string[], skipConfirm = false): Promise<void> {
   const keys = [...new Set(itemKeys.filter(Boolean))]
   if (keys.length === 0) return
-  if (!skipConfirm && !window.confirm(t("confirmPurgeItems", keys.length))) return
+  if (
+    !skipConfirm &&
+    !(await requestConfirm({
+      title: t("purgeForever"),
+      message: t("confirmPurgeItems", keys.length),
+      confirmLabel: t("purgeForever"),
+      danger: true,
+    }))
+  ) {
+    return
+  }
   if (!bridgeAvailable()) {
     itemsSignal.value = itemsSignal.value.filter((entry) => !keys.includes(entry.key))
     clearDeskSelection()
@@ -599,7 +714,16 @@ export async function renameTagGlobal(fromTag: string, toTag: string): Promise<b
 export async function deleteTagGlobal(tag: string): Promise<void> {
   const trimmed = tag.trim()
   if (!trimmed) return
-  if (!window.confirm(t("confirmDeleteTag", trimmed))) return
+  if (
+    !(await requestConfirm({
+      title: t("deleteTagAction"),
+      message: t("confirmDeleteTag", trimmed),
+      confirmLabel: t("deleteTagAction"),
+      danger: true,
+    }))
+  ) {
+    return
+  }
   if (!bridgeAvailable()) {
     itemsSignal.value = itemsSignal.value.map((item) =>
       item.tags.includes(trimmed) ? { ...item, tags: item.tags.filter((entry) => entry !== trimmed) } : item,
@@ -940,7 +1064,16 @@ export async function renameCollection(collectionKey: string, name: string): Pro
 export async function deleteCollection(collectionKey: string): Promise<void> {
   const collection = collectionsSignal.value.find((entry) => entry.key === collectionKey)
   const name = collection?.name || t("thisCollection")
-  if (!window.confirm(t("confirmDeleteCollection", name))) return
+  if (
+    !(await requestConfirm({
+      title: t("deleteCollectionTitle"),
+      message: t("confirmDeleteCollection", name),
+      confirmLabel: t("delete"),
+      danger: true,
+    }))
+  ) {
+    return
+  }
 
   const removedKeys = collectDescendantKeys(collectionKey, collectionsSignal.value)
   const shouldResetSelection = removedKeys.has(selectedCollectionKey.value)

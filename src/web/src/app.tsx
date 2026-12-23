@@ -10,10 +10,13 @@ import {
   setPdfShortcutListener,
   vaultRevision,
 } from "./bridge"
+import { BatchTagModal } from "./components/BatchTagModal"
 import { Collections } from "./components/Collections"
 import { CommandPalette } from "./components/CommandPalette"
+import { ConfirmDialog } from "./components/ConfirmDialog"
 import { ConflictsModal } from "./components/ConflictsModal"
 import { GlobalContextMenu } from "./components/ContextMenu"
+import { EditToast } from "./components/EditToast"
 import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
@@ -552,6 +555,7 @@ export function App() {
         <EditItemModal />
         <CollectionModal />
         <TagModal />
+        <BatchTagModal />
         <ConflictsModal />
         <CommandPalette />
         <GlobalContextMenu />
@@ -572,6 +576,8 @@ export function App() {
   return (
     <>
       {shell}
+      <ConfirmDialog />
+      <EditToast />
       <LiveAnnouncer />
     </>
   )

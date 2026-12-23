@@ -8,6 +8,7 @@ import {
   deleteAttachmentItem,
   openAttachmentItem,
   renameAttachmentItem,
+  requestConfirm,
   revealAttachmentItem,
   setPrimaryAttachmentItem,
 } from "../edit-state"
@@ -192,9 +193,18 @@ export function AttachmentList({
       label: t("attachDelete"),
       danger: true,
       onSelect: () => {
-        if (window.confirm(t("attachDeleteConfirm", label))) {
-          void deleteAttachmentItem(att.key)
-        }
+        void (async () => {
+          if (
+            await requestConfirm({
+              title: t("attachDelete"),
+              message: t("attachDeleteConfirm", label),
+              confirmLabel: t("attachDelete"),
+              danger: true,
+            })
+          ) {
+            await deleteAttachmentItem(att.key)
+          }
+        })()
       },
     })
 
@@ -341,9 +351,18 @@ export function AttachmentList({
                   title={t("attachDelete")}
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (window.confirm(t("attachDeleteConfirm", displayTitle))) {
-                      void deleteAttachmentItem(att.key)
-                    }
+                    void (async () => {
+                      if (
+                        await requestConfirm({
+                          title: t("attachDelete"),
+                          message: t("attachDeleteConfirm", displayTitle),
+                          confirmLabel: t("attachDelete"),
+                          danger: true,
+                        })
+                      ) {
+                        await deleteAttachmentItem(att.key)
+                      }
+                    })()
                   }}
                 >
                   <TrashIcon size={12} />

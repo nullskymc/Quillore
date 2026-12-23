@@ -5,7 +5,7 @@ import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
-import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
+import { appendExcerptToNote, deleteNote, requestConfirm, showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
 import { itemsSignal } from "../library-data"
@@ -757,7 +757,16 @@ export function NotionNoteEditor({
 
   async function removeActiveNote() {
     if (!activeNote) return
-    if (!window.confirm(t("confirmDeleteNotePrompt"))) return
+    if (
+      !(await requestConfirm({
+        title: t("deleteNoteTitle"),
+        message: t("confirmDeleteNotePrompt"),
+        confirmLabel: t("delete"),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     window.clearTimeout(saveTimerRef.current)
     const deletedKey = activeNote.key
     await deleteNote(item.key, deletedKey)

@@ -167,6 +167,7 @@ const zh = {
   newSubcollectionDots: "新建子分类…",
   renameDots: "重命名…",
   deleteCollectionDots: "删除分类…",
+  deleteCollectionTitle: "删除分类",
   collapseCollection: "折叠分类",
   expandCollection: "展开分类",
   dropMove: "移动",
@@ -233,6 +234,7 @@ const zh = {
 
   // Notes & Markdown
   confirmDeleteNotePrompt: "删除这条笔记？",
+  deleteNoteTitle: "删除笔记",
   frontMatter: "文档属性",
 
   // PDF view & annotations
@@ -293,6 +295,7 @@ const zh = {
   noCollectionChange: "没有需要更改的分类",
   movedToCollection: "已移到「{0}」",
   addedToCollection: "已加入「{0}」",
+  removedFromCollection: "已移出「{0}」",
   enterItemTitle: "请输入文献标题",
   itemAdded: "已新增文献",
   itemNotFound: "找不到这篇文献",
@@ -712,8 +715,14 @@ const zh = {
   batchAddToCollection: "添加到分类",
   batchRemoveFromCollection: "从分类移除",
   batchAddTag: "批量添加标签…",
+  batchAddTagTitle: "批量添加标签",
+  batchTagPlaceholder: "输入新标签或选择已有标签",
+  batchTagSuggestionsAria: "已有标签建议",
+  batchTagAdded: "已添加标签「{0}」",
+  batchTagRemoved: "已移除标签「{0}」",
   batchRemoveTag: "移除标签",
   batchEnterTagPrompt: "输入要批量添加的标签名：",
+  dismissNotification: "关闭提示",
   renameTagAction: "重命名标签…",
   mergeTagAction: "合并到其他标签…",
   deleteTagAction: "删除该标签",
@@ -938,6 +947,7 @@ const en: Record<MessageKey, string> = {
   newSubcollectionDots: "New Subcollection…",
   renameDots: "Rename…",
   deleteCollectionDots: "Delete Collection…",
+  deleteCollectionTitle: "Delete Collection",
   collapseCollection: "Collapse collection",
   expandCollection: "Expand collection",
   dropMove: "Move",
@@ -1004,6 +1014,7 @@ const en: Record<MessageKey, string> = {
 
   // Notes & Markdown
   confirmDeleteNotePrompt: "Delete this note?",
+  deleteNoteTitle: "Delete Note",
   frontMatter: "Front matter",
 
   // PDF view & annotations
@@ -1064,6 +1075,7 @@ const en: Record<MessageKey, string> = {
   noCollectionChange: "No collection changes needed",
   movedToCollection: "Moved to “{0}”",
   addedToCollection: "Added to “{0}”",
+  removedFromCollection: "Removed from “{0}”",
   enterItemTitle: "Please enter a title",
   itemAdded: "Paper added",
   itemNotFound: "Paper not found",
@@ -1483,8 +1495,14 @@ const en: Record<MessageKey, string> = {
   batchAddToCollection: "Add to Collection",
   batchRemoveFromCollection: "Remove from Collection",
   batchAddTag: "Add Tag…",
+  batchAddTagTitle: "Add Tag to Selected",
+  batchTagPlaceholder: "Type a tag or choose existing",
+  batchTagSuggestionsAria: "Tag suggestions",
+  batchTagAdded: "Added tag “{0}”",
+  batchTagRemoved: "Removed tag “{0}”",
   batchRemoveTag: "Remove Tag",
   batchEnterTagPrompt: "Enter tag name to add to selected papers:",
+  dismissNotification: "Dismiss notification",
   renameTagAction: "Rename Tag…",
   mergeTagAction: "Merge into Tag…",
   deleteTagAction: "Delete Tag",
