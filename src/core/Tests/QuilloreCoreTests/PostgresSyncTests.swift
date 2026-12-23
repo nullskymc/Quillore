@@ -267,7 +267,8 @@ struct PostgresSyncTests {
                 transport: transport,
                 keychain: keychain,
                 userConfigDirectory: userConfigDir
-            )
+            ),
+            progress: nil
         )
 
         #expect(report.metadata == nil)
