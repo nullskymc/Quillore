@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
-import { Compartment } from "@codemirror/state"
+import { Compartment, Prec } from "@codemirror/state"
 import { EditorView, ViewPlugin, keymap, placeholder as cmPlaceholder, type ViewUpdate } from "@codemirror/view"
 import type { Ref } from "preact"
 import { useEffect, useImperativeHandle, useRef } from "preact/hooks"
@@ -12,12 +12,15 @@ import {
   type LiveMarkdownEditorHandle,
 } from "../markdown/live-preview-engine"
 import type { LinkHandler, WikiHoverHandler } from "../markdown/live-preview-widgets"
+import { buildEditorContentAttributes, type EditorComboboxProps } from "./a11y/editor-combobox"
 
-export type { LiveCursorTrigger, LiveMarkdownEditorHandle }
+export type { EditorComboboxProps, LiveCursorTrigger, LiveMarkdownEditorHandle }
+export { buildEditorContentAttributes }
 
 export function LiveMarkdownEditor({
   value,
   ariaLabel,
+  comboboxProps,
   placeholderText,
   onChange,
   onTrigger,
@@ -29,6 +32,7 @@ export function LiveMarkdownEditor({
 }: {
   value: string
   ariaLabel: string
+  comboboxProps?: EditorComboboxProps | null
   placeholderText?: string
   onChange: (next: string) => void
   onTrigger: (trigger: LiveCursorTrigger | null) => void
@@ -119,11 +123,13 @@ export function LiveMarkdownEditor({
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
-        contentAttrsCompartment.of(EditorView.contentAttributes.of({ "aria-label": ariaLabel })),
+        contentAttrsCompartment.of(
+          EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
+        ),
         placeholderText ? cmPlaceholder(placeholderText) : [],
         engine.createStateField(),
         listener,
-        domHandlers,
+        Prec.highest(domHandlers),
       ],
     })
 
@@ -138,15 +144,29 @@ export function LiveMarkdownEditor({
     }
   }, [])
 
-  // Update accessible name dynamically when locale or label changes
+  // Update accessible name and combobox ARIA state dynamically
   useEffect(() => {
     const view = viewRef.current
     const compartment = contentAttrsCompartmentRef.current
     if (!view || !compartment) return
     view.dispatch({
-      effects: compartment.reconfigure(EditorView.contentAttributes.of({ "aria-label": ariaLabel })),
+      effects: compartment.reconfigure(
+        EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
+      ),
     })
-  }, [ariaLabel])
+    if (comboboxProps?.expanded) {
+      view.contentDOM.removeAttribute("aria-multiline")
+      view.contentDOM.removeAttribute("aria-placeholder")
+    } else {
+      view.contentDOM.setAttribute("aria-multiline", "true")
+    }
+  }, [
+    ariaLabel,
+    comboboxProps?.expanded,
+    comboboxProps?.controls,
+    comboboxProps?.activeDescendant,
+    comboboxProps?.autocomplete,
+  ])
 
   // Sync external document updates without disturbing IME composition
   useEffect(() => {

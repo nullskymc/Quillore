@@ -2,6 +2,7 @@ import { RangeSetBuilder, StateField, type EditorState } from "@codemirror/state
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view"
 import {
   CheckboxWidget,
+  deriveCheckboxAriaLabel,
   HrWidget,
   ImageWidget,
   LinkWidget,
@@ -344,11 +345,12 @@ export class LivePreviewEngine {
       const replaceFrom = lineFrom + taskMatch[1].length
       const bracketFrom = replaceFrom + taskMatch[2].length
       const replaceTo = bracketFrom + 3
+      const taskLabel = deriveCheckboxAriaLabel(text.slice(taskMatch[0].length))
       if (!selectionOverlaps(state, replaceFrom, replaceTo)) {
         addRange(
           replaceFrom,
           replaceTo,
-          Decoration.replace({ widget: new CheckboxWidget(checked, bracketFrom) }),
+          Decoration.replace({ widget: new CheckboxWidget(checked, bracketFrom, taskLabel) }),
           1,
         )
       }

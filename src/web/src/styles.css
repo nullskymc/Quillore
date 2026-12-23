@@ -2645,6 +2645,12 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   overflow-x: auto;
   scrollbar-width: none;
 }
+.notes-pill-tablist {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 .notes-pill-scroll::-webkit-scrollbar {
   display: none;
 }
@@ -2917,7 +2923,7 @@ a.wiki-link:hover {
   border-radius: var(--radius-3);
   background: var(--raised-strong);
   box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 10px 28px rgba(0, 0, 0, 0.22);
-  pointer-events: none;
+  pointer-events: auto;
 }
 .wiki-hover-title {
   font-size: 12px;

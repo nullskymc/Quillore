@@ -22,6 +22,7 @@ import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
 import {
   LiveMarkdownEditor,
+  type EditorComboboxProps,
   type LiveCursorTrigger,
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
@@ -63,6 +64,7 @@ export function NotionNoteEditor({
   onFocusAnnotation: (ann: PdfAnnotation) => void
   onWikiTooltip: (
     tooltip: { key: string; title: string; excerpt: string; x: number; y: number } | null,
+    anchorEl?: HTMLElement,
   ) => void
 }) {
   const isZh = locale.value === "zh"
@@ -111,6 +113,7 @@ export function NotionNoteEditor({
   const outlineWrapRef = useRef<HTMLDivElement>(null)
   const outlineTriggerRef = useRef<HTMLButtonElement>(null)
   const outlineItemRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const noteTabRefs = useRef<Array<HTMLButtonElement | null>>([])
   const saveTimerRef = useRef<number>(0)
   const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
   const activeTargetRef = useRef<{ itemKey: string; noteKey: string | null }>({
@@ -849,22 +852,81 @@ export function NotionNoteEditor({
 
   function handleLiveWikiHover(rawKey: string | null, anchorEl: HTMLElement) {
     if (!rawKey) {
-      onWikiTooltip(null)
+      onWikiTooltip(null, anchorEl)
       return
     }
     const target = itemsSignal.value.find((c) => citeKey(c).toLowerCase() === rawKey.toLowerCase() && !c.trashedAt)
     if (!target) {
-      onWikiTooltip(null)
+      onWikiTooltip(null, anchorEl)
       return
     }
     const rect = anchorEl.getBoundingClientRect()
-    onWikiTooltip({
-      key: rawKey,
-      title: target.title,
-      excerpt: target.abstract.slice(0, 140),
-      x: Math.max(12, Math.min(window.innerWidth - 300, rect.left)),
-      y: Math.max(12, rect.top - 8),
-    })
+    onWikiTooltip(
+      {
+        key: rawKey,
+        title: target.title,
+        excerpt: target.abstract.slice(0, 140),
+        x: Math.max(12, Math.min(window.innerWidth - 300, rect.left)),
+        y: Math.max(12, rect.top - 8),
+      },
+      anchorEl,
+    )
+  }
+
+  const slashPopoverOpen = trigger?.kind === "slash" && filteredSlash.length > 0
+  const wikiPopoverOpen = trigger?.kind === "wiki"
+  const activeSlashCmd = slashPopoverOpen
+    ? filteredSlash[Math.min(menuIndex, filteredSlash.length - 1)]
+    : undefined
+  const activeWikiItem =
+    wikiPopoverOpen && filteredWikiItems.length > 0
+      ? filteredWikiItems[Math.min(menuIndex, filteredWikiItems.length - 1)]
+      : undefined
+  const comboboxProps: EditorComboboxProps | null = slashPopoverOpen
+    ? {
+        expanded: true,
+        controls: "notion-slash-listbox",
+        autocomplete: "list",
+        activeDescendant: activeSlashCmd ? `notion-slash-option-${activeSlashCmd.id}` : undefined,
+      }
+    : wikiPopoverOpen
+      ? {
+          expanded: true,
+          controls: "notion-wiki-listbox",
+          autocomplete: "list",
+          activeDescendant: activeWikiItem ? `notion-wiki-option-${activeWikiItem.key}` : undefined,
+        }
+      : null
+
+  const activeNoteTabIdx = viewingAnnotations
+    ? 0
+    : !creatingNew && activeNote
+      ? (() => {
+          const idx = item.notes.findIndex((n) => n.key === activeNote.key)
+          return idx >= 0 ? idx + 1 : -1
+        })()
+      : -1
+  const noteTabStopIdx = activeNoteTabIdx >= 0 ? activeNoteTabIdx : 0
+  const activeNoteTabId = viewingAnnotations
+    ? "notion-tab-annotations"
+    : !creatingNew && activeNote
+      ? `notion-tab-note-${activeNote.key}`
+      : undefined
+
+  function handleNoteTabKeyDown(index: number, event: JSX.TargetedKeyboardEvent<HTMLButtonElement>): void {
+    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+    const tabCount = 1 + item.notes.length
+    const nextIdx = computeRovingIndex(index, tabCount, event.key, { orientation: "horizontal" })
+    if (nextIdx === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (nextIdx === 0) {
+      selectAnnotationsPill()
+    } else {
+      const targetNote = item.notes[nextIdx - 1]
+      if (targetNote) selectNotePill(targetNote)
+    }
+    noteTabRefs.current[nextIdx]?.focus()
   }
 
   const editorSurface = (
@@ -874,6 +936,7 @@ export function NotionNoteEditor({
           ref={titleInputRef}
           type="text"
           className="notion-title-input"
+          aria-label={t("noteTitleLabel")}
           placeholder={isZh ? "无标题笔记" : "Untitled Note"}
           value={docTitle}
           onInput={(e) => handleTitleInput(e.currentTarget.value)}
@@ -892,6 +955,7 @@ export function NotionNoteEditor({
           editorRef={liveEditorRef}
           value={docBody}
           ariaLabel={t("markdownNoteEditorLabel")}
+          comboboxProps={comboboxProps}
           placeholderText={
             isZh
               ? "输入正文，键入 / 插入标题、公式、表格或代码块，键入 [[ 引用库内文献…"
@@ -908,8 +972,13 @@ export function NotionNoteEditor({
           onWikiHover={(key, el) => handleLiveWikiHover(key, el)}
         />
 
-        {trigger?.kind === "slash" && filteredSlash.length > 0 ? (
-          <div className="notion-popover" role="listbox" aria-label={isZh ? "插入块" : "Insert block"}>
+        {slashPopoverOpen ? (
+          <div
+            id="notion-slash-listbox"
+            className="notion-popover"
+            role="listbox"
+            aria-label={isZh ? "插入块" : "Insert block"}
+          >
             <div className="notion-popover-head">
               <span>{isZh ? "插入内容块" : "Insert block"}</span>
               <span className="notion-popover-kbd">↑↓ · Enter · Esc</span>
@@ -918,6 +987,7 @@ export function NotionNoteEditor({
               {filteredSlash.map((cmd, idx) => (
                 <button
                   key={cmd.id}
+                  id={`notion-slash-option-${cmd.id}`}
                   type="button"
                   role="option"
                   aria-selected={idx === menuIndex}
@@ -939,8 +1009,13 @@ export function NotionNoteEditor({
           </div>
         ) : null}
 
-        {trigger?.kind === "wiki" ? (
-          <div className="notion-popover" role="listbox" aria-label={isZh ? "引用文献" : "Cite paper"}>
+        {wikiPopoverOpen ? (
+          <div
+            id="notion-wiki-listbox"
+            className="notion-popover"
+            role="listbox"
+            aria-label={isZh ? "引用文献" : "Cite paper"}
+          >
             <div className="notion-popover-head">
               <span>{isZh ? "引用库内文献 [[CiteKey]]" : "Cite library paper"}</span>
               <span className="notion-popover-kbd">↑↓ · Enter</span>
@@ -954,6 +1029,7 @@ export function NotionNoteEditor({
                   return (
                     <button
                       key={candidate.key}
+                      id={`notion-wiki-option-${candidate.key}`}
                       type="button"
                       role="option"
                       aria-selected={idx === menuIndex}
@@ -1058,31 +1134,52 @@ export function NotionNoteEditor({
     <div className="notion-workspace">
       <div className="notion-header">
         <div className="notes-pill-scroll scroll">
-          <button
-            type="button"
-            className={viewingAnnotations ? "notes-pill special active" : "notes-pill special"}
-            title={t("annotationStream")}
-            onClick={selectAnnotationsPill}
-          >
-            <AnnotationsIcon size={11} />
-            <span>{t("annotationStream")}</span>
-            {allAnnotations.length > 0 ? <span className="notes-pill-count">{allAnnotations.length}</span> : null}
-          </button>
-          <span className="notes-pill-sep" aria-hidden="true" />
-          {item.notes.map((note) => {
-            const isActive = !viewingAnnotations && !creatingNew && activeNote?.key === note.key
-            return (
-              <button
-                key={note.key}
-                type="button"
-                className={isActive ? "notes-pill active" : "notes-pill"}
-                title={note.title || compactNoteLabel(note, item.title)}
-                onClick={() => selectNotePill(note)}
-              >
-                {compactNoteLabel(note, item.title)}
-              </button>
-            )
-          })}
+          <div className="notes-pill-tablist" role="tablist" aria-label={t("noteTabsAria")}>
+            <button
+              ref={(el) => {
+                noteTabRefs.current[0] = el
+              }}
+              id="notion-tab-annotations"
+              type="button"
+              role="tab"
+              aria-selected={viewingAnnotations}
+              aria-controls="notion-notes-panel"
+              tabIndex={noteTabStopIdx === 0 ? 0 : -1}
+              className={viewingAnnotations ? "notes-pill special active" : "notes-pill special"}
+              title={t("annotationStream")}
+              onClick={selectAnnotationsPill}
+              onKeyDown={(event) => handleNoteTabKeyDown(0, event)}
+            >
+              <AnnotationsIcon size={11} />
+              <span>{t("annotationStream")}</span>
+              {allAnnotations.length > 0 ? <span className="notes-pill-count">{allAnnotations.length}</span> : null}
+            </button>
+            <span className="notes-pill-sep" role="none" aria-hidden="true" />
+            {item.notes.map((note, idx) => {
+              const tabIdx = idx + 1
+              const isActive = !viewingAnnotations && !creatingNew && activeNote?.key === note.key
+              return (
+                <button
+                  key={note.key}
+                  ref={(el) => {
+                    noteTabRefs.current[tabIdx] = el
+                  }}
+                  id={`notion-tab-note-${note.key}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-controls="notion-notes-panel"
+                  tabIndex={noteTabStopIdx === tabIdx ? 0 : -1}
+                  className={isActive ? "notes-pill active" : "notes-pill"}
+                  title={note.title || compactNoteLabel(note, item.title)}
+                  onClick={() => selectNotePill(note)}
+                  onKeyDown={(event) => handleNoteTabKeyDown(tabIdx, event)}
+                >
+                  {compactNoteLabel(note, item.title)}
+                </button>
+              )
+            })}
+          </div>
           <button
             type="button"
             className={!viewingAnnotations && creatingNew ? "notes-pill add active" : "notes-pill add"}
@@ -1128,8 +1225,8 @@ export function NotionNoteEditor({
                   title={isZh ? "笔记目录" : "Note Outline"}
                   aria-label={isZh ? "笔记目录" : "Note Outline"}
                   aria-haspopup="menu"
-                  aria-expanded={outlineOpen}
-                  aria-controls="notion-outline-menu"
+                  aria-expanded={outlineOpen && outline.length > 0}
+                  aria-controls={outlineOpen && outline.length > 0 ? "notion-outline-menu" : undefined}
                   disabled={outline.length === 0}
                   onClick={() => setOutlineOpen((v) => !v)}
                 >
@@ -1330,7 +1427,13 @@ export function NotionNoteEditor({
         </div>
       ) : null}
 
-      <div className={viewingAnnotations ? "notion-canvas read" : "notion-canvas write"}>
+      <div
+        id="notion-notes-panel"
+        role="tabpanel"
+        aria-labelledby={activeNoteTabId}
+        aria-label={activeNoteTabId ? undefined : t("noteTabsAria")}
+        className={viewingAnnotations ? "notion-canvas read" : "notion-canvas write"}
+      >
         {viewingAnnotations ? (
           annotationsSurface
         ) : !noteDraft.trim() && !creatingNew ? (

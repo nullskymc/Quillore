@@ -1,6 +1,9 @@
 import { WidgetType, type EditorView } from "@codemirror/view"
 import katex from "katex"
+import { deriveCheckboxAriaLabel, shouldCheckboxIgnoreEvent } from "../components/a11y/checkbox-a11y"
 import { renderInlineMarkdown } from "./render"
+
+export { deriveCheckboxAriaLabel }
 
 export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
 export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
@@ -59,31 +62,85 @@ export class CheckboxWidget extends WidgetType {
   constructor(
     readonly checked: boolean,
     readonly bracketFrom: number,
+    readonly label: string = "Task item",
   ) {
     super()
   }
 
   eq(other: CheckboxWidget): boolean {
-    return other.checked === this.checked && other.bracketFrom === this.bracketFrom
+    return (
+      other.checked === this.checked &&
+      other.bracketFrom === this.bracketFrom &&
+      other.label === this.label
+    )
+  }
+
+  private syncDOM(input: HTMLInputElement): void {
+    input.checked = this.checked
+    input.setAttribute("aria-label", this.label)
+    input.dataset.bracketFrom = String(this.bracketFrom)
+    input.dataset.checked = this.checked ? "1" : "0"
+  }
+
+  updateDOM(dom: HTMLElement): boolean {
+    if (!(dom instanceof HTMLInputElement) || dom.type !== "checkbox") return false
+    this.syncDOM(dom)
+    return true
   }
 
   toDOM(view: EditorView): HTMLElement {
     const input = document.createElement("input")
     input.type = "checkbox"
     input.className = "cm-md-checkbox"
-    input.checked = this.checked
+    input.tabIndex = 0
+    this.syncDOM(input)
+
+    let suppressNextClick = false
+    const toggle = () => {
+      const from = Number(input.dataset.bracketFrom)
+      const isChecked = input.dataset.checked === "1"
+      if (!Number.isFinite(from) || from < 0 || from + 3 > view.state.doc.length) return
+      const nextChecked = !isChecked
+      const next = nextChecked ? "[x]" : "[ ]"
+      input.dataset.checked = nextChecked ? "1" : "0"
+      input.checked = nextChecked
+      view.dispatch({
+        changes: { from, to: from + 3, insert: next },
+      })
+    }
+
     input.addEventListener("mousedown", (e) => {
       e.preventDefault()
-      const next = this.checked ? "[ ]" : "[x]"
-      view.dispatch({
-        changes: { from: this.bracketFrom, to: this.bracketFrom + 3, insert: next },
-      })
+      e.stopPropagation()
+      suppressNextClick = true
+      toggle()
+    })
+    input.addEventListener("click", (e) => {
+      if (suppressNextClick) {
+        suppressNextClick = false
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    })
+    input.addEventListener("keydown", (e) => {
+      if (e.key === " " || e.key === "Spacebar" || e.key === "Enter") {
+        e.preventDefault()
+        e.stopPropagation()
+        toggle()
+      }
+    })
+    input.addEventListener("change", (e) => {
+      e.stopPropagation()
+      const isChecked = input.dataset.checked === "1"
+      if (input.checked !== isChecked) {
+        toggle()
+      }
     })
     return input
   }
 
-  ignoreEvent(): boolean {
-    return true
+  ignoreEvent(event: Event): boolean {
+    return shouldCheckboxIgnoreEvent(event as Event & { key?: string })
   }
 }
 
@@ -181,6 +238,12 @@ export class LinkWidget extends WidgetType {
       a.addEventListener("mouseleave", () => {
         this.onHover()(null, a)
       })
+      a.addEventListener("focus", () => {
+        this.onHover()(this.wikiKey, a)
+      })
+      a.addEventListener("blur", () => {
+        this.onHover()(null, a)
+      })
     }
     a.addEventListener("click", (e) => {
       e.preventDefault()
@@ -233,6 +296,12 @@ export class TableWidget extends WidgetType {
               this.onHover()(wikiKey, linkEl)
             })
             linkEl.addEventListener("mouseleave", () => {
+              this.onHover()(null, linkEl)
+            })
+            linkEl.addEventListener("focus", () => {
+              this.onHover()(wikiKey, linkEl)
+            })
+            linkEl.addEventListener("blur", () => {
               this.onHover()(null, linkEl)
             })
           }
