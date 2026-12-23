@@ -5,16 +5,20 @@ import { batchOrganizeItems, purgeItems, restoreItems, showEditToast, trashItems
 import { t } from "../i18n"
 import { bibtex, citeKey } from "../library"
 import { collectionsSignal, itemsSignal } from "../library-data"
-import { clearDeskSelection, selectedCollectionKey, selectedItemKeys } from "../state"
+import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
 import { CloseIcon, CopyIcon, FolderIcon, RestoreIcon, TrashIcon } from "./Icons"
 
 export function BatchActionBar(): JSX.Element | null {
-  const keys = selectedItemKeys.value
-  if (keys.length === 0) return null
+  const visibleKeys = visibleSelectedItemKeys.value
+  if (visibleKeys.length === 0) return null
 
-  const selectedSet = new Set(keys)
+  const selectedSet = new Set(visibleKeys)
   const selectedItems = itemsSignal.value.filter((item) => selectedSet.has(item.key))
-  const inTrash = selectedCollectionKey.value === "trash" || selectedItems.every((item) => item.trashedAt != null)
+  if (selectedItems.length === 0) return null
+  const keys = selectedItems.map((item) => item.key)
+  const inTrash =
+    selectedCollectionKey.value === "trash" ||
+    (selectedItems.length > 0 && selectedItems.every((item) => item.trashedAt != null))
 
   function openCollectionsMenu(event: MouseEvent): void {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()

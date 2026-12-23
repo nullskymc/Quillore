@@ -34,9 +34,9 @@ import {
   openSearchHit,
   rangeSelectDesk,
   selectedCollectionKey,
-  selectedItemKeys,
   setSingleDeskSelection,
   toggleDeskSelection,
+  visibleSelectedItemKeys,
   toggleTagFilter,
 } from "../state"
 import type { LibraryItem, SearchHit } from "../types"
@@ -471,7 +471,7 @@ export function PaperRowList({
   searchQuery?: string
 }): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const selectedSet = new Set(selectedItemKeys.value)
+  const selectedSet = new Set(visibleSelectedItemKeys.value)
   const anySelected = selectedSet.size > 0
   const inspectorActive = deskInspectorOpen.value
   const showGroupHeaders = groups.length > 1 || (groups.length === 1 && groups[0]!.id !== "all")
@@ -737,7 +737,7 @@ export function MinimalPaperGrid({
   searchQuery?: string
 }): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const selectedSet = new Set(selectedItemKeys.value)
+  const selectedSet = new Set(visibleSelectedItemKeys.value)
   const anySelected = selectedSet.size > 0
   const inspectorActive = deskInspectorOpen.value
   const showGroupHeaders = groups.length > 1 || (groups.length === 1 && groups[0]!.id !== "all")

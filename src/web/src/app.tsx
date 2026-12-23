@@ -66,6 +66,7 @@ import {
   studioPdfState,
   toggleCompanionPane,
   toggleDeskInspector,
+  visibleSelectedItemKeys,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
 
@@ -191,7 +192,7 @@ function onKeyDown(event: KeyboardEvent): void {
   }
   if (settingsOpen.value || anyEditModalOpen()) return
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
-    const key = deskActiveKey.value ?? selectedItemKeys.value[0]
+    const key = deskActiveKey.value ?? visibleSelectedItemKeys.value[0]
     if (key && !standaloneMode.value) {
       event.preventDefault()
       openItemInNewWindow(key)
@@ -201,15 +202,15 @@ function onKeyDown(event: KeyboardEvent): void {
   if (!standaloneMode.value && !typingIn(event.target)) {
     if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
       event.preventDefault()
-      selectedItemKeys.value = [...deskOrderedKeys.value]
+      selectedItemKeys.value = [...new Set(deskOrderedKeys.value)]
       return
     }
-    if ((event.key === "Backspace" || event.key === "Delete") && !mod && selectedItemKeys.value.length > 0) {
+    if ((event.key === "Backspace" || event.key === "Delete") && !mod && visibleSelectedItemKeys.value.length > 0) {
       event.preventDefault()
-      void trashItems(selectedItemKeys.value)
+      void trashItems(visibleSelectedItemKeys.value)
       return
     }
-    if (event.key === "Escape" && selectedItemKeys.value.length > 0) {
+    if (event.key === "Escape" && visibleSelectedItemKeys.value.length > 0) {
       event.preventDefault()
       clearDeskSelection()
       return
@@ -219,7 +220,7 @@ function onKeyDown(event: KeyboardEvent): void {
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
         event.preventDefault()
-        const selected = selectedItemKeys.value
+        const selected = visibleSelectedItemKeys.value
         let anchorKey = deskActiveKey.value
         if ((!anchorKey || !keys.includes(anchorKey)) && selected.length > 0) {
           for (let i = selected.length - 1; i >= 0; i -= 1) {
