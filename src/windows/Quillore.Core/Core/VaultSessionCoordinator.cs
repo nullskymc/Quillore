@@ -19,10 +19,10 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
         private int _refCount = 1;
         private int _disposed;
 
-        public Session(VaultDatabase db)
+        public Session(VaultDatabase db, HttpClient? syncHttpClient = null)
         {
             Db = db;
-            Pg = new PostgresSyncClient(db);
+            Pg = new PostgresSyncClient(db, syncHttpClient);
         }
 
         public bool TryAddRef()
@@ -59,12 +59,19 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try
             {
-                Db.Dispose();
+                Pg.Dispose();
             }
             finally
             {
-                Cts.Dispose();
-                _drained.TrySetResult();
+                try
+                {
+                    Db.Dispose();
+                }
+                finally
+                {
+                    Cts.Dispose();
+                    _drained.TrySetResult();
+                }
             }
         }
     }
@@ -94,12 +101,14 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
 
     private readonly SemaphoreSlim _switchGate = new(1, 1);
     private readonly object _currentLock = new();
+    private readonly HttpClient? _syncHttpClient;
     private Session? _current;
     private bool _closed;
 
-    public VaultSessionCoordinator(string initialVaultDir)
+    public VaultSessionCoordinator(string initialVaultDir, HttpClient? syncHttpClient = null)
     {
-        _current = new Session(new VaultDatabase(initialVaultDir));
+        _syncHttpClient = syncHttpClient;
+        _current = new Session(new VaultDatabase(initialVaultDir), _syncHttpClient);
     }
 
     public string CurrentVaultRoot
@@ -147,7 +156,7 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             onBeforeSwitch?.Invoke();
 
             var newDb = await Task.Run(() => new VaultDatabase(newVaultDir)).ConfigureAwait(false);
-            var nextSession = new Session(newDb);
+            var nextSession = new Session(newDb, _syncHttpClient);
             Session? oldSession;
 
             lock (_currentLock)

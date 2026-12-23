@@ -15,7 +15,7 @@ public sealed record RpcReplyEnvelope(string kind, RpcResponsePayload response);
 /// <c>Quillore.Core</c> so all cross-platform RPC contracts can be verified by
 /// automated tests without WinUI dependencies.
 /// </summary>
-public sealed class RpcDispatcher
+public sealed class RpcDispatcher : IDisposable
 {
     public const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
     public const string PgService = "com.nullskymc.quillore.postgres-sync";
@@ -30,7 +30,10 @@ public sealed class RpcDispatcher
     private readonly GoogleDriveClient _google;
     private readonly IRpcHostAdapter _host;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
+    private readonly WindowEventHub? _eventHub;
     private readonly string _appHost;
+    private int _disposed;
 
     public RpcDispatcher(
         VaultSessionCoordinator vault,
@@ -40,7 +43,8 @@ public sealed class RpcDispatcher
         GoogleDriveClient google,
         IRpcHostAdapter host,
         HttpClient? httpClient = null,
-        string appHost = WebViewOriginPolicy.DefaultAppHost)
+        string appHost = WebViewOriginPolicy.DefaultAppHost,
+        WindowEventHub? eventHub = null)
     {
         _vault = vault;
         _credentials = credentials;
@@ -48,12 +52,23 @@ public sealed class RpcDispatcher
         _search = search;
         _google = google;
         _host = host;
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
         _appHost = appHost;
+        _eventHub = eventHub;
         var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
         if (!string.IsNullOrWhiteSpace(savedProxy))
         {
             try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
         }
     }
 
@@ -309,26 +324,26 @@ public sealed class RpcDispatcher
             case "sync.runNow":
                 return await RunWithVaultAsync(async lease =>
                 {
-                    _host.EmitEvent("sync.status", new { state = "syncing" });
+                    BroadcastEvent("sync.status", new { state = "syncing" });
                     try
                     {
                         var url = FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
                         var (provider, mode) = ResolveSyncTokenProvider(url, null);
                         var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
-                        _host.EmitEvent("sync.status", new
+                        BroadcastEvent("sync.status", new
                         {
                             state = "idle",
                             conflicts = lease.Db.ListConflicts().Count,
                             pending = 0,
                             lastSyncedAt = VaultDatabase.NowMs(),
                         });
-                        _host.EmitEvent("vaultDidChange", new { });
+                        NotifyVaultChanged();
                         TriggerBackgroundIndexIfReady(null);
                         return res;
                     }
                     catch (Exception ex)
                     {
-                        _host.EmitEvent("sync.status", new { state = "error", message = ex.Message });
+                        BroadcastEvent("sync.status", new { state = "error", message = ex.Message });
                         throw;
                     }
                 }).ConfigureAwait(false);
@@ -343,11 +358,13 @@ public sealed class RpcDispatcher
                 var mergedContent = p.TryGetProperty("mergedContent", out var mc) && mc.ValueKind == JsonValueKind.String
                     ? mc.GetString()
                     : null;
-                return await RunWithVaultAsync(lease =>
+                var resolved = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.ResolveConflict(conflictId, strategy, mergedContent);
                     return (object)new { id = conflictId, resolved = true };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return resolved;
             }
 
             case "onboarding.inspect":
@@ -413,7 +430,7 @@ public sealed class RpcDispatcher
                 var status = await _search.InstallModelAsync(
                     customUrl,
                     skipVerify,
-                    (phase, done, total) => _host.EmitEvent("model.progress", new { phase, bytesCompleted = done, totalBytes = total })).ConfigureAwait(false);
+                    (phase, done, total) => BroadcastEvent("model.progress", new { phase, bytesCompleted = done, totalBytes = total })).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(null);
                 return status;
             }
@@ -445,23 +462,33 @@ public sealed class RpcDispatcher
             }
 
             case "annotations.create":
-                return await RunWithVaultAsync(lease => lease.Db.CreateAnnotation(p)).ConfigureAwait(false);
+            {
+                var created = await RunWithVaultAsync(lease => lease.Db.CreateAnnotation(p)).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return created;
+            }
 
             case "annotations.update":
-                return await RunWithVaultAsync(lease =>
+            {
+                var updated = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.UpdateAnnotation(p);
                     return (object)new { ok = true };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return updated;
+            }
 
             case "annotations.delete":
             {
                 var key = RequireFirstString(p, "Missing annotation key.", "key", "annotationKey");
-                return await RunWithVaultAsync(lease =>
+                var deleted = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.DeleteEntity("annotations", "annotation", key);
                     return (object)new { ok = true, key };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return deleted;
             }
 
             case "notes.get":
@@ -475,67 +502,91 @@ public sealed class RpcDispatcher
             }
 
             case "notes.save":
-                return await RunWithVaultAsync(lease => lease.Db.SaveNote(p)).ConfigureAwait(false);
+            {
+                var saved = await RunWithVaultAsync(lease => lease.Db.SaveNote(p)).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return saved;
+            }
 
             case "notes.delete":
             {
                 var noteKey = RequireFirstString(p, "Missing noteKey.", "noteKey", "key");
-                return await RunWithVaultAsync(lease =>
+                var deleted = await RunWithVaultAsync(lease =>
                 {
                     var parentItemKey = lease.Db.GetNoteParentItemKey(noteKey);
                     lease.Db.DeleteEntity("notes", "note", noteKey);
                     var delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null;
                     return (object)new { ok = true, noteKey, delta };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return deleted;
             }
 
             case "collections.create":
             {
                 var name = RequireString(p, "name", "Collection name is required.");
                 var parentKey = ReadOptionalString(p, "parentKey");
-                return await RunWithVaultAsync(lease => lease.Db.CreateCollection(name, parentKey)).ConfigureAwait(false);
+                var created = await RunWithVaultAsync(lease => lease.Db.CreateCollection(name, parentKey)).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return created;
             }
 
             case "collections.rename":
             {
                 var collectionKey = RequireFirstString(p, "Missing collectionKey.", "collectionKey", "key");
                 var name = RequireString(p, "name", "Collection name is required.");
-                return await RunWithVaultAsync(lease =>
+                var renamed = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameCollection(collectionKey, name);
                     return (object)new { ok = true, key = collectionKey, collectionKey, name };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return renamed;
             }
 
             case "collections.delete":
             {
                 var collectionKey = RequireFirstString(p, "Missing collectionKey.", "collectionKey", "key");
-                return await RunWithVaultAsync(lease =>
+                var deleted = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.DeleteEntity("collections", "collection", collectionKey);
                     return (object)new { ok = true, collectionKey };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return deleted;
             }
 
             case "collections.setAutoExportBib":
                 return await HandleSetAutoExportBibAsync(p, ct).ConfigureAwait(false);
 
             case "items.create":
-                return await RunWithVaultAsync(lease => lease.Db.CreateItem(p)).ConfigureAwait(false);
+            {
+                var created = await RunWithVaultAsync(lease => lease.Db.CreateItem(p)).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return created;
+            }
 
             case "items.update":
-                return await RunWithVaultAsync(lease =>
+            {
+                var updated = await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItem(p);
                     return (object)new { ok = true, itemKey };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return updated;
+            }
 
             case "items.updateState":
-                return await RunWithVaultAsync(lease =>
+            {
+                var updated = await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItemState(p);
                     return (object)new { ok = true, itemKey };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return updated;
+            }
 
             case "items.organize":
             {
@@ -544,11 +595,13 @@ public sealed class RpcDispatcher
                 var rmCols = ReadStringList(p, "removeCollections");
                 var addTags = ReadStringList(p, "addTags");
                 var rmTags = ReadStringList(p, "removeTags");
-                return await RunWithVaultAsync(lease =>
+                var membership = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(new[] { itemKey }, addCols, rmCols, addTags, rmTags);
                     return lease.Db.GetItemMembership(itemKey);
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return membership;
             }
 
             case "items.batchOrganize":
@@ -558,41 +611,49 @@ public sealed class RpcDispatcher
                 var rmCols = ReadStringList(p, "removeCollections");
                 var addTags = ReadStringList(p, "addTags");
                 var rmTags = ReadStringList(p, "removeTags");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(itemKeys, addCols, rmCols, addTags, rmTags);
                     return (object)new { ok = true, itemKeys };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "items.trash":
             {
                 var itemKeys = RequireItemKeys(p);
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.TrashItems(itemKeys);
                     return (object)new { ok = true, itemKeys };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "items.restore":
             {
                 var itemKeys = RequireItemKeys(p);
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RestoreItems(itemKeys);
                     return (object)new { ok = true, itemKeys };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "items.purge":
             {
                 var itemKeys = RequireItemKeys(p);
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.PurgeItems(itemKeys);
                     return (object)new { ok = true, itemKeys };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "items.ingest":
@@ -611,21 +672,25 @@ public sealed class RpcDispatcher
             {
                 var from = RequireString(p, "from", "Source tag name is required.");
                 var to = RequireString(p, "to", "Target tag name is required.");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameTag(from, to);
                     return (object)new { ok = true, from, to };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "tags.delete":
             {
                 var tag = RequireString(p, "tag", "Tag name is required.");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.DeleteTag(tag);
                     return (object)new { ok = true, tag };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "attachments.materialize":
@@ -634,6 +699,7 @@ public sealed class RpcDispatcher
                 var localState = await RunWithVaultAsync(async lease =>
                     await EnsureAttachmentDownloadedAsync(lease.Db, key).ConfigureAwait(false)).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(key);
+                NotifyVaultChanged();
                 return new { attachmentKey = key, localState };
             }
 
@@ -644,6 +710,7 @@ public sealed class RpcDispatcher
                 if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
                 var attKey = await RunWithVaultAsync(lease => lease.Db.ImportLocalPdf(itemKey, picked)).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(attKey);
+                NotifyVaultChanged();
                 return new { cancelled = false, attachmentKey = attKey };
             }
 
@@ -677,6 +744,7 @@ public sealed class RpcDispatcher
                 }).ConfigureAwait(false);
 
                 foreach (var attKey in keys) TriggerBackgroundIndexIfReady(attKey);
+                NotifyVaultChanged();
                 return new { cancelled = false, attachmentKey = keys[0], attachmentKeys = keys };
             }
 
@@ -686,6 +754,7 @@ public sealed class RpcDispatcher
                 var url = RequireString(p, "url", "URL is required.");
                 var title = ReadOptionalString(p, "title");
                 var attKey = await RunWithVaultAsync(lease => lease.Db.AddLinkAttachment(itemKey, url, title)).ConfigureAwait(false);
+                NotifyVaultChanged();
                 return new { cancelled = false, attachmentKey = attKey };
             }
 
@@ -693,32 +762,38 @@ public sealed class RpcDispatcher
             {
                 var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
                 var title = RequireString(p, "title", "Attachment title is required.");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameAttachment(attachmentKey, title);
                     return (object)new { ok = true, attachmentKey, title };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "attachments.setPrimary":
             {
                 var itemKey = RequireString(p, "itemKey", "Missing itemKey.");
                 var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.SetPrimaryAttachment(itemKey, attachmentKey);
                     return (object)new { ok = true, itemKey, primaryAttachmentKey = attachmentKey };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "attachments.delete":
             {
                 var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
-                return await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.DeleteAttachment(attachmentKey);
                     return (object)new { ok = true, attachmentKey };
                 }).ConfigureAwait(false);
+                NotifyVaultChanged();
+                return result;
             }
 
             case "attachments.open":
@@ -823,7 +898,7 @@ public sealed class RpcDispatcher
             }
         }
 
-        return await RunWithVaultAsync(lease =>
+        var result = await RunWithVaultAsync(lease =>
         {
             var (rule, rules) = lease.Db.SetAutoExportBibRule(collectionKey, outputPath, enabled);
             if (rule is not null && !string.IsNullOrWhiteSpace(rule.outputPath))
@@ -835,6 +910,8 @@ public sealed class RpcDispatcher
             }
             return (object)new { cancelled = false, rule, rules };
         }).ConfigureAwait(false);
+        NotifyVaultChanged();
+        return result;
     }
 
     private async Task<object> HandleIngestAsync(JsonElement p, CancellationToken ct)
@@ -843,7 +920,7 @@ public sealed class RpcDispatcher
         var collectionKeys = ReadStringList(p, "collectionKeys");
         var tags = ReadStringList(p, "tags");
 
-        return await RunWithVaultAsync(async lease =>
+        var result = await RunWithVaultAsync(async lease =>
         {
             var rawResult = await LibraryCliService.IngestAsync(
                 lease.Db,
@@ -871,6 +948,8 @@ public sealed class RpcDispatcher
             }
             return (object)new { itemKey, title = title ?? source, duplicate };
         }).ConfigureAwait(false);
+        NotifyVaultChanged();
+        return result;
     }
 
     private async Task<object> HandleImportPdfAsync(JsonElement p, CancellationToken ct)
@@ -887,7 +966,7 @@ public sealed class RpcDispatcher
             throw new RpcException($"PDF file not found: {picked}", "notFound");
         }
 
-        return await RunWithVaultAsync(lease =>
+        var result = await RunWithVaultAsync(lease =>
         {
             var title = Path.GetFileNameWithoutExtension(picked).Replace('_', ' ').Trim();
             if (string.IsNullOrEmpty(title)) title = "PDF";
@@ -916,6 +995,8 @@ public sealed class RpcDispatcher
                 duplicate = false,
             };
         }).ConfigureAwait(false);
+        NotifyVaultChanged();
+        return result;
     }
 
     private async Task<object> HandleRefreshMetadataAsync(JsonElement p, CancellationToken ct)
@@ -988,6 +1069,7 @@ public sealed class RpcDispatcher
             var patchEl = patchDoc.RootElement.Clone();
             await RunWithVaultAsync(lease => lease.Db.UpdateItem(patchEl)).ConfigureAwait(false);
             applied = true;
+            NotifyVaultChanged();
         }
 
         return new { source, changes, applied };
@@ -1188,9 +1270,24 @@ public sealed class RpcDispatcher
         {
             try { _host.SaveVaultRootConfig(newVaultDir); } catch { }
         }).ConfigureAwait(false);
-        _host.EmitEvent("vaultDidChange", new { });
+        _eventHub?.NotifyVaultSwitched(newVaultDir);
+        NotifyVaultChanged();
         return dbPath;
     }
+
+    private void BroadcastEvent(string eventName, object? payload)
+    {
+        if (_eventHub is not null)
+        {
+            _eventHub.Broadcast(eventName, payload);
+        }
+        else
+        {
+            _host.EmitEvent(eventName, payload);
+        }
+    }
+
+    private void NotifyVaultChanged() => BroadcastEvent("vaultDidChange", new { });
 
     private void TriggerBackgroundIndexIfReady(string? singleAttachmentKey)
     {
@@ -1200,7 +1297,7 @@ public sealed class RpcDispatcher
     }
 
     private void EmitIndexProgress(IndexProgress progress) =>
-        _host.EmitEvent("search.indexProgress", progress);
+        BroadcastEvent("search.indexProgress", progress);
 
     private Task<T> RunWithVaultAsync<T>(Func<VaultSessionCoordinator.VaultLease, T> work) =>
         Task.Run(() =>

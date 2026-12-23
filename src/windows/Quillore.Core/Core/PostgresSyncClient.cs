@@ -9,15 +9,27 @@ namespace Quillore.Windows.Core;
 /// Direct HTTPS client for the self-hosted PostgreSQL / PostgREST sync RPCs
 /// (/rpc/sync_status, /rpc/sync_pull, /rpc/sync_push).
 /// </summary>
-public sealed class PostgresSyncClient
+public sealed class PostgresSyncClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
     private readonly VaultDatabase _db;
+    private int _disposed;
 
     public PostgresSyncClient(VaultDatabase db, HttpClient? httpClient = null)
     {
         _db = db;
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
     }
 
     public async Task<JsonElement> StatusAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
