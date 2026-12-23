@@ -18,6 +18,7 @@ import {
 } from "../state"
 import type { LibraryItem, Note } from "../types"
 import { computeRovingIndex } from "./AriaPrimitives"
+import type { AnchorRectLike } from "./anchored-position"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
 import {
@@ -46,6 +47,13 @@ type ActiveTrigger =
   | { kind: "slash"; query: string; start: number }
   | { kind: "wiki"; query: string; start: number }
 
+export interface WikiTooltipData {
+  key: string
+  title: string
+  excerpt: string
+  anchorRect: AnchorRectLike
+}
+
 export function NotionNoteEditor({
   item,
   attachmentKey,
@@ -61,9 +69,7 @@ export function NotionNoteEditor({
   paneWidth: number
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
-  onWikiTooltip: (
-    tooltip: { key: string; title: string; excerpt: string; x: number; y: number } | null,
-  ) => void
+  onWikiTooltip: (tooltip: WikiTooltipData | null) => void
 }) {
   const isZh = locale.value === "zh"
 
@@ -862,8 +868,14 @@ export function NotionNoteEditor({
       key: rawKey,
       title: target.title,
       excerpt: target.abstract.slice(0, 140),
-      x: Math.max(12, Math.min(window.innerWidth - 300, rect.left)),
-      y: Math.max(12, rect.top - 8),
+      anchorRect: {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+      },
     })
   }
 

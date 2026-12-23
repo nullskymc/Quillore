@@ -1,5 +1,5 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
@@ -20,7 +20,8 @@ import {
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import type { NotionNoteEditor as NotionNoteEditorComponent } from "./NotionNoteEditor"
+import { computeAnchoredPosition, type AnchoredPositionResult } from "./anchored-position"
+import type { NotionNoteEditor as NotionNoteEditorComponent, WikiTooltipData } from "./NotionNoteEditor"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 
 type MetadataDiff = {
@@ -54,13 +55,28 @@ export function CompanionPane({
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
   const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
-  const [wikiTooltip, setWikiTooltip] = useState<{
-    key: string
-    title: string
-    excerpt: string
-    x: number
-    y: number
-  } | null>(null)
+  const [wikiTooltip, setWikiTooltip] = useState<WikiTooltipData | null>(null)
+  const wikiCardRef = useRef<HTMLDivElement>(null)
+  const [wikiCardPos, setWikiCardPos] = useState<AnchoredPositionResult | null>(null)
+
+  useLayoutEffect(() => {
+    if (!wikiTooltip || !wikiCardRef.current) {
+      setWikiCardPos(null)
+      return
+    }
+    const rect = wikiCardRef.current.getBoundingClientRect()
+    setWikiCardPos(
+      computeAnchoredPosition({
+        anchorRect: wikiTooltip.anchorRect,
+        overlaySize: { width: rect.width, height: rect.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        preferredSide: "top",
+        align: "start",
+        offset: 8,
+        padding: 12,
+      }),
+    )
+  }, [wikiTooltip])
 
   const [refreshing, setRefreshing] = useState(false)
   const [applying, setApplying] = useState(false)
@@ -298,7 +314,17 @@ export function CompanionPane({
       )}
 
       {wikiTooltip ? (
-        <div className="wiki-hover-card" style={{ left: `${wikiTooltip.x}px`, top: `${wikiTooltip.y}px` }} role="tooltip">
+        <div
+          ref={wikiCardRef}
+          className="wiki-hover-card"
+          data-side={wikiCardPos?.side ?? "top"}
+          style={
+            wikiCardPos
+              ? { left: `${wikiCardPos.left}px`, top: `${wikiCardPos.top}px` }
+              : { left: "0px", top: "0px", visibility: "hidden" }
+          }
+          role="tooltip"
+        >
           <div className="wiki-hover-title">{wikiTooltip.title}</div>
           {wikiTooltip.excerpt ? <div className="wiki-hover-insight">{wikiTooltip.excerpt}</div> : null}
         </div>

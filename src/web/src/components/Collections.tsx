@@ -3,7 +3,8 @@ import { IconButton } from "@radix-ui/themes"
 import type { TargetedEvent } from "preact"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
+import { AnchoredPopover } from "./AnchoredPopover"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import {
   canDropOnCollection,
@@ -331,9 +332,8 @@ function SidebarTagPanel() {
   const [open, setOpen] = useState(false)
   const [tagQuery, setTagQuery] = useState("")
   const [showIdTags, setShowIdTags] = useState(false)
-  const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null)
   const panelRef = useRef<HTMLElement>(null)
-  const popoverRef = useRef<HTMLDivElement>(null)
+  const toggleRef = useRef<HTMLButtonElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
 
   const activeTags = selectedTags.value
@@ -350,58 +350,13 @@ function SidebarTagPanel() {
   const filtered = needle ? baseList.filter((entry) => entry.tag.toLowerCase().includes(needle)) : baseList
   const hiddenIdCount = idTags.filter((entry) => !activeTags.includes(entry.tag)).length
 
-  useLayoutEffect(() => {
-    if (!open) {
-      setPopoverPos(null)
-      return
-    }
-    const updatePosition = () => {
-      const rect = panelRef.current?.getBoundingClientRect()
-      if (!rect) return
-      const width = 300
-      const canPlaceRight = rect.right + 8 + width <= window.innerWidth - 12
-      const left = canPlaceRight ? rect.right + 8 : Math.max(10, rect.left)
-      const bottom = canPlaceRight
-        ? Math.max(12, window.innerHeight - rect.bottom)
-        : Math.max(12, window.innerHeight - rect.top + 6)
-      setPopoverPos({ left, bottom })
-    }
-    updatePosition()
-    requestAnimationFrame(() => searchInputRef.current?.focus())
-    window.addEventListener("resize", updatePosition)
-    return () => window.removeEventListener("resize", updatePosition)
-  }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null
-      if (!target) return
-      if (panelRef.current?.contains(target) || popoverRef.current?.contains(target)) return
-      if (target.closest(".ctx-menu")) return
-      setOpen(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault()
-        event.stopPropagation()
-        setOpen(false)
-      }
-    }
-    window.addEventListener("pointerdown", onPointerDown, true)
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true)
-      window.removeEventListener("keydown", onKeyDown, true)
-    }
-  }, [open])
-
   if (combined.length === 0) return null
 
   return (
     <section ref={panelRef} className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
+          ref={toggleRef}
           type="button"
           className={open ? "tag-panel-toggle active" : "tag-panel-toggle"}
           aria-expanded={open}
@@ -443,77 +398,85 @@ function SidebarTagPanel() {
         </div>
       ) : null}
 
-      {open ? (
-        <div
-          ref={popoverRef}
-          className="tag-popover"
-          role="dialog"
-          aria-label={t("tagFilterLabel")}
-          style={popoverPos ? { left: `${popoverPos.left}px`, bottom: `${popoverPos.bottom}px` } : { visibility: "hidden" }}
-        >
-          <label className="tag-search">
-            <SearchIcon size={12} />
-            <input
-              ref={searchInputRef}
-              type="search"
-              placeholder={t("filterTags")}
-              aria-label={t("filterTags")}
-              value={tagQuery}
-              spellcheck={false}
-              onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.stopPropagation()
-                  if (tagQuery) setTagQuery("")
-                  else setOpen(false)
-                }
-              }}
-            />
-          </label>
-          <div className="tag-cloud scroll">
-            {filtered.length === 0 ? (
-              <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
-            ) : (
-              filtered.map(({ tag, count }) => {
-                const active = activeTags.includes(tag)
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={active ? "tag-filter active" : "tag-filter"}
-                    style={{ "--tag-hue": tagHue(tag) }}
-                    aria-pressed={active}
-                    title={`${tag} (${formatItemCount(count)})`}
-                    onClick={() => toggleTagFilter(tag)}
-                    onContextMenu={(event) => {
-                      openContextMenu(event, [
-                        { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
-                        { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
-                        { type: "separator" },
-                        { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
-                      ])
-                    }}
-                  >
-                    <span className="tag-filter-name">{tag}</span>
-                    <span className="tag-filter-count">{count}</span>
-                  </button>
-                )
-              })
-            )}
-          </div>
-          {!needle && hiddenIdCount > 0 ? (
-            <div className="tag-popover-foot">
-              <button
-                type="button"
-                className="tag-id-toggle"
-                onClick={() => setShowIdTags((prev) => !prev)}
-              >
-                {showIdTags ? t("hideIdTags") : t("showIdTagsCount", hiddenIdCount)}
-              </button>
-            </div>
-          ) : null}
+      <AnchoredPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={panelRef}
+        triggerRef={toggleRef}
+        initialFocusRef={searchInputRef}
+        preferredSide="right"
+        align="end"
+        offset={8}
+        padding={12}
+        fallbackSides={["top", "left"]}
+        ignoreOutsideSelectors={[".ctx-menu"]}
+        className="tag-popover"
+        role="dialog"
+        ariaLabel={t("tagFilterLabel")}
+      >
+        <label className="tag-search">
+          <SearchIcon size={12} />
+          <input
+            ref={searchInputRef}
+            type="search"
+            placeholder={t("filterTags")}
+            aria-label={t("filterTags")}
+            value={tagQuery}
+            spellcheck={false}
+            onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.isComposing) return
+              if (event.key === "Escape" && tagQuery) {
+                event.preventDefault()
+                event.stopPropagation()
+                setTagQuery("")
+              }
+            }}
+          />
+        </label>
+        <div className="tag-cloud scroll">
+          {filtered.length === 0 ? (
+            <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
+          ) : (
+            filtered.map(({ tag, count }) => {
+              const active = activeTags.includes(tag)
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  className={active ? "tag-filter active" : "tag-filter"}
+                  style={{ "--tag-hue": tagHue(tag) }}
+                  aria-pressed={active}
+                  title={`${tag} (${formatItemCount(count)})`}
+                  onClick={() => toggleTagFilter(tag)}
+                  onContextMenu={(event) => {
+                    openContextMenu(event, [
+                      { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
+                      { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
+                      { type: "separator" },
+                      { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
+                    ])
+                  }}
+                >
+                  <span className="tag-filter-name">{tag}</span>
+                  <span className="tag-filter-count">{count}</span>
+                </button>
+              )
+            })
+          )}
         </div>
-      ) : null}
+        {!needle && hiddenIdCount > 0 ? (
+          <div className="tag-popover-foot">
+            <button
+              type="button"
+              className="tag-id-toggle"
+              onClick={() => setShowIdTags((prev) => !prev)}
+            >
+              {showIdTags ? t("hideIdTags") : t("showIdTagsCount", hiddenIdCount)}
+            </button>
+          </div>
+        ) : null}
+      </AnchoredPopover>
     </section>
   )
 }
