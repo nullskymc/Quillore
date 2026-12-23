@@ -1,3 +1,4 @@
+import { batch } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
 import { t } from "./i18n"
 import {
@@ -11,6 +12,7 @@ import {
   vaultFolderName,
   vaultName,
 } from "./library-data"
+import { clearDeskSelection, pruneDeskSelection } from "./state"
 import type { Collection, LibraryDelta, LibraryItem, Note } from "./types"
 
 export async function refreshLibrary(): Promise<void> {
@@ -19,17 +21,23 @@ export async function refreshLibrary(): Promise<void> {
       ? await callBridge("library.snapshot", undefined, 30000)
       : await fetchDevSnapshot()
     const snapshot = parseLibrarySnapshot(raw)
-    collectionsSignal.value = snapshot.collections
-    itemsSignal.value = snapshot.items
-    vaultName.value = vaultFolderName(snapshot.vaultRoot)
-    libraryPhase.value = "ready"
+    batch(() => {
+      collectionsSignal.value = snapshot.collections
+      itemsSignal.value = snapshot.items
+      pruneDeskSelection(snapshot.items.map((item) => item.key))
+      vaultName.value = vaultFolderName(snapshot.vaultRoot)
+      libraryPhase.value = "ready"
+    })
   } catch (error) {
     const vaultError = error instanceof BridgeCallError && error.category === "vault"
     if (vaultError || !bridgeAvailable()) {
-      collectionsSignal.value = []
-      itemsSignal.value = []
-      vaultName.value = ""
-      libraryPhase.value = "unconfigured"
+      batch(() => {
+        collectionsSignal.value = []
+        itemsSignal.value = []
+        clearDeskSelection()
+        vaultName.value = ""
+        libraryPhase.value = "unconfigured"
+      })
       return
     }
     libraryPhase.value = "unconfigured"
@@ -147,7 +155,13 @@ export function applyLibraryDelta(rawDelta: unknown): boolean {
     for (const item of upsertItems) {
       if (!seen.has(item.key)) inserted.push(item)
     }
-    itemsSignal.value = inserted.length > 0 ? [...inserted, ...nextItems] : nextItems
+    const nextItemsList = inserted.length > 0 ? [...inserted, ...nextItems] : nextItems
+    batch(() => {
+      itemsSignal.value = nextItemsList
+      if (removedItemSet.size > 0) {
+        pruneDeskSelection(nextItemsList.map((item) => item.key))
+      }
+    })
   }
 
   return true

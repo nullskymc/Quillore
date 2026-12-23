@@ -1,3 +1,4 @@
+import { batch } from "@preact/signals"
 import { IconButton, SegmentedControl } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
@@ -5,7 +6,7 @@ import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
-import { collectionsSignal, itemsSignal } from "../library-data"
+import { collectionsSignal, itemsSignal, libraryPhase } from "../library-data"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -21,10 +22,10 @@ import {
   deskYearFilter,
   focusMode,
   groupBy,
+  pruneDeskSelection,
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
-  selectedItemKeys,
   selectedTags,
   setDeskInspectorRatio,
   setDeskView,
@@ -35,6 +36,7 @@ import {
   toggleDeskInspector,
   toggleSortDir,
   toggleTagFilter,
+  visibleSelectedItemKeys,
   type GroupByMode,
   type SortBy,
 } from "../state"
@@ -159,6 +161,8 @@ export function TopicDesk(): JSX.Element {
   const workspaceRef = useRef<HTMLDivElement>(null)
   const inspectorDragCleanupRef = useRef<(() => void) | null>(null)
   const searchSeqRef = useRef(0)
+  const hasInitializedOrderedKeysRef = useRef(false)
+  const phase = libraryPhase.value
 
   const [backendHits, setBackendHits] = useState<SearchHit[] | null>(null)
   const [searchBusy, setSearchBusy] = useState(false)
@@ -287,8 +291,20 @@ export function TopicDesk(): JSX.Element {
   const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((i) => i.key)), [groups])
 
   useEffect(() => {
-    deskOrderedKeys.value = orderedKeys
-  }, [orderedKeys])
+    if (phase === "loading") {
+      deskOrderedKeys.value = orderedKeys
+      return
+    }
+    if (!hasInitializedOrderedKeysRef.current) {
+      hasInitializedOrderedKeysRef.current = true
+      deskOrderedKeys.value = orderedKeys
+      return
+    }
+    batch(() => {
+      deskOrderedKeys.value = orderedKeys
+      pruneDeskSelection(orderedKeys)
+    })
+  }, [orderedKeys, phase])
 
   const activePreviewItem = useMemo(() => {
     const activeKey = deskActiveKey.value
@@ -450,7 +466,7 @@ export function TopicDesk(): JSX.Element {
   }
 
   const sidebarCollapsed = focusMode.value
-  const hasBatchBar = selectedItemKeys.value.length > 0
+  const hasBatchBar = visibleSelectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
       ? t("deskFilterAllPlaceholder")

@@ -2,7 +2,7 @@ import { batch, computed, signal } from "@preact/signals"
 import { bridgeAvailable, callBridge, setSyncStatusListener } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollections } from "./library"
 import type { SortBy, SortDir } from "./library"
-import { libraryPhase } from "./library-data"
+import { itemsSignal, libraryPhase } from "./library-data"
 import type { DeepLinkPayload, GoogleDriveStatus, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
 
 export { includeSubcollections, toggleIncludeSubcollections }
@@ -209,6 +209,15 @@ export const deskYearFilter = signal<number | null>(null)
 export const selectedItemKeys = signal<string[]>([])
 const lastClickedItemKey = signal<string | null>(null)
 
+export const visibleSelectedItemKeys = computed<string[]>(() => {
+  const selected = selectedItemKeys.value
+  if (selected.length === 0) return []
+  const visible = new Set(deskOrderedKeys.value)
+  if (visible.size === 0) return []
+  const existing = new Set(itemsSignal.value.map((item) => item.key))
+  return selected.filter((key) => visible.has(key) && existing.has(key))
+})
+
 function setDeskInspectorOpen(next: boolean): void {
   deskInspectorOpen.value = next
   writeStorage("quillore.deskInspectorOpen", next ? "true" : "false")
@@ -250,7 +259,25 @@ export function setGroupBy(next: GroupByMode): void {
 }
 
 export function clearDeskSelection(): void {
-  if (selectedItemKeys.value.length > 0) selectedItemKeys.value = []
+  if (selectedItemKeys.value.length === 0 && lastClickedItemKey.value === null) return
+  batch(() => {
+    if (selectedItemKeys.value.length > 0) selectedItemKeys.value = []
+    if (lastClickedItemKey.value !== null) lastClickedItemKey.value = null
+  })
+}
+
+export function pruneDeskSelection(allowedKeys: Iterable<string>): void {
+  const current = selectedItemKeys.value
+  const anchor = lastClickedItemKey.value
+  if (current.length === 0 && anchor === null) return
+  const allowed = allowedKeys instanceof Set ? allowedKeys : new Set(allowedKeys)
+  const next = current.filter((key) => allowed.has(key))
+  const nextAnchor = anchor !== null && allowed.has(anchor) ? anchor : null
+  if (next.length === current.length && nextAnchor === anchor) return
+  batch(() => {
+    if (next.length !== current.length) selectedItemKeys.value = next
+    if (nextAnchor !== anchor) lastClickedItemKey.value = nextAnchor
+  })
 }
 
 export function setSingleDeskSelection(itemKey: string): void {
@@ -501,6 +528,7 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
       if (payload.tag) selectedTags.value = [payload.tag]
       if (payload.mode) searchMode.value = payload.mode
       deskFilterText.value = payload.query
+      clearDeskSelection()
     })
     return
   }
