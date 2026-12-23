@@ -8,6 +8,7 @@ import {
   deleteAttachmentItem,
   openAttachmentItem,
   renameAttachmentItem,
+  requestConfirm,
   revealAttachmentItem,
   setPrimaryAttachmentItem,
 } from "../edit-state"
@@ -192,13 +193,23 @@ export function AttachmentList({
       label: t("attachDelete"),
       danger: true,
       onSelect: () => {
-        if (window.confirm(t("attachDeleteConfirm", label))) {
-          void deleteAttachmentItem(att.key)
-        }
+        void confirmDeleteAttachment(att.key, label)
       },
     })
 
     openContextMenuAt(event.clientX, event.clientY, items)
+  }
+
+  async function confirmDeleteAttachment(attachmentKey: string, label: string): Promise<void> {
+    const confirmed = await requestConfirm({
+      title: t("attachDelete"),
+      message: t("attachDeleteConfirm", label),
+      confirmLabel: t("attachDelete"),
+      danger: true,
+    })
+    if (confirmed) {
+      await deleteAttachmentItem(attachmentKey)
+    }
   }
 
   return (
@@ -341,9 +352,7 @@ export function AttachmentList({
                   title={t("attachDelete")}
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (window.confirm(t("attachDeleteConfirm", displayTitle))) {
-                      void deleteAttachmentItem(att.key)
-                    }
+                    void confirmDeleteAttachment(att.key, displayTitle)
                   }}
                 >
                   <TrashIcon size={12} />

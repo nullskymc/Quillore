@@ -65,6 +65,7 @@ export interface ModalDialogProps {
   dialogClassName: string
   ariaLabel?: string
   ariaLabelledBy?: string
+  ariaDescribedBy?: string
   initialFocusRef?: RefObject<HTMLElement>
   dialogRef?: RefObject<HTMLDivElement>
   onDialogKeyDown?: (event: KeyboardEvent) => void
@@ -79,6 +80,7 @@ function ModalDialogSurface({
   dialogClassName,
   ariaLabel,
   ariaLabelledBy,
+  ariaDescribedBy,
   initialFocusRef,
   dialogRef,
   onDialogKeyDown,
@@ -113,6 +115,7 @@ function ModalDialogSurface({
         aria-modal="true"
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         tabIndex={-1}
         onKeyDown={onDialogKeyDown}
       >
