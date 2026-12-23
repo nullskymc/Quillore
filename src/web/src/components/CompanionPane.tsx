@@ -45,7 +45,7 @@ export function CompanionPane({
   item: LibraryItem
   attachmentKey: string | null
   currentPage?: number | null
-  width?: number
+  width?: number | null
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
 }) {
@@ -139,7 +139,11 @@ export function CompanionPane({
   const extEntry = primaryExternalEntry(item)
 
   return (
-    <aside className="companion-pane" style={{ width: `${width}px` }} aria-label={t("companionToggle")}>
+    <aside
+      className="companion-pane"
+      style={width != null ? { width: `${width}px` } : undefined}
+      aria-label={t("companionToggle")}
+    >
       <div className="companion-tabs">
         <SegmentedControl.Root
           size="1"
@@ -179,7 +183,7 @@ export function CompanionPane({
               item={item}
               attachmentKey={attachmentKey}
               currentPage={currentPage}
-              paneWidth={width}
+              paneWidth={width ?? COMPANION_WIDTH_DEFAULT}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
               onWikiTooltip={setWikiTooltip}

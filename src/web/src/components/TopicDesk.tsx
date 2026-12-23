@@ -5,6 +5,7 @@ import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
+import { useNarrowViewport } from "../lib/viewport"
 import { collectionsSignal, itemsSignal } from "../library-data"
 import { queryLibrarySearch } from "../search"
 import {
@@ -141,6 +142,7 @@ function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
 }
 
 export function TopicDesk(): JSX.Element {
+  const isNarrowViewport = useNarrowViewport()
   const collectionKey = selectedCollectionKey.value
   const activeTags = selectedTags.value
   const activeTagsKey = activeTags.join("\u0000")
@@ -732,7 +734,7 @@ export function TopicDesk(): JSX.Element {
             />
             <DeskInspector
               item={activePreviewItem}
-              style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+              style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
             />
           </>
         ) : null}
