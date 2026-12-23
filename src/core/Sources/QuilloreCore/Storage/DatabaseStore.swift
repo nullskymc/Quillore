@@ -56,9 +56,26 @@ public final class DatabaseStore: Sendable {
         ("attachments", "local_mtime", "INTEGER"),
     ]
 
+    private static let readObserverLock = NSLock()
+    nonisolated(unsafe) private static var readObserver: (@Sendable (URL) -> Void)?
+
+    static func setReadObserver(_ observer: (@Sendable (URL) -> Void)?) {
+        readObserverLock.lock()
+        readObserver = observer
+        readObserverLock.unlock()
+    }
+
+    private func notifyReadObserver() {
+        Self.readObserverLock.lock()
+        let observer = Self.readObserver
+        Self.readObserverLock.unlock()
+        observer?(path)
+    }
+
     /// Runs `body` inside a read transaction on `library.sqlite`.
     public func read<T>(_ body: (Database) throws -> T) throws -> T {
-        try databaseQueue.read(body)
+        notifyReadObserver()
+        return try databaseQueue.read(body)
     }
 
     /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.

@@ -247,7 +247,8 @@ public enum VaultSync {
                     didWrite = true
                 }
             }
-        } else if let blob = resolvedBlob {
+        } else if let rawBlob = resolvedBlob {
+            let blob = (rawBlob as? SyncCycleBlobStore) ?? SyncCycleBlobStore(base: rawBlob)
             if !options.filesOnly {
                 progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
                 let pulled = try await BlobMetadataSync.pull(

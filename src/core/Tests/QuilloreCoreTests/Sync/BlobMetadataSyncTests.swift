@@ -213,4 +213,101 @@ struct BlobMetadataSyncTests {
         #expect(repC.pulled.items == 4)
         #expect(try storeC.show(id: k1).title == "Paper 1")
     }
+
+    @Test("Pull downloads pending op batches concurrently within concurrency bound and applies deterministically")
+    func boundedConcurrentOpBatchPullAndDeterministicOrder() async throws {
+        let (dirA, storeA) = try makeVault("A")
+        let (dirB, storeB) = try makeVault("B")
+        let (blobDir, baseBlob) = try makeBlobStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        let clock = StepClock()
+        // Bootstrap initial item and sync both devices so B is initialized.
+        let itemKey = try storeA.createItem(CreateItemInput(itemType: "preprint", title: "Title 0", authors: ["Author"], year: 2025))
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: baseBlob, compactionThreshold: 100, clock: clock)
+        clock.advance(5)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirB, store: baseBlob, compactionThreshold: 100, clock: clock)
+
+        // Push 8 sequential op batches from A updating the same item title in order 1...8.
+        for seq in 1...8 {
+            clock.advance(5)
+            try storeA.updateItem(key: itemKey, patch: UpdateItemInput(title: "Title \(seq)"))
+            _ = try await BlobMetadataSync.push(vaultRoot: dirA, store: baseBlob, compactionThreshold: 100, clock: clock)
+        }
+
+        // Pull on B through a concurrency-tracking store with jittered delays (earlier seq slower than later seq)
+        // to prove deterministic ordering despite out-of-order network completion.
+        let tracked = ConcurrentOpTrackingBlobStore(base: baseBlob)
+        let pulled = try await BlobMetadataSync.pull(vaultRoot: dirB, store: tracked, clock: clock)
+
+        #expect(pulled.opsBatchesDownloaded == 8)
+        #expect(tracked.peakConcurrency > 1)
+        #expect(tracked.peakConcurrency <= BlobMetadataSync.maxConcurrentTransfers)
+        // Final state must reflect batch 8 (latest HLC/seq applied in deterministic order).
+        #expect(try storeB.show(id: itemKey).title == "Title 8")
+    }
+}
+
+private final class ConcurrentOpTrackingBlobStore: BlobStore, @unchecked Sendable {
+    let base: LocalBlobStore
+    private let lock = NSLock()
+    private var inFlight = 0
+    private var maxInFlight = 0
+
+    init(base: LocalBlobStore) {
+        self.base = base
+    }
+
+    var backendKind: String { base.backendKind }
+    func healthCheck() async throws { try await base.healthCheck() }
+    func stat(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
+        try await base.stat(objectKey: objectKey, providerId: providerId)
+    }
+    func put(localURL: URL, objectKey: String, contentType: String, sha256: String, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        try await base.put(localURL: localURL, objectKey: objectKey, contentType: contentType, sha256: sha256, onProgress: onProgress)
+    }
+    func get(objectKey: String, providerId: String?, to localURL: URL, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        enter()
+        defer { leave() }
+        if objectKey.hasPrefix(BlobMetadataSync.opsPrefix) {
+            // Make earlier batches take slightly longer so completions arrive out of order.
+            let isEarly = objectKey.hasSuffix("000001.json") || objectKey.hasSuffix("000002.json")
+            try await Task.sleep(nanoseconds: isEarly ? 60_000_000 : 30_000_000)
+        }
+        return try await base.get(objectKey: objectKey, providerId: providerId, to: localURL, onProgress: onProgress)
+    }
+    func move(from oldKey: String, providerId: String?, to newKey: String) async throws -> BlobDescriptor {
+        try await base.move(from: oldKey, providerId: providerId, to: newKey)
+    }
+    func delete(objectKey: String, providerId: String?) async throws {
+        try await base.delete(objectKey: objectKey, providerId: providerId)
+    }
+    func list(prefix: String) async throws -> [BlobDescriptor] {
+        try await base.list(prefix: prefix)
+    }
+
+    var peakConcurrency: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxInFlight
+    }
+
+    private func enter() {
+        lock.lock()
+        inFlight += 1
+        if inFlight > maxInFlight {
+            maxInFlight = inFlight
+        }
+        lock.unlock()
+    }
+
+    private func leave() {
+        lock.lock()
+        inFlight -= 1
+        lock.unlock()
+    }
 }
