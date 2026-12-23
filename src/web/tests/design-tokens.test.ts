@@ -166,6 +166,16 @@ test("tokens.css defines required semantic tokens and main.tsx imports it before
     "--danger",
     "--danger-soft",
     "--danger-border",
+    "--scrim-subtle",
+    "--scrim-modal",
+    "--shadow-raised",
+    "--shadow-card",
+    "--shadow-card-hover",
+    "--shadow-control",
+    "--shadow-popover",
+    "--shadow-modal",
+    "--shadow-page",
+    "--shadow-inset-card",
     "--radius-1",
     "--radius-2",
     "--radius-3",
@@ -251,6 +261,178 @@ test("no CSS file outside tokens.css contains hardcoded hex color literals", () 
   }
 
   assert.deepEqual(violations, [], `Found hardcoded hex colors outside tokens.css:\n${violations.join("\n")}`)
+})
+
+function extractColorFunctionCalls(source: string): Array<{ fn: string; args: string; raw: string; index: number }> {
+  const results: Array<{ fn: string; args: string; raw: string; index: number }> = []
+  const marker = /\b(rgba?|hsla?|oklch)\s*\(/gi
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(source)) !== null) {
+    const fn = match[1].toLowerCase()
+    const openIdx = match.index + match[0].length - 1
+    let depth = 1
+    let i = openIdx + 1
+    while (i < source.length && depth > 0) {
+      if (source[i] === "(") depth += 1
+      else if (source[i] === ")") depth -= 1
+      i += 1
+    }
+    if (depth === 0) {
+      const args = source.slice(openIdx + 1, i - 1).trim()
+      const raw = source.slice(match.index, i)
+      results.push({ fn, args, raw, index: match.index })
+    }
+  }
+  return results
+}
+
+function isDynamicCssColorFunction(fn: string, args: string): boolean {
+  if (fn !== "hsl" && fn !== "hsla") return false
+  return /\bvar\(\s*--[a-zA-Z0-9_-]+/.test(args)
+}
+
+function splitTopLevelCssList(value: string): string[] {
+  const parts: string[] = []
+  let current = ""
+  let depth = 0
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]
+    if (ch === "(") {
+      depth += 1
+      current += ch
+    } else if (ch === ")") {
+      depth -= 1
+      current += ch
+    } else if (ch === "," && depth === 0) {
+      if (current.trim()) parts.push(current.trim())
+      current = ""
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) parts.push(current.trim())
+  return parts
+}
+
+function isTokenOnlyColorExpression(expr: string): boolean {
+  const trimmed = expr.trim()
+  if (/^var\(\s*--[a-zA-Z0-9_-]+\s*\)$/.test(trimmed)) return true
+  if (/^color-mix\(/i.test(trimmed) && /\bvar\(\s*--[a-zA-Z0-9_-]+/.test(trimmed)) {
+    const colorCalls = extractColorFunctionCalls(trimmed)
+    return colorCalls.every(({ fn, args }) => isDynamicCssColorFunction(fn, args))
+  }
+  if (/^hsla?\(/i.test(trimmed) && /\bvar\(\s*--[a-zA-Z0-9_-]+/.test(trimmed)) return true
+  return false
+}
+
+function isAllowedBoxShadowLayer(layer: string): boolean {
+  const normalized = layer.replace(/\s+/g, " ").trim()
+  if (/^var\(\s*--shadow-[a-z0-9-]+\s*\)$/.test(normalized)) return true
+
+  // Zero-blur ring: [inset] 0 0 0 <spread> <token-color>
+  const ringMatch = normalized.match(/^(?:inset\s+)?0\s+0\s+0\s+-?\d+(?:\.\d+)?(?:px|rem|em)?\s+(.+)$/)
+  if (ringMatch && isTokenOnlyColorExpression(ringMatch[1])) return true
+
+  // Zero-blur underline/edge: [inset] 0 <offset-y> 0 <token-color>
+  const edgeMatch = normalized.match(/^(?:inset\s+)?0\s+-?\d+(?:\.\d+)?(?:px|rem|em)?\s+0\s+(.+)$/)
+  if (edgeMatch && isTokenOnlyColorExpression(edgeMatch[1])) return true
+
+  return false
+}
+
+function extractDarkMediaBlocks(source: string): string {
+  const blocks: string[] = []
+  const marker = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{/g
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(source)) !== null) {
+    let depth = 1
+    let i = match.index + match[0].length
+    const start = i
+    while (i < source.length && depth > 0) {
+      if (source[i] === "{") depth += 1
+      else if (source[i] === "}") depth -= 1
+      i += 1
+    }
+    if (depth === 0) {
+      blocks.push(source.slice(start, i - 1))
+    }
+  }
+  return blocks.join("\n")
+}
+
+test("no CSS file outside tokens.css contains static rgb(), rgba(), hsl(), hsla(), or oklch() color literals", () => {
+  const cssFiles = walkFiles(WEB_SRC_DIR, ".css")
+  const violations: string[] = []
+
+  for (const file of cssFiles) {
+    if (file === TOKENS_CSS_PATH) continue
+    const rel = path.relative(WEB_SRC_DIR, file)
+    const clean = stripCssComments(fs.readFileSync(file, "utf8"))
+    for (const call of extractColorFunctionCalls(clean)) {
+      if (isDynamicCssColorFunction(call.fn, call.args)) continue
+      violations.push(
+        `${rel}:${lineNumberAt(clean, call.index)} hardcodes ${call.raw} (define a semantic token in tokens.css)`,
+      )
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found hardcoded color function literals outside tokens.css:\n${violations.join("\n")}`,
+  )
+})
+
+test("all box-shadow declarations outside tokens.css use --shadow-* tokens, keywords, or token-only rings", () => {
+  const cssFiles = walkFiles(WEB_SRC_DIR, ".css")
+  const violations: string[] = []
+  const allowedKeywords = /^(none|inherit|initial|unset)$/
+
+  for (const file of cssFiles) {
+    if (file === TOKENS_CSS_PATH) continue
+    const rel = path.relative(WEB_SRC_DIR, file)
+    const clean = stripCssComments(fs.readFileSync(file, "utf8"))
+    for (const match of clean.matchAll(/\bbox-shadow\s*:\s*([^;{}]+)/g)) {
+      const value = match[1].replace(/\s+/g, " ").trim()
+      if (allowedKeywords.test(value)) continue
+      const layers = splitTopLevelCssList(value)
+      if (layers.length === 0 || !layers.every((layer) => isAllowedBoxShadowLayer(layer))) {
+        violations.push(
+          `${rel}:${lineNumberAt(clean, match.index ?? 0)} uses raw box-shadow: ${value} (use a --shadow-* token from tokens.css)`,
+        )
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Found raw box-shadow declarations outside tokens.css:\n${violations.join("\n")}`)
+})
+
+test("all --scrim-* and --shadow-* tokens in tokens.css define dark-mode overrides", () => {
+  const clean = stripCssComments(fs.readFileSync(TOKENS_CSS_PATH, "utf8"))
+  const darkBlock = extractDarkMediaBlocks(clean)
+  assert.ok(darkBlock.length > 0, "tokens.css must include a @media (prefers-color-scheme: dark) block")
+
+  const lightSource = clean.replace(/@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)[\s\S]*$/g, "")
+  const lightTokens = new Set<string>()
+  for (const match of lightSource.matchAll(/(--(?:scrim|shadow)-[a-z0-9-]+)\s*:/g)) {
+    lightTokens.add(match[1])
+  }
+
+  const darkTokens = new Set<string>()
+  for (const match of darkBlock.matchAll(/(--(?:scrim|shadow)-[a-z0-9-]+)\s*:/g)) {
+    darkTokens.add(match[1])
+  }
+
+  assert.ok(lightTokens.size > 0, "tokens.css must define --scrim-* and --shadow-* tokens")
+
+  const missingDark: string[] = []
+  for (const token of [...lightTokens].sort()) {
+    if (!darkTokens.has(token)) {
+      missingDark.push(`${token} is missing a dark-mode override in tokens.css`)
+    }
+  }
+
+  assert.deepEqual(missingDark, [], `Missing dark-mode token overrides:\n${missingDark.join("\n")}`)
 })
 
 test("all border-radius declarations outside tokens.css use --radius-* tokens or intentional pill/circle/inherit values", () => {
