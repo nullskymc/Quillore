@@ -189,4 +189,44 @@ test("compact interactive controls enforce 24x24 CSS px minimum pointer targets"
   const pdfOutlineToggle = extractBlock(readerInspectorCss, ".pdf-outline-toggle {")
   assert.match(pdfOutlineToggle, /min-width:\s*var\(--target-min,\s*24px\)/)
   assert.match(pdfOutlineToggle, /min-height:\s*var\(--target-min,\s*24px\)/)
+
+  const mainTsx = readFileSync(resolve(WEB_SRC, "main.tsx"), "utf8")
+  assert.match(mainTsx, /scaling="100%"/)
+
+  const radixThemeCss = readFileSync(resolve(WEB_SRC, "ui/radix-theme.css"), "utf8")
+  const radixGhostIcon = extractBlock(radixThemeCss, ".radix-themes .rt-IconButton.rt-variant-ghost {")
+  assert.match(radixGhostIcon, /min-width:\s*var\(--target-min\)/)
+  assert.match(radixGhostIcon, /min-height:\s*var\(--target-min\)/)
+
+  const radixGhostBtn = extractBlock(radixThemeCss, ".radix-themes .rt-Button.rt-variant-ghost {")
+  assert.match(radixGhostBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(radixGhostBtn, /min-height:\s*var\(--target-min\)/)
+
+  const markdownCss = readFileSync(resolve(WEB_SRC, "markdown/markdown.css"), "utf8")
+  for (const selector of [".md .code-copy {", ".md .math-copy {"]) {
+    const block = extractBlock(markdownCss, selector)
+    assert.match(block, /min-width:\s*var\(--target-min\)/)
+    assert.match(block, /min-height:\s*var\(--target-min\)/)
+  }
+
+  const notionCopy = extractBlock(notionNoteCss, ".notion-workspace .notion-copy-btn {")
+  assert.match(notionCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(notionCopy, /min-height:\s*var\(--target-min\)/)
+
+  const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
+  const sSwitch = extractBlock(settingsCss, ".s-switch {")
+  assert.match(sSwitch, /min-width:\s*var\(--target-min\)/)
+  assert.match(sSwitch, /min-height:\s*var\(--target-min\)/)
+
+  for (const selector of [
+    "\n.pane-resizer {",
+    "\n.desk-inspector-resizer {",
+    "\n.companion-resizer {",
+    "\n.digest-select-box {",
+    "\nbutton.tag {",
+  ]) {
+    const block = extractBlock(stylesCss, selector)
+    assert.match(block, /min-width:\s*var\(--target-min\)/)
+    assert.match(block, /min-height:\s*var\(--target-min\)/)
+  }
 })

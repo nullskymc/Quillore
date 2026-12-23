@@ -85,11 +85,15 @@
   box-sizing: border-box;
   width: var(--base-button-height);
   height: var(--base-button-height);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
 }
 
 .radix-themes .rt-Button.rt-variant-ghost {
   margin: 0;
   box-sizing: border-box;
   height: var(--base-button-height);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   padding: 0 var(--space-2);
 }

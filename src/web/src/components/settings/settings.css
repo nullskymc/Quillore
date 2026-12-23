@@ -530,15 +530,31 @@
 .s-switch {
   position: relative;
   flex: none;
+  display: inline-flex;
+  align-items: center;
   width: 36px;
+  min-width: var(--target-min);
+  height: var(--target-min);
+  min-height: var(--target-min);
+  padding: 0 2px;
+  border-radius: var(--radius-pill);
+  background: transparent;
+}
+
+.s-switch::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
   height: 20px;
-  padding: 2px;
+  transform: translateY(-50%);
   border-radius: var(--radius-pill);
   background: var(--hairline-strong);
   transition: background 0.16s ease;
 }
 
-.s-switch.on {
+.s-switch.on::before {
   background: var(--accent);
 }
 
@@ -547,6 +563,7 @@
 }
 
 .s-switch-knob {
+  position: relative;
   display: block;
   width: 16px;
   height: 16px;
@@ -1290,6 +1307,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .s-switch,
+  .s-switch::before,
   .s-switch-knob,
   .s-progress-fill,
   .s-disclosure-chev {
