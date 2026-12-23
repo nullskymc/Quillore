@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
+import { announcePolite } from "../../live-announcer"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
 import { CloudIcon, SyncIcon } from "../Icons"
@@ -171,7 +172,9 @@ export function AccountSection({
       setPgToken("")
       setClearPgToken(false)
       onBlobReload(next)
-      setPgTestMsg(t("configSynced"))
+      const savedMsg = t("configSynced")
+      setPgTestMsg(savedMsg)
+      announcePolite(savedMsg)
     } catch (reason) {
       onError(presentError(reason))
     } finally {
@@ -191,7 +194,9 @@ export function AccountSection({
       })) as { schemaVersion?: number; latestSeq?: number; authMode?: string; userId?: string }
       const who = result.userId ? ` · ${result.userId}` : ""
       const mode = result.authMode ? ` (${result.authMode})` : ""
-      setPgTestMsg(`OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`)
+      const testMsg = `OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`
+      setPgTestMsg(testMsg)
+      announcePolite(testMsg)
     } catch (reason) {
       onError(presentError(reason))
     } finally {
