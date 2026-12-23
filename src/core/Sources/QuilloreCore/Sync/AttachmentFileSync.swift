@@ -76,6 +76,7 @@ public enum AttachmentFileSync {
         let library = try LibraryStore(vaultRoot: vaultRoot)
         var report = AttachmentFileSyncReport()
         var changed = Set<String>()
+        var affectedItemKeys = Set<String>()
         var mutated = false
         let onDemand = cachePolicy == "on_demand"
         let now = Int64(clock.now().timeIntervalSince1970.rounded())
@@ -90,7 +91,7 @@ public enum AttachmentFileSync {
                 return TransferItemResult(order: index, failures: [failure(row.key, "upload", error)])
             }
         }
-        if merge(uploadResults, into: &report, changed: &changed) {
+        if merge(uploadResults, into: &report, changed: &changed, affectedItemKeys: &affectedItemKeys) {
             mutated = true
             rows = try AttachmentCatalog.fetch(library)
         }
@@ -108,7 +109,7 @@ public enum AttachmentFileSync {
                 return TransferItemResult(order: index, failures: [failure(row.key, "move", error)])
             }
         }
-        if merge(moveResults, into: &report, changed: &changed) {
+        if merge(moveResults, into: &report, changed: &changed, affectedItemKeys: &affectedItemKeys) {
             mutated = true
             rows = try AttachmentCatalog.fetch(library)
         }
@@ -126,7 +127,7 @@ public enum AttachmentFileSync {
                 return TransferItemResult(order: index, failures: [failure(row.key, "discover", error)])
             }
         }
-        if merge(discoverResults, into: &report, changed: &changed) {
+        if merge(discoverResults, into: &report, changed: &changed, affectedItemKeys: &affectedItemKeys) {
             mutated = true
             rows = try AttachmentCatalog.fetch(library)
         }
@@ -152,7 +153,7 @@ public enum AttachmentFileSync {
                     return TransferItemResult(order: index, failures: [failure(row.key, "download", error)])
                 }
             }
-            if merge(downloadResults, into: &report, changed: &changed) {
+            if merge(downloadResults, into: &report, changed: &changed, affectedItemKeys: &affectedItemKeys) {
                 mutated = true
             }
         }
@@ -165,7 +166,8 @@ public enum AttachmentFileSync {
                     maxCacheGB: maxCacheGB,
                     dryRun: dryRun,
                     now: now,
-                    report: &report
+                    report: &report,
+                    affectedItemKeys: &affectedItemKeys
                 ) {
                     mutated = true
                 }
@@ -175,9 +177,16 @@ public enum AttachmentFileSync {
         }
 
         if mutated && !dryRun {
-            _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
-            if try await renameAfterProject(library: library, blobStore: blobStore, now: now, report: &report) {
-                _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
+            _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library, itemKeys: affectedItemKeys)
+            var renamedItemKeys = Set<String>()
+            if try await renameAfterProject(
+                library: library,
+                blobStore: blobStore,
+                now: now,
+                report: &report,
+                affectedItemKeys: &renamedItemKeys
+            ) {
+                _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library, itemKeys: renamedItemKeys)
             }
         }
         report.changedAttachmentKeys = changed.sorted()
@@ -192,6 +201,7 @@ public enum AttachmentFileSync {
         var discovered: Int = 0
         var mutated: Bool = false
         var changedKey: String?
+        var affectedItemKey: String?
         var failures: [AttachmentFileFailure] = []
     }
 
@@ -235,7 +245,8 @@ public enum AttachmentFileSync {
     private static func merge(
         _ results: [TransferItemResult],
         into report: inout AttachmentFileSyncReport,
-        changed: inout Set<String>
+        changed: inout Set<String>,
+        affectedItemKeys: inout Set<String>
     ) -> Bool {
         var phaseMutated = false
         for result in results {
@@ -245,6 +256,9 @@ public enum AttachmentFileSync {
             report.discovered += result.discovered
             if result.mutated {
                 phaseMutated = true
+                if let itemKey = result.affectedItemKey, !itemKey.isEmpty {
+                    affectedItemKeys.insert(itemKey)
+                }
             }
             if let key = result.changedKey {
                 changed.insert(key)
@@ -339,6 +353,7 @@ public enum AttachmentFileSync {
             uploaded: 1,
             mutated: true,
             changedKey: shaDiffers ? row.key : nil,
+            affectedItemKey: row.parentItemKey,
             failures: failures
         )
     }
@@ -365,7 +380,7 @@ public enum AttachmentFileSync {
         if existing != nil {
             let descriptor = try await blobStore.move(from: remoteKey, providerId: row.remoteProviderId, to: row.relPath)
             try AttachmentCatalog.markMoved(library, key: row.key, descriptor: descriptor, now: now)
-            return TransferItemResult(order: order, moved: 1, mutated: true)
+            return TransferItemResult(order: order, moved: 1, mutated: true, affectedItemKey: row.parentItemKey)
         }
         let file = try VaultLayout(root: library.vaultRoot).url(relativePath: row.relPath)
         guard FileManager.default.fileExists(atPath: file.storagePath) else { return TransferItemResult(order: order) }
@@ -394,7 +409,8 @@ public enum AttachmentFileSync {
             order: order,
             uploaded: 1,
             mutated: true,
-            changedKey: !AttachmentCatalog.sameHash(previous, digest) ? row.key : nil
+            changedKey: !AttachmentCatalog.sameHash(previous, digest) ? row.key : nil,
+            affectedItemKey: row.parentItemKey
         )
     }
 
@@ -449,7 +465,7 @@ public enum AttachmentFileSync {
             return TransferItemResult(order: order, discovered: 1)
         }
         try AttachmentCatalog.markDiscovered(library, key: row.key, descriptor: descriptor, backend: blobStore.backendKind, now: now)
-        return TransferItemResult(order: order, discovered: 1, mutated: true)
+        return TransferItemResult(order: order, discovered: 1, mutated: true, affectedItemKey: row.parentItemKey)
     }
 
     private static func downloadIfNeeded(
@@ -487,7 +503,7 @@ public enum AttachmentFileSync {
             localMtime: downloaded.localMtime,
             now: now
         )
-        return TransferItemResult(order: order, downloaded: 1, mutated: true, changedKey: row.key)
+        return TransferItemResult(order: order, downloaded: 1, mutated: true, changedKey: row.key, affectedItemKey: row.parentItemKey)
     }
 
     private static func evictIfNeeded(
@@ -496,7 +512,8 @@ public enum AttachmentFileSync {
         maxCacheGB: Double,
         dryRun: Bool,
         now: Int64,
-        report: inout AttachmentFileSyncReport
+        report: inout AttachmentFileSyncReport,
+        affectedItemKeys: inout Set<String>
     ) async throws -> Bool {
         let limit = Int64((maxCacheGB * 1_000_000_000).rounded())
         var rows = try AttachmentCatalog.fetch(library)
@@ -522,6 +539,9 @@ public enum AttachmentFileSync {
             report.evicted += 1
             total -= size
             mutated = true
+            if !victim.parentItemKey.isEmpty {
+                affectedItemKeys.insert(victim.parentItemKey)
+            }
             rows.removeAll { $0.key == victim.key }
         }
         return mutated
@@ -531,7 +551,8 @@ public enum AttachmentFileSync {
         library: LibraryStore,
         blobStore: any BlobStore,
         now: Int64,
-        report: inout AttachmentFileSyncReport
+        report: inout AttachmentFileSyncReport,
+        affectedItemKeys: inout Set<String>
     ) async throws -> Bool {
         let rows = try AttachmentCatalog.fetch(library).filter {
             $0.remoteObjectKey != nil
@@ -551,13 +572,13 @@ public enum AttachmentFileSync {
                 }
                 let descriptor = try await blobStore.move(from: remoteKey, providerId: row.remoteProviderId, to: row.relPath)
                 try AttachmentCatalog.markMoved(library, key: row.key, descriptor: descriptor, now: now)
-                return TransferItemResult(order: index, moved: 1, mutated: true)
+                return TransferItemResult(order: index, moved: 1, mutated: true, affectedItemKey: row.parentItemKey)
             } catch {
                 return TransferItemResult(order: index, failures: [failure(row.key, "move", error)])
             }
         }
         var ignored = Set<String>()
-        return merge(results, into: &report, changed: &ignored)
+        return merge(results, into: &report, changed: &ignored, affectedItemKeys: &affectedItemKeys)
     }
 
     private static func localPDFBytes(_ rows: [AttachmentRecord], vaultRoot: URL) throws -> Int64 {

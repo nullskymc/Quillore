@@ -164,23 +164,65 @@ public final class LibraryStore: Sendable {
     static func projectionLinks(_ db: Database) throws -> [CollectionProjectionLink] {
         let collections = try fetchCollections(db)
         let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
-        let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")
+        let itemColumns = Set(try db.columns(in: "items").map(\.name))
+        let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "primary_attachment_key" : "NULL"
+        let items = try Row.fetchAll(
+            db,
+            sql: "SELECT zotero_key, folder_rel_path, \(primaryAttSQL) AS primary_attachment_key FROM items WHERE trashed_at IS NULL ORDER BY zotero_key"
+        )
+        let attachmentRows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT parent_item_key, zotero_key, filename, rel_path, content_type
+            FROM attachments
+            WHERE rel_path != '' AND local_state IN ('present', 'dirty')
+            ORDER BY parent_item_key, zotero_key
+            """
+        )
+        var pdfsByItem: [String: [PDFAttachment]] = [:]
+        for row in attachmentRows {
+            let filename: String = row["filename"]
+            let contentType: String = row["content_type"]
+            let relPath: String = row["rel_path"]
+            guard isPDF(contentType: contentType, filename: filename), !relPath.isEmpty else { continue }
+            let parent: String = row["parent_item_key"]
+            let key: String = row["zotero_key"]
+            pdfsByItem[parent, default: []].append(PDFAttachment(key: key, filename: filename, relPath: relPath))
+        }
+        let membershipRows = try Row.fetchAll(
+            db,
+            sql: "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key"
+        )
+        var membershipsByItem: [String: [String]] = [:]
+        for row in membershipRows {
+            let itemKey: String = row["item_key"]
+            let collectionKey: String = row["collection_key"]
+            membershipsByItem[itemKey, default: []].append(collectionKey)
+        }
+
         var links: [CollectionProjectionLink] = []
         for item in items {
             let itemKey: String = item["zotero_key"]
             let folder: String = item["folder_rel_path"]
-            guard let pdf = try primaryPDF(db, itemKey: itemKey) else { continue }
+            let primaryKey: String? = item["primary_attachment_key"]
+            var pdfs = pdfsByItem[itemKey] ?? []
+            pdfs.sort { lhs, rhs in
+                let leftExplicit = primaryKey != nil && lhs.key == primaryKey
+                let rightExplicit = primaryKey != nil && rhs.key == primaryKey
+                if leftExplicit != rightExplicit { return leftExplicit }
+                let leftPrimary = lhs.filename == "paper.pdf"
+                let rightPrimary = rhs.filename == "paper.pdf"
+                if leftPrimary != rightPrimary { return leftPrimary }
+                return lhs.key < rhs.key
+            }
+            guard let pdf = pdfs.first else { continue }
             let folderName = (folder as NSString).lastPathComponent
             let linkName = VaultPath.collectionLinkFileName(
                 itemFolderName: folderName,
                 attachmentFileName: pdf.filename,
                 role: .primary
             )
-            let memberships = try String.fetchAll(
-                db,
-                sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
-                arguments: [itemKey]
-            )
+            let memberships = membershipsByItem[itemKey] ?? []
             if memberships.isEmpty {
                 links.append(CollectionProjectionLink(
                     collectionNames: [],

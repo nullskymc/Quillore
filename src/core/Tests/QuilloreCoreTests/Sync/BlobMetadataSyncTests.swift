@@ -213,4 +213,92 @@ struct BlobMetadataSyncTests {
         #expect(repC.pulled.items == 4)
         #expect(try storeC.show(id: k1).title == "Paper 1")
     }
+
+    @Test("Pull projects only affected items on single-item sync and zero items on collection-only sync")
+    func pullProjectsOnlyAffectedItemsAndSkipsItemsOnCollectionOnlySync() async throws {
+        let (dirA, storeA) = try makeVault("A")
+        let (dirB, storeB) = try makeVault("B")
+        let (blobDir, blob) = try makeBlobStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        let clock = StepClock()
+        let col = try storeA.createCollection(name: "Vision", parentKey: nil)
+        let k1 = try storeA.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "First Paper",
+            authors: ["Alice Smith"],
+            year: 2024,
+            collectionKeys: [col.key]
+        ))
+        let k2 = try storeA.createItem(CreateItemInput(
+            itemType: "preprint",
+            title: "Second Paper",
+            authors: ["Bob Jones"],
+            year: 2024,
+            collectionKeys: [col.key]
+        ))
+
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        clock.advance(5)
+        _ = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+
+        // Attach a local PDF on Device B for k1 so collection symlinks exist on disk.
+        let k1Folder = try #require(try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [k1])
+        })
+        let k2Folder = try #require(try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [k2])
+        })
+        let pdfPath = dirB.appendingPathComponent(k1Folder).appendingPathComponent("paper.pdf")
+        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: pdfPath)
+        try storeB.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at
+                ) VALUES ('ATTLOC01', ?, 'paper.pdf', 'application/pdf', ?, 'present', 1)
+                """,
+                arguments: [k1, k1Folder + "/paper.pdf"]
+            )
+        }
+        _ = try VaultProjector(vaultRoot: dirB).project(store: storeB)
+
+        // 1. Single-item mutation on Device A -> Device B pulls and only projects k1 (k2 meta.json stays untouched).
+        let k2MetaURL = try VaultLayout(root: dirB).url(relativePath: k2Folder + "/meta.json")
+        let sentinelSingle = "UNTOUCHED_SINGLE_ITEM_PULL"
+        try Data(sentinelSingle.utf8).write(to: k2MetaURL)
+
+        clock.advance(5)
+        try storeA.updateItem(key: k1, patch: UpdateItemInput(title: "First Paper Revised"))
+        _ = try await BlobMetadataSync.push(vaultRoot: dirA, store: blob, clock: clock)
+        clock.advance(5)
+        let singlePull = try await BlobMetadataSync.pull(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(singlePull.pulled.items == 1)
+        #expect(try String(contentsOf: k2MetaURL, encoding: .utf8) == sentinelSingle)
+
+        // 2. Collection-only mutation on Device A -> Device B pulls, updates collection symlink, touches zero item meta.json files.
+        let k1FolderAfter = try #require(try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [k1])
+        })
+        let k1MetaURL = try VaultLayout(root: dirB).url(relativePath: k1FolderAfter + "/meta.json")
+        let sentinelColOnly = "UNTOUCHED_COLLECTION_ONLY_PULL"
+        try Data(sentinelColOnly.utf8).write(to: k1MetaURL)
+        try Data(sentinelColOnly.utf8).write(to: k2MetaURL)
+
+        clock.advance(5)
+        try storeA.renameCollection(key: col.key, name: "Vision Renamed")
+        _ = try await BlobMetadataSync.push(vaultRoot: dirA, store: blob, clock: clock)
+        clock.advance(5)
+        let colPull = try await BlobMetadataSync.pull(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(colPull.pulled.collections == 1)
+        #expect(colPull.pulled.items == 0)
+        #expect(try String(contentsOf: k1MetaURL, encoding: .utf8) == sentinelColOnly)
+        #expect(try String(contentsOf: k2MetaURL, encoding: .utf8) == sentinelColOnly)
+        let renamedColDir = VaultLayout(root: dirB).collectionsDirectoryURL.appendingPathComponent("Vision Renamed", isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: renamedColDir.storagePath))
+    }
 }
