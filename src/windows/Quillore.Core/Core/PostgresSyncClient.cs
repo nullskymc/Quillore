@@ -25,18 +25,29 @@ public sealed class PostgresSyncClient
         return await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_status", new { }, ct);
     }
 
+    public Task<(int pulled, long seq)> PullAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
+    {
+        return PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
+    }
+
+    public Task<int> PushAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
+    {
+        var deviceId = EnsureDeviceId();
+        return PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
+    }
+
+    public long ReadLastSeq()
+    {
+        var raw = _db.GetSyncState("pg_last_seq", "0");
+        return long.TryParse(raw, out var seq) && seq >= 0 ? seq : 0;
+    }
+
     public async Task<object> SyncAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
     {
         var deviceId = EnsureDeviceId();
         var pushed = await PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
         var (pulled, nextSeq) = await PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
         return new { ok = true, pulled, pushed, seq = Math.Max(nextSeq, ReadLastSeq()) };
-    }
-
-    private long ReadLastSeq()
-    {
-        var raw = _db.GetSyncState("pg_last_seq", "0");
-        return long.TryParse(raw, out var seq) && seq >= 0 ? seq : 0;
     }
 
     private string EnsureDeviceId()

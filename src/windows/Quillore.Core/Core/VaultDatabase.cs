@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     rel_path TEXT NOT NULL,
     sha256 TEXT,
     size_bytes INTEGER,
+    local_mtime INTEGER,
     page_count INTEGER,
     local_state TEXT NOT NULL DEFAULT 'missing',
     remote_backend TEXT,
@@ -328,6 +329,15 @@ BEGIN
     DELETE FROM fts_chunks WHERE rowid = old.rowid;
 END;
 
+CREATE TABLE IF NOT EXISTS pending_blob_deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attachment_key TEXT NOT NULL,
+    remote_backend TEXT NOT NULL,
+    remote_object_key TEXT NOT NULL,
+    remote_provider_id TEXT,
+    created_at INTEGER NOT NULL
+);
+
 UPDATE attachments SET local_state = 'present' WHERE local_state = 'local';
 ";
             cmd.ExecuteNonQuery();
@@ -350,7 +360,7 @@ UPDATE attachments SET local_state = 'present' WHERE local_state = 'local';
             using (var mig = _conn.CreateCommand())
             {
                 mig.Transaction = tx;
-                mig.CommandText = $@"
+                mig.CommandText = @"
 CREATE INDEX IF NOT EXISTS idx_attachments_parent ON attachments(parent_item_key);
 CREATE INDEX IF NOT EXISTS idx_notes_parent ON notes(parent_item_key);
 CREATE INDEX IF NOT EXISTS idx_annotations_attachment ON annotations(attachment_key);
@@ -358,12 +368,52 @@ CREATE INDEX IF NOT EXISTS idx_annotations_parent ON annotations(parent_item_key
 CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_key);
 CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_name);
 CREATE INDEX IF NOT EXISTS idx_items_trashed_sync ON items(trashed_at, sync_state);
-PRAGMA user_version = {CurrentSchemaVersion};
 ";
                 mig.ExecuteNonQuery();
             }
             tx.Commit();
         }
+
+        if (!HasColumn("attachments", "local_mtime"))
+        {
+            using var alter = _conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE attachments ADD COLUMN local_mtime INTEGER;";
+            alter.ExecuteNonQuery();
+        }
+
+        using (var pbd = _conn.CreateCommand())
+        {
+            pbd.CommandText = @"
+CREATE TABLE IF NOT EXISTS pending_blob_deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attachment_key TEXT NOT NULL,
+    remote_backend TEXT NOT NULL,
+    remote_object_key TEXT NOT NULL,
+    remote_provider_id TEXT,
+    created_at INTEGER NOT NULL
+);";
+            pbd.ExecuteNonQuery();
+        }
+
+        if (version < CurrentSchemaVersion)
+        {
+            using var setVer = _conn.CreateCommand();
+            setVer.CommandText = $"PRAGMA user_version = {CurrentSchemaVersion};";
+            setVer.ExecuteNonQuery();
+        }
+    }
+
+    private bool HasColumn(string tableName, string columnName)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     public SqliteConnection Connection => _conn;
@@ -1472,11 +1522,31 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
     {
         if (keys.Count == 0) return;
         var now = NowMs();
+        var localPathsToDelete = new List<string>();
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
             foreach (var key in keys.Distinct(StringComparer.Ordinal))
             {
+                using (var attSel = _conn.CreateCommand())
+                {
+                    attSel.Transaction = tx;
+                    attSel.CommandText = "SELECT zotero_key, rel_path, remote_backend, remote_object_key, remote_provider_id FROM attachments WHERE parent_item_key = $k";
+                    attSel.Parameters.AddWithValue("$k", key);
+                    using var r = attSel.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var attKey = r.GetString(0);
+                        var relPath = r.IsDBNull(1) ? null : r.GetString(1);
+                        var remoteBackend = r.IsDBNull(2) ? null : r.GetString(2);
+                        var remoteObjectKey = r.IsDBNull(3) ? null : r.GetString(3);
+                        var remoteProviderId = r.IsDBNull(4) ? null : r.GetString(4);
+                        if (!string.IsNullOrWhiteSpace(relPath))
+                            localPathsToDelete.Add(relPath);
+                        if (!string.IsNullOrWhiteSpace(remoteObjectKey))
+                            EnqueuePendingBlobDelete(tx, attKey, remoteBackend ?? "", remoteObjectKey, remoteProviderId, now);
+                    }
+                }
                 using (var fts = _conn.CreateCommand())
                 {
                     fts.Transaction = tx;
@@ -1502,6 +1572,16 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 }
             }
             tx.Commit();
+        }
+
+        foreach (var relPath in localPathsToDelete)
+        {
+            try
+            {
+                var full = ResolveSafePath(relPath);
+                if (File.Exists(full)) File.Delete(full);
+            }
+            catch { }
         }
     }
 
@@ -1909,19 +1989,25 @@ VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dir
     {
         string? relPath = null;
         string? parentItemKey = null;
+        string? remoteBackend = null;
+        string? remoteObjectKey = null;
+        string? remoteProviderId = null;
         var now = NowMs();
 
         lock (_lock)
         {
             using (var sel = _conn.CreateCommand())
             {
-                sel.CommandText = "SELECT parent_item_key, rel_path FROM attachments WHERE zotero_key = $k";
+                sel.CommandText = "SELECT parent_item_key, rel_path, remote_backend, remote_object_key, remote_provider_id FROM attachments WHERE zotero_key = $k";
                 sel.Parameters.AddWithValue("$k", attachmentKey);
                 using var r = sel.ExecuteReader();
                 if (!r.Read())
                     throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
                 parentItemKey = r.GetString(0);
                 relPath = r.IsDBNull(1) ? null : r.GetString(1);
+                remoteBackend = r.IsDBNull(2) ? null : r.GetString(2);
+                remoteObjectKey = r.IsDBNull(3) ? null : r.GetString(3);
+                remoteProviderId = r.IsDBNull(4) ? null : r.GetString(4);
             }
 
             using var tx = _conn.BeginTransaction();
@@ -1934,6 +2020,10 @@ VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dir
                 clr.Parameters.AddWithValue("$ik", parentItemKey);
                 clr.Parameters.AddWithValue("$ak", attachmentKey);
                 clr.ExecuteNonQuery();
+            }
+            if (!string.IsNullOrWhiteSpace(remoteObjectKey))
+            {
+                EnqueuePendingBlobDelete(tx, attachmentKey, remoteBackend ?? "", remoteObjectKey, remoteProviderId, now);
             }
             using (var del = _conn.CreateCommand())
             {
@@ -1963,6 +2053,284 @@ VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dir
             }
             catch { }
         }
+    }
+
+    public sealed record AttachmentSyncRecord(
+        string Key,
+        string ParentItemKey,
+        string Filename,
+        string? Title,
+        string ContentType,
+        string RelPath,
+        string? Sha256,
+        long? SizeBytes,
+        long? LocalMtime,
+        string LocalState,
+        string? RemoteBackend,
+        string? RemoteObjectKey,
+        string? RemoteProviderId,
+        string? RemoteEtag,
+        string LinkMode,
+        long? LastAccessedAt);
+
+    public sealed record PendingBlobDelete(
+        long Id,
+        string AttachmentKey,
+        string RemoteBackend,
+        string RemoteObjectKey,
+        string? RemoteProviderId,
+        long CreatedAt);
+
+    public List<AttachmentSyncRecord> FetchAttachmentsForSync()
+    {
+        var list = new List<AttachmentSyncRecord>();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT zotero_key, parent_item_key, filename, title, content_type, rel_path, sha256, size_bytes,
+       local_mtime, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag,
+       zotero_link_mode, last_accessed_at
+FROM attachments
+ORDER BY zotero_key";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new AttachmentSyncRecord(
+                Key: r.GetString(0),
+                ParentItemKey: r.GetString(1),
+                Filename: r.IsDBNull(2) ? "" : r.GetString(2),
+                Title: r.IsDBNull(3) ? null : r.GetString(3),
+                ContentType: r.IsDBNull(4) ? "" : r.GetString(4),
+                RelPath: r.IsDBNull(5) ? "" : r.GetString(5),
+                Sha256: r.IsDBNull(6) ? null : r.GetString(6),
+                SizeBytes: r.IsDBNull(7) ? null : r.GetInt64(7),
+                LocalMtime: r.IsDBNull(8) ? null : r.GetInt64(8),
+                LocalState: r.IsDBNull(9) ? "missing" : r.GetString(9),
+                RemoteBackend: r.IsDBNull(10) ? null : r.GetString(10),
+                RemoteObjectKey: r.IsDBNull(11) ? null : r.GetString(11),
+                RemoteProviderId: r.IsDBNull(12) ? null : r.GetString(12),
+                RemoteEtag: r.IsDBNull(13) ? null : r.GetString(13),
+                LinkMode: r.IsDBNull(14) ? "linked_url" : r.GetString(14),
+                LastAccessedAt: r.IsDBNull(15) ? null : r.GetInt64(15)));
+        }
+        return list;
+    }
+
+    public void MarkAttachmentUploaded(
+        string attachmentKey,
+        string backend,
+        BlobDescriptor descriptor,
+        string sha256,
+        long sizeBytes,
+        long? localMtime,
+        long nowMs)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+UPDATE attachments SET
+    local_state = 'present',
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = $rp,
+    remote_etag = $re,
+    sha256 = $sh,
+    size_bytes = $sz,
+    local_mtime = $mt,
+    sync_state = 'dirty',
+    updated_at = $t
+WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$rb", backend);
+            cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
+            cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$sh", sha256.ToLowerInvariant());
+            cmd.Parameters.AddWithValue("$sz", sizeBytes);
+            cmd.Parameters.AddWithValue("$mt", (object?)localMtime ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$t", nowMs);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void UpdateAttachmentLocalMetadata(string attachmentKey, long sizeBytes, long? localMtime)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE attachments SET size_bytes = $sz, local_mtime = $mt WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$sz", sizeBytes);
+            cmd.Parameters.AddWithValue("$mt", (object?)localMtime ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void MarkAttachmentMoved(string attachmentKey, BlobDescriptor descriptor, long nowMs)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+UPDATE attachments SET
+    remote_object_key = $rk,
+    remote_provider_id = COALESCE($rp, remote_provider_id),
+    remote_etag = COALESCE($re, remote_etag),
+    sync_state = 'dirty',
+    updated_at = $t
+WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
+            cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$t", nowMs);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void MarkAttachmentDiscovered(string attachmentKey, string backend, BlobDescriptor descriptor, long nowMs)
+    {
+        var adoptedFilename = descriptor.ObjectKey.Split('/').LastOrDefault() ?? descriptor.ObjectKey;
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+UPDATE attachments SET
+    filename = CASE WHEN local_state = 'missing' THEN $fn ELSE filename END,
+    rel_path = CASE WHEN local_state = 'missing' THEN $rk ELSE rel_path END,
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = $rp,
+    remote_etag = COALESCE($re, remote_etag),
+    sha256 = COALESCE($sh, sha256),
+    size_bytes = $sz,
+    updated_at = $t
+WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$fn", adoptedFilename);
+            cmd.Parameters.AddWithValue("$rb", backend);
+            cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
+            cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$sh", (object?)descriptor.Sha256 ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$sz", descriptor.SizeBytes);
+            cmd.Parameters.AddWithValue("$t", nowMs);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void MarkAttachmentDownloaded(
+        string attachmentKey,
+        string backend,
+        BlobDescriptor descriptor,
+        string sha256,
+        long sizeBytes,
+        long? localMtime,
+        long nowSec,
+        long nowMs)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"
+UPDATE attachments SET
+    local_state = 'present',
+    remote_backend = COALESCE(remote_backend, $rb),
+    remote_object_key = COALESCE(remote_object_key, $rk),
+    remote_provider_id = COALESCE(remote_provider_id, $rp),
+    remote_etag = COALESCE($re, remote_etag),
+    sha256 = $sh,
+    size_bytes = $sz,
+    local_mtime = $mt,
+    last_accessed_at = $la,
+    updated_at = $t
+WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$rb", backend);
+            cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
+            cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$sh", sha256.ToLowerInvariant());
+            cmd.Parameters.AddWithValue("$sz", sizeBytes);
+            cmd.Parameters.AddWithValue("$mt", (object?)localMtime ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$la", nowSec);
+            cmd.Parameters.AddWithValue("$t", nowMs);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void MarkAttachmentMissing(string attachmentKey, long nowMs)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE attachments SET local_state = 'missing', local_mtime = NULL, updated_at = $t WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$t", nowMs);
+            cmd.Parameters.AddWithValue("$k", attachmentKey);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<PendingBlobDelete> ListPendingBlobDeletes()
+    {
+        var list = new List<PendingBlobDelete>();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, attachment_key, remote_backend, remote_object_key, remote_provider_id, created_at FROM pending_blob_deletes ORDER BY id";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new PendingBlobDelete(
+                Id: r.GetInt64(0),
+                AttachmentKey: r.GetString(1),
+                RemoteBackend: r.GetString(2),
+                RemoteObjectKey: r.GetString(3),
+                RemoteProviderId: r.IsDBNull(4) ? null : r.GetString(4),
+                CreatedAt: r.GetInt64(5)));
+        }
+        return list;
+    }
+
+    public void RemovePendingBlobDelete(long id)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM pending_blob_deletes WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public bool HasAttachmentReferencingRemoteKey(string remoteObjectKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM attachments WHERE remote_object_key = $rk";
+        cmd.Parameters.AddWithValue("$rk", remoteObjectKey);
+        return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L) > 0;
+    }
+
+    private void EnqueuePendingBlobDelete(
+        SqliteTransaction tx,
+        string attachmentKey,
+        string remoteBackend,
+        string remoteObjectKey,
+        string? remoteProviderId,
+        long nowMs)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+INSERT INTO pending_blob_deletes (attachment_key, remote_backend, remote_object_key, remote_provider_id, created_at)
+VALUES ($ak, $rb, $rk, $rp, $t)";
+        cmd.Parameters.AddWithValue("$ak", attachmentKey);
+        cmd.Parameters.AddWithValue("$rb", remoteBackend);
+        cmd.Parameters.AddWithValue("$rk", remoteObjectKey);
+        cmd.Parameters.AddWithValue("$rp", (object?)remoteProviderId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$t", nowMs);
+        cmd.ExecuteNonQuery();
     }
 
     public sealed record AttachmentTargetInfo(

@@ -434,7 +434,7 @@ public sealed class GoogleDriveClientTests : IDisposable
     }
 
     [Fact]
-    public async Task DownloadFileAsync_ByObjectKey_EscapesQueryAndIncludesRootFolderParentFilter()
+    public async Task DownloadFileAsync_ByObjectKey_QueriesAppPropertiesAndEscapesQuotes()
     {
         var store = CreateStore();
         store.Set(GoogleDriveClient.Service, "accessToken", "valid-google-token");
@@ -469,6 +469,242 @@ public sealed class GoogleDriveClientTests : IDisposable
         var bytes = await client.DownloadFileAsync(providerId: null, objectKey: "blobs/o'reilly.pdf");
 
         Assert.Equal("pdf-bytes", Encoding.UTF8.GetString(bytes));
-        Assert.Equal("'root-folder-xyz' in parents and name = 'o\\'reilly.pdf' and trashed = false", observedQuery);
+        Assert.Equal("appProperties has { key='quillore_object_key' and value='blobs/o\\'reilly.pdf' } and trashed = false", observedQuery);
+    }
+
+    [Fact]
+    public async Task DownloadFileAsync_OversizedObjectKey_QueriesKeySha256_AndRetriesOn401()
+    {
+        var store = CreateSignedInStore();
+        var longKey = "library/ITEM1234/" + new string('a', 130) + ".pdf";
+        var expectedKeyHash = GoogleDriveClient.ComputeObjectKeyHash(longKey);
+
+        int listCalls = 0;
+        int refreshCalls = 0;
+        string? observedQuery = null;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == GoogleDriveClient.BrokerTokenEndpoint)
+            {
+                refreshCalls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"ya29.fresh-token","refresh_token":"1//rotated-rt","expires_in":3600}""", Encoding.UTF8, "application/json"),
+                });
+            }
+
+            if (req.RequestUri.AbsolutePath == "/drive/v3/files")
+            {
+                listCalls++;
+                if (listCalls == 1)
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                }
+                Assert.Equal("Bearer ya29.fresh-token", req.Headers.Authorization?.ToString());
+                var qs = HttpUtility.ParseQueryString(req.RequestUri.Query);
+                observedQuery = qs["q"];
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[{"id":"nested-file-7","name":"long.pdf"}]}""", Encoding.UTF8, "application/json"),
+                });
+            }
+
+            if (req.RequestUri.AbsolutePath == "/drive/v3/files/nested-file-7")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Encoding.UTF8.GetBytes("macos-nested-pdf")),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        var bytes = await client.DownloadFileAsync(providerId: null, objectKey: longKey);
+
+        Assert.Equal("macos-nested-pdf", Encoding.UTF8.GetString(bytes));
+        Assert.Equal(2, listCalls);
+        Assert.Equal(1, refreshCalls);
+        Assert.Equal($"appProperties has {{ key='quillore_key_sha256' and value='{expectedKeyHash}' }} and trashed = false", observedQuery);
+        // Rotated refresh_token must be persisted in credential store.
+        Assert.Equal("1//rotated-rt", store.Get(GoogleDriveClient.Service, "refreshToken"));
+    }
+
+    [Fact]
+    public async Task UploadMoveAndDeleteFileAsync_CreateNestedFoldersAndSetAppProperties()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        var localFile = Path.Combine(_tempDir, "paper.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.4\nhello drive\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var createdFolders = new List<string>();
+        string? uploadInitBody = null;
+        string? movePatchBody = null;
+        string? deletedFileId = null;
+        int folderSeq = 1;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            var query = req.RequestUri.Query;
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                var q = HttpUtility.ParseQueryString(query)["q"] ?? "";
+                if (q.Contains("quillore_object_key") && q.Contains("library/ITEM1/paper.pdf") && uploadInitBody is not null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            JsonSerializer.Serialize(new
+                            {
+                                files = new[]
+                                {
+                                    new
+                                    {
+                                        id = "drv-file-1",
+                                        name = "paper.pdf",
+                                        size = payload.Length.ToString(),
+                                        appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                                    },
+                                },
+                            }),
+                            Encoding.UTF8,
+                            "application/json"),
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var name = doc.RootElement.GetProperty("name").GetString()!;
+                createdFolders.Add(name);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"id\":\"folder-{folderSeq++}\"}}", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                uploadInitBody = await req.Content!.ReadAsStringAsync(ct);
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/abc");
+                return resp;
+            }
+
+            if (req.Method == HttpMethod.Put && path == "/upload/session/abc")
+            {
+                var uploadedBytes = await req.Content!.ReadAsByteArrayAsync(ct);
+                Assert.Equal(payload, uploadedBytes);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            id = "drv-file-1",
+                            name = "paper.pdf",
+                            size = payload.Length.ToString(),
+                            md5Checksum = "etag-md5",
+                            appProperties = new Dictionary<string, string>
+                            {
+                                ["quillore_object_key"] = "library/ITEM1/paper.pdf",
+                                ["quillore_sha256"] = sha,
+                            },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/drv-file-1")
+            {
+                if (query.Contains("parents"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"id":"drv-file-1","parents":["folder-2"]}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            id = "drv-file-1",
+                            name = "paper.pdf",
+                            size = payload.Length.ToString(),
+                            appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Patch && path == "/drive/v3/files/drv-file-1")
+            {
+                movePatchBody = await req.Content!.ReadAsStringAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            id = "drv-file-1",
+                            name = "renamed.pdf",
+                            size = payload.Length.ToString(),
+                            md5Checksum = "etag-md5",
+                            appProperties = new Dictionary<string, string>
+                            {
+                                ["quillore_object_key"] = "library/ITEM2/renamed.pdf",
+                                ["quillore_sha256"] = sha,
+                            },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Delete && path == "/drive/v3/files/drv-file-1")
+            {
+                deletedFileId = "drv-file-1";
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+
+        var uploaded = await client.UploadFileAsync(localFile, "library/ITEM1/paper.pdf", "application/pdf", sha);
+        Assert.Equal("drv-file-1", uploaded.ProviderId);
+        Assert.Equal(sha, uploaded.Sha256);
+        Assert.Contains("library", createdFolders);
+        Assert.Contains("ITEM1", createdFolders);
+        Assert.NotNull(uploadInitBody);
+        Assert.Contains("quillore_object_key", uploadInitBody);
+        Assert.Contains("quillore_key_sha256", uploadInitBody);
+        Assert.Contains("quillore_sha256", uploadInitBody);
+
+        var moved = await client.MoveFileAsync("library/ITEM1/paper.pdf", "drv-file-1", "library/ITEM2/renamed.pdf");
+        Assert.Equal("library/ITEM2/renamed.pdf", moved.ObjectKey);
+        Assert.Equal("drv-file-1", moved.ProviderId);
+        Assert.NotNull(movePatchBody);
+        Assert.Contains("renamed.pdf", movePatchBody);
+        Assert.Contains("library/ITEM2/renamed.pdf", movePatchBody);
+
+        await client.DeleteFileAsync("library/ITEM2/renamed.pdf", "drv-file-1");
+        Assert.Equal("drv-file-1", deletedFileId);
     }
 }

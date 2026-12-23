@@ -19,10 +19,10 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
         private int _refCount = 1;
         private int _disposed;
 
-        public Session(VaultDatabase db)
+        public Session(VaultDatabase db, HttpClient? pgHttpClient = null)
         {
             Db = db;
-            Pg = new PostgresSyncClient(db);
+            Pg = new PostgresSyncClient(db, pgHttpClient);
         }
 
         public bool TryAddRef()
@@ -94,12 +94,14 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
 
     private readonly SemaphoreSlim _switchGate = new(1, 1);
     private readonly object _currentLock = new();
+    private readonly HttpClient? _pgHttpClient;
     private Session? _current;
     private bool _closed;
 
-    public VaultSessionCoordinator(string initialVaultDir)
+    public VaultSessionCoordinator(string initialVaultDir, HttpClient? pgHttpClient = null)
     {
-        _current = new Session(new VaultDatabase(initialVaultDir));
+        _pgHttpClient = pgHttpClient;
+        _current = new Session(new VaultDatabase(initialVaultDir), _pgHttpClient);
     }
 
     public string CurrentVaultRoot
@@ -147,7 +149,7 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             onBeforeSwitch?.Invoke();
 
             var newDb = await Task.Run(() => new VaultDatabase(newVaultDir)).ConfigureAwait(false);
-            var nextSession = new Session(newDb);
+            var nextSession = new Session(newDb, _pgHttpClient);
             Session? oldSession;
 
             lock (_currentLock)
