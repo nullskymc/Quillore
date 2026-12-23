@@ -2,6 +2,7 @@ export const ZOTERO_COLORS = ["#ffd400", "#ff6666", "#5fb236", "#2ea8e5", "#a28a
 
 export type HighlightColorId = "yellow" | "red" | "green" | "blue" | "purple"
 export type HighlightColorHex = (typeof ZOTERO_COLORS)[number]
+export const DEFAULT_HIGHLIGHT_COLOR: HighlightColorHex = ZOTERO_COLORS[0]
 export type HighlightColorLabelKey =
   | "highlightColorYellow"
   | "highlightColorRed"
