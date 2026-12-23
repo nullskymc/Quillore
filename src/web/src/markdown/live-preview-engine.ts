@@ -344,11 +344,12 @@ export class LivePreviewEngine {
       const replaceFrom = lineFrom + taskMatch[1].length
       const bracketFrom = replaceFrom + taskMatch[2].length
       const replaceTo = bracketFrom + 3
+      const taskLabel = text.slice(taskMatch[0].length).trim()
       if (!selectionOverlaps(state, replaceFrom, replaceTo)) {
         addRange(
           replaceFrom,
           replaceTo,
-          Decoration.replace({ widget: new CheckboxWidget(checked, bracketFrom) }),
+          Decoration.replace({ widget: new CheckboxWidget(checked, bracketFrom, taskLabel) }),
           1,
         )
       }

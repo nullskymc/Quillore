@@ -6,13 +6,17 @@ export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLE
 export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
 
 export class MathWidget extends WidgetType {
-  constructor(
-    readonly tex: string,
-    readonly displayMode: boolean,
-    readonly pos: number,
-    readonly livePreview = false,
-  ) {
+  readonly tex: string
+  readonly displayMode: boolean
+  readonly pos: number
+  readonly livePreview: boolean
+
+  constructor(tex: string, displayMode: boolean, pos: number, livePreview = false) {
     super()
+    this.tex = tex
+    this.displayMode = displayMode
+    this.pos = pos
+    this.livePreview = livePreview
   }
 
   eq(other: MathWidget): boolean {
@@ -55,16 +59,34 @@ export class MathWidget extends WidgetType {
   }
 }
 
+export function resolveCheckboxAriaLabel(taskLabel: string): string {
+  const cleaned = taskLabel
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, key: string, alias?: string) => alias ?? key)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_~`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  return cleaned || "Toggle task"
+}
+
 export class CheckboxWidget extends WidgetType {
-  constructor(
-    readonly checked: boolean,
-    readonly bracketFrom: number,
-  ) {
+  readonly checked: boolean
+  readonly bracketFrom: number
+  readonly taskLabel: string
+
+  constructor(checked: boolean, bracketFrom: number, taskLabel = "") {
     super()
+    this.checked = checked
+    this.bracketFrom = bracketFrom
+    this.taskLabel = taskLabel
   }
 
   eq(other: CheckboxWidget): boolean {
-    return other.checked === this.checked && other.bracketFrom === this.bracketFrom
+    return (
+      other.checked === this.checked &&
+      other.bracketFrom === this.bracketFrom &&
+      other.taskLabel === this.taskLabel
+    )
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -72,24 +94,70 @@ export class CheckboxWidget extends WidgetType {
     input.type = "checkbox"
     input.className = "cm-md-checkbox"
     input.checked = this.checked
-    input.addEventListener("mousedown", (e) => {
-      e.preventDefault()
+    input.tabIndex = 0
+    input.setAttribute("aria-label", resolveCheckboxAriaLabel(this.taskLabel))
+    input.setAttribute("data-bracket-from", String(this.bracketFrom))
+
+    let toggled = false
+    const toggle = (restoreFocus: boolean) => {
+      if (toggled) return
+      toggled = true
       const next = this.checked ? "[ ]" : "[x]"
+      const bracketAttr = String(this.bracketFrom)
       view.dispatch({
         changes: { from: this.bracketFrom, to: this.bracketFrom + 3, insert: next },
       })
+      if (restoreFocus && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          const replacement = view.dom?.querySelector<HTMLInputElement>(
+            `input.cm-md-checkbox[data-bracket-from="${bracketAttr}"]`,
+          )
+          replacement?.focus()
+        })
+      }
+    }
+
+    input.addEventListener("mousedown", (e) => {
+      e.preventDefault()
+      toggle(false)
+    })
+    input.addEventListener("change", () => {
+      const hasFocus = typeof document !== "undefined" && document.activeElement === input
+      toggle(hasFocus)
+    })
+    input.addEventListener("keydown", (e) => {
+      if (e.key === " " || e.key === "Enter") {
+        e.preventDefault()
+        e.stopPropagation()
+        toggle(true)
+      }
     })
     return input
   }
 
-  ignoreEvent(): boolean {
-    return true
+  ignoreEvent(event?: Event): boolean {
+    if (!event) return true
+    if (event.type === "keydown") {
+      const key = (event as KeyboardEvent).key
+      return key === " " || key === "Enter" || key === "Tab"
+    }
+    return (
+      event.type === "mousedown" ||
+      event.type === "pointerdown" ||
+      event.type === "click" ||
+      event.type === "change" ||
+      event.type === "focus" ||
+      event.type === "blur"
+    )
   }
 }
 
 export class HrWidget extends WidgetType {
-  constructor(readonly pos: number) {
+  readonly pos: number
+
+  constructor(pos: number) {
     super()
+    this.pos = pos
   }
 
   eq(other: HrWidget): boolean {
@@ -113,12 +181,15 @@ export class HrWidget extends WidgetType {
 }
 
 export class ImageWidget extends WidgetType {
-  constructor(
-    readonly src: string,
-    readonly alt: string,
-    readonly pos: number,
-  ) {
+  readonly src: string
+  readonly alt: string
+  readonly pos: number
+
+  constructor(src: string, alt: string, pos: number) {
     super()
+    this.src = src
+    this.alt = alt
+    this.pos = pos
   }
 
   eq(other: ImageWidget): boolean {
@@ -148,15 +219,28 @@ export class ImageWidget extends WidgetType {
 }
 
 export class LinkWidget extends WidgetType {
+  readonly label: string
+  readonly href: string
+  readonly wikiKey: string | null
+  readonly pos: number
+  readonly onOpen: () => LinkHandler
+  readonly onHover: () => WikiHoverHandler
+
   constructor(
-    readonly label: string,
-    readonly href: string,
-    readonly wikiKey: string | null,
-    readonly pos: number,
-    readonly onOpen: () => LinkHandler,
-    readonly onHover: () => WikiHoverHandler,
+    label: string,
+    href: string,
+    wikiKey: string | null,
+    pos: number,
+    onOpen: () => LinkHandler,
+    onHover: () => WikiHoverHandler,
   ) {
     super()
+    this.label = label
+    this.href = href
+    this.wikiKey = wikiKey
+    this.pos = pos
+    this.onOpen = onOpen
+    this.onHover = onHover
   }
 
   eq(other: LinkWidget): boolean {
@@ -181,6 +265,12 @@ export class LinkWidget extends WidgetType {
       a.addEventListener("mouseleave", () => {
         this.onHover()(null, a)
       })
+      a.addEventListener("focus", () => {
+        this.onHover()(this.wikiKey, a)
+      })
+      a.addEventListener("blur", () => {
+        this.onHover()(null, a)
+      })
     }
     a.addEventListener("click", (e) => {
       e.preventDefault()
@@ -196,13 +286,22 @@ export class LinkWidget extends WidgetType {
 }
 
 export class TableWidget extends WidgetType {
+  readonly rows: string[][]
+  readonly pos: number
+  readonly onOpen: () => LinkHandler
+  readonly onHover: () => WikiHoverHandler
+
   constructor(
-    readonly rows: string[][],
-    readonly pos: number,
-    readonly onOpen: () => LinkHandler = () => () => {},
-    readonly onHover: () => WikiHoverHandler = () => () => {},
+    rows: string[][],
+    pos: number,
+    onOpen: () => LinkHandler = () => () => {},
+    onHover: () => WikiHoverHandler = () => () => {},
   ) {
     super()
+    this.rows = rows
+    this.pos = pos
+    this.onOpen = onOpen
+    this.onHover = onHover
   }
 
   eq(other: TableWidget): boolean {
@@ -233,6 +332,12 @@ export class TableWidget extends WidgetType {
               this.onHover()(wikiKey, linkEl)
             })
             linkEl.addEventListener("mouseleave", () => {
+              this.onHover()(null, linkEl)
+            })
+            linkEl.addEventListener("focus", () => {
+              this.onHover()(wikiKey, linkEl)
+            })
+            linkEl.addEventListener("blur", () => {
               this.onHover()(null, linkEl)
             })
           }
