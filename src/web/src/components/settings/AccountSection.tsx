@@ -45,7 +45,7 @@ export function AccountSection({
   onError: (message: string) => void
   error: string
 }) {
-  const [busy, setBusy] = useState<"login" | "logout" | "sync" | "savePg" | "testPg" | "saveClient" | "clearClient" | null>(null)
+  const [busy, setBusy] = useState<"login" | "logout" | "sync" | "savePg" | "testPg" | "saveClient" | "clearClient" | "adoptLegacy" | "ignoreLegacy" | null>(null)
   const [waiting, setWaiting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
@@ -71,7 +71,8 @@ export function AccountSection({
   const signedIn = drive.state === "signedIn"
   const customClient = drive.clientMode === "custom"
   const syncing = syncStatus.value.state === "syncing"
-  const activeSyncEndpoint = blob.postgresSyncURL?.trim() || DEFAULT_PG_SYNC_URL
+  const activeSyncEndpoint = blob.postgresSyncURL?.trim() || ""
+  const pendingLegacyEndpoint = blob.pendingLegacyPostgresSyncURL?.trim() || ""
   const displayName = drive.displayName?.trim() || drive.email?.trim() || t("accountConnectedFallback")
   const subtitle = drive.displayName?.trim() && drive.email?.trim() ? drive.email.trim() : t("accountSignedInDesc")
 
@@ -199,6 +200,48 @@ export function AccountSection({
     }
   }
 
+  async function adoptLegacyEndpoint() {
+    if (locked || busy || !pendingLegacyEndpoint) return
+    setBusy("adoptLegacy")
+    setPgTestMsg("")
+    onError("")
+    try {
+      const next = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: blob.activeBlobBackend || "none",
+        cachePolicy: blob.cachePolicy || "on_demand",
+        maxCacheGB: blob.maxCacheGB ?? null,
+        localBlobPath: blob.localBlobPath ?? "",
+        postgresSyncURL: pendingLegacyEndpoint,
+      })) as BlobSettings
+      onBlobReload(next)
+      setPgTestMsg(t("configSynced"))
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function ignoreLegacyEndpoint() {
+    if (locked || busy || !pendingLegacyEndpoint) return
+    setBusy("ignoreLegacy")
+    onError("")
+    try {
+      const next = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: blob.activeBlobBackend || "none",
+        cachePolicy: blob.cachePolicy || "on_demand",
+        maxCacheGB: blob.maxCacheGB ?? null,
+        localBlobPath: blob.localBlobPath ?? "",
+        dismissLegacyPostgresSyncURL: true,
+      })) as BlobSettings
+      onBlobReload(next)
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function saveCustomClient() {
     if (locked || busy || !clientId.trim()) return
     setBusy("saveClient")
@@ -289,16 +332,54 @@ export function AccountSection({
 
       {waiting ? <InlineBanner tone="info">{t("driveAuthorizeInBrowser")}</InlineBanner> : null}
       {drive.reloginRequired ? <InlineBanner tone="warn">{t("driveReloginRequired")}</InlineBanner> : null}
+      {pendingLegacyEndpoint ? (
+        <InlineBanner tone="warn">
+          <div>
+            <strong>{t("pgSyncLegacyPromptTitle")}</strong>: <code className="mono">{pendingLegacyEndpoint}</code>
+            <p className="s-row-desc s-mt-xs s-mb-sm">{t("pgSyncLegacyPromptDesc")}</p>
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void adoptLegacyEndpoint()}
+              >
+                {t("pgSyncLegacyAdoptBtn")}
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void ignoreLegacyEndpoint()}
+              >
+                {t("pgSyncLegacyIgnoreBtn")}
+              </button>
+            </div>
+          </div>
+        </InlineBanner>
+      ) : null}
       {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
 
       <SettingsGroup title={t("accountSyncOverviewTitle")}>
         <div className="s-card">
           <SettingRow
             title={t("pgSyncTitle")}
-            description={signedIn ? activeSyncEndpoint : t("accountMetaSyncSignedOut")}
+            description={
+              activeSyncEndpoint
+                ? activeSyncEndpoint
+                : signedIn
+                  ? t("pgSyncNotConfigured")
+                  : t("accountMetaSyncSignedOut")
+            }
           >
-            <StatusPill tone={signedIn || blob.postgresTokenConfigured ? "ok" : "neutral"} dot>
-              {signedIn ? t("pgSyncUsingGoogleShort") : blob.postgresTokenConfigured ? "Token" : t("inactive")}
+            <StatusPill tone={activeSyncEndpoint && (signedIn || blob.postgresTokenConfigured) ? "ok" : "neutral"} dot>
+              {!activeSyncEndpoint
+                ? t("inactive")
+                : signedIn
+                  ? t("pgSyncUsingGoogleShort")
+                  : blob.postgresTokenConfigured
+                    ? "Token"
+                    : t("inactive")}
             </StatusPill>
           </SettingRow>
           <SettingRow

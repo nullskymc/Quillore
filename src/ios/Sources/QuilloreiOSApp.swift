@@ -32,6 +32,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
 final class LibraryModel {
     let vaultRoot: URL
     let keychain: any KeychainStore = SecurityKeychain()
+    private let userConfigStore = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
     private let transport: any HTTPTransport = URLSessionHTTPTransport()
 
     var collections: [AppCollection] = []
@@ -42,6 +43,8 @@ final class LibraryModel {
     var lastSeq: Int64 = 0
     var localCacheBytes: Int64 = 0
     var config: VaultBlobConfig = VaultBlobConfig()
+    var postgresSyncURL: String? = nil
+    var pendingLegacyPostgresSyncURL: String? = nil
     var postgresTokenConfigured = false
 
     init() {
@@ -56,7 +59,7 @@ final class LibraryModel {
             _ = try LibraryStore(vaultRoot: vaultRoot)
             reloadConfig()
             reloadSnapshot()
-            if config.postgresSyncURL != nil && postgresTokenConfigured {
+            if postgresSyncURL != nil && postgresTokenConfigured {
                 await syncNow()
             }
         } catch {
@@ -66,7 +69,9 @@ final class LibraryModel {
 
     func reloadConfig() {
         config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
-        postgresTokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        postgresSyncURL = try? userConfigStore.resolvePostgresSyncURL(vaultRoot: vaultRoot)
+        pendingLegacyPostgresSyncURL = try? userConfigStore.pendingLegacyPostgresSyncURL(vaultRoot: vaultRoot)
+        postgresTokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: postgresSyncURL)) != nil
         localCacheBytes = Self.computeCacheBytes(vaultRoot: vaultRoot)
     }
 
@@ -100,11 +105,11 @@ final class LibraryModel {
 
     func syncNow() async {
         guard !isSyncing else { return }
-        guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+        guard let endpoint = postgresSyncURL, !endpoint.isEmpty else {
             syncStatusText = "PG sync not configured"
             return
         }
-        guard let token = try? PostgresSyncCredentials.loadToken(from: keychain), !token.isEmpty else {
+        guard let token = try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: endpoint), !token.isEmpty else {
             syncStatusText = "Missing JWT token"
             return
         }
@@ -200,21 +205,28 @@ final class LibraryModel {
     }
 
     func savePostgresConfig(endpoint: String, token: String, clearToken: Bool) throws {
-        if clearToken {
-            try PostgresSyncCredentials.deleteToken(from: keychain)
-        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try PostgresSyncCredentials.saveToken(token, to: keychain)
-        }
-        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.postgresSyncURL = cleaned.isEmpty ? nil : cleaned
-        try updated.save(vaultRoot: vaultRoot)
+        let savedEndpoint = try userConfigStore.setPostgresSyncURL(cleaned.isEmpty ? nil : cleaned)
+        if clearToken {
+            try PostgresSyncCredentials.deleteToken(forEndpoint: savedEndpoint ?? postgresSyncURL, from: keychain)
+        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let targetEndpoint = savedEndpoint, !targetEndpoint.isEmpty else {
+                throw PostgresSyncError.invalidEndpoint(endpoint)
+            }
+            try PostgresSyncCredentials.saveToken(token, forEndpoint: targetEndpoint, to: keychain)
+        }
+        reloadConfig()
+    }
+
+    func dismissLegacyPostgresSyncURL() {
+        try? userConfigStore.dismissLegacyPostgresSyncURL(vaultRoot: vaultRoot)
         reloadConfig()
     }
 
     func testPostgresConnection(endpoint: String, token: String) async throws -> PostgresSyncStatus {
         let resolvedURL = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
+        _ = try PostgresSyncClient.parseEndpoint(resolvedURL)
+        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: resolvedURL)
         let inputToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedToken = inputToken.isEmpty ? (savedToken ?? "") : inputToken
         let client = try PostgresSyncClient(endpoint: resolvedURL, token: resolvedToken, transport: transport)

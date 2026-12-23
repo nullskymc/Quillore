@@ -8,7 +8,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
     public var cachePolicy: String
     public var maxCacheGB: Double
     public var localBlobPath: String?
-    public var postgresSyncURL: String?
 
     private var additional: [String: VaultJSONValue]
 
@@ -16,14 +15,12 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         activeBlobBackend: String? = nil,
         cachePolicy: String = "full",
         maxCacheGB: Double = 10,
-        localBlobPath: String? = nil,
-        postgresSyncURL: String? = nil
+        localBlobPath: String? = nil
     ) {
         self.activeBlobBackend = Self.normalizedBackend(activeBlobBackend)
         self.cachePolicy = cachePolicy.isEmpty ? "full" : cachePolicy
         self.maxCacheGB = maxCacheGB
         self.localBlobPath = localBlobPath
-        self.postgresSyncURL = Self.normalizedBackend(postgresSyncURL)
         self.additional = [:]
     }
 
@@ -77,11 +74,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         } else {
             object.removeValue(forKey: "localBlobPath")
         }
-        if let postgresSyncURL, !postgresSyncURL.isEmpty {
-            object["postgresSyncURL"] = postgresSyncURL
-        } else {
-            object.removeValue(forKey: "postgresSyncURL")
-        }
         var data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         data.append(0x0A)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".config.\(UUID().uuidString).json")
@@ -98,8 +90,23 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         }
     }
 
+    /// Read-only inspection of a legacy `postgresSyncURL` entry in `<vault>/.quillore/config.json`.
+    /// This value is untrusted and must only be used for one-time migration checks, never as an
+    /// authoritative sync endpoint without user approval.
+    public static func legacyPostgresSyncURL(vaultRoot: URL) -> String? {
+        let url = VaultLayout(root: vaultRoot).configURL
+        guard FileManager.default.fileExists(atPath: url.storagePath),
+              let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = object["postgresSyncURL"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private static let managedKeys: Set<String> = [
-        "activeBlobBackend", "cachePolicy", "maxCacheGB", "localBlobPath", "postgresSyncURL",
+        "activeBlobBackend", "cachePolicy", "maxCacheGB", "localBlobPath",
     ]
 
     private static func decode(_ object: [String: Any]) throws -> VaultBlobConfig {
@@ -115,13 +122,11 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
             cache = 10
         }
         let local = try optionalString(object["localBlobPath"], key: "localBlobPath")
-        let pgURL = try optionalString(object["postgresSyncURL"], key: "postgresSyncURL")
         var config = VaultBlobConfig(
             activeBlobBackend: backend,
             cachePolicy: policy.isEmpty ? "full" : policy,
             maxCacheGB: cache,
-            localBlobPath: local,
-            postgresSyncURL: pgURL
+            localBlobPath: local
         )
         var extra: [String: VaultJSONValue] = [:]
         for (key, value) in object where !managedKeys.contains(key) {
@@ -151,7 +156,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         case cachePolicy
         case maxCacheGB
         case localBlobPath
-        case postgresSyncURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -160,8 +164,7 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         let policy = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("cachePolicy")) ?? "full"
         let cache = try container.decodeIfPresent(Double.self, forKey: VaultConfigCodingKey("maxCacheGB")) ?? 10
         let local = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("localBlobPath"))
-        let pgURL = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("postgresSyncURL"))
-        self.init(activeBlobBackend: backend, cachePolicy: policy, maxCacheGB: cache, localBlobPath: local, postgresSyncURL: pgURL)
+        self.init(activeBlobBackend: backend, cachePolicy: policy, maxCacheGB: cache, localBlobPath: local)
         var extra: [String: VaultJSONValue] = [:]
         for key in container.allKeys where !Self.managedKeys.contains(key.stringValue) {
             extra[key.stringValue] = try container.decode(VaultJSONValue.self, forKey: key)
@@ -175,7 +178,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         try container.encode(cachePolicy, forKey: VaultConfigCodingKey("cachePolicy"))
         try container.encode(maxCacheGB, forKey: VaultConfigCodingKey("maxCacheGB"))
         try container.encodeIfPresent(localBlobPath, forKey: VaultConfigCodingKey("localBlobPath"))
-        try container.encodeIfPresent(postgresSyncURL, forKey: VaultConfigCodingKey("postgresSyncURL"))
         for (key, value) in additional where !Self.managedKeys.contains(key) {
             try container.encode(value, forKey: VaultConfigCodingKey(key))
         }
@@ -183,25 +185,59 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
 }
 
 /// Keychain storage helpers for the self-hosted PostgreSQL / PostgREST sync JWT.
+/// Static JWTs are keyed by normalized endpoint origin (`jwt:<origin>`) so switching
+/// endpoints never reuses a JWT across origins.
 public enum PostgresSyncCredentials {
     public static let service = "com.nullskymc.quillore.postgres-sync"
     public static let account = "jwt"
 
-    public static func loadToken(from keychain: any KeychainStore) throws -> String? {
-        guard let token = try keychain.copyPassword(service: service, account: account)?
+    private static var defaultOrigin: String {
+        (try? PostgresSyncClient.normalizedOrigin(forEndpoint: PostgresSyncDefaults.defaultEndpoint))
+            ?? PostgresSyncDefaults.defaultEndpoint
+    }
+
+    public static func tokenAccount(forEndpoint endpoint: String) throws -> String {
+        let origin = try PostgresSyncClient.normalizedOrigin(forEndpoint: endpoint)
+        return "jwt:\(origin)"
+    }
+
+    public static func loadToken(from keychain: any KeychainStore, forEndpoint endpoint: String?) throws -> String? {
+        guard let endpoint else { return nil }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty else { return nil }
+        let origin = try PostgresSyncClient.normalizedOrigin(forEndpoint: trimmedEndpoint)
+        if let scoped = try keychain.copyPassword(service: service, account: "jwt:\(origin)")?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
-            return nil
+           !scoped.isEmpty {
+            return scoped
         }
-        return token
+        if origin == defaultOrigin,
+           let legacy = try keychain.copyPassword(service: service, account: account)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            return legacy
+        }
+        return nil
     }
 
-    public static func saveToken(_ token: String, to keychain: any KeychainStore) throws {
+    public static func saveToken(_ token: String, forEndpoint endpoint: String, to keychain: any KeychainStore) throws {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        try keychain.setPassword(service: service, account: account, value: trimmed)
+        guard !trimmed.isEmpty else {
+            throw PostgresSyncError.missingToken
+        }
+        let scopedAccount = try tokenAccount(forEndpoint: endpoint)
+        try keychain.setPassword(service: service, account: scopedAccount, value: trimmed)
     }
 
-    public static func deleteToken(from keychain: any KeychainStore) throws {
+    public static func deleteToken(forEndpoint endpoint: String?, from keychain: any KeychainStore) throws {
+        if let endpoint, !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let origin = try? PostgresSyncClient.normalizedOrigin(forEndpoint: endpoint) {
+            try keychain.deletePassword(service: service, account: "jwt:\(origin)")
+            if origin == defaultOrigin {
+                try keychain.deletePassword(service: service, account: account)
+            }
+            return
+        }
         try keychain.deletePassword(service: service, account: account)
     }
 }
