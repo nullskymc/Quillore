@@ -202,6 +202,15 @@ public sealed class RpcDispatcher
             case "settings.saveBlobConfig":
                 return await RunWithVaultAsync(lease =>
                 {
+                    string? validatedPgUrl = null;
+                    var hasPgUrl = p.TryGetProperty("postgresSyncURL", out var pgUrl);
+                    if (hasPgUrl)
+                    {
+                        var rawPgUrl = pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "";
+                        validatedPgUrl = string.IsNullOrWhiteSpace(rawPgUrl)
+                            ? ""
+                            : EndpointValidator.ValidateNormalized(rawPgUrl, "Sync endpoint", "postgresSyncURL");
+                    }
                     if (p.TryGetProperty("activeBlobBackend", out var ab))
                     {
                         var val = ab.ValueKind == JsonValueKind.String ? ab.GetString() ?? "" : "";
@@ -213,8 +222,8 @@ public sealed class RpcDispatcher
                         lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
                         lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
-                    if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
-                        lease.Db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
+                    if (hasPgUrl)
+                        lease.Db.SetSyncState("pg_sync_url", validatedPgUrl!);
                     if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
                         _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
                     if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)

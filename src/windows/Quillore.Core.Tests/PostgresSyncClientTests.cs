@@ -626,4 +626,84 @@ VALUES ('COL_WIN', NULL, 'From Windows', 0, 'dirty', 3000)");
         Assert.Equal(0L, observedSinceSeq);
         Assert.Equal(0L, result.GetType().GetProperty("seq")!.GetValue(result));
     }
+
+    [Theory]
+    [InlineData("http://sync.example.invalid")]
+    [InlineData("http://sync.example.invalid:8443/api")]
+    [InlineData("http://127.0.0.1.evil.invalid")]
+    [InlineData("http://localhost.evil.invalid")]
+    [InlineData("ftp://sync.example.invalid")]
+    [InlineData("file:///tmp/sync")]
+    [InlineData("https://user:pass@sync.example.invalid")]
+    [InlineData("https://user@sync.example.invalid")]
+    [InlineData("http://user:pass@localhost:8787")]
+    [InlineData("not-a-uri")]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task StatusAsync_And_SyncAsync_RejectInsecureOrInvalidEndpointsBeforeNetworkOrTokenFetch(string endpoint)
+    {
+        using var db = CreateDb("invalid-endpoint-" + Guid.NewGuid().ToString("N")[..8]);
+        var recordedRequests = new List<HttpRequestMessage>();
+        var tokenProviderCalls = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            recordedRequests.Add(req);
+            return JsonResponse(new { schemaVersion = 2, latestSeq = 0L, serverTimeMs = 0L });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+
+        var statusEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.StatusAsync(endpoint, _ =>
+            {
+                tokenProviderCalls++;
+                return Task.FromResult("marker-sync-jwt");
+            }, allowRetryOn401: false));
+        Assert.Empty(recordedRequests);
+        Assert.Equal(0, tokenProviderCalls);
+        Assert.DoesNotContain("user:pass", statusEx.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("marker-sync-jwt", statusEx.Message, StringComparison.Ordinal);
+
+        var syncEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SyncAsync(endpoint, _ =>
+            {
+                tokenProviderCalls++;
+                return Task.FromResult("marker-sync-jwt");
+            }, allowRetryOn401: false));
+        Assert.Empty(recordedRequests);
+        Assert.Equal(0, tokenProviderCalls);
+        Assert.DoesNotContain("user:pass", syncEx.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("marker-sync-jwt", syncEx.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("https://sync.example.invalid")]
+    [InlineData("https://sync.example.invalid/")]
+    [InlineData("http://localhost:8787")]
+    [InlineData("http://127.0.0.1:8787/")]
+    [InlineData("http://[::1]:8787")]
+    public async Task StatusAsync_And_SyncAsync_AllowHttpsAndLoopbackHttpEndpoints(string endpoint)
+    {
+        using var db = CreateDb("valid-endpoint-" + Guid.NewGuid().ToString("N")[..8]);
+        var recordedPaths = new List<string>();
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            recordedPaths.Add(path);
+            if (path.EndsWith("/rpc/sync_status"))
+                return JsonResponse(new { schemaVersion = 2, latestSeq = 4L, serverTimeMs = 1000L });
+            if (path.EndsWith("/rpc/sync_pull"))
+                return JsonResponse(EmptyPullResponse(0, 4));
+            throw new InvalidOperationException($"Unexpected path: {path}");
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        var status = await client.StatusAsync(endpoint, _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        Assert.Equal(4L, status.GetProperty("latestSeq").GetInt64());
+
+        await client.SyncAsync(endpoint, _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        Assert.Equal(new[] { "/rpc/sync_status", "/rpc/sync_pull" }, recordedPaths);
+    }
 }

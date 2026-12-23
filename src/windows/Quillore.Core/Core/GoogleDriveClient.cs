@@ -448,28 +448,8 @@ public sealed class GoogleDriveClient
         }
     }
 
-    internal static string ValidateSyncEndpoint(string syncEndpoint)
-    {
-        if (string.IsNullOrWhiteSpace(syncEndpoint))
-            throw new ArgumentException("Sync endpoint is required.", nameof(syncEndpoint));
-
-        var trimmed = syncEndpoint.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
-            throw new ArgumentException("Sync endpoint must be a valid absolute URL.", nameof(syncEndpoint));
-
-        if (!string.IsNullOrEmpty(uri.UserInfo))
-            throw new ArgumentException("Sync endpoint must not contain userinfo credentials.", nameof(syncEndpoint));
-
-        var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var isLocalHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
-
-        if (!isHttps && !isLocalHttp)
-            throw new ArgumentException("Sync endpoint must use HTTPS (http is only permitted for localhost or 127.0.0.1).", nameof(syncEndpoint));
-
-        return uri.ToString().TrimEnd('/');
-    }
+    internal static string ValidateSyncEndpoint(string syncEndpoint) =>
+        EndpointValidator.ValidateNormalized(syncEndpoint, "Sync endpoint", nameof(syncEndpoint));
 
     private static bool IsCallbackPath(string? absolutePath) =>
         string.Equals(absolutePath, "/callback", StringComparison.OrdinalIgnoreCase)

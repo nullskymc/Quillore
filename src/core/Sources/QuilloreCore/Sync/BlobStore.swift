@@ -97,11 +97,14 @@ public enum BlobStoreError: Error, Equatable, Sendable, CustomStringConvertible 
 
 public enum BlobBackendConfigurationError: Error, Equatable, Sendable, CustomStringConvertible {
     case missingCredentials(backend: String, field: String)
+    case invalidEndpoint(backend: String, reason: String)
 
     public var description: String {
         switch self {
         case .missingCredentials(let backend, let field):
             return "Missing \(backend) credential: \(field)"
+        case .invalidEndpoint(let backend, let reason):
+            return "Invalid \(backend) endpoint: \(reason)"
         }
     }
 }

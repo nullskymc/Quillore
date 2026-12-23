@@ -27,9 +27,10 @@ public sealed class PostgresSyncClient
 
     public async Task<object> SyncAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
     {
+        var normalizedEndpoint = EndpointValidator.ValidateNormalized(endpoint, "Sync endpoint", nameof(endpoint));
         var deviceId = EnsureDeviceId();
-        var pushed = await PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
-        var (pulled, nextSeq) = await PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
+        var pushed = await PushDirtyAsync(normalizedEndpoint, tokenProvider, allowRetryOn401, deviceId, ct);
+        var (pulled, nextSeq) = await PullAllAsync(normalizedEndpoint, tokenProvider, allowRetryOn401, ct);
         return new { ok = true, pulled, pushed, seq = Math.Max(nextSeq, ReadLastSeq()) };
     }
 
@@ -655,7 +656,8 @@ ORDER BY zotero_key";
 
     private async Task<JsonElement> PostRpcAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string path, object body, CancellationToken ct)
     {
-        var url = endpoint.TrimEnd('/') + "/" + path;
+        var normalizedEndpoint = EndpointValidator.ValidateNormalized(endpoint, "Sync endpoint", nameof(endpoint));
+        var url = normalizedEndpoint + "/" + path;
         var payloadJson = JsonSerializer.Serialize(body);
         var (status, text) = await SendAuthorizedAsync(url, await tokenProvider(false), payloadJson, ct);
         if (status == System.Net.HttpStatusCode.Unauthorized && allowRetryOn401)

@@ -465,4 +465,110 @@ struct PostgresSyncTests {
             #expect(transport.exchangeCount == 1)
         }
     }
+
+    @Test("PostgresSyncClient.parseEndpoint allows HTTPS and loopback HTTP endpoints")
+    func parseEndpointAllowsHttpsAndLoopbackHttp() throws {
+        let validEndpoints = [
+            "https://sync.example.invalid",
+            "https://sync.example.invalid/",
+            "http://localhost:8787",
+            "http://127.0.0.1:8787/",
+            "http://[::1]:8787",
+        ]
+        for endpoint in validEndpoints {
+            let parsed = try PostgresSyncClient.parseEndpoint(endpoint)
+            #expect(parsed.host != nil)
+        }
+    }
+
+    @Test("PostgresSyncClient.parseEndpoint rejects remote HTTP, non-HTTP schemes, and userinfo URLs")
+    func parseEndpointRejectsInsecureEndpoints() {
+        let invalidEndpoints = [
+            "http://sync.example.invalid",
+            "http://sync.example.invalid:8443/api",
+            "http://127.0.0.1.evil.invalid",
+            "http://localhost.evil.invalid",
+            "ftp://sync.example.invalid",
+            "file:///tmp/sync",
+            "https://user:pass@sync.example.invalid",
+            "https://user@sync.example.invalid",
+            "http://user:pass@localhost:8787",
+            "not-a-url",
+            "",
+            "   ",
+        ]
+        for endpoint in invalidEndpoints {
+            do {
+                _ = try PostgresSyncClient.parseEndpoint(endpoint)
+                Issue.record("Expected PostgresSyncError.invalidEndpoint for \(endpoint)")
+            } catch let error as PostgresSyncError {
+                guard case .invalidEndpoint(let detail) = error else {
+                    Issue.record("Unexpected PostgresSyncError case: \(error)")
+                    continue
+                }
+                #expect(!detail.contains("user:pass"))
+            } catch {
+                Issue.record("Unexpected error type for \(endpoint): \(error)")
+            }
+        }
+    }
+
+    @Test("PostgresSyncClient(baseURL:) and GoogleOAuthPostgresTokenProvider reject insecure URLs before sending requests")
+    func directBaseURLAndGoogleProviderRejectInsecureEndpoints() async throws {
+        actor CountingGoogleTokens: GoogleDriveAccessTokenProviding {
+            var calls = 0
+            func accessToken() async throws -> String {
+                calls += 1
+                return "ya29.secret-google-token"
+            }
+            func forceRefresh() async throws -> String {
+                calls += 1
+                return "ya29.secret-google-token"
+            }
+        }
+
+        let unsafeURLs = [
+            URL(string: "http://sync.example.invalid")!,
+            URL(string: "http://127.0.0.1.evil.invalid")!,
+            URL(string: "ftp://sync.example.invalid")!,
+            URL(string: "https://user:pass@sync.example.invalid")!,
+        ]
+
+        for unsafeURL in unsafeURLs {
+            let transport = MockPostgRESTTransport()
+            let client = PostgresSyncClient(baseURL: unsafeURL, token: "marker-sync-jwt", transport: transport)
+            do {
+                _ = try await client.status()
+                Issue.record("Expected status() to reject \(unsafeURL.absoluteString)")
+            } catch let error as PostgresSyncError {
+                guard case .invalidEndpoint(let detail) = error else {
+                    Issue.record("Unexpected PostgresSyncError: \(error)")
+                    continue
+                }
+                #expect(!detail.contains("user:pass"))
+                #expect(!detail.contains("marker-sync-jwt"))
+            }
+            #expect(transport.recordedRequests.isEmpty)
+
+            let google = CountingGoogleTokens()
+            let provider = GoogleOAuthPostgresTokenProvider(
+                endpoint: unsafeURL,
+                googleTokenProvider: google,
+                transport: transport
+            )
+            do {
+                _ = try await provider.bearerToken(forceRefresh: false)
+                Issue.record("Expected bearerToken() to reject \(unsafeURL.absoluteString)")
+            } catch let error as PostgresSyncError {
+                guard case .invalidEndpoint(let detail) = error else {
+                    Issue.record("Unexpected PostgresSyncError: \(error)")
+                    continue
+                }
+                #expect(!detail.contains("user:pass"))
+                #expect(!detail.contains("ya29.secret-google-token"))
+            }
+            #expect(await google.calls == 0)
+            #expect(transport.recordedRequests.isEmpty)
+        }
+    }
 }

@@ -135,15 +135,8 @@ struct SyncPGConfigCommand: ParsableCommand {
                     try PostgresSyncCredentials.deleteToken(from: keychain)
                 }
                 if let url {
-                    let cleaned = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleaned.isEmpty,
-                          let parsed = URL(string: cleaned),
-                          let scheme = parsed.scheme?.lowercased(),
-                          scheme == "https" || scheme == "http",
-                          parsed.host != nil else {
-                        throw PostgresSyncError.invalidEndpoint(url)
-                    }
-                    config.postgresSyncURL = cleaned
+                    let parsed = try PostgresSyncClient.parseEndpoint(url)
+                    config.postgresSyncURL = parsed.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     try config.save(vaultRoot: store.vaultRoot)
                 }
 

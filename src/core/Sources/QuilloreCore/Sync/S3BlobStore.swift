@@ -389,8 +389,11 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
     }
 
     private static func validate(_ configuration: S3Configuration) throws {
-        if configuration.endpoint.absoluteString.isEmpty || configuration.endpoint.host == nil {
+        if configuration.endpoint.absoluteString.isEmpty {
             throw BlobBackendConfigurationError.missingCredentials(backend: "s3", field: "endpoint")
+        }
+        if let reason = RemoteEndpointValidator.validationError(for: configuration.endpoint) {
+            throw BlobBackendConfigurationError.invalidEndpoint(backend: "s3", reason: reason)
         }
         if configuration.region.isEmpty {
             throw BlobBackendConfigurationError.missingCredentials(backend: "s3", field: "region")

@@ -75,24 +75,7 @@ public sealed class S3BlobClient
 
     internal static Uri ValidateRemoteEndpoint(string endpoint)
     {
-        if (string.IsNullOrWhiteSpace(endpoint))
-            throw new ArgumentException("S3 endpoint is required.", nameof(endpoint));
-
-        var trimmed = endpoint.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
-            throw new ArgumentException("S3 endpoint must be a valid absolute URL.", nameof(endpoint));
-
-        if (!string.IsNullOrEmpty(uri.UserInfo))
-            throw new ArgumentException("S3 endpoint must not contain userinfo credentials.", nameof(endpoint));
-
-        var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var isLocalHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
-
-        if (!isHttps && !isLocalHttp)
-            throw new ArgumentException("S3 endpoint must use HTTPS (http is only permitted for localhost or 127.0.0.1).", nameof(endpoint));
-
+        var uri = EndpointValidator.Validate(endpoint, "S3 endpoint", nameof(endpoint));
         var normalized = uri.ToString().TrimEnd('/') + "/";
         return new Uri(normalized);
     }

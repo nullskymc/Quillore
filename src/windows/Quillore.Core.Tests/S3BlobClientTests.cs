@@ -114,6 +114,7 @@ public sealed class S3BlobClientTests : IDisposable
     [InlineData("https://s3.example.com", "blobs/paper..v2.pdf")]
     [InlineData("http://localhost:9000", "blobs/paper.pdf")]
     [InlineData("http://127.0.0.1:9000", "blobs/paper.pdf")]
+    [InlineData("http://[::1]:9000", "blobs/paper.pdf")]
     public async Task GetObjectAsync_AllowsValidEndpointsAndKeys(string endpoint, string validKey)
     {
         Uri? requestedUri = null;

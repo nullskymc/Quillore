@@ -198,6 +198,7 @@ public sealed class GoogleDriveClientTests : IDisposable
     [InlineData("https://sync.example.com/")]
     [InlineData("http://localhost:8787")]
     [InlineData("http://127.0.0.1:8787/")]
+    [InlineData("http://[::1]:8787")]
     public async Task ExchangeForSyncJwtAsync_AllowsHttpsAndLoopbackHttp(string endpoint)
     {
         var store = CreateStore();

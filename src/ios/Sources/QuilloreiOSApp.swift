@@ -207,7 +207,12 @@ final class LibraryModel {
         }
         var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.postgresSyncURL = cleaned.isEmpty ? nil : cleaned
+        if cleaned.isEmpty {
+            updated.postgresSyncURL = nil
+        } else {
+            let parsed = try PostgresSyncClient.parseEndpoint(cleaned)
+            updated.postgresSyncURL = parsed.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
         try updated.save(vaultRoot: vaultRoot)
         reloadConfig()
     }

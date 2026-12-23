@@ -97,6 +97,9 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     }
 
     public func bearerToken(forceRefresh: Bool) async throws -> String {
+        if let reason = RemoteEndpointValidator.validationError(for: endpoint) {
+            throw PostgresSyncError.invalidEndpoint(reason)
+        }
         if !forceRefresh {
             if !loadedFromStore {
                 loadPersistedJWTIfNeeded()
@@ -481,14 +484,12 @@ public final class PostgresSyncClient: Sendable {
     }
 
     public static func parseEndpoint(_ endpoint: String) throws -> URL {
-        let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: cleaned),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.host != nil else {
-            throw PostgresSyncError.invalidEndpoint(endpoint)
+        switch RemoteEndpointValidator.parse(endpoint) {
+        case .success(let url):
+            return url
+        case .failure(let failure):
+            throw PostgresSyncError.invalidEndpoint(failure.reason)
         }
-        return url
     }
 
     /// Resolves a client for `endpoint`, preferring the user's existing Google Drive OAuth session
@@ -565,6 +566,9 @@ public final class PostgresSyncClient: Sendable {
         path: String,
         body: Body
     ) async throws -> Response {
+        if let reason = RemoteEndpointValidator.validationError(for: baseURL) {
+            throw PostgresSyncError.invalidEndpoint(reason)
+        }
         let url = baseURL.appendingPathComponent(path)
         let encoded = try JSONEncoder().encode(body)
 

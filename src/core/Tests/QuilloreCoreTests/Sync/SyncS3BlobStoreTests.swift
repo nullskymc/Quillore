@@ -136,6 +136,63 @@ final class SyncS3BlobStoreTests: XCTestCase {
         XCTAssertEqual(requests[8].method, "DELETE")
     }
 
+    func testEndpointValidationRejectsInsecureOrUserinfoURLs() {
+        let transport = ScriptedHTTPTransport([])
+        let invalidEndpoints = [
+            URL(string: "http://s3.example.invalid")!,
+            URL(string: "http://127.0.0.1.evil.invalid")!,
+            URL(string: "http://localhost.evil.invalid")!,
+            URL(string: "ftp://s3.example.invalid")!,
+            URL(string: "file:///tmp/blobs")!,
+            URL(string: "https://user:pass@s3.example.invalid")!,
+            URL(string: "https://user@s3.example.invalid")!,
+            URL(string: "http://user:pass@localhost:9000")!,
+        ]
+
+        for endpoint in invalidEndpoints {
+            XCTAssertThrowsError(try S3BlobStore(
+                configuration: S3Configuration(
+                    endpoint: endpoint,
+                    region: "auto",
+                    bucket: "unit-bucket",
+                    accessKeyID: "unit-test-access",
+                    secretAccessKey: "unit-test-secret"
+                ),
+                transport: transport
+            )) { error in
+                guard case BlobBackendConfigurationError.invalidEndpoint(let backend, let reason) = error else {
+                    return XCTFail("Expected invalidEndpoint for \(endpoint), got \(error)")
+                }
+                XCTAssertEqual(backend, "s3")
+                XCTAssertFalse(reason.contains("user:pass"))
+            }
+        }
+        XCTAssertTrue(transport.recorded().isEmpty)
+    }
+
+    func testEndpointValidationAllowsHttpsAndLoopbackHttp() throws {
+        let transport = ScriptedHTTPTransport([])
+        let validEndpoints = [
+            URL(string: "https://s3.example.invalid")!,
+            URL(string: "http://localhost:9000")!,
+            URL(string: "http://127.0.0.1:9000")!,
+            URL(string: "http://[::1]:9000")!,
+        ]
+
+        for endpoint in validEndpoints {
+            _ = try S3BlobStore(
+                configuration: S3Configuration(
+                    endpoint: endpoint,
+                    region: "auto",
+                    bucket: "unit-bucket",
+                    accessKeyID: "unit-test-access",
+                    secretAccessKey: "unit-test-secret"
+                ),
+                transport: transport
+            )
+        }
+    }
+
     private func makeStore(transport: ScriptedHTTPTransport, threshold: Int = 16 * 1024 * 1024) throws -> S3BlobStore {
         try S3BlobStore(
             configuration: S3Configuration(

@@ -683,6 +683,48 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.Equal(3, _host.LastContextMenuItems.Count);
     }
 
+    [Theory]
+    [InlineData("http://sync.example.invalid")]
+    [InlineData("http://127.0.0.1.evil.invalid")]
+    [InlineData("ftp://sync.example.invalid")]
+    [InlineData("https://user:pass@sync.example.invalid")]
+    [InlineData("not-a-url")]
+    public async Task SettingsSaveBlobConfig_RejectsInsecureOrInvalidPostgresSyncURL(string badUrl)
+    {
+        await CallOkAsync("settings.saveBlobConfig", new { postgresSyncURL = "https://valid.example.invalid" });
+
+        var req = JsonSerializer.Serialize(new
+        {
+            id = "req-bad-pg",
+            method = "settings.saveBlobConfig",
+            @params = new { postgresSyncURL = badUrl },
+        });
+        var envelope = await CallRawAsync(req);
+
+        Assert.False(envelope.response.ok);
+        Assert.Equal("invalidFormat", envelope.response.error?.category);
+        Assert.DoesNotContain("user:pass", envelope.response.error?.message ?? "", StringComparison.Ordinal);
+
+        // Previous valid value must remain intact
+        var config = await CallOkAsync("settings.blobConfig");
+        Assert.Equal("https://valid.example.invalid", config.GetProperty("postgresSyncURL").GetString());
+    }
+
+    [Theory]
+    [InlineData("https://sync.example.invalid/", "https://sync.example.invalid")]
+    [InlineData("http://localhost:8787/", "http://localhost:8787")]
+    [InlineData("http://127.0.0.1:8787", "http://127.0.0.1:8787")]
+    [InlineData("http://[::1]:8787/", "http://[::1]:8787")]
+    public async Task SettingsSaveBlobConfig_AllowsValidHttpsAndLoopbackPostgresSyncURL(string inputUrl, string expectedNormalized)
+    {
+        var saved = await CallOkAsync("settings.saveBlobConfig", new { postgresSyncURL = inputUrl });
+        Assert.Equal(expectedNormalized, saved.GetProperty("postgresSyncURL").GetString());
+
+        // Empty or null clears the setting back to null
+        var cleared = await CallOkAsync("settings.saveBlobConfig", new { postgresSyncURL = "" });
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("postgresSyncURL").ValueKind);
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _store = new();

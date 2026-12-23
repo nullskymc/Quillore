@@ -161,6 +161,11 @@ enum BlobSettingsBridge {
             return .failure(LocalizedBridgeError(message: "缓存上限不能为负数", category: "invalidFormat"))
         }
         do {
+            var validatedPgURL = request.postgresSyncURL
+            if let pgURL = validatedPgURL, !pgURL.isEmpty {
+                let parsed = try PostgresSyncClient.parseEndpoint(pgURL)
+                validatedPgURL = parsed.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            }
             let keychain = QuilloreCredentials.production()
             if request.clearPostgresToken {
                 try PostgresSyncCredentials.deleteToken(from: keychain)
@@ -173,7 +178,7 @@ enum BlobSettingsBridge {
                 cachePolicy: policy,
                 maxCacheGB: request.maxCacheGB ?? current.maxCacheGB,
                 localBlobPath: backend == "local" ? request.localBlobPath : nil,
-                postgresSyncURL: request.postgresSyncURL
+                postgresSyncURL: validatedPgURL
             )
             try settings.save(vaultRoot: root)
             return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root)))
