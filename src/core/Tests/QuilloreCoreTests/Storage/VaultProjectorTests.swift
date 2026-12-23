@@ -243,6 +243,14 @@ final class VaultProjectorTests: XCTestCase {
                 """,
                 arguments: [folder]
             )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at
+                ) VALUES ('ATT00001', 'SCOPED01', 'paper.pdf', 'application/pdf', ?, 'present', 1)
+                """,
+                arguments: [folder + "/paper.pdf"]
+            )
         }
 
         let projector = VaultProjector(vaultRoot: root)
@@ -351,7 +359,12 @@ final class VaultProjectorTests: XCTestCase {
         XCTAssertTrue(actualInitial.keys.contains("collections/Systems/2024_Shared_Title-2.pdf"))
 
         let unfiledPath = try XCTUnwrap(actualInitial.keys.first { $0.hasPrefix("collections/_Unfiled/") })
-        let systemsPath = try XCTUnwrap(actualInitial.keys.first { $0.hasPrefix("collections/Systems/") && $0.contains("MULTI001") })
+        let systemsPath = try XCTUnwrap(actualInitial.keys.first {
+            ($0 as NSString).deletingLastPathComponent == "collections/Systems" && $0.contains("MULTI001")
+        })
+        let algorithmsPath = try XCTUnwrap(actualInitial.keys.first {
+            ($0 as NSString).deletingLastPathComponent == "collections/Systems/Algorithms" && $0.contains("MULTI001")
+        })
         let unfiledInodeBefore = try symlinkInode(at: try layout.url(relativePath: unfiledPath))
         let systemsInodeBefore = try symlinkInode(at: try layout.url(relativePath: systemsPath))
 
@@ -369,6 +382,7 @@ final class VaultProjectorTests: XCTestCase {
         XCTAssertEqual(actualAfter, expectedAfter)
         XCTAssertEqual(try symlinkInode(at: try layout.url(relativePath: unfiledPath)), unfiledInodeBefore)
         XCTAssertEqual(try symlinkInode(at: try layout.url(relativePath: systemsPath)), systemsInodeBefore)
+        XCTAssertNil(actualAfter[algorithmsPath])
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: layout.collectionsDirectoryURL.appendingPathComponent("Systems/Algorithms").storagePath

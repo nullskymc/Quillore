@@ -706,7 +706,9 @@ final class AttachmentFileSyncTests: XCTestCase {
         // ITEMKEY1 meta.json is updated to present, while unrelated ITEMKEY2 meta.json stays untouched.
         let item1MetaURL = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY1") + "/meta.json")
         let item1Meta = try String(contentsOf: item1MetaURL, encoding: .utf8)
-        XCTAssertTrue(item1Meta.contains("\"local_state\": \"present\""))
+        let item1MetaObject = try XCTUnwrap(try StableJSON.object(from: item1Meta) as? [String: Any])
+        let item1Attachments = try XCTUnwrap(item1MetaObject["attachments"] as? [[String: Any]])
+        XCTAssertEqual(item1Attachments.first?["local_state"] as? String, "present")
         XCTAssertEqual(try String(contentsOf: item2MetaURL, encoding: .utf8), sentinel)
     }
 
