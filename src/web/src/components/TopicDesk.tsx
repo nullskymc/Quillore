@@ -14,18 +14,20 @@ import {
   DESK_INSPECTOR_RATIO_MIN,
   deskActiveKey,
   deskFilterText,
-  deskInspectorOpen,
+  deskInspectorDrawerMode,
   deskInspectorRatio,
   deskOrderedKeys,
   deskView,
   deskYearFilter,
   focusMode,
   groupBy,
+  isDeskInspectorVisible,
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
   selectedItemKeys,
   selectedTags,
+  setDeskInspectorOpen,
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
@@ -152,7 +154,8 @@ export function TopicDesk(): JSX.Element {
   const currentGroupBy = groupBy.value
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
-  const inspectorOpen = deskInspectorOpen.value
+  const inspectorDrawerMode = deskInspectorDrawerMode.value
+  const inspectorOpen = isDeskInspectorVisible.value
   const inspectorRatio = deskInspectorRatio.value
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -540,13 +543,14 @@ export function TopicDesk(): JSX.Element {
                 <PlusIcon size={14} />
               </IconButton>
 
-              {!inspectorOpen || filteredItems.length === 0 ? (
+              {inspectorDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
                 <IconButton
                   type="button"
                   size="1"
-                  variant="ghost"
-                  color="gray"
-                  aria-pressed={false}
+                  variant={inspectorDrawerMode && inspectorOpen ? "soft" : "ghost"}
+                  color={inspectorDrawerMode && inspectorOpen ? "indigo" : "gray"}
+                  aria-pressed={inspectorOpen}
+                  aria-expanded={inspectorOpen}
                   title={`${t("toggleInspector")} (⌘I)`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
@@ -714,27 +718,38 @@ export function TopicDesk(): JSX.Element {
         </div>
 
         {inspectorOpen && filteredItems.length > 0 ? (
-          <>
-            <PaneResizer
-              className="desk-inspector-resizer"
-              label={t("resizeInspector")}
-              title={t("resizeTitle")}
-              value={Math.round(inspectorRatio * 100)}
-              min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
-              max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
-              step={2}
-              largeStep={8}
-              invertHorizontal
-              valueText={`${Math.round(inspectorRatio * 100)}%`}
-              onChange={(pct) => setDeskInspectorRatio(pct / 100)}
-              onReset={resetDeskInspectorRatio}
-              onPointerDown={startInspectorResize}
-            />
-            <DeskInspector
-              item={activePreviewItem}
-              style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
-            />
-          </>
+          inspectorDrawerMode ? (
+            <>
+              <div
+                className="pane-drawer-backdrop"
+                aria-hidden="true"
+                onClick={() => setDeskInspectorOpen(false)}
+              />
+              <DeskInspector item={activePreviewItem} isDrawer />
+            </>
+          ) : (
+            <>
+              <PaneResizer
+                className="desk-inspector-resizer"
+                label={t("resizeInspector")}
+                title={t("resizeTitle")}
+                value={Math.round(inspectorRatio * 100)}
+                min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
+                max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
+                step={2}
+                largeStep={8}
+                invertHorizontal
+                valueText={`${Math.round(inspectorRatio * 100)}%`}
+                onChange={(pct) => setDeskInspectorRatio(pct / 100)}
+                onReset={resetDeskInspectorRatio}
+                onPointerDown={startInspectorResize}
+              />
+              <DeskInspector
+                item={activePreviewItem}
+                style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+              />
+            </>
+          )
         ) : null}
       </div>
     </main>

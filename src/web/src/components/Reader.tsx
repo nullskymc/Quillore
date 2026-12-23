@@ -1,23 +1,29 @@
 import { Button, IconButton, TextField } from "@radix-ui/themes"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
+import {
+  clampCompanionWidth,
+  getMaxCompanionWidth,
+  isCompanionDrawerContainer,
+} from "../lib/responsive-panes"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
 import {
   COMPANION_WIDTH_MAX,
   COMPANION_WIDTH_MIN,
-  companionOpen,
   companionTab,
   companionWidth,
   focusChild,
   focusedChildKey,
+  isCompanionVisible,
   openCompanionTab,
   outlineSidebarOpen,
   readerPage,
   resetCompanionWidth,
+  setCompanionDrawerMode,
   setCompanionOpen,
   setCompanionWidth,
   setOutlineSidebarOpen,
@@ -82,7 +88,7 @@ function EmptyStudio() {
 export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   const item = studioItem.value
   const pdfState = studioPdfState.value
-  const companion = companionOpen.value
+  const companion = isCompanionVisible.value
   const outlineOpen = outlineSidebarOpen.value
   const findOpen = studioFindOpen.value
   const activeCompTab = companionTab.value
@@ -90,9 +96,33 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   const [editingPage, setEditingPage] = useState(false)
   const [pageDraft, setPageDraft] = useState("1")
   const [resizingCompanion, setResizingCompanion] = useState(false)
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  )
   const pageInputRef = useRef<HTMLInputElement>(null)
   const studioBodyRef = useRef<HTMLDivElement>(null)
-  const currentCompanionWidth = companionWidth.value
+  const isCompanionDrawer = isCompanionDrawerContainer(containerWidth)
+  const currentCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
+
+  useLayoutEffect(() => {
+    const syncContainerWidth = () => {
+      const measured = studioBodyRef.current?.getBoundingClientRect().width
+      const next = Math.round(measured && measured > 0 ? measured : window.innerWidth)
+      setContainerWidth((prev) => (prev === next ? prev : next))
+      setCompanionDrawerMode(isCompanionDrawerContainer(next))
+    }
+    syncContainerWidth()
+    window.addEventListener("resize", syncContainerWidth)
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== "undefined" && studioBodyRef.current) {
+      observer = new ResizeObserver(syncContainerWidth)
+      observer.observe(studioBodyRef.current)
+    }
+    return () => {
+      window.removeEventListener("resize", syncContainerWidth)
+      observer?.disconnect()
+    }
+  }, [])
 
   useEffect(() => {
     if (!standalone) return
@@ -530,9 +560,10 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           <IconButton
             type="button"
             size="1"
-            variant="ghost"
-            color="gray"
+            variant={isCompanionDrawer && companion ? "soft" : "ghost"}
+            color={isCompanionDrawer && companion ? "indigo" : "gray"}
             aria-pressed={companion}
+            aria-expanded={companion}
             title={t("companionToggle")}
             aria-label={t("companionToggle")}
             onClick={toggleCompanionPane}
@@ -554,7 +585,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <NoPdfStudioStage item={item} />
           )}
         </div>
-        {item && companion ? (
+        {item && companion && !isCompanionDrawer ? (
           <PaneResizer
             className="companion-resizer"
             active={resizingCompanion}
@@ -562,21 +593,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             title={t("resizeTitle")}
             value={currentCompanionWidth}
             min={COMPANION_WIDTH_MIN}
-            max={
-              studioBodyRef.current
-                ? Math.max(
-                    COMPANION_WIDTH_MIN,
-                    Math.min(COMPANION_WIDTH_MAX, Math.round(studioBodyRef.current.getBoundingClientRect().width * 0.68)),
-                  )
-                : COMPANION_WIDTH_MAX
-            }
+            max={getMaxCompanionWidth(containerWidth)}
             getMax={() => {
               const body = studioBodyRef.current
               if (!body) return COMPANION_WIDTH_MAX
-              return Math.max(
-                COMPANION_WIDTH_MIN,
-                Math.min(COMPANION_WIDTH_MAX, Math.round(body.getBoundingClientRect().width * 0.68)),
-              )
+              return getMaxCompanionWidth(body.getBoundingClientRect().width)
             }}
             step={16}
             largeStep={64}
@@ -591,10 +612,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               target.setPointerCapture(event.pointerId)
               setResizingCompanion(true)
               const rect = body.getBoundingClientRect()
-              const maxAllowed = Math.max(
-                COMPANION_WIDTH_MIN,
-                Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
-              )
+              const maxAllowed = getMaxCompanionWidth(rect.width)
               const onMove = (moveEvent: PointerEvent) => {
                 const next = Math.min(maxAllowed, Math.max(COMPANION_WIDTH_MIN, rect.right - moveEvent.clientX))
                 setCompanionWidth(next)
@@ -611,11 +629,18 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             }}
           />
         ) : null}
+        {item && companion && isCompanionDrawer ? (
+          <div
+            className="pane-drawer-backdrop"
+            aria-hidden="true"
+            onClick={() => setCompanionOpen(false)}
+          />
+        ) : null}
         {item ? (
           <PaneErrorBoundary
             key={item.key}
             paneName="CompanionPane"
-            className="companion-pane"
+            className={isCompanionDrawer ? "companion-pane is-drawer" : "companion-pane"}
             style={{ width: `${currentCompanionWidth}px` }}
           >
             <CompanionPane
@@ -623,6 +648,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               attachmentKey={activePdf?.key ?? null}
               currentPage={pdfReady ? pdfState.currentPage : null}
               width={currentCompanionWidth}
+              isDrawer={isCompanionDrawer}
               onJumpPage={jumpPage}
               onFocusAnnotation={focusAnnotation}
             />

@@ -13,12 +13,25 @@ export type { SortBy }
 // signal below is scoped to a single window. A reader window shows exactly one
 // paper (`studioItemKey`); the main window never opens a reader in place.
 
-export const SIDEBAR_WIDTH_DEFAULT = 256
-export const SIDEBAR_WIDTH_MIN = 200
-export const SIDEBAR_WIDTH_MAX = 380
-export const COMPANION_WIDTH_DEFAULT = 480
-export const COMPANION_WIDTH_MIN = 340
-export const COMPANION_WIDTH_MAX = 960
+import {
+  COMPANION_WIDTH_DEFAULT,
+  COMPANION_WIDTH_MAX,
+  COMPANION_WIDTH_MIN,
+  isCompanionDrawerContainer,
+  isDeskInspectorDrawerViewport,
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+} from "./lib/responsive-panes"
+
+export {
+  COMPANION_WIDTH_DEFAULT,
+  COMPANION_WIDTH_MAX,
+  COMPANION_WIDTH_MIN,
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+}
 
 function readClampedInt(key: string, min: number, max: number): number | null {
   try {
@@ -84,6 +97,13 @@ export const noteEditorMode = signal<NoteEditorMode>(
   readEnum("quillore.noteEditorMode", ["read", "split", "write"], "read"),
 )
 export const companionOpen = signal<boolean>(readBool("quillore.companionOpen", true))
+export const companionDrawerMode = signal<boolean>(
+  typeof window !== "undefined" ? isCompanionDrawerContainer(window.innerWidth) : false,
+)
+export const companionDrawerOpen = signal<boolean>(false)
+export const isCompanionVisible = computed<boolean>(() =>
+  companionDrawerMode.value ? companionDrawerOpen.value : companionOpen.value,
+)
 export const outlineSidebarOpen = signal<boolean>(readBool("quillore.outlineSidebarOpen", false))
 export const studioFindOpen = signal(false)
 export const externalDragActive = signal<{
@@ -116,13 +136,25 @@ export const DEFAULT_STUDIO_PDF_STATE: StudioPdfState = {
 
 export const studioPdfState = signal<StudioPdfState>(DEFAULT_STUDIO_PDF_STATE)
 
+export function setCompanionDrawerMode(narrow: boolean): void {
+  if (companionDrawerMode.value === narrow) return
+  batch(() => {
+    companionDrawerMode.value = narrow
+    if (narrow) companionDrawerOpen.value = false
+  })
+}
+
 export function setCompanionOpen(next: boolean): void {
+  if (companionDrawerMode.value) {
+    companionDrawerOpen.value = next
+    return
+  }
   companionOpen.value = next
   writeStorage("quillore.companionOpen", next ? "true" : "false")
 }
 
 export function toggleCompanionPane(): void {
-  setCompanionOpen(!companionOpen.value)
+  setCompanionOpen(!isCompanionVisible.value)
 }
 
 export function setCompanionWidth(width: number): void {
@@ -194,6 +226,13 @@ export const deskView = signal<DeskView>(readEnum("quillore.deskView", ["list", 
 export const groupBy = signal<GroupByMode>(readEnum("quillore.groupBy", ["none", "year", "tag"], "none"))
 export const companionTab = signal<CompanionTab>("notes")
 export const deskInspectorOpen = signal<boolean>(readBool("quillore.deskInspectorOpen", true))
+export const deskInspectorDrawerMode = signal<boolean>(
+  typeof window !== "undefined" ? isDeskInspectorDrawerViewport(window.innerWidth) : false,
+)
+export const deskInspectorDrawerOpen = signal<boolean>(false)
+export const isDeskInspectorVisible = computed<boolean>(() =>
+  deskInspectorDrawerMode.value ? deskInspectorDrawerOpen.value : deskInspectorOpen.value,
+)
 export const deskInspectorRatio = signal<number>(
   readClampedFloat("quillore.deskInspectorRatio", DESK_INSPECTOR_RATIO_MIN, DESK_INSPECTOR_RATIO_MAX) ??
     DESK_INSPECTOR_RATIO_DEFAULT,
@@ -209,13 +248,25 @@ export const deskYearFilter = signal<number | null>(null)
 export const selectedItemKeys = signal<string[]>([])
 const lastClickedItemKey = signal<string | null>(null)
 
-function setDeskInspectorOpen(next: boolean): void {
+export function setDeskInspectorDrawerMode(narrow: boolean): void {
+  if (deskInspectorDrawerMode.value === narrow) return
+  batch(() => {
+    deskInspectorDrawerMode.value = narrow
+    if (narrow) deskInspectorDrawerOpen.value = false
+  })
+}
+
+export function setDeskInspectorOpen(next: boolean): void {
+  if (deskInspectorDrawerMode.value) {
+    deskInspectorDrawerOpen.value = next
+    return
+  }
   deskInspectorOpen.value = next
   writeStorage("quillore.deskInspectorOpen", next ? "true" : "false")
 }
 
 export function toggleDeskInspector(): void {
-  setDeskInspectorOpen(!deskInspectorOpen.value)
+  setDeskInspectorOpen(!isDeskInspectorVisible.value)
 }
 
 export function setDeskInspectorRatio(ratio: number): void {

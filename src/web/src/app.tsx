@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
   callBridge,
@@ -28,6 +28,11 @@ import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { invokePdfController } from "./lib/pdfController"
+import {
+  clampSidebarWidth,
+  getMaxSidebarWidth,
+  isDeskInspectorDrawerViewport,
+} from "./lib/responsive-panes"
 import { libraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -35,16 +40,20 @@ import {
   clearDeskSelection,
   closeSettings,
   commandPaletteOpen,
-  companionOpen,
+  companionDrawerMode,
+  companionDrawerOpen,
   companionTab,
   conflictsModalOpen,
   deskActiveKey,
+  deskInspectorDrawerMode,
+  deskInspectorDrawerOpen,
   deskOrderedKeys,
   enterStudio,
   externalDragActive,
   flushPendingDeepLink,
   focusMode,
   ingestJobs,
+  isCompanionVisible,
   openCompanionTab,
   openItemInNewWindow,
   openSettings,
@@ -53,12 +62,13 @@ import {
   selectedCollectionKey,
   selectedItemKeys,
   setCompanionOpen,
+  setDeskInspectorDrawerMode,
+  setDeskInspectorOpen,
   setDeskView,
   setOutlineSidebarOpen,
   setSidebarWidth,
   settingsOpen,
   SIDEBAR_WIDTH_DEFAULT,
-  SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   sidebarWidth,
   standaloneMode,
@@ -131,7 +141,7 @@ function triggerShortcutKey(key: string): boolean {
       return true
     }
     if (key === "i") {
-      if (companionOpen.value && companionTab.value === "overview") {
+      if (isCompanionVisible.value && companionTab.value === "overview") {
         setCompanionOpen(false)
       } else {
         openCompanionTab("overview")
@@ -197,6 +207,19 @@ function onKeyDown(event: KeyboardEvent): void {
       openItemInNewWindow(key)
     }
     return
+  }
+  if (event.key === "Escape" && !typingIn(event.target) && !commandPaletteOpen.value && !conflictsModalOpen.value) {
+    if (standaloneMode.value) {
+      if (companionDrawerMode.value && companionDrawerOpen.value) {
+        event.preventDefault()
+        setCompanionOpen(false)
+        return
+      }
+    } else if (deskInspectorDrawerMode.value && deskInspectorDrawerOpen.value) {
+      event.preventDefault()
+      setDeskInspectorOpen(false)
+      return
+    }
   }
   if (!standaloneMode.value && !typingIn(event.target)) {
     if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
@@ -406,6 +429,9 @@ export function App() {
   }, [phase, gate, preview])
 
   const appRef = useRef<HTMLDivElement>(null)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  )
   const [resizingPane, setResizingPane] = useState<"sidebar" | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const [ReaderMod, setReaderMod] = useState<typeof ReaderComponent | null>(null)
@@ -413,6 +439,27 @@ export function App() {
   const [readerImportAttempt, setReaderImportAttempt] = useState(0)
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  useLayoutEffect(() => {
+    const syncWidth = () => {
+      const next = Math.round(window.innerWidth)
+      setViewportWidth((prev) => (prev === next ? prev : next))
+      if (!startupInfo.standalone) {
+        setDeskInspectorDrawerMode(isDeskInspectorDrawerViewport(next))
+      }
+    }
+    syncWidth()
+    window.addEventListener("resize", syncWidth)
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== "undefined" && appRef.current) {
+      observer = new ResizeObserver(syncWidth)
+      observer.observe(appRef.current)
+    }
+    return () => {
+      window.removeEventListener("resize", syncWidth)
+      observer?.disconnect()
+    }
+  }, [])
 
   const settingsVisible = settingsOpen.value
 
@@ -443,14 +490,15 @@ export function App() {
     const root = appRef.current
     const startX = event.clientX
     const sidebarEl = root?.querySelector(".sidebar") as HTMLElement | null
-    const startSidebar = sidebarWidth.value ?? (sidebarEl ? Math.round(sidebarEl.getBoundingClientRect().width) : SIDEBAR_WIDTH_DEFAULT)
+    const clampedStart = clampSidebarWidth(sidebarWidth.value, window.innerWidth)
+    const startSidebar =
+      clampedStart ?? (sidebarEl ? Math.round(sidebarEl.getBoundingClientRect().width) : SIDEBAR_WIDTH_DEFAULT)
     setResizingPane("sidebar")
     document.body.style.cursor = "col-resize"
 
     const onMove = (moveEvent: PointerEvent) => {
       const delta = moveEvent.clientX - startX
-      const viewportW = window.innerWidth
-      const maxAllowed = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, viewportW - 480))
+      const maxAllowed = getMaxSidebarWidth(window.innerWidth)
       setSidebarWidth(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
     }
 
@@ -514,11 +562,12 @@ export function App() {
       .filter(Boolean)
       .join(" ")
 
+    const effectiveSidebarWidth = clampSidebarWidth(sidebarWidth.value, viewportWidth)
     const appStyle: Record<string, string> = {}
-    if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
+    if (effectiveSidebarWidth !== null) appStyle["--sidebar-w"] = `${effectiveSidebarWidth}px`
 
-    const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
-    const getSidebarMax = () => Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, window.innerWidth - 480))
+    const currentSidebarWidth = effectiveSidebarWidth ?? SIDEBAR_WIDTH_DEFAULT
+    const getSidebarMax = () => getMaxSidebarWidth(window.innerWidth)
 
     shell = (
       <>

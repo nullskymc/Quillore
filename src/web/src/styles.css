@@ -787,7 +787,13 @@ button.disclosure:hover { color: var(--text); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app, .chev, .segment, .icon-btn, .tool-btn { transition: none; }
+  .app, .chev, .segment, .icon-btn, .tool-btn,
+  .desk-inspector.is-drawer,
+  .companion-pane.is-drawer,
+  .pane-drawer-backdrop {
+    transition: none;
+    animation: none;
+  }
   ::view-transition-old(root),
   ::view-transition-new(root) { animation: none; }
 }
@@ -1352,15 +1358,15 @@ button.disclosure:hover { color: var(--text); }
 
 .desk-header {
   flex: none;
-  height: var(--bar-h);
+  min-height: var(--bar-h);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 14px;
+  gap: 6px 10px;
+  padding: 8px 14px;
   border-bottom: 0.5px solid var(--hairline);
   background: var(--list);
-  overflow: hidden;
 }
 .desk-header.traffic-pad {
   padding-left: 84px;
@@ -1373,7 +1379,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
+  min-width: 120px;
   flex: 1 1 auto;
   overflow: hidden;
 }
@@ -1398,10 +1404,24 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 
 .desk-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 5px;
   min-width: 0;
   flex: 0 1 auto;
+}
+.desk-controls > :not(.desk-search) {
+  flex: 0 0 auto;
+}
+@media (max-width: 900px) {
+  .desk-controls {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+  .desk-controls .desk-search {
+    max-width: none;
+  }
 }
 .desk-search {
   display: inline-flex;
@@ -1859,8 +1879,43 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   line-height: 1.58;
   user-select: text;
 }
+@keyframes pane-drawer-slide-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+@keyframes pane-drawer-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.pane-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-overlay);
+  background: rgba(0, 0, 0, 0.24);
+  animation: pane-drawer-backdrop-in var(--dur-fast) var(--ease-enter-snappy);
+}
+.desk-inspector.is-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-popover);
+  width: min(440px, calc(100% - 36px));
+  min-width: 0;
+  max-width: calc(100% - 24px);
+  border-left: 0.5px solid var(--hairline-strong);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.14);
+  animation: pane-drawer-slide-in var(--dur-moderate) var(--ease-enter-snappy);
+}
 @media (max-width: 1060px) {
-  .desk-inspector,
   .desk-inspector-resizer {
     display: none;
   }
@@ -2534,6 +2589,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--hover);
 }
 .studio-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2624,12 +2680,62 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   background: var(--bg);
   overflow: hidden;
 }
+.companion-pane.is-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-popover);
+  min-width: 0;
+  max-width: 68%;
+  border-left: 0.5px solid var(--hairline-strong);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.14);
+  animation: pane-drawer-slide-in var(--dur-moderate) var(--ease-enter-snappy);
+}
 .companion-tabs {
   flex: none;
   display: flex;
   align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 0.5px solid var(--hairline);
+}
+.companion-drawer-close {
+  margin-left: auto;
+  flex: none;
+}
+@media (max-width: 900px) {
+  .companion-resizer {
+    display: none;
+  }
+  .studio-topbar {
+    height: auto;
+    min-height: 44px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+    padding: 6px 12px 6px 84px;
+  }
+  :root[data-fullscreen="true"] .studio-topbar {
+    padding-left: 14px;
+  }
+  .studio-top-left {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+  .studio-top-center {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .studio-top-right {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: auto;
+  }
 }
 .companion-count {
   font-size: 11px;
