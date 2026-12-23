@@ -5,17 +5,23 @@ import { t } from "../i18n"
 import { childCollections, collectionPath, tagHue } from "../library"
 import type { Collection, LibraryItem } from "../types"
 import { CloseIcon, PlusIcon } from "./Icons"
+import { usePopoverFocusRestore } from "./popover-focus"
 import "./editing.css"
 
 export function CollectionEditor({ item }: { item: LibraryItem }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
   const box = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const { suppressNextRestore } = usePopoverFocusRestore(open, triggerRef)
 
   useEffect(() => {
     if (!open) return
     const close = (event: PointerEvent) => {
-      if (box.current && event.target instanceof Node && !box.current.contains(event.target)) setOpen(false)
+      if (box.current && event.target instanceof Node && !box.current.contains(event.target)) {
+        suppressNextRestore()
+        setOpen(false)
+      }
     }
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false)
@@ -26,7 +32,7 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
       document.removeEventListener("pointerdown", close)
       window.removeEventListener("keydown", onKey)
     }
-  }, [open])
+  }, [open, suppressNextRestore])
 
   return (
     <div>
@@ -42,6 +48,7 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
           </span>
         ))}
         <button
+          ref={triggerRef}
           type="button"
           className="chip chip-add"
           aria-label={t("addCollectionAria")}
@@ -130,13 +137,18 @@ export function TagEditor({ item }: { item: LibraryItem }) {
   const [open, setOpen] = useState(false)
   const [text, setText] = useState("")
   const box = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const { suppressNextRestore } = usePopoverFocusRestore(open, triggerRef)
   const query = text.trim().toLowerCase()
   const suggestions = knownTags().filter((tag) => !item.tags.includes(tag) && (!query || tag.toLowerCase().includes(query))).slice(0, 8)
 
   useEffect(() => {
     if (!open) return
     const close = (event: PointerEvent) => {
-      if (box.current && event.target instanceof Node && !box.current.contains(event.target)) setOpen(false)
+      if (box.current && event.target instanceof Node && !box.current.contains(event.target)) {
+        suppressNextRestore()
+        setOpen(false)
+      }
     }
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false)
@@ -147,7 +159,7 @@ export function TagEditor({ item }: { item: LibraryItem }) {
       document.removeEventListener("pointerdown", close)
       window.removeEventListener("keydown", onKey)
     }
-  }, [open])
+  }, [open, suppressNextRestore])
 
   const commit = (value: string) => {
     addItemTag(item.key, value)
@@ -169,6 +181,7 @@ export function TagEditor({ item }: { item: LibraryItem }) {
           </span>
         ))}
         <button
+          ref={triggerRef}
           type="button"
           className="chip chip-add tag-add"
           aria-label={t("addTagAria")}
