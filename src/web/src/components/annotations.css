@@ -202,6 +202,7 @@
 /* PDF.js fallback stage (Windows, Linux, mobile, headless). The native macOS
    .pdf-native-stage above is untouched. */
 .pdf-js-stage {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -213,28 +214,23 @@
   background: var(--list);
 }
 
-.pdf-js-toolbar {
-  position: sticky;
-  top: 0;
+.pdf-js-highlight-bar {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: var(--z-sticky);
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--list);
-  border-bottom: 1px solid var(--hairline-strong);
-  font-size: 12px;
-  color: var(--text-2);
-  user-select: none;
-}
-
-.pdf-js-toolbar-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  background: var(--reader, var(--list));
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  font-size: 12px;
+  color: var(--text);
+  user-select: none;
 }
 
 .pdf-js-btn {
@@ -261,43 +257,6 @@
 .pdf-js-btn:disabled {
   opacity: 0.45;
   cursor: default;
-}
-
-.pdf-js-page-jump {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-page-input {
-  width: 42px;
-  padding: 2px 5px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius-1);
-  background: var(--reader);
-  color: var(--text);
-  font: inherit;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-page-total,
-.pdf-js-zoom-readout,
-.pdf-js-find-count {
-  min-width: 38px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-find-input {
-  width: 150px;
-  padding: 3px 8px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius-2);
-  background: var(--reader);
-  color: var(--text);
-  font: inherit;
 }
 
 .pdf-js-swatch-group {

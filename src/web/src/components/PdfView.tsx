@@ -283,6 +283,7 @@ export function PdfView({
   const [findText, setFindText] = useState("")
   const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
   const findInputRef = useRef<HTMLInputElement>(null)
+  const pdfJsFindStepperRef = useRef<((direction: "next" | "prev") => void) | null>(null)
   const demo = downloadDemo()
   const revision = vaultRevision.value
   const occluded =
@@ -538,7 +539,6 @@ export function PdfView({
   }, [pendingAnnotationKey.value, attachment?.key, phase])
 
   useEffect(() => {
-    if (usePdfJs) return
     const onOpenFind = () => {
       studioFindOpen.value = true
       requestAnimationFrame(() => {
@@ -548,7 +548,7 @@ export function PdfView({
     }
     window.addEventListener("quillore:pdf-find", onOpenFind)
     return () => window.removeEventListener("quillore:pdf-find", onOpenFind)
-  }, [usePdfJs])
+  }, [])
 
   useEffect(() => {
     studioFindOpen.value = false
@@ -591,7 +591,12 @@ export function PdfView({
   }, [nativePdfActive, findOpen, findText, findResult])
 
   function stepFind(direction: "next" | "prev") {
-    if (!nativePdfActive || !findText.trim()) return
+    if (!findText.trim()) return
+    if (usePdfJs) {
+      pdfJsFindStepperRef.current?.(direction)
+      return
+    }
+    if (!nativePdfActive) return
     void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
       .then((res) => {
         if (res && typeof res === "object") {
@@ -724,7 +729,7 @@ export function PdfView({
   return (
     <div className="pdf-view">
       {notice ? <div className="pdf-inline-notice" role="alert">{notice}</div> : null}
-      {!usePdfJs && findOpen ? (
+      {findOpen ? (
         <div className="pdf-find-bar" role="search">
           <TextField.Root
             ref={findInputRef}
@@ -825,7 +830,7 @@ export function PdfView({
                 parentItemKey={item.key}
                 initialPage={initialPage ?? readerPage.value ?? 1}
                 scale={studioPdfState.value.scale}
-                findQuery={findText}
+                findQuery={findOpen ? findText : ""}
                 annotations={annotations.value}
                 highlightColor={color}
                 outlineOpen={outlineOpen}
@@ -834,6 +839,9 @@ export function PdfView({
                   studioPdfState.value = { ...next, phase: "ready" }
                 }}
                 onFindResult={setFindResult}
+                onRegisterFindStepper={(stepper) => {
+                  pdfJsFindStepperRef.current = stepper
+                }}
               />
             </PaneErrorBoundary>
           ) : (
