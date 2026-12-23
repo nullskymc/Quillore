@@ -123,12 +123,14 @@ interface Block {
 }
 
 export class MarkdownView {
+  readonly root: HTMLElement
   private raw = ""
   private lastLocale = ""
   private blocks: Block[] = []
   private disposed = false
 
-  constructor(readonly root: HTMLElement) {
+  constructor(root: HTMLElement) {
+    this.root = root
     root.classList.add("md")
   }
 
