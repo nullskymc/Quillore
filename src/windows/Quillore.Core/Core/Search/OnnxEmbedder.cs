@@ -12,6 +12,15 @@ internal interface ITextEmbedder : IDisposable
     float[] Embed(string text, EmbeddingPurpose purpose);
 }
 
+internal interface IOnnxInferenceRunner : IDisposable
+{
+    float[] RunAndExtract(
+        IReadOnlyCollection<NamedOnnxValue> inputs,
+        IReadOnlyCollection<string> outputNames,
+        string outputName,
+        int lastTokenIndex);
+}
+
 /// <summary>
 /// On-demand Qwen3-Embedding ONNX Runtime runner with DirectML GPU acceleration and automatic CPU fallback.
 /// Serializes <see cref="InferenceSession.Run"/> calls for DirectML thread safety.
@@ -19,10 +28,11 @@ internal interface ITextEmbedder : IDisposable
 public sealed class OnnxEmbedder : ITextEmbedder
 {
     public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
-    public string ExecutionProvider { get; }
+    public string ExecutionProvider => _executionProvider;
     public int Dimension { get; }
 
     private readonly object _inferLock = new();
+    private readonly string _modelPath;
     private readonly QwenBpeTokenizer _tokenizer;
     private readonly bool _inputsAreInt32;
     private readonly int? _fixedSequenceLength;
@@ -30,11 +40,14 @@ public sealed class OnnxEmbedder : ITextEmbedder
     private readonly string _outputName;
     private readonly string[] _outputNames;
     private readonly List<NamedOnnxValue> _emptyPastKvInputs;
-    private InferenceSession? _session;
+    private readonly Func<string, IOnnxInferenceRunner> _cpuSessionFactory;
+    private IOnnxInferenceRunner? _session;
+    private volatile string _executionProvider;
     private bool _disposed;
 
-    private OnnxEmbedder(
-        InferenceSession session,
+    internal OnnxEmbedder(
+        IOnnxInferenceRunner session,
+        string modelPath,
         QwenBpeTokenizer tokenizer,
         string executionProvider,
         int dimension,
@@ -42,11 +55,13 @@ public sealed class OnnxEmbedder : ITextEmbedder
         int? fixedSequenceLength,
         bool hasPositionIds,
         string outputName,
-        List<NamedOnnxValue> emptyPastKvInputs)
+        List<NamedOnnxValue> emptyPastKvInputs,
+        Func<string, IOnnxInferenceRunner>? cpuSessionFactory = null)
     {
         _session = session;
+        _modelPath = modelPath;
         _tokenizer = tokenizer;
-        ExecutionProvider = executionProvider;
+        _executionProvider = executionProvider;
         Dimension = dimension;
         _inputsAreInt32 = inputsAreInt32;
         _fixedSequenceLength = fixedSequenceLength;
@@ -54,6 +69,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
         _outputName = outputName;
         _outputNames = new[] { outputName };
         _emptyPastKvInputs = emptyPastKvInputs;
+        _cpuSessionFactory = cpuSessionFactory ?? (path => new InferenceSessionRunner(CreateCpuSession(path)));
     }
 
     public static OnnxEmbedder Load(string modelDir)
@@ -119,7 +135,8 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
 
             return new OnnxEmbedder(
-                session,
+                new InferenceSessionRunner(session),
+                modelPath,
                 tokenizer,
                 ep,
                 dimension,
@@ -185,11 +202,24 @@ public sealed class OnnxEmbedder : ITextEmbedder
             {
                 throw new ObjectDisposedException(nameof(OnnxEmbedder));
             }
-            using var results = _session.Run(inputs, _outputNames);
-            var outputValue = results.FirstOrDefault(r => r.Name == _outputName)
-                ?? results.FirstOrDefault()
-                ?? throw new InvalidOperationException("ONNX model returned no output tensor.");
-            vector = ExtractPooledVector(outputValue, prepared.LastTokenIndex);
+            try
+            {
+                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+            }
+            catch (Exception) when (string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal))
+            {
+                // Runtime DirectML failure (e.g. GPU driver reset, TDR, or VRAM exhaustion):
+                // dispose the failed session, rebuild on CPU, and retry inference once.
+                var failedSession = _session;
+                _session = null;
+                try { failedSession.Dispose(); } catch { }
+
+                var cpuSession = _cpuSessionFactory(_modelPath);
+                _session = cpuSession;
+                _executionProvider = "CPU";
+
+                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+            }
         }
 
         return VectorMath.L2Normalize(vector);
@@ -230,13 +260,43 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
         }
 
+        return (CreateCpuSession(modelPath), "CPU");
+    }
+
+    private static InferenceSession CreateCpuSession(string modelPath)
+    {
         using var cpuOptions = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             EnableMemoryPattern = true,
             IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 8),
         };
-        return (new InferenceSession(modelPath, cpuOptions), "CPU");
+        return new InferenceSession(modelPath, cpuOptions);
+    }
+
+    private sealed class InferenceSessionRunner : IOnnxInferenceRunner
+    {
+        private readonly InferenceSession _session;
+
+        public InferenceSessionRunner(InferenceSession session)
+        {
+            _session = session;
+        }
+
+        public float[] RunAndExtract(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            int lastTokenIndex)
+        {
+            using var results = _session.Run(inputs, outputNames);
+            var outputValue = results.FirstOrDefault(r => r.Name == outputName)
+                ?? results.FirstOrDefault()
+                ?? throw new InvalidOperationException("ONNX model returned no output tensor.");
+            return ExtractPooledVector(outputValue, lastTokenIndex);
+        }
+
+        public void Dispose() => _session.Dispose();
     }
 
     private static List<NamedOnnxValue> BuildEmptyPastKvInputs(IReadOnlyDictionary<string, NodeMetadata> inputMeta)
@@ -269,7 +329,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
         return list;
     }
 
-    private float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
+    private static float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
     {
         if (outputValue.ElementType == TensorElementType.Float16)
         {
