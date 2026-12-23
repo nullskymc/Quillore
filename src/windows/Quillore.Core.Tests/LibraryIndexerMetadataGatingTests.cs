@@ -850,15 +850,19 @@ ORDER BY i.updated_at DESC, a.zotero_key";
         Assert.Equal(pdfCount, beforeHashedFiles);
         Assert.Equal((long)pdfCount * basePdfBytes.Length, beforeHashedBytes);
         Assert.True(beforeHashedBytes >= 50L * 1024 * 1024);
+        Assert.Equal(pdfCount + 1, beforeSyncRootLocks);
 
+        // Assert deterministic work-avoidance guarantees (0 SHA-256 reads, 0 embeds, all PDFs skipped).
+        // Wall-clock timings are logged above for diagnostic comparison rather than asserted, because
+        // IndexLibraryAsync schedules via Task.Run and is subject to threadpool/I/O contention from
+        // parallel xUnit tests on shared CI runners (see HostIoBenchmarkTests).
         Assert.Equal(0, afterHashedFiles);
         Assert.Equal(0, afterHashedBytes);
         Assert.Equal(0, embedder.EmbedCallCount);
         Assert.Equal(0, afterSummary.indexed);
         Assert.Equal(pdfCount, afterSummary.skipped);
         Assert.Equal(0, afterSummary.failed);
-        Assert.True(
-            afterSw.Elapsed.TotalMilliseconds < beforeSw.Elapsed.TotalMilliseconds,
-            $"Expected AFTER ({afterSw.Elapsed.TotalMilliseconds:F2} ms) to beat BEFORE ({beforeSw.Elapsed.TotalMilliseconds:F2} ms).");
+        Assert.Equal(pdfCount, afterSummary.total);
+        Assert.False(afterSummary.cancelled);
     }
 }
