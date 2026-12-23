@@ -284,7 +284,7 @@ public struct AnnotationStore: Sendable {
     }
 
     public init(vaultRoot: URL, notifier: (any VaultChangeNotifying)? = nil) throws {
-        self.library = try LibraryStore(vaultRoot: vaultRoot)
+        self.library = try LibraryStore.shared(vaultRoot: vaultRoot)
         self.notifier = notifier ?? VaultChangeNotifier.shared
     }
 

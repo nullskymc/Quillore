@@ -27,7 +27,7 @@ public enum PostgresMetadataSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let deviceID = try loadOrCreateDeviceID(store: store)
         var cursor = try loadLastSeq(store: store)
         var pulled = BlobMetadataPullCounts()
@@ -100,7 +100,7 @@ public enum PostgresMetadataSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let deviceID = try loadOrCreateDeviceID(store: store)
         var lastSeq = try loadLastSeq(store: store)
 

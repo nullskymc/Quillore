@@ -73,7 +73,7 @@ public enum AttachmentFileSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         var report = AttachmentFileSyncReport()
         var changed = Set<String>()
         var mutated = false

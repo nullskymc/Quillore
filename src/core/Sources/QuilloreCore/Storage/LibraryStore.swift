@@ -25,6 +25,23 @@ public final class LibraryStore: Sendable {
     public let database: DatabaseStore
     public let vaultRoot: URL
 
+    /// Returns a process-wide cached `LibraryStore` for `vaultRoot`, keyed by standardized path
+    /// and `.quillore/library.sqlite`'s `systemFileNumber`. Reopens automatically if the database
+    /// file is replaced or deleted on disk.
+    public static func shared(vaultRoot: URL) throws -> LibraryStore {
+        try LibraryStoreCache.shared.store(for: vaultRoot)
+    }
+
+    /// Evicts any cached `LibraryStore` entry for `vaultRoot`.
+    public static func evictCached(vaultRoot: URL) {
+        LibraryStoreCache.shared.evict(vaultRoot: vaultRoot)
+    }
+
+    /// Evicts all cached `LibraryStore` entries.
+    public static func evictAllCached() {
+        LibraryStoreCache.shared.evictAll()
+    }
+
     public init(vaultRoot: URL) throws {
         self.vaultRoot = vaultRoot
         let databaseURL = vaultRoot
@@ -417,5 +434,63 @@ enum ZoteroVenue {
             }
         }
         return nil
+    }
+}
+
+private final class LibraryStoreCache: @unchecked Sendable {
+    static let shared = LibraryStoreCache()
+
+    private struct Entry {
+        let fileNumber: UInt64?
+        let store: LibraryStore
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func store(for vaultRoot: URL) throws -> LibraryStore {
+        let normalizedPath = LibraryStorePath.normalized(vaultRoot)
+        let normalizedURL = URL(fileURLWithPath: normalizedPath, isDirectory: true)
+        let databaseURL = normalizedURL
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+
+        return try lock.withLock {
+            let currentFileNumber = Self.systemFileNumber(at: databaseURL)
+            if let currentFileNumber,
+               let existing = entries[normalizedPath],
+               existing.fileNumber == currentFileNumber {
+                return existing.store
+            }
+
+            entries.removeValue(forKey: normalizedPath)
+            let opened = try LibraryStore(vaultRoot: normalizedURL)
+            let openedFileNumber = Self.systemFileNumber(at: databaseURL)
+            entries[normalizedPath] = Entry(fileNumber: openedFileNumber, store: opened)
+            return opened
+        }
+    }
+
+    func evict(vaultRoot: URL) {
+        let normalizedPath = LibraryStorePath.normalized(vaultRoot)
+        lock.withLock {
+            _ = entries.removeValue(forKey: normalizedPath)
+        }
+    }
+
+    func evictAll() {
+        lock.withLock {
+            entries.removeAll()
+        }
+    }
+
+    private static func systemFileNumber(at url: URL) -> UInt64? {
+        guard let value = try? FileManager.default.attributesOfItem(atPath: url.storagePath)[.systemFileNumber] else {
+            return nil
+        }
+        if let number = value as? NSNumber {
+            return number.uint64Value
+        }
+        return value as? UInt64
     }
 }
