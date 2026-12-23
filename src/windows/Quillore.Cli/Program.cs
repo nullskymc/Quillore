@@ -14,6 +14,8 @@ internal static class Program
     private const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
     private const string PgService = "com.nullskymc.quillore.postgres-sync";
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -22,16 +24,16 @@ internal static class Program
 
     private static Task<int> Main(string[] rawArgs)
     {
-        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        Console.OutputEncoding = utf8NoBom;
-        Console.InputEncoding = utf8NoBom;
+        Console.OutputEncoding = Utf8NoBom;
+        Console.InputEncoding = Utf8NoBom;
         return RunAsync(rawArgs);
     }
 
     internal static async Task<int> RunAsync(
         string[] rawArgs,
         Action<string>? openUrlHandler = null,
-        Func<VaultDatabase, OnnxSearchService, DoctorReportDto>? doctorRunner = null)
+        Func<VaultDatabase, OnnxSearchService, DoctorReportDto>? doctorRunner = null,
+        ICredentialStore? credentialStore = null)
     {
         var args = CliArgs.Parse(rawArgs);
         bool json = args.HasFlag("json");
@@ -59,6 +61,8 @@ internal static class Program
             WriteVersion(json);
             return 0;
         }
+
+        ConfigureStartupProxy(credentialStore);
 
         using var searchService = new OnnxSearchService();
         using var http = ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
@@ -282,13 +286,19 @@ internal static class Program
                     var entries = LibraryCliService.ExportBibTeX(db, args.GetOption("col"), args.GetOption("keys"));
                     var bibtex = string.Concat(entries.Select(e => e.Bibtex));
                     var outPath = args.GetOption("output");
+                    bool toStdout = args.HasFlag("stdout");
                     string? savedPath = null;
                     if (!string.IsNullOrWhiteSpace(outPath))
                     {
                         savedPath = Path.GetFullPath(VaultConfigStore.ExpandHome(outPath));
-                        File.WriteAllText(savedPath, bibtex, Encoding.UTF8);
+                        var parentDir = Path.GetDirectoryName(savedPath);
+                        if (!string.IsNullOrEmpty(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+                        File.WriteAllText(savedPath, bibtex, Utf8NoBom);
                     }
-                    else if (!json)
+                    if (!json && (toStdout || savedPath is null))
                     {
                         Console.Write(bibtex);
                     }
@@ -356,10 +366,10 @@ internal static class Program
                     return await HandleModelAsync(args, searchService, json, quiet);
 
                 case "sync":
-                    return await HandleSyncAsync(args, json, quiet);
+                    return await HandleSyncAsync(args, json, quiet, credentialStore);
 
                 case "auth":
-                    return await HandleAuthAsync(args, json, quiet);
+                    return await HandleAuthAsync(args, json, quiet, credentialStore);
 
                 case "open":
                     return HandleOpen(args, json, quiet, openUrlHandler);
@@ -663,16 +673,32 @@ internal static class Program
         }
     }
 
-    private static async Task<int> HandleSyncAsync(CliArgs args, bool json, bool quiet)
+    private static void ConfigureStartupProxy(ICredentialStore? credentialStore = null)
+    {
+        try
+        {
+            var creds = credentialStore ?? new DpapiCredentialStore();
+            var savedProxy = creds.Get(ProxySettings.Service, ProxySettings.Account);
+            if (!string.IsNullOrWhiteSpace(savedProxy))
+            {
+                ProxySettings.Configure(savedProxy);
+            }
+            else
+            {
+                ProxySettings.Configure("");
+            }
+        }
+        catch
+        {
+            ProxySettings.Configure("");
+        }
+    }
+
+    private static async Task<int> HandleSyncAsync(CliArgs args, bool json, bool quiet, ICredentialStore? credentialStore = null)
     {
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
-        var creds = new DpapiCredentialStore();
-        var savedProxy = creds.Get(ProxySettings.Service, ProxySettings.Account);
-        if (!string.IsNullOrWhiteSpace(savedProxy))
-        {
-            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
-        }
+        var creds = credentialStore ?? new DpapiCredentialStore();
         var google = new GoogleDriveClient(creds);
         var pg = new PostgresSyncClient(db);
 
@@ -706,18 +732,13 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<int> HandleAuthAsync(CliArgs args, bool json, bool quiet)
+    private static async Task<int> HandleAuthAsync(CliArgs args, bool json, bool quiet, ICredentialStore? credentialStore = null)
     {
         var provider = args.Positionals.Count >= 2 ? args.Positionals[1].ToLowerInvariant() : "gdrive";
         if (provider != "gdrive") throw new CliErrorException(2, $"Unsupported auth provider: {provider}");
         var action = args.Positionals.Count >= 3 ? args.Positionals[2].ToLowerInvariant() : "status";
 
-        var creds = new DpapiCredentialStore();
-        var savedProxy = creds.Get(ProxySettings.Service, ProxySettings.Account);
-        if (!string.IsNullOrWhiteSpace(savedProxy))
-        {
-            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
-        }
+        var creds = credentialStore ?? new DpapiCredentialStore();
         var google = new GoogleDriveClient(creds);
         switch (action)
         {

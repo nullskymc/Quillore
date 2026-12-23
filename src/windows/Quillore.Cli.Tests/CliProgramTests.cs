@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Quillore.Cli;
+using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
 using Xunit;
 
@@ -195,6 +196,121 @@ public sealed class CliProgramTests : IDisposable
         var notes = doc.RootElement.GetProperty("notes");
         Assert.Equal(1, notes.GetArrayLength());
         Assert.Equal("Legacy note text", notes[0].GetProperty("markdown").GetString());
+    }
+
+    [Fact]
+    public async Task RunAsync_ConfiguresSavedProxyAtStartup_AndFallsBackOnInvalidProxy()
+    {
+        using (var db = new VaultDatabase(_vaultRoot)) { }
+
+        var previousProxy = ProxySettings.Current;
+        try
+        {
+            ProxySettings.Configure("");
+            var validStore = new InMemoryCredentialStore();
+            validStore.Set(ProxySettings.Service, ProxySettings.Account, "http://127.0.0.1:7890");
+
+            var exitCode = await Program.RunAsync(
+                new[] { "status", "--vault", _vaultRoot, "--json" },
+                credentialStore: validStore);
+
+            Assert.Equal(0, exitCode);
+            Assert.Equal("http://127.0.0.1:7890", ProxySettings.Current);
+
+            var invalidStore = new InMemoryCredentialStore();
+            invalidStore.Set(ProxySettings.Service, ProxySettings.Account, "ftp://not-supported-proxy");
+
+            exitCode = await Program.RunAsync(
+                new[] { "status", "--vault", _vaultRoot, "--json" },
+                credentialStore: invalidStore);
+
+            Assert.Equal(0, exitCode);
+            Assert.Equal("", ProxySettings.Current);
+        }
+        finally
+        {
+            ProxySettings.Configure(previousProxy);
+        }
+    }
+
+    [Fact]
+    public async Task BibOutput_WritesBomFreeUtf8AndCreatesNestedParentDirectories()
+    {
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            LibraryCliService.CreateItemFull(
+                db,
+                title: "BibTeX Export Test",
+                itemType: "journalArticle",
+                authors: new List<string> { "Donald Knuth" },
+                year: 1984,
+                venue: "TUGboat",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Knuth1984Bib",
+                cols: new List<string>(),
+                tags: new List<string>());
+        }
+
+        var nestedOutPath = Path.Combine(_vaultRoot, "exports", "nested", "refs.bib");
+        Assert.False(Directory.Exists(Path.GetDirectoryName(nestedOutPath)));
+
+        var exitCode = await Program.RunAsync(
+            new[] { "bib", "--vault", _vaultRoot, "-o", nestedOutPath, "--json" });
+
+        Assert.Equal(0, exitCode);
+        Assert.True(File.Exists(nestedOutPath));
+
+        var bytes = File.ReadAllBytes(nestedOutPath);
+        AssertNoUtf8Bom(bytes);
+        var text = Encoding.UTF8.GetString(bytes);
+        Assert.Contains("Knuth1984Bib", text);
+        Assert.Contains("BibTeX Export Test", text);
+    }
+
+    [Fact]
+    public void BibStdoutWithOutputFile_OutOfProcess_WritesFileAndEmitsToStdout()
+    {
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            LibraryCliService.CreateItemFull(
+                db,
+                title: "BibTeX Stdout Test",
+                itemType: "journalArticle",
+                authors: new List<string> { "Leslie Lamport" },
+                year: 1994,
+                venue: "Addison-Wesley",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Lamport1994LaTeX",
+                cols: new List<string>(),
+                tags: new List<string>());
+        }
+
+        var outPath = Path.Combine(_vaultRoot, "out", "refs.bib");
+        var (exitCode, stdoutBytes, _) = RunCliProcess("bib", "--vault", _vaultRoot, "-o", outPath, "--stdout");
+
+        Assert.Equal(0, exitCode);
+        AssertNoUtf8Bom(stdoutBytes);
+        Assert.Contains("Lamport1994LaTeX", Encoding.UTF8.GetString(stdoutBytes));
+        Assert.True(File.Exists(outPath));
+        AssertNoUtf8Bom(File.ReadAllBytes(outPath));
+    }
+
+    private sealed class InMemoryCredentialStore : ICredentialStore
+    {
+        private readonly Dictionary<(string Service, string Account), string> _secrets = new();
+
+        public void Set(string service, string account, string secret) => _secrets[(service, account)] = secret;
+
+        public string? Get(string service, string account) =>
+            _secrets.TryGetValue((service, account), out var value) ? value : null;
+
+        public void Delete(string service, string account) => _secrets.Remove((service, account));
     }
 
     private (int ExitCode, byte[] StdoutBytes, string Stderr) RunCliProcess(params string[] cliArgs)

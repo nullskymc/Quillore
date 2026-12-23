@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using Quillore.Windows.Core;
 using Quillore.Windows.Core.Search;
@@ -236,5 +238,180 @@ public sealed class LibraryCliServiceTests : IDisposable
         Assert.Empty(report.issues);
         Assert.Equal(db.VaultRoot, report.vault_root);
         Assert.Equal(db.DbPath, report.db_path);
+    }
+
+    [Theory]
+    [InlineData("../outside-secret.pdf")]
+    [InlineData(@"..\outside-secret.pdf")]
+    [InlineData(@"C:\Windows\win.ini")]
+    [InlineData(@"\\server\share\outside-secret.pdf")]
+    public void ReadItem_EscapedAttachmentPath_FailsClosedAndNeverReadsOutsideVault(string escapedRelPath)
+    {
+        var outsideFile = Path.Combine(Path.GetDirectoryName(_vaultRoot)!, "outside-secret.pdf");
+        File.WriteAllText(outsideFile, "outside secret");
+        try
+        {
+            using var db = new VaultDatabase(_vaultRoot);
+            var created = LibraryCliService.CreateItemFull(
+                db,
+                title: "Escaped Attachment Paper",
+                itemType: "preprint",
+                authors: new List<string> { "Eve Mallory" },
+                year: 2025,
+                venue: "arXiv",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: null,
+                cols: new List<string>(),
+                tags: new List<string>());
+
+            var attKey = "ATTESCAP";
+            lock (db.SyncRoot)
+            {
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, version, sync_state, updated_at)
+VALUES ($ak, $ik, 'outside-secret.pdf', 'application/pdf', $rel, 'present', 'imported_file', 1, 'clean', 1)";
+                    cmd.Parameters.AddWithValue("$ak", attKey);
+                    cmd.Parameters.AddWithValue("$ik", created.item_key);
+                    cmd.Parameters.AddWithValue("$rel", escapedRelPath);
+                    cmd.ExecuteNonQuery();
+                }
+
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.CommandText = "UPDATE items SET primary_attachment_key = $ak WHERE zotero_key = $ik";
+                    cmd.Parameters.AddWithValue("$ak", attKey);
+                    cmd.Parameters.AddWithValue("$ik", created.item_key);
+                    cmd.ExecuteNonQuery();
+                }
+            }
+
+            var ex = Assert.Throws<CliErrorException>(() =>
+                LibraryCliService.ReadItem(db, created.item_key, null, false, false, false, 12000));
+            Assert.Equal(1, ex.ExitCode);
+            Assert.Contains("escapes vault root", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { if (File.Exists(outsideFile)) File.Delete(outsideFile); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData("../outside-folder")]
+    [InlineData(@"..\outside-folder")]
+    [InlineData(@"C:\Windows\System32")]
+    [InlineData(@"\\server\share\folder")]
+    public void ShowItem_EscapedFolderRelAndAttachmentPath_DoNotResolveOutsideVault(string escapedRelPath)
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db,
+            title: "Escaped Folder Paper",
+            itemType: "preprint",
+            authors: new List<string> { "Ada Lovelace" },
+            year: 2025,
+            venue: "arXiv",
+            doi: null,
+            arxiv: null,
+            url: null,
+            abs: null,
+            citeKey: null,
+            cols: new List<string>(),
+            tags: new List<string>());
+
+        lock (db.SyncRoot)
+        {
+            using (var cmd = db.Connection.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE items SET folder_rel_path = $rel WHERE zotero_key = $ik";
+                cmd.Parameters.AddWithValue("$rel", escapedRelPath);
+                cmd.Parameters.AddWithValue("$ik", created.item_key);
+                cmd.ExecuteNonQuery();
+            }
+
+            using (var cmd = db.Connection.CreateCommand())
+            {
+                cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, version, sync_state, updated_at)
+VALUES ('ATTESC02', $ik, 'secret.pdf', 'application/pdf', $rel, 'present', 'imported_file', 1, 'clean', 1)";
+                cmd.Parameters.AddWithValue("$ik", created.item_key);
+                cmd.Parameters.AddWithValue("$rel", escapedRelPath);
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        var detail = LibraryCliService.ShowItem(db, created.item_key);
+        Assert.Equal(db.VaultRoot, detail.folder_path);
+        Assert.Null(detail.pdf_path);
+    }
+
+    [Fact]
+    public async Task IngestAsync_ArxivPdfDownloadFails_AttachesWarningAndLeavesNoTempFile()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string atomXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Test Paper For Ingest Warning</title>
+    <summary>Abstract text.</summary>
+    <published>2024-05-01T00:00:00Z</published>
+    <author><name>Jane Researcher</name></author>
+  </entry>
+</feed>
+""";
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "2405.00001",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            ct: CancellationToken.None);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("item_key").GetString()));
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("attachment_key").ValueKind);
+        Assert.False(doc.RootElement.GetProperty("deduplicated").GetBoolean());
+        var warning = doc.RootElement.GetProperty("warning").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(warning));
+        Assert.Contains("2405.00001", warning);
+
+        var leftover = Directory.GetFiles(Path.GetTempPath(), "quillore-2405.00001-*.pdf");
+        Assert.Empty(leftover);
+    }
+
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_responder(request));
     }
 }
