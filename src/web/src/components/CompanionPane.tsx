@@ -1,11 +1,11 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useMemo, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
 import { authorFull, primaryExternalEntry } from "../library"
-import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
+import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, focusedChildKey, standaloneMode } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
@@ -51,6 +51,11 @@ export function CompanionPane({
 }) {
   const isOpen = companionOpen.value
   const activeTab = companionTab.value
+  const focusedChild = focusedChildKey.value
+  const focusedNoteKey = useMemo(
+    () => (focusedChild && item.notes.some((note) => note.key === focusedChild) ? focusedChild : null),
+    [item.notes, focusedChild],
+  )
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
   const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
@@ -180,6 +185,7 @@ export function CompanionPane({
               attachmentKey={attachmentKey}
               currentPage={currentPage}
               paneWidth={width}
+              focusedNoteKey={focusedNoteKey}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
               onWikiTooltip={setWikiTooltip}

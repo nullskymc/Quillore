@@ -490,6 +490,9 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
       pendingAnnotationKey.value = payload.annotationKey ?? null
       if (payload.tab === "notes") openCompanionTab("notes")
       else if (payload.tab === "overview") openCompanionTab("overview")
+      else if (payload.noteKey && findItem(payload.itemKey)?.notes.some((n) => n.key === payload.noteKey)) {
+        openCompanionTab("notes")
+      }
     })
     return
   }

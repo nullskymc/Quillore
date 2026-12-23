@@ -5,6 +5,7 @@ import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
+import { createDraftId, isSameNoteTarget, sharedNoteSaveQueue, type NoteTarget } from "../lib/noteSaveQueue"
 import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
@@ -15,6 +16,7 @@ import { unicodeMathToLatex } from "../markdown/unicode-math"
 import {
   companionTab,
   enterStudio,
+  focusedChildKey,
 } from "../state"
 import type { LibraryItem, Note } from "../types"
 import { computeRovingIndex } from "./AriaPrimitives"
@@ -51,6 +53,8 @@ export function NotionNoteEditor({
   attachmentKey,
   currentPage,
   paneWidth: _paneWidth,
+  focusedNoteKey,
+  BodyEditorComponent = LiveMarkdownEditor,
   onJumpPage,
   onFocusAnnotation,
   onWikiTooltip,
@@ -59,6 +63,8 @@ export function NotionNoteEditor({
   attachmentKey: string | null
   currentPage: number | null
   paneWidth: number
+  focusedNoteKey?: string | null
+  BodyEditorComponent?: typeof LiveMarkdownEditor
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
   onWikiTooltip: (
@@ -66,6 +72,7 @@ export function NotionNoteEditor({
   ) => void
 }) {
   const isZh = locale.value === "zh"
+  const effectiveFocusedKey = focusedNoteKey !== undefined ? focusedNoteKey : focusedChildKey.value
 
   const [viewingAnnotations, setViewingAnnotations] = useState(false)
   const [annColorFilter, setAnnColorFilter] = useState<string | null>(null)
@@ -78,7 +85,11 @@ export function NotionNoteEditor({
     [allAnnotations, annColorFilter],
   )
 
-  const [activeNoteKey, setActiveNoteKey] = useState<string | null>(() => item.notes[0]?.key ?? null)
+  const initialMatchedNote =
+    effectiveFocusedKey ? item.notes.find((n) => n.key === effectiveFocusedKey) ?? null : null
+  const initialNote = initialMatchedNote ?? item.notes[0] ?? null
+
+  const [activeNoteKey, setActiveNoteKey] = useState<string | null>(() => initialNote?.key ?? null)
   const [creatingNew, setCreatingNew] = useState(false)
   const activeNote = useMemo(() => {
     if (creatingNew) return null
@@ -89,15 +100,17 @@ export function NotionNoteEditor({
     return item.notes[0] ?? null
   }, [item.notes, activeNoteKey, creatingNew])
 
-  const [noteDraft, setNoteDraft] = useState(() => activeNote?.markdown ?? "")
+  const [noteDraft, setNoteDraft] = useState(() => initialNote?.markdown ?? "")
   const [noteLoading, setNoteLoading] = useState(
-    () => Boolean(bridgeAvailable() && activeNote && activeNote.markdown === undefined),
+    () => Boolean(bridgeAvailable() && initialNote && initialNote.markdown === undefined),
   )
-  // Latest editor text for callbacks that outlive a render (PDF excerpt listener).
+  // Latest editor text for callbacks that outlive a render (PDF excerpt listener, unmount/switch flush).
   const draftRef = useRef(noteDraft)
   draftRef.current = noteDraft
   const noteLoadingRef = useRef(noteLoading)
   noteLoadingRef.current = noteLoading
+  const isMountedRef = useRef(true)
+  const lastAppliedFocusedKeyRef = useRef<string | null>(initialMatchedNote?.key ?? null)
   const noteLoadSeqRef = useRef(0)
   const [autoSaveState, setAutoSaveState] = useState<"idle" | "saving" | "saved">("idle")
   const [copiedAll, setCopiedAll] = useState(false)
@@ -112,10 +125,11 @@ export function NotionNoteEditor({
   const outlineTriggerRef = useRef<HTMLButtonElement>(null)
   const outlineItemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const saveTimerRef = useRef<number>(0)
-  const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
-  const activeTargetRef = useRef<{ itemKey: string; noteKey: string | null }>({
+  const lastCommittedRef = useRef<string>(initialNote?.markdown ?? "")
+  const activeTargetRef = useRef<NoteTarget>({
     itemKey: item.key,
-    noteKey: activeNote?.key ?? null,
+    noteKey: initialNote?.key ?? null,
+    draftId: initialNote ? null : createDraftId(),
   })
 
   const noteDoc = useMemo(() => MarkdownNoteDocument.parse(noteDraft), [noteDraft])
@@ -123,56 +137,120 @@ export function NotionNoteEditor({
   const outline = useMemo(() => noteDoc.outline(), [noteDoc])
   const stats = useMemo(() => noteDoc.stats(), [noteDoc])
 
-  // Reset when switching papers
+  function clearFocusedNoteIfMatching(excludeKey?: string | null) {
+    const currentFocused = focusedChildKey.value
+    if (!currentFocused) return
+    if (excludeKey && currentFocused === excludeKey) return
+    if (item.notes.some((n) => n.key === currentFocused)) {
+      focusedChildKey.value = null
+      lastAppliedFocusedKeyRef.current = null
+    }
+  }
+
+  // Reset when switching papers, flushing any dirty draft from the previous paper first
   useEffect(() => {
+    if (activeTargetRef.current.itemKey === item.key) return
+    flushNoteNow()
     window.clearTimeout(saveTimerRef.current)
     noteLoadSeqRef.current += 1
-    const firstNote = item.notes[0] ?? null
+    const matchedFocused = effectiveFocusedKey ? item.notes.find((n) => n.key === effectiveFocusedKey) ?? null : null
+    const nextNote = matchedFocused ?? item.notes[0] ?? null
+    lastAppliedFocusedKeyRef.current = matchedFocused?.key ?? null
     setViewingAnnotations(false)
     setAnnColorFilter(null)
     setCreatingNew(false)
-    setActiveNoteKey(firstNote?.key ?? null)
-    activeTargetRef.current = { itemKey: item.key, noteKey: firstNote?.key ?? null }
-    const initialBody = firstNote?.markdown ?? ""
+    setActiveNoteKey(nextNote?.key ?? null)
+    activeTargetRef.current = {
+      itemKey: item.key,
+      noteKey: nextNote?.key ?? null,
+      draftId: nextNote ? null : createDraftId(),
+    }
+    const initialBody = nextNote?.markdown ?? ""
     lastCommittedRef.current = initialBody
+    draftRef.current = initialBody
     setNoteDraft(initialBody)
-    setNoteLoading(Boolean(bridgeAvailable() && firstNote && firstNote.markdown === undefined))
+    const nextLoading = Boolean(bridgeAvailable() && nextNote && nextNote.markdown === undefined)
+    noteLoadingRef.current = nextLoading
+    setNoteLoading(nextLoading)
     setAutoSaveState("idle")
     setTrigger(null)
     setOutlineOpen(false)
   }, [item.key])
 
+  // Apply deep-link focusedChildKey updates while the reader window is already open
+  useEffect(() => {
+    if (!effectiveFocusedKey) {
+      lastAppliedFocusedKeyRef.current = null
+      return
+    }
+    if (effectiveFocusedKey === lastAppliedFocusedKeyRef.current) return
+    const matched = item.notes.find((n) => n.key === effectiveFocusedKey)
+    if (!matched) return
+    lastAppliedFocusedKeyRef.current = matched.key
+    if (!viewingAnnotations && !creatingNew && activeTargetRef.current.itemKey === item.key && activeTargetRef.current.noteKey === matched.key) {
+      return
+    }
+    flushNoteNow()
+    setViewingAnnotations(false)
+    setCreatingNew(false)
+    setActiveNoteKey(matched.key)
+    activeTargetRef.current = { itemKey: item.key, noteKey: matched.key, draftId: null }
+    if (typeof matched.markdown === "string") {
+      lastCommittedRef.current = matched.markdown
+      draftRef.current = matched.markdown
+      setNoteDraft(matched.markdown)
+      noteLoadingRef.current = false
+      setNoteLoading(false)
+    } else {
+      lastCommittedRef.current = ""
+      draftRef.current = ""
+      setNoteDraft("")
+      const nextLoading = bridgeAvailable()
+      noteLoadingRef.current = nextLoading
+      setNoteLoading(nextLoading)
+    }
+    setAutoSaveState("idle")
+    setTrigger(null)
+  }, [effectiveFocusedKey, item.key, item.notes])
+
   // Sync when switching notes or external sync updates markdown; lazy-load body via notes.get when omitted
   useEffect(() => {
     if (creatingNew) {
+      noteLoadingRef.current = false
       setNoteLoading(false)
       return
     }
     const resolvedKey = activeNote?.key ?? null
     if (!resolvedKey) {
+      noteLoadingRef.current = false
       setNoteLoading(false)
       return
     }
     const hasLoadedMarkdown = typeof activeNote?.markdown === "string"
     if (!hasLoadedMarkdown && bridgeAvailable()) {
       const seq = (noteLoadSeqRef.current += 1)
-      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey }
+      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey, draftId: null }
       lastCommittedRef.current = ""
+      draftRef.current = ""
       setNoteDraft("")
+      noteLoadingRef.current = true
       setNoteLoading(true)
       setAutoSaveState("idle")
       setTrigger(null)
       void loadNoteBody(item.key, resolvedKey)
         .then((loaded) => {
-          if (noteLoadSeqRef.current !== seq) return
+          if (!isMountedRef.current || noteLoadSeqRef.current !== seq) return
           if (activeTargetRef.current.itemKey !== item.key || activeTargetRef.current.noteKey !== resolvedKey) return
           const fullBody = loaded?.markdown ?? ""
           lastCommittedRef.current = fullBody
+          draftRef.current = fullBody
           setNoteDraft(fullBody)
+          noteLoadingRef.current = false
           setNoteLoading(false)
         })
         .catch((error) => {
-          if (noteLoadSeqRef.current !== seq) return
+          if (!isMountedRef.current || noteLoadSeqRef.current !== seq) return
+          noteLoadingRef.current = false
           setNoteLoading(false)
           showEditToast(error instanceof Error ? error.message : t("operationFailed"), undefined, 3200)
         })
@@ -180,10 +258,12 @@ export function NotionNoteEditor({
     }
 
     const incoming = activeNote?.markdown ?? ""
+    noteLoadingRef.current = false
     setNoteLoading(false)
     if (activeTargetRef.current.itemKey === item.key && activeTargetRef.current.noteKey !== resolvedKey) {
-      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey }
+      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey, draftId: null }
       lastCommittedRef.current = incoming
+      draftRef.current = incoming
       setNoteDraft(incoming)
       setAutoSaveState("idle")
       setTrigger(null)
@@ -191,6 +271,7 @@ export function NotionNoteEditor({
     }
     if (incoming !== lastCommittedRef.current && draftRef.current === lastCommittedRef.current) {
       lastCommittedRef.current = incoming
+      draftRef.current = incoming
       setNoteDraft(incoming)
     }
   }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew])
@@ -209,8 +290,13 @@ export function NotionNoteEditor({
     return () => window.removeEventListener("mousedown", onDown)
   }, [outlineOpen])
 
-  useEffect(() => () => {
-    window.clearTimeout(saveTimerRef.current)
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      flushNoteNow()
+      window.clearTimeout(saveTimerRef.current)
+    }
   }, [])
 
   // Preserve PDF excerpt / figure / formula insertion into active note
@@ -241,99 +327,151 @@ export function NotionNoteEditor({
           : `> “${quote}” ([p.${pageLabel}](${link}))`
       companionTab.value = "notes"
       setViewingAnnotations(false)
+      const snapTarget: NoteTarget = { ...activeTargetRef.current }
+      const resolvedNoteKey = sharedNoteSaveQueue.resolveNoteKey(
+        snapTarget.itemKey,
+        snapTarget.noteKey,
+        snapTarget.draftId,
+      )
       const baseForAppend = noteLoadingRef.current ? undefined : draftRef.current
-      void appendExcerptToNote(item.key, activeTargetRef.current.noteKey, snippet, baseForAppend).then((saved) => {
-        if (saved) {
-          window.clearTimeout(saveTimerRef.current)
-          setCreatingNew(false)
-          setActiveNoteKey(saved.key)
-          activeTargetRef.current = { itemKey: item.key, noteKey: saved.key }
-          const savedMarkdown = saved.markdown ?? ""
-          lastCommittedRef.current = savedMarkdown
-          setNoteDraft(savedMarkdown)
-          setNoteLoading(false)
-          setAutoSaveState("saved")
-        }
+      void appendExcerptToNote(item.key, resolvedNoteKey, snippet, baseForAppend).then((saved) => {
+        if (!saved) return
+        if (!isMountedRef.current || !isSameNoteTarget(activeTargetRef.current, snapTarget)) return
+        window.clearTimeout(saveTimerRef.current)
+        setCreatingNew(false)
+        setActiveNoteKey(saved.key)
+        activeTargetRef.current = { itemKey: item.key, noteKey: saved.key, draftId: snapTarget.draftId }
+        const savedMarkdown = saved.markdown ?? ""
+        lastCommittedRef.current = savedMarkdown
+        draftRef.current = savedMarkdown
+        setNoteDraft(savedMarkdown)
+        noteLoadingRef.current = false
+        setNoteLoading(false)
+        setAutoSaveState("saved")
       })
     })
     return () => setPdfExcerptToNoteListener(() => {})
   }, [item.key, item.attachments])
 
-  async function commitNote(targetItemKey: string, targetNoteKey: string | null, markdown: string) {
-    if (noteLoadingRef.current) return
-    if (markdown === lastCommittedRef.current) return
-    if (!targetNoteKey && !markdown.trim()) return
-    setAutoSaveState("saving")
+  async function commitNote(target: NoteTarget, markdown: string) {
+    const isCurrentTarget = () => isMountedRef.current && isSameNoteTarget(activeTargetRef.current, target)
+    if (isCurrentTarget() && noteLoadingRef.current) return
+    if (isCurrentTarget() && markdown === lastCommittedRef.current) return
+    const resolvedBefore = sharedNoteSaveQueue.resolveNoteKey(target.itemKey, target.noteKey, target.draftId)
+    if (!resolvedBefore && !markdown.trim()) return
+    if (isCurrentTarget()) {
+      setAutoSaveState("saving")
+    }
     try {
-      if (bridgeAvailable()) {
-        const params: Record<string, unknown> = { itemKey: targetItemKey, markdown }
-        if (targetNoteKey) params.noteKey = targetNoteKey
-        const res = (await callBridge("notes.save", params, 20000)) as {
-          noteKey?: unknown
-          key?: unknown
-          title?: unknown
-          preview?: unknown
-          updatedAt?: unknown
-        }
-        const savedKey =
-          typeof res?.noteKey === "string" && res.noteKey
-            ? res.noteKey
-            : typeof res?.key === "string" && res.key
-              ? res.key
-              : targetNoteKey
-        activeTargetRef.current = { itemKey: targetItemKey, noteKey: savedKey }
-        if (savedKey) {
+      const saved = await sharedNoteSaveQueue.enqueue(
+        {
+          itemKey: target.itemKey,
+          noteKey: target.noteKey,
+          draftId: target.draftId,
+          markdown,
+        },
+        async (req) => {
+          if (bridgeAvailable()) {
+            const params: Record<string, unknown> = { itemKey: req.itemKey, markdown: req.markdown }
+            if (req.noteKey) params.noteKey = req.noteKey
+            const res = (await callBridge("notes.save", params, 20000)) as {
+              noteKey?: unknown
+              key?: unknown
+              title?: unknown
+              preview?: unknown
+              updatedAt?: unknown
+            }
+            const savedKey =
+              typeof res?.noteKey === "string" && res.noteKey
+                ? res.noteKey
+                : typeof res?.key === "string" && res.key
+                  ? res.key
+                  : req.noteKey
+            return {
+              noteKey: savedKey ?? null,
+              title: typeof res?.title === "string" && res.title.trim() ? res.title.trim() : null,
+              preview: typeof res?.preview === "string" ? res.preview : null,
+              updatedAt: typeof res?.updatedAt === "string" && res.updatedAt ? res.updatedAt : null,
+            }
+          }
+          return {
+            noteKey: req.noteKey ?? `local-note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            title: null,
+            preview: null,
+            updatedAt: null,
+          }
+        },
+      )
+
+      if (saved.committed && saved.noteKey) {
+        const parsedDoc = MarkdownNoteDocument.parse(saved.markdown)
+        const existingTitle =
+          itemsSignal.value
+            .find((entry) => entry.key === target.itemKey)
+            ?.notes.find((entry) => entry.key === (saved.previousNoteKey ?? saved.noteKey))
+            ?.title?.trim() ?? ""
+        const resolvedTitle = saved.title || parsedDoc.title.trim() || existingTitle || t("noteFallback")
+        const resolvedPreview = saved.preview ?? notePreviewFromMarkdown(saved.markdown)
+        const resolvedUpdatedAt = saved.updatedAt || new Date().toISOString().slice(0, 10)
+        patchNoteInItem(
+          target.itemKey,
+          {
+            key: saved.noteKey,
+            title: resolvedTitle,
+            markdown: saved.markdown,
+            preview: resolvedPreview,
+            updatedAt: resolvedUpdatedAt,
+          },
+          saved.previousNoteKey,
+        )
+      }
+
+      if (isCurrentTarget()) {
+        if (saved.noteKey) {
+          activeTargetRef.current = {
+            itemKey: target.itemKey,
+            noteKey: saved.noteKey,
+            draftId: target.draftId,
+          }
           setCreatingNew(false)
-          setActiveNoteKey(savedKey)
-          const parsedDoc = MarkdownNoteDocument.parse(markdown)
-          const resolvedTitle =
-            typeof res?.title === "string" && res.title.trim()
-              ? res.title.trim()
-              : parsedDoc.title.trim() || t("noteFallback")
-          const resolvedPreview =
-            typeof res?.preview === "string" ? res.preview : notePreviewFromMarkdown(markdown)
-          const resolvedUpdatedAt =
-            typeof res?.updatedAt === "string" && res.updatedAt
-              ? res.updatedAt
-              : new Date().toISOString().slice(0, 10)
-          patchNoteInItem(
-            targetItemKey,
-            {
-              key: savedKey,
-              title: resolvedTitle,
-              markdown,
-              preview: resolvedPreview,
-              updatedAt: resolvedUpdatedAt,
-            },
-            targetNoteKey,
-          )
+          setActiveNoteKey(saved.noteKey)
+        }
+        lastCommittedRef.current = saved.markdown
+        if (draftRef.current === saved.markdown && !sharedNoteSaveQueue.hasPending(target.itemKey, saved.noteKey, target.draftId)) {
+          setAutoSaveState("saved")
+          window.setTimeout(() => {
+            if (isMountedRef.current) {
+              setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev))
+            }
+          }, 1800)
         }
       }
-      lastCommittedRef.current = markdown
-      setAutoSaveState("saved")
-      window.setTimeout(() => setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev)), 1800)
     } catch (error) {
-      setAutoSaveState("idle")
+      if (isCurrentTarget()) {
+        setAutoSaveState("idle")
+      }
       showEditToast(error instanceof Error ? error.message : t("operationFailed"), undefined, 3200)
     }
   }
 
   function scheduleSave(nextMarkdown: string) {
     if (noteLoadingRef.current) return
+    draftRef.current = nextMarkdown
     setNoteDraft(nextMarkdown)
     window.clearTimeout(saveTimerRef.current)
-    const snapItem = item.key
-    const snapNote = activeTargetRef.current.noteKey
+    const snapTarget: NoteTarget = { ...activeTargetRef.current }
     saveTimerRef.current = window.setTimeout(() => {
-      void commitNote(snapItem, snapNote, nextMarkdown)
+      void commitNote(snapTarget, nextMarkdown)
     }, 700)
   }
 
   function flushNoteNow() {
     window.clearTimeout(saveTimerRef.current)
     if (noteLoadingRef.current) return
-    if (noteDraft !== lastCommittedRef.current) {
-      void commitNote(item.key, activeTargetRef.current.noteKey, noteDraft)
+    const currentDraft = draftRef.current
+    if (currentDraft !== lastCommittedRef.current) {
+      const snapTarget: NoteTarget = { ...activeTargetRef.current }
+      void commitNote(snapTarget, currentDraft)
     }
   }
 
@@ -693,38 +831,54 @@ export function NotionNoteEditor({
 
   function quoteAnnotationToNote(entry: PdfAnnotation) {
     const snippet = MarkdownNoteDocument.formatAnnotation(entry, item.key)
+    const snapTarget: NoteTarget = { ...activeTargetRef.current }
+    const resolvedNoteKey = sharedNoteSaveQueue.resolveNoteKey(
+      snapTarget.itemKey,
+      snapTarget.noteKey,
+      snapTarget.draftId,
+    )
     const baseForAppend = noteLoadingRef.current ? undefined : draftRef.current
-    void appendExcerptToNote(item.key, activeTargetRef.current.noteKey, snippet, baseForAppend).then((saved) => {
-      if (saved) {
+    void appendExcerptToNote(item.key, resolvedNoteKey, snippet, baseForAppend).then((saved) => {
+      if (saved && isMountedRef.current && isSameNoteTarget(activeTargetRef.current, snapTarget)) {
         window.clearTimeout(saveTimerRef.current)
         setCreatingNew(false)
         setActiveNoteKey(saved.key)
-        activeTargetRef.current = { itemKey: item.key, noteKey: saved.key }
+        activeTargetRef.current = { itemKey: item.key, noteKey: saved.key, draftId: snapTarget.draftId }
         const savedMarkdown = saved.markdown ?? ""
         lastCommittedRef.current = savedMarkdown
+        draftRef.current = savedMarkdown
         setNoteDraft(savedMarkdown)
+        noteLoadingRef.current = false
         setNoteLoading(false)
         setAutoSaveState("saved")
       }
-      showEditToast(isZh ? "已引用到笔记" : "Quoted into note")
+      if (saved) {
+        showEditToast(isZh ? "已引用到笔记" : "Quoted into note")
+      }
     })
   }
 
   function selectNotePill(note: Note) {
     if (!viewingAnnotations && activeNote?.key === note.key && !creatingNew) return
     flushNoteNow()
+    clearFocusedNoteIfMatching(note.key)
     setViewingAnnotations(false)
     setCreatingNew(false)
     setActiveNoteKey(note.key)
-    activeTargetRef.current = { itemKey: item.key, noteKey: note.key }
+    activeTargetRef.current = { itemKey: item.key, noteKey: note.key, draftId: null }
     if (typeof note.markdown === "string") {
       lastCommittedRef.current = note.markdown
+      draftRef.current = note.markdown
       setNoteDraft(note.markdown)
+      noteLoadingRef.current = false
       setNoteLoading(false)
     } else {
       lastCommittedRef.current = ""
+      draftRef.current = ""
       setNoteDraft("")
-      setNoteLoading(bridgeAvailable())
+      const nextLoading = bridgeAvailable()
+      noteLoadingRef.current = nextLoading
+      setNoteLoading(nextLoading)
     }
     setAutoSaveState("idle")
     setTrigger(null)
@@ -732,12 +886,16 @@ export function NotionNoteEditor({
 
   function startNewNote() {
     flushNoteNow()
+    clearFocusedNoteIfMatching()
     setViewingAnnotations(false)
     setCreatingNew(true)
     setActiveNoteKey(null)
-    activeTargetRef.current = { itemKey: item.key, noteKey: null }
+    activeTargetRef.current = { itemKey: item.key, noteKey: null, draftId: createDraftId() }
     lastCommittedRef.current = ""
+    draftRef.current = ""
     setNoteDraft("")
+    noteLoadingRef.current = false
+    setNoteLoading(false)
     setAutoSaveState("idle")
     setTrigger(null)
     requestAnimationFrame(() => titleInputRef.current?.focus())
@@ -763,17 +921,27 @@ export function NotionNoteEditor({
     await deleteNote(item.key, deletedKey)
     const remaining = item.notes.filter((n) => n.key !== deletedKey)
     const next = remaining[0] ?? null
+    clearFocusedNoteIfMatching()
     setCreatingNew(false)
     setActiveNoteKey(next?.key ?? null)
-    activeTargetRef.current = { itemKey: item.key, noteKey: next?.key ?? null }
+    activeTargetRef.current = {
+      itemKey: item.key,
+      noteKey: next?.key ?? null,
+      draftId: next ? null : createDraftId(),
+    }
     if (next && typeof next.markdown === "string") {
       lastCommittedRef.current = next.markdown
+      draftRef.current = next.markdown
       setNoteDraft(next.markdown)
+      noteLoadingRef.current = false
       setNoteLoading(false)
     } else {
       lastCommittedRef.current = ""
+      draftRef.current = ""
       setNoteDraft("")
-      setNoteLoading(Boolean(next && bridgeAvailable()))
+      const nextLoading = Boolean(next && bridgeAvailable())
+      noteLoadingRef.current = nextLoading
+      setNoteLoading(nextLoading)
     }
     setAutoSaveState("idle")
     setTrigger(null)
@@ -888,7 +1056,7 @@ export function NotionNoteEditor({
       ) : null}
 
       <div className="notion-body-wrap">
-        <LiveMarkdownEditor
+        <BodyEditorComponent
           editorRef={liveEditorRef}
           value={docBody}
           ariaLabel={t("markdownNoteEditorLabel")}
