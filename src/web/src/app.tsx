@@ -28,7 +28,7 @@ import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { invokePdfController } from "./lib/pdfController"
-import { libraryPhase } from "./library-data"
+import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
@@ -68,6 +68,13 @@ import {
   toggleDeskInspector,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
+
+export function resolveBootGate(phase: LibraryPhase, preview: boolean): "boot" | "onboarding" | "main" {
+  if (preview) return "onboarding"
+  if (phase === "loading") return "boot"
+  if (phase === "unconfigured") return "onboarding"
+  return "main"
+}
 
 function typingIn(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "INPUT")
@@ -392,17 +399,14 @@ export function App() {
     }
   }, [phase, revision])
 
-  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() => {
-    if (preview) return "onboarding"
-    if (libraryPhase.value === "loading") return "boot"
-    if (libraryPhase.value === "unconfigured") return "onboarding"
-    return "main"
-  })
+  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() =>
+    resolveBootGate(libraryPhase.value, Boolean(preview)),
+  )
 
   useEffect(() => {
     if (preview || gate !== "boot") return
     if (phase === "loading") return
-    setGate(phase === "unconfigured" ? "onboarding" : "main")
+    setGate(resolveBootGate(phase, false))
   }, [phase, gate, preview])
 
   const appRef = useRef<HTMLDivElement>(null)

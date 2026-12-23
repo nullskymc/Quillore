@@ -60,29 +60,40 @@ function sortAnnotations(list: PdfAnnotation[]): PdfAnnotation[] {
   })
 }
 
+let loadAnnotationsSeq = 0
+let activeAttachmentKey = ""
+
 export async function loadAnnotations(attachmentKey: string): Promise<void> {
+  const seq = ++loadAnnotationsSeq
+  activeAttachmentKey = attachmentKey
   if (!attachmentKey) {
     annotations.value = []
     return
   }
+  const isCurrent = () => loadAnnotationsSeq === seq && activeAttachmentKey === attachmentKey
   if (bridgeAvailable()) {
     const result = (await callBridge("annotations.list", { attachmentKey })) as unknown[] | { annotations?: unknown[] }
+    if (!isCurrent()) return
     const rawList = Array.isArray(result) ? result : (result?.annotations ?? [])
     annotations.value = sortAnnotations(rawList.map(normalize).filter((item): item is PdfAnnotation => item !== null))
     return
   }
   let remote: PdfAnnotation[] = []
-  if (import.meta.env.DEV) {
+  if (import.meta.env?.DEV) {
     try {
       const response = await fetch(`/__quillore/annotations?attachmentKey=${encodeURIComponent(attachmentKey)}`)
+      if (!isCurrent()) return
       if (response.ok) {
         const body = (await response.json()) as { annotations?: unknown[] }
+        if (!isCurrent()) return
         remote = (body.annotations ?? []).map(normalize).filter((item): item is PdfAnnotation => item !== null)
       }
     } catch {
+      if (!isCurrent()) return
       remote = []
     }
   }
+  if (!isCurrent()) return
   annotations.value = sortAnnotations(remote)
 }
 
@@ -151,13 +162,17 @@ export async function createAnnotation(input: {
     })
     const normalized = normalize(created)
     if (normalized) {
-      annotations.value = sortAnnotations([
-        ...annotations.value.filter((a) => a.key !== normalized.key),
-        normalized,
-      ])
+      if (!activeAttachmentKey || activeAttachmentKey === input.attachmentKey) {
+        annotations.value = sortAnnotations([
+          ...annotations.value.filter((a) => a.key !== normalized.key),
+          normalized,
+        ])
+      }
       return normalized
     }
-    await loadAnnotations(input.attachmentKey)
+    if (!activeAttachmentKey || activeAttachmentKey === input.attachmentKey) {
+      await loadAnnotations(input.attachmentKey)
+    }
     return null
   }
   const local: PdfAnnotation = {

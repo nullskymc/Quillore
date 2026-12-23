@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
+import { showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
@@ -53,6 +54,47 @@ type PdfJsStageProps = {
   onStateChange: (state: PdfStateEvent) => void
   onFindResult: (result: PdfFindResult) => void
   onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
+}
+
+export async function executeCreateHighlight(options: {
+  attachmentKey: string
+  parentItemKey: string
+  color: string
+  pendingSelection: PendingSelection
+  onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
+  create?: typeof createAnnotation
+  notifyError?: (message: string) => void
+  clearSelection?: () => void
+  clearPendingSelection: () => void
+}): Promise<PdfAnnotation | null> {
+  const create = options.create ?? createAnnotation
+  const notifyError = options.notifyError ?? showEditToast
+  const clearSelection = options.clearSelection ?? (() => window.getSelection()?.removeAllRanges())
+  try {
+    const created = await create({
+      attachmentKey: options.attachmentKey,
+      parentItemKey: options.parentItemKey,
+      color: options.color,
+      pageIndex: options.pendingSelection.pageNum - 1,
+      pageLabel: String(options.pendingSelection.pageNum),
+      text: options.pendingSelection.text,
+      rects: options.pendingSelection.rects,
+      pageHeight: options.pendingSelection.pageHeight,
+    })
+    if (!created) {
+      notifyError(t("operationFailed"))
+      return null
+    }
+    if (options.onSelectRect && options.pendingSelection.rects.length > 0) {
+      options.onSelectRect(options.pendingSelection.pageNum - 1, options.pendingSelection.rects[0], options.pendingSelection.text)
+    }
+    clearSelection()
+    options.clearPendingSelection()
+    return created
+  } catch (error) {
+    notifyError(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    return null
+  }
 }
 
 type PendingSelection = {
@@ -941,21 +983,14 @@ export function PdfJsStage({
     if (colorOverride) setSelectedColor(colorOverride)
     setSavingHighlight(true)
     try {
-      if (onSelectRect && pendingSelection.rects.length > 0) {
-        onSelectRect(pendingSelection.pageNum - 1, pendingSelection.rects[0], pendingSelection.text)
-      }
-      await createAnnotation({
+      await executeCreateHighlight({
         attachmentKey,
         parentItemKey,
         color: chosenColor,
-        pageIndex: pendingSelection.pageNum - 1,
-        pageLabel: String(pendingSelection.pageNum),
-        text: pendingSelection.text,
-        rects: pendingSelection.rects,
-        pageHeight: pendingSelection.pageHeight,
+        pendingSelection,
+        onSelectRect,
+        clearPendingSelection: () => setPendingSelection(null),
       })
-      window.getSelection()?.removeAllRanges()
-      setPendingSelection(null)
     } finally {
       setSavingHighlight(false)
     }
