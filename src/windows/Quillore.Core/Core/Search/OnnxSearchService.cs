@@ -88,10 +88,11 @@ public sealed class OnnxSearchService : IDisposable
     private readonly Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>> _indexSingleAttachmentAsync;
     private readonly Func<string?, bool, Action<string, long, long>, CancellationToken, Task<ModelStatusDto>> _installModelAsync;
     private readonly Func<ModelStatusDto> _uninstallModel;
+    private readonly Action? _onMatrixLoad;
     private readonly TimeSpan _idleTimeout;
 
     private RefCountedEmbedder? _embedderHolder;
-    private (string VaultRoot, long DataVersion, VectorMatrix Matrix)? _matrixCache;
+    private (string VaultRoot, long ChunkGeneration, VectorMatrix Matrix)? _matrixCache;
     private Timer? _idleTimer;
     private CancellationTokenSource? _installCts;
     private CancellationTokenSource? _indexCts;
@@ -118,7 +119,8 @@ public sealed class OnnxSearchService : IDisposable
         Func<VaultDatabase, ITextEmbedder, bool, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexLibraryAsync = null,
         Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexSingleAttachmentAsync = null,
         Func<string?, bool, Action<string, long, long>, CancellationToken, Task<ModelStatusDto>>? installModelAsync = null,
-        Func<ModelStatusDto>? uninstallModel = null)
+        Func<ModelStatusDto>? uninstallModel = null,
+        Action? onMatrixLoad = null)
     {
         _isInstalled = isInstalled ?? (() => _installer.IsInstalled());
         _embedderFactory = embedderFactory ?? (() => OnnxEmbedder.Load(OnnxEmbeddingContract.ResolvedModelDirectory()));
@@ -127,6 +129,7 @@ public sealed class OnnxSearchService : IDisposable
         _indexSingleAttachmentAsync = indexSingleAttachmentAsync ?? LibraryIndexer.IndexSingleAttachmentAsync;
         _installModelAsync = installModelAsync ?? _installer.InstallAsync;
         _uninstallModel = uninstallModel ?? _installer.Uninstall;
+        _onMatrixLoad = onMatrixLoad;
     }
 
     internal bool IsIndexing
@@ -560,21 +563,22 @@ public sealed class OnnxSearchService : IDisposable
                 _embedderHolder = new RefCountedEmbedder(loaded);
             }
 
-            var dataVersion = db.GetDataVersion();
+            var chunkGeneration = db.GetChunkGeneration();
             if (_matrixCache is { } cached
                 && string.Equals(cached.VaultRoot, db.VaultRoot, StringComparison.OrdinalIgnoreCase)
-                && cached.DataVersion == dataVersion)
+                && cached.ChunkGeneration == chunkGeneration)
             {
                 return (AcquireLeaseLocked(_embedderHolder), cached.Matrix);
             }
 
             var dim = _embedderHolder.Embedder.Dimension;
-            var matrix = await Task.Run(() => VectorMatrix.Load(db, dim), ct);
+            var (matrix, loadedGeneration) = await Task.Run(() => VectorMatrix.LoadWithGeneration(db, dim), ct);
             if (Volatile.Read(ref _disposed) != 0)
             {
                 throw new ObjectDisposedException(nameof(OnnxSearchService));
             }
-            _matrixCache = (db.VaultRoot, dataVersion, matrix);
+            _matrixCache = (db.VaultRoot, loadedGeneration, matrix);
+            _onMatrixLoad?.Invoke();
             return (AcquireLeaseLocked(_embedderHolder), matrix);
         }
         finally

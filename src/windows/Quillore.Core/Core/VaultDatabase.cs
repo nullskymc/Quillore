@@ -331,6 +331,31 @@ BEGIN
     DELETE FROM fts_chunks WHERE rowid = old.rowid;
 END;
 
+CREATE TABLE IF NOT EXISTS cache_versions (
+    name TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO cache_versions (name, generation) VALUES ('chunks', 0);
+
+CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_insert
+AFTER INSERT ON chunks
+BEGIN
+    UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_update
+AFTER UPDATE ON chunks
+BEGIN
+    UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_delete
+AFTER DELETE ON chunks
+BEGIN
+    UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+END;
+
 CREATE TABLE IF NOT EXISTS pending_blob_deletes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     attachment_key TEXT NOT NULL,
@@ -440,6 +465,18 @@ CREATE TABLE IF NOT EXISTS pending_blob_deletes (
         }
 
         EnsureAttachmentIndexMetadataColumns();
+
+        using (var trg = _conn.CreateCommand())
+        {
+            trg.CommandText = @"
+CREATE TRIGGER IF NOT EXISTS trg_items_trash_chunks_gen
+AFTER UPDATE OF trashed_at ON items
+WHEN (old.trashed_at IS NULL) != (new.trashed_at IS NULL)
+BEGIN
+    UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+END;";
+            trg.ExecuteNonQuery();
+        }
 
         if (version < CurrentSchemaVersion)
         {
@@ -767,6 +804,20 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
         }
         long localGen = Interlocked.Read(ref _localWriteGeneration);
         return ((pragmaVersion & 0x7FFFFFFFL) << 32) | (localGen & 0xFFFFFFFFL);
+    }
+
+    public long GetChunkGeneration()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_versionLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _versionConn ??= OpenReadConnection();
+            using var cmd = _versionConn.CreateCommand();
+            cmd.CommandText = "SELECT generation FROM cache_versions WHERE name = 'chunks'";
+            var val = cmd.ExecuteScalar();
+            return val is long l ? l : Convert.ToInt64(val ?? 0L);
+        }
     }
 
     public string? GetPrimaryAttachmentKey(string itemKey)

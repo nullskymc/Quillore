@@ -7,10 +7,10 @@ import GRDB
 /// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items` and
 /// `fts_chunks`, and `chunks.embedding`) and gates migrations with `PRAGMA user_version`.
 public final class DatabaseStore: Sendable {
-    /// Schema version 2 ensures Swift-only tables (`note_blob_sync`, `sync_entity_meta`) and
-    /// columns (`attachments.local_mtime`) are applied even on vaults initialized by Windows
-    /// (which already sets `PRAGMA user_version = 1`).
-    public static let schemaVersion: Int = 2
+    /// Schema version 3 adds `cache_versions` and chunk/trash generation triggers so existing
+    /// vaults from Windows (`PRAGMA user_version = 1`) and macOS (`PRAGMA user_version = 2`)
+    /// migrate idempotently on open.
+    public static let schemaVersion: Int = 3
 
     public let path: URL
     private let databaseQueue: DatabaseQueue
@@ -66,6 +66,9 @@ public final class DatabaseStore: Sendable {
             for (table, column, definition) in Self.addedColumns where try !database.columns(in: table).contains(where: { $0.name == column }) {
                 try database.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) \(definition)")
             }
+            for statement in Self.postMigrationStatements {
+                try database.execute(sql: statement)
+            }
             try database.execute(sql: "PRAGMA user_version = \(Self.schemaVersion)")
         }
     }
@@ -108,6 +111,21 @@ public final class DatabaseStore: Sendable {
     public func read<T>(_ body: (Database) throws -> T) throws -> T {
         notifyReadObserver()
         return try databaseQueue.read(body)
+    }
+
+    /// Reads the current chunk generation counter from `cache_versions`.
+    public func chunkGeneration() throws -> Int64 {
+        try read { database in
+            try Self.chunkGeneration(in: database)
+        }
+    }
+
+    /// Reads the current chunk generation counter within an active SQLite transaction.
+    public static func chunkGeneration(in database: Database) throws -> Int64 {
+        try Int64.fetchOne(
+            database,
+            sql: "SELECT generation FROM cache_versions WHERE name = 'chunks'"
+        ) ?? 0
     }
 
     /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.
@@ -315,6 +333,34 @@ public final class DatabaseStore: Sendable {
         END
         """,
         """
+        CREATE TABLE IF NOT EXISTS cache_versions (
+            name TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+        "INSERT OR IGNORE INTO cache_versions (name, generation) VALUES ('chunks', 0)",
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_insert
+        AFTER INSERT ON chunks
+        BEGIN
+            UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_update
+        AFTER UPDATE ON chunks
+        BEGIN
+            UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_gen_delete
+        AFTER DELETE ON chunks
+        BEGIN
+            UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+        END
+        """,
+        """
         CREATE TABLE IF NOT EXISTS sync_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             entity_type TEXT NOT NULL,
@@ -349,6 +395,18 @@ public final class DatabaseStore: Sendable {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (entity_type, entity_key)
         )
+        """,
+    ]
+
+    /// Statements that depend on columns added in `addedColumns` (such as `items.trashed_at`).
+    static let postMigrationStatements: [String] = [
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_items_trash_chunks_gen
+        AFTER UPDATE OF trashed_at ON items
+        WHEN (old.trashed_at IS NULL) != (new.trashed_at IS NULL)
+        BEGIN
+            UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
+        END
         """,
     ]
 }

@@ -1,3 +1,7 @@
+using System.Runtime.InteropServices;
+using Microsoft.Data.Sqlite;
+using SQLitePCL;
+
 namespace Quillore.Windows.Core.Search;
 
 public readonly record struct ScoredChunkId(string ChunkId, string ItemKey, float Score);
@@ -33,52 +37,112 @@ public sealed class VectorMatrix
     public static VectorMatrix Empty(int dimension = OnnxEmbeddingContract.VectorDimension) =>
         new(Array.Empty<string>(), Array.Empty<string>(), dimension, Array.Empty<float>());
 
-    public static VectorMatrix Load(VaultDatabase db, int dimension = OnnxEmbeddingContract.VectorDimension)
+    public static VectorMatrix Load(VaultDatabase db, int dimension = OnnxEmbeddingContract.VectorDimension) =>
+        LoadWithGeneration(db, dimension).Matrix;
+
+    internal static (VectorMatrix Matrix, long ChunkGeneration) LoadWithGeneration(
+        VaultDatabase db,
+        int dimension = OnnxEmbeddingContract.VectorDimension)
     {
         if (dimension <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(dimension), "Dimension must be positive.");
         }
 
-        int expectedBytes = dimension * sizeof(float);
-        var chunkIds = new List<string>();
-        var itemKeys = new List<string>();
-        var storageList = new List<float[]>();
+        int expectedBytes = checked(dimension * sizeof(float));
 
-        using (var conn = db.OpenReadConnection())
-        using (var cmd = conn.CreateCommand())
+        using var conn = db.OpenReadConnection();
+        using var tx = conn.BeginTransaction(deferred: true);
+
+        long chunkGeneration;
+        using (var genCmd = conn.CreateCommand())
         {
-            cmd.CommandText = @"
+            genCmd.Transaction = tx;
+            genCmd.CommandText = "SELECT generation FROM cache_versions WHERE name = 'chunks'";
+            var val = genCmd.ExecuteScalar();
+            chunkGeneration = val is long l ? l : Convert.ToInt64(val ?? 0L);
+        }
+
+        int count;
+        using (var countCmd = conn.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = @"
+SELECT COUNT(*)
+FROM chunks c
+JOIN items i ON i.zotero_key = c.item_key
+WHERE i.trashed_at IS NULL
+  AND c.embedding IS NOT NULL
+  AND length(c.embedding) = $expectedBytes";
+            countCmd.Parameters.AddWithValue("$expectedBytes", expectedBytes);
+            count = Convert.ToInt32(countCmd.ExecuteScalar() ?? 0);
+        }
+
+        if (count == 0)
+        {
+            return (Empty(dimension), chunkGeneration);
+        }
+
+        var chunkIds = new string[count];
+        var itemKeys = new string[count];
+        var storage = new float[checked(count * dimension)];
+        int rowIndex = 0;
+
+        const string selectSql = @"
 SELECT c.chunk_id, c.item_key, c.embedding
 FROM chunks c
 JOIN items i ON i.zotero_key = c.item_key
 WHERE i.trashed_at IS NULL
+  AND c.embedding IS NOT NULL
+  AND length(c.embedding) = ?1
 ORDER BY c.rowid";
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+
+        var dbHandle = conn.Handle
+            ?? throw new InvalidOperationException("SQLite connection handle is unavailable.");
+
+        int rc = raw.sqlite3_prepare_v2(dbHandle, selectSql, out var stmt);
+        SqliteException.ThrowExceptionForRC(rc, dbHandle);
+        using (stmt)
+        {
+            rc = raw.sqlite3_bind_int(stmt, 1, expectedBytes);
+            SqliteException.ThrowExceptionForRC(rc, dbHandle);
+
+            while (rowIndex < count)
             {
-                if (r.IsDBNull(2)) continue;
-                var blob = (byte[])r.GetValue(2);
+                rc = raw.sqlite3_step(stmt);
+                if (rc == raw.SQLITE_DONE)
+                {
+                    break;
+                }
+                if (rc != raw.SQLITE_ROW)
+                {
+                    SqliteException.ThrowExceptionForRC(rc, dbHandle);
+                }
+
+                if (raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_NULL) continue;
+                var blob = raw.sqlite3_column_blob(stmt, 2);
                 if (blob.Length != expectedBytes) continue;
 
-                var rowVec = new float[dimension];
-                Buffer.BlockCopy(blob, 0, rowVec, 0, expectedBytes);
-                chunkIds.Add(r.GetString(0));
-                itemKeys.Add(r.GetString(1));
-                storageList.Add(rowVec);
+                chunkIds[rowIndex] = raw.sqlite3_column_text(stmt, 0).utf8_to_string();
+                itemKeys[rowIndex] = raw.sqlite3_column_text(stmt, 1).utf8_to_string();
+                blob.CopyTo(MemoryMarshal.AsBytes(storage.AsSpan(rowIndex * dimension, dimension)));
+                rowIndex++;
             }
         }
 
-        int count = chunkIds.Count;
-        if (count == 0) return Empty(dimension);
-
-        var storage = new float[count * dimension];
-        for (int i = 0; i < count; i++)
+        if (rowIndex == 0)
         {
-            Array.Copy(storageList[i], 0, storage, i * dimension, dimension);
+            return (Empty(dimension), chunkGeneration);
         }
 
-        return new VectorMatrix(chunkIds.ToArray(), itemKeys.ToArray(), dimension, storage);
+        if (rowIndex != count)
+        {
+            Array.Resize(ref chunkIds, rowIndex);
+            Array.Resize(ref itemKeys, rowIndex);
+            Array.Resize(ref storage, checked(rowIndex * dimension));
+        }
+
+        return (new VectorMatrix(chunkIds, itemKeys, dimension, storage), chunkGeneration);
     }
 
     public bool ContainsAnyChunk(HashSet<string>? allowedItemKeys)
