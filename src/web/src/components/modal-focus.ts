@@ -126,7 +126,7 @@ export function getFocusableElements(
   return result
 }
 
-function canFocusElement(el: ModalElementLike | null | undefined, dialogEl: ModalElementLike, doc?: ModalDocumentLike | null): el is ModalElementLike {
+export function canFocusElement(el: ModalElementLike | null | undefined, dialogEl: ModalElementLike, doc?: ModalDocumentLike | null): el is ModalElementLike {
   if (!el || typeof el.focus !== "function") return false
   if (el.isConnected === false) return false
   if (el !== dialogEl && !dialogEl.contains(el)) return false
