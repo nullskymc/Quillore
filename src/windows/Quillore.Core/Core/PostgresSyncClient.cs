@@ -93,6 +93,17 @@ public sealed class PostgresSyncClient
         long? minSkippedSeq = priorMinSkippedSeq;
         var dirtyFts = new HashSet<string>();
 
+        var attachmentExistsByRelPath = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var att in changes.GetProperty("attachments").EnumerateArray())
+        {
+            if (IsDeleted(att)) continue;
+            var rel = Str(att, "rel_path") ?? "";
+            if (string.IsNullOrEmpty(rel) || attachmentExistsByRelPath.ContainsKey(rel)) continue;
+            var existsLocally = false;
+            try { existsLocally = File.Exists(_db.ResolveSafePath(rel)); } catch { }
+            attachmentExistsByRelPath[rel] = existsLocally;
+        }
+
         static void RecordSkipped(ref long? minSeq, JsonElement el)
         {
             if (el.TryGetProperty("seq", out var sv) && sv.ValueKind == JsonValueKind.Number)
@@ -151,7 +162,7 @@ public sealed class PostgresSyncClient
             {
                 count++;
                 var key = att.GetProperty("zotero_key").GetString()!;
-                var affected = ApplyAttachmentRow(_db, tx, att, forceOverwrite: false);
+                var affected = ApplyAttachmentRow(_db, tx, att, forceOverwrite: false, attachmentExistsByRelPath);
                 if (affected == 0 && IsRowGuarded(tx, "attachments", key))
                 {
                     RecordSkipped(ref minSkippedSeq, att);
@@ -180,7 +191,7 @@ public sealed class PostgresSyncClient
                 }
             }
 
-            foreach (var ik in dirtyFts) _db.RefreshFtsItem(tx, ik);
+            _db.RefreshFtsItems(tx, dirtyFts);
 
             var safeSeq = minSkippedSeq.HasValue
                 ? Math.Max(initialCursor, minSkippedSeq.Value - 1)
@@ -354,7 +365,12 @@ ON CONFLICT(zotero_key) DO UPDATE SET
         return affected;
     }
 
-    private static int ApplyAttachmentRow(VaultDatabase db, SqliteTransaction tx, JsonElement att, bool forceOverwrite)
+    private static int ApplyAttachmentRow(
+        VaultDatabase db,
+        SqliteTransaction tx,
+        JsonElement att,
+        bool forceOverwrite,
+        IReadOnlyDictionary<string, bool>? attachmentExistsByRelPath = null)
     {
         var key = att.GetProperty("zotero_key").GetString()!;
         var guard = forceOverwrite ? "" : " AND sync_state NOT IN ('dirty', 'local', 'conflict')";
@@ -366,7 +382,17 @@ ON CONFLICT(zotero_key) DO UPDATE SET
 
         var rel = Str(att, "rel_path") ?? "";
         var existsLocally = false;
-        try { existsLocally = !string.IsNullOrEmpty(rel) && File.Exists(db.ResolveSafePath(rel)); } catch { }
+        if (!string.IsNullOrEmpty(rel))
+        {
+            if (attachmentExistsByRelPath is not null)
+            {
+                existsLocally = attachmentExistsByRelPath.TryGetValue(rel, out var exists) && exists;
+            }
+            else
+            {
+                try { existsLocally = File.Exists(db.ResolveSafePath(rel)); } catch { }
+            }
+        }
 
         return Exec(tx, $@"
 INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop, version, sync_state, updated_at)
@@ -595,28 +621,65 @@ ORDER BY zotero_key";
                 }
             }
 
-            foreach (var it in dirtyItems)
+            var collectionsByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var tagsByItem = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+
+            for (int offset = 0; offset < dirtyItems.Count; offset += VaultDatabase.SqliteInChunkSize)
             {
-                var collectionKeys = new List<string>();
-                using (var colCmd = _db.Connection.CreateCommand())
+                var chunkCount = Math.Min(VaultDatabase.SqliteInChunkSize, dirtyItems.Count - offset);
+                var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+                void BindChunkKeys(SqliteCommand cmd)
                 {
-                    colCmd.CommandText = "SELECT collection_key FROM collection_items WHERE item_key = $k ORDER BY collection_key";
-                    colCmd.Parameters.AddWithValue("$k", it.Key);
-                    using var cr = colCmd.ExecuteReader();
-                    while (cr.Read()) collectionKeys.Add(cr.GetString(0));
+                    for (int i = 0; i < chunkCount; i++)
+                    {
+                        cmd.Parameters.AddWithValue($"$k{i}", dirtyItems[offset + i].Key);
+                    }
                 }
 
-                var tags = new List<object>();
+                using (var colCmd = _db.Connection.CreateCommand())
+                {
+                    colCmd.CommandText = $"SELECT item_key, collection_key FROM collection_items WHERE item_key IN ({inClause}) ORDER BY item_key, collection_key";
+                    BindChunkKeys(colCmd);
+                    using var cr = colCmd.ExecuteReader();
+                    while (cr.Read())
+                    {
+                        var ik = cr.GetString(0);
+                        if (!collectionsByItem.TryGetValue(ik, out var list))
+                        {
+                            list = new List<string>();
+                            collectionsByItem[ik] = list;
+                        }
+                        list.Add(cr.GetString(1));
+                    }
+                }
+
                 using (var tagCmd = _db.Connection.CreateCommand())
                 {
-                    tagCmd.CommandText = "SELECT tag_name, tag_type FROM item_tags WHERE item_key = $k ORDER BY tag_name";
-                    tagCmd.Parameters.AddWithValue("$k", it.Key);
+                    tagCmd.CommandText = $"SELECT item_key, tag_name, tag_type FROM item_tags WHERE item_key IN ({inClause}) ORDER BY item_key, tag_name";
+                    BindChunkKeys(tagCmd);
                     using var tr = tagCmd.ExecuteReader();
                     while (tr.Read())
                     {
-                        tags.Add(new { name = tr.GetString(0), type = tr.GetInt32(1) });
+                        var ik = tr.GetString(0);
+                        if (!tagsByItem.TryGetValue(ik, out var list))
+                        {
+                            list = new List<object>();
+                            tagsByItem[ik] = list;
+                        }
+                        list.Add(new { name = tr.GetString(1), type = tr.GetInt32(2) });
                     }
                 }
+            }
+
+            foreach (var it in dirtyItems)
+            {
+                IReadOnlyList<string> collectionKeys = collectionsByItem.TryGetValue(it.Key, out var ckList)
+                    ? ckList
+                    : Array.Empty<string>();
+                IReadOnlyList<object> tags = tagsByItem.TryGetValue(it.Key, out var tagList)
+                    ? tagList
+                    : Array.Empty<object>();
 
                 var payload = new
                 {

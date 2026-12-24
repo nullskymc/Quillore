@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Quillore.Windows.Core;
+using SQLitePCL;
 using Xunit;
 
 namespace Quillore.Core.Tests;
@@ -1219,5 +1220,510 @@ VALUES
         Assert.Equal(250, result.GetType().GetProperty("pushed")!.GetValue(result));
         Assert.Equal(440L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'synced'"));
         Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM sync_outbox"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PushMultiChunkDirtyItems_PreservesCollectionAndTagOrdering()
+    {
+        using var db = CreateDb("push-multi-chunk-600");
+        const int itemCount = 600;
+
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            foreach (var (colKey, colName) in new[] { ("COL_C", "C"), ("COL_A", "A"), ("COL_B", "B") })
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ($k, NULL, $n, 1, 'synced', 1000)";
+                cmd.Parameters.AddWithValue("$k", colKey);
+                cmd.Parameters.AddWithValue("$n", colName);
+                cmd.ExecuteNonQuery();
+            }
+
+            foreach (var tagName in new[] { "z-tag", "a-tag", "m-tag" })
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO tags (name) VALUES ($n)";
+                cmd.Parameters.AddWithValue("$n", tagName);
+                cmd.ExecuteNonQuery();
+            }
+
+            for (int i = 0; i < itemCount; i++)
+            {
+                var key = $"ITEM{i:D4}";
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, 'journalArticle', $ti, '[]', $fp, '{}', 1, 'dirty', 1000, 2000)";
+                    cmd.Parameters.AddWithValue("$k", key);
+                    cmd.Parameters.AddWithValue("$ti", $"Paper {i}");
+                    cmd.Parameters.AddWithValue("$fp", $"library/{key}");
+                    cmd.ExecuteNonQuery();
+                }
+
+                // Vary membership patterns across chunk boundaries: 0, 1, or 3 collections (inserted unsorted)
+                if (i % 3 == 1)
+                {
+                    using var cmd = db.Connection.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL_B', $ik)";
+                    cmd.Parameters.AddWithValue("$ik", key);
+                    cmd.ExecuteNonQuery();
+                }
+                else if (i % 3 == 2)
+                {
+                    foreach (var ck in new[] { "COL_C", "COL_A", "COL_B" })
+                    {
+                        using var cmd = db.Connection.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "INSERT INTO collection_items (collection_key, item_key) VALUES ($ck, $ik)";
+                        cmd.Parameters.AddWithValue("$ck", ck);
+                        cmd.Parameters.AddWithValue("$ik", key);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+
+                // Vary tag patterns across chunk boundaries: 0, 1, or 3 tags (inserted unsorted)
+                if (i % 4 == 1)
+                {
+                    using var cmd = db.Connection.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, 'm-tag', 1)";
+                    cmd.Parameters.AddWithValue("$ik", key);
+                    cmd.ExecuteNonQuery();
+                }
+                else if (i % 4 >= 2)
+                {
+                    foreach (var (tn, tt) in new[] { ("z-tag", 0), ("a-tag", 1), ("m-tag", 0) })
+                    {
+                        using var cmd = db.Connection.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $tn, $tt)";
+                        cmd.Parameters.AddWithValue("$ik", key);
+                        cmd.Parameters.AddWithValue("$tn", tn);
+                        cmd.Parameters.AddWithValue("$tt", tt);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+            }
+            tx.Commit();
+        }
+
+        var itemMutations = new List<JsonElement>(itemCount);
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+            {
+                using var doc = JsonDocument.Parse(body);
+                foreach (var m in doc.RootElement.GetProperty("p_mutations").EnumerateArray())
+                {
+                    if (m.GetProperty("entity").GetString() == "items")
+                    {
+                        itemMutations.Add(m.Clone());
+                    }
+                }
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    serverSeq = 1000L,
+                    applied = Array.Empty<object>(),
+                    conflicts = Array.Empty<object>(),
+                });
+            }
+            return JsonResponse(EmptyPullResponse(0, 0));
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(itemCount, itemMutations.Count);
+
+        for (int i = 0; i < itemCount; i++)
+        {
+            var expectedKey = $"ITEM{i:D4}";
+            Assert.Equal(expectedKey, itemMutations[i].GetProperty("key").GetString());
+
+            var payload = itemMutations[i].GetProperty("payload");
+            var actualCols = payload.GetProperty("collection_keys")
+                .EnumerateArray()
+                .Select(e => e.GetString()!)
+                .ToArray();
+
+            string[] expectedCols = (i % 3) switch
+            {
+                1 => new[] { "COL_B" },
+                2 => new[] { "COL_A", "COL_B", "COL_C" },
+                _ => Array.Empty<string>(),
+            };
+            Assert.Equal(expectedCols, actualCols);
+
+            var actualTags = payload.GetProperty("tags")
+                .EnumerateArray()
+                .Select(t => (Name: t.GetProperty("name").GetString()!, Type: t.GetProperty("type").GetInt32()))
+                .ToArray();
+
+            (string Name, int Type)[] expectedTags = (i % 4) switch
+            {
+                1 => new[] { ("m-tag", 1) },
+                2 or 3 => new[] { ("a-tag", 1), ("m-tag", 0), ("z-tag", 0) },
+                _ => Array.Empty<(string, int)>(),
+            };
+            Assert.Equal(expectedTags, actualTags);
+        }
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullSetsAttachmentLocalState_ForPresentMissingAndInvalidPaths()
+    {
+        using var db = CreateDb("pull-attachment-local-state");
+
+        var presentFullPath = db.ResolveSafePath("library/ITEM1/present.pdf");
+        Directory.CreateDirectory(Path.GetDirectoryName(presentFullPath)!);
+        File.WriteAllBytes(presentFullPath, "%PDF-1.4\n%%EOF\n"u8.ToArray());
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            Assert.EndsWith("/rpc/sync_pull", req.RequestUri!.AbsolutePath);
+            return JsonResponse(new
+            {
+                schemaVersion = 2,
+                sinceSeq = 0L,
+                nextSeq = 10L,
+                hasMore = false,
+                changes = new
+                {
+                    collections = Array.Empty<object>(),
+                    items = new[]
+                    {
+                        new
+                        {
+                            zotero_key = "ITEM1",
+                            item_type = "journalArticle",
+                            title = "Attachment Test Paper",
+                            creators_json = Array.Empty<object>(),
+                            folder_rel_path = "library/ITEM1",
+                            raw_zotero_json = new { },
+                            starred = false,
+                            collection_keys = Array.Empty<string>(),
+                            tags = Array.Empty<object>(),
+                            created_at = 1000L,
+                            updated_at = 2000L,
+                            deleted_at = (long?)null,
+                            seq = 10L,
+                        },
+                    },
+                    attachments = new[]
+                    {
+                        new
+                        {
+                            zotero_key = "ATT_PRESENT",
+                            parent_item_key = "ITEM1",
+                            filename = "present.pdf",
+                            content_type = "application/pdf",
+                            rel_path = "library/ITEM1/present.pdf",
+                            zotero_link_mode = "linked_url",
+                            updated_at = 2000L,
+                            deleted_at = (long?)null,
+                            seq = 10L,
+                        },
+                        new
+                        {
+                            zotero_key = "ATT_MISSING",
+                            parent_item_key = "ITEM1",
+                            filename = "missing.pdf",
+                            content_type = "application/pdf",
+                            rel_path = "library/ITEM1/missing.pdf",
+                            zotero_link_mode = "linked_url",
+                            updated_at = 2000L,
+                            deleted_at = (long?)null,
+                            seq = 10L,
+                        },
+                        new
+                        {
+                            zotero_key = "ATT_ESCAPE",
+                            parent_item_key = "ITEM1",
+                            filename = "escape.pdf",
+                            content_type = "application/pdf",
+                            rel_path = "../outside.pdf",
+                            zotero_link_mode = "linked_url",
+                            updated_at = 2000L,
+                            deleted_at = (long?)null,
+                            seq = 10L,
+                        },
+                        new
+                        {
+                            zotero_key = "ATT_EMPTY",
+                            parent_item_key = "ITEM1",
+                            filename = "empty.pdf",
+                            content_type = "application/pdf",
+                            rel_path = "",
+                            zotero_link_mode = "linked_url",
+                            updated_at = 2000L,
+                            deleted_at = (long?)null,
+                            seq = 10L,
+                        },
+                    },
+                    notes = Array.Empty<object>(),
+                    annotations = Array.Empty<object>(),
+                },
+            });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_PRESENT'"));
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_MISSING'"));
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_ESCAPE'"));
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_EMPTY'"));
+    }
+
+    [Fact]
+    public async Task ApplyChanges_And_RefreshFtsItems_MatchSingleItemRefreshFtsItem()
+    {
+        using var dbBatch = CreateDb("fts-parity-batch");
+        using var dbSingle = CreateDb("fts-parity-single");
+
+        var pullResponse = new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 50L,
+            hasMore = false,
+            changes = new
+            {
+                collections = Array.Empty<object>(),
+                items = new object[]
+                {
+                    new
+                    {
+                        zotero_key = "ITEM_A",
+                        item_type = "journalArticle",
+                        title = "Neural Scaling Laws",
+                        creators_json = new[] { new { firstName = "Jared", lastName = "Kaplan" } },
+                        @abstract = "Empirical scaling laws for language model performance.",
+                        folder_rel_path = "library/ITEM_A",
+                        raw_zotero_json = new { },
+                        starred = false,
+                        collection_keys = Array.Empty<string>(),
+                        tags = new object[] { new { name = "scaling", type = 0 }, new { name = "llm", type = 1 } },
+                        created_at = 1000L,
+                        updated_at = 2000L,
+                        deleted_at = (long?)null,
+                        seq = 48L,
+                    },
+                    new
+                    {
+                        zotero_key = "ITEM_B",
+                        item_type = "conferencePaper",
+                        title = "Zero-Shot Reasoning",
+                        creators_json = new[] { new { name = "Open Research Group" } },
+                        @abstract = (string?)null,
+                        folder_rel_path = "library/ITEM_B",
+                        raw_zotero_json = new { },
+                        starred = true,
+                        collection_keys = Array.Empty<string>(),
+                        tags = Array.Empty<object>(),
+                        created_at = 1000L,
+                        updated_at = 2000L,
+                        deleted_at = (long?)null,
+                        seq = 49L,
+                    },
+                },
+                attachments = new[]
+                {
+                    new
+                    {
+                        zotero_key = "ATT_A",
+                        parent_item_key = "ITEM_A",
+                        filename = "scaling.pdf",
+                        content_type = "application/pdf",
+                        rel_path = "library/ITEM_A/scaling.pdf",
+                        zotero_link_mode = "linked_url",
+                        updated_at = 2000L,
+                        deleted_at = (long?)null,
+                        seq = 48L,
+                    },
+                },
+                notes = new[]
+                {
+                    new { zotero_key = "NOTE_A1", parent_item_key = "ITEM_A", title = "Summary", markdown = "Power-law loss decay", updated_at = 2000L, deleted_at = (long?)null, seq = 48L },
+                    new { zotero_key = "NOTE_A2", parent_item_key = "ITEM_A", title = "Follow-up", markdown = "Compute optimal frontier", updated_at = 2001L, deleted_at = (long?)null, seq = 49L },
+                },
+                annotations = new object[]
+                {
+                    new { zotero_key = "ANN_A1", attachment_key = "ATT_A", parent_item_key = "ITEM_A", annotation_type = "highlight", color = "#ffd400", page_index = 1, text = "smooth power law", comment = "key finding", position_json = new { }, updated_at = 2000L, deleted_at = (long?)null, seq = 48L },
+                    new { zotero_key = "ANN_A2", attachment_key = "ATT_A", parent_item_key = "ITEM_A", annotation_type = "highlight", color = "#ffd400", page_index = 2, text = (string?)null, comment = "comment only", position_json = new { }, updated_at = 2000L, deleted_at = (long?)null, seq = 49L },
+                    new { zotero_key = "ANN_A3", attachment_key = "ATT_A", parent_item_key = "ITEM_A", annotation_type = "highlight", color = "#ffd400", page_index = 3, text = (string?)null, comment = (string?)null, position_json = new { }, updated_at = 2000L, deleted_at = (long?)null, seq = 50L },
+                },
+            },
+        };
+
+        using var httpBatch = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(pullResponse)));
+        using var httpSingle = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(pullResponse)));
+
+        await new PostgresSyncClient(dbBatch, httpBatch)
+            .SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        await new PostgresSyncClient(dbSingle, httpSingle)
+            .SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        // Rebuild dbSingle FTS using single-item RefreshFtsItem to verify exact parity
+        lock (dbSingle.SyncRoot)
+        {
+            using var tx = dbSingle.Connection.BeginTransaction();
+            dbSingle.RefreshFtsItem(tx, "ITEM_A");
+            dbSingle.RefreshFtsItem(tx, "ITEM_B");
+            tx.Commit();
+        }
+
+        static List<(string Key, string Title, string Creators, string Abstract, string Notes, string Tags)> ReadFts(VaultDatabase db)
+        {
+            var rows = new List<(string, string, string, string, string, string)>();
+            using var conn = db.OpenReadConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT item_key, title, creators, abstract, notes, tags FROM fts_items ORDER BY item_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                rows.Add((r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5)));
+            }
+            return rows;
+        }
+
+        Assert.Equal(ReadFts(dbSingle), ReadFts(dbBatch));
+
+        // Verify RefreshFtsItems deduplicates keys and removes stale FTS rows for non-existent items
+        ExecSql(dbBatch, "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags) VALUES ('GHOST_ITEM', 'stale', '', '', '', '')");
+        lock (dbBatch.SyncRoot)
+        {
+            using var tx = dbBatch.Connection.BeginTransaction();
+            dbBatch.RefreshFtsItems(tx, new[] { "ITEM_A", "ITEM_A", "GHOST_ITEM", "ITEM_B" });
+            tx.Commit();
+        }
+
+        Assert.Equal(ReadFts(dbSingle), ReadFts(dbBatch));
+        Assert.Equal(0L, QueryScalar<long>(dbBatch, "SELECT COUNT(*) FROM fts_items WHERE item_key = 'GHOST_ITEM'"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_And_RefreshFtsItems_500ItemBatch_AvoidNPlusOneQueries()
+    {
+        using var db = CreateDb("n-plus-one-regression-500");
+        const int itemCount = 500;
+        var allKeys = new List<string>(itemCount);
+
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            using (var colCmd = db.Connection.CreateCommand())
+            {
+                colCmd.Transaction = tx;
+                colCmd.CommandText = "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ('COL1', NULL, 'Batch Col', 1, 'synced', 1000)";
+                colCmd.ExecuteNonQuery();
+            }
+            using (var tagCmd = db.Connection.CreateCommand())
+            {
+                tagCmd.Transaction = tx;
+                tagCmd.CommandText = "INSERT INTO tags (name) VALUES ('batch-tag')";
+                tagCmd.ExecuteNonQuery();
+            }
+            for (int i = 0; i < itemCount; i++)
+            {
+                var key = $"REG{i:D4}";
+                allKeys.Add(key);
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, abstract, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, 'journalArticle', $ti, '[]', 'abstract', $fp, '{}', 1, 'dirty', 1000, 2000)";
+                    cmd.Parameters.AddWithValue("$k", key);
+                    cmd.Parameters.AddWithValue("$ti", $"Regression Paper {i}");
+                    cmd.Parameters.AddWithValue("$fp", $"library/{key}");
+                    cmd.ExecuteNonQuery();
+                }
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL1', $ik)";
+                    cmd.Parameters.AddWithValue("$ik", key);
+                    cmd.ExecuteNonQuery();
+                }
+                using (var cmd = db.Connection.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, 'batch-tag', 0)";
+                    cmd.Parameters.AddWithValue("$ik", key);
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            tx.Commit();
+        }
+
+        db.SetSyncState("pg_device_id", "regression-dev");
+
+        // 1. Verify PushDirtyAsync runs at most 2 child queries (1 collection_items + 1 item_tags) for 500 items
+        var pushSql = new List<string>();
+        raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile)((_, sql, _) =>
+        {
+            if (sql is not null) pushSql.Add(sql);
+        }), null);
+
+        try
+        {
+            using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+            {
+                if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+                {
+                    return JsonResponse(new { schemaVersion = 2, serverSeq = 500L, applied = Array.Empty<object>(), conflicts = Array.Empty<object>() });
+                }
+                return JsonResponse(EmptyPullResponse(0, 0));
+            }));
+
+            var client = new PostgresSyncClient(db, http);
+            await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        }
+        finally
+        {
+            raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile?)null, null);
+        }
+
+        var collectionItemQueries = pushSql.Count(s => s.Contains("FROM collection_items", StringComparison.OrdinalIgnoreCase));
+        var itemTagQueries = pushSql.Count(s => s.Contains("FROM item_tags", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(1, collectionItemQueries);
+        Assert.Equal(1, itemTagQueries);
+
+        // 2. Verify RefreshFtsItems runs 1 batch DELETE, 4 batch SELECTs, and 500 INSERTs for a 500-item chunk
+        var ftsSql = new List<string>();
+        raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile)((_, sql, _) =>
+        {
+            if (sql is not null) ftsSql.Add(sql);
+        }), null);
+
+        try
+        {
+            lock (db.SyncRoot)
+            {
+                using var tx = db.Connection.BeginTransaction();
+                db.RefreshFtsItems(tx, allKeys);
+                tx.Commit();
+            }
+        }
+        finally
+        {
+            raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile?)null, null);
+        }
+
+        Assert.Equal(1, ftsSql.Count(s => s.StartsWith("DELETE FROM fts_items", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, ftsSql.Count(s => s.Contains("FROM items WHERE zotero_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, ftsSql.Count(s => s.Contains("FROM notes WHERE parent_item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, ftsSql.Count(s => s.Contains("FROM annotations WHERE parent_item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, ftsSql.Count(s => s.Contains("FROM item_tags WHERE item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(itemCount, ftsSql.Count(s => s.TrimStart().StartsWith("INSERT INTO fts_items", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal((long)itemCount, QueryScalar<long>(db, "SELECT COUNT(*) FROM fts_items"));
     }
 }
