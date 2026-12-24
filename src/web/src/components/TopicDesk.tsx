@@ -169,8 +169,13 @@ function DeskInspectorPane({
   const inspectorRatio = deskInspectorRatio.value
 
   useLayoutEffect(() => {
-    if (isDrawer || isNarrowViewport) return
-    workspaceRef.current?.style.setProperty(
+    const workspaceEl = workspaceRef.current
+    if (!workspaceEl) return
+    if (isDrawer || isNarrowViewport) {
+      workspaceEl.style.removeProperty("--desk-inspector-w")
+      return
+    }
+    workspaceEl.style.setProperty(
       "--desk-inspector-w",
       `${Math.round(inspectorRatio * 1000) / 10}%`,
     )
@@ -206,10 +211,7 @@ function DeskInspectorPane({
         onReset={resetDeskInspectorRatio}
         onPointerDown={onStartResize}
       />
-      <DeskInspector
-        item={activePreviewItem}
-        style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
-      />
+      <DeskInspector item={activePreviewItem} />
     </>
   )
 }
@@ -404,6 +406,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     event.preventDefault()
     inspectorDragCleanupRef.current?.()
     const workspaceEl = workspaceRef.current
+    const resizerEl = event.currentTarget as HTMLElement | null
     const containerWidth = workspaceEl?.getBoundingClientRect().width ?? 0
     if (containerWidth <= 0) return
     const startX = event.clientX
@@ -411,6 +414,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     let latestRatio = deskInspectorRatio.value
     let moved = false
     let rafId = 0
+    workspaceEl?.classList.add("resizing")
+    resizerEl?.classList.add("active")
     document.body.style.cursor = "col-resize"
 
     const applyRatioStyle = (ratio: number) => {
@@ -440,6 +445,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
       window.removeEventListener("pointerup", onEnd)
       window.removeEventListener("pointercancel", onEnd)
       document.body.style.cursor = ""
+      workspaceEl?.classList.remove("resizing")
+      resizerEl?.classList.remove("active")
       inspectorDragCleanupRef.current = null
     }
 

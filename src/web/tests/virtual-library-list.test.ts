@@ -235,6 +235,15 @@ test("regression guard: DigestCardGrid, TopicDesk, and app.tsx preserve virtuali
     "TopicDesk must not run O(N) filteredItems.find on active selection",
   )
   assert.ok(deskSrc.includes("requestAnimationFrame"), "TopicDesk inspector resize must be rAF-throttled")
+  assert.ok(
+    deskSrc.includes('style.setProperty("--desk-inspector-w"'),
+    "TopicDesk must update --desk-inspector-w directly for live 60fps drag resize",
+  )
+  assert.equal(
+    /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/.test(deskSrc),
+    false,
+    "DeskInspector must not receive an inline width style that overrides --desk-inspector-w during drag",
+  )
 
   assert.ok(appSrc.includes("deskOrderedKeyIndex"), "app.tsx must use O(1) deskOrderedKeyIndex")
   assert.ok(appSrc.includes("scrollDeskToKey"), "app.tsx must bridge ArrowDown/ArrowUp via scrollDeskToKey")

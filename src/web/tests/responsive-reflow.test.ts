@@ -109,7 +109,11 @@ test("layout components suppress inline width overrides on narrow viewports", ()
   assert.match(appTsx, /!isNarrowViewport\s*&&\s*(?:sidebarWidth\.value|effectiveSidebarWidth)\s*!==\s*null/)
 
   assert.match(topicDeskTsx, /useNarrowViewport\(\)/)
-  assert.match(topicDeskTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+  assert.match(
+    topicDeskTsx,
+    /if\s*\(isDrawer\s*\|\|\s*isNarrowViewport\)\s*\{[\s\S]*?removeProperty\("--desk-inspector-w"\)/,
+  )
+  assert.doesNotMatch(topicDeskTsx, /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/)
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
   assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)

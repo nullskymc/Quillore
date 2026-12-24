@@ -1,5 +1,4 @@
-import { effect } from "@preact/signals"
-import type { ComponentChildren, RefObject } from "preact"
+import type { ComponentChildren } from "preact"
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
@@ -329,24 +328,12 @@ function onboardingPreview(): string | null {
 }
 
 function SidebarResizer({
-  appRef,
   onPointerDown,
 }: {
-  appRef: RefObject<HTMLDivElement>
   onPointerDown: (event: PointerEvent) => void
 }) {
   const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
   const getSidebarMax = () => getMaxSidebarWidth(window.innerWidth)
-
-  useEffect(() => {
-    return effect(() => {
-      const root = appRef.current
-      if (!root) return
-      const width = sidebarWidth.value
-      if (width === null) root.style.removeProperty("--sidebar-w")
-      else root.style.setProperty("--sidebar-w", `${width}px`)
-    })
-  }, [appRef])
 
   return (
     <PaneResizer
@@ -636,7 +623,7 @@ export function App() {
           <PaneErrorBoundary paneName="TopicDesk">
             <TopicDesk />
           </PaneErrorBoundary>
-          <SidebarResizer appRef={appRef} onPointerDown={beginResize} />
+          <SidebarResizer onPointerDown={beginResize} />
         </div>
         {settingsVisible ? (
           <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>

@@ -1602,6 +1602,10 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   overflow: hidden;
   position: relative;
 }
+.desk-workspace.resizing {
+  user-select: none;
+  cursor: col-resize;
+}
 .desk-main-col {
   flex: 1;
   min-width: 0;
