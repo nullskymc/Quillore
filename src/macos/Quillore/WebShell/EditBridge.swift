@@ -1041,7 +1041,7 @@ extension EditBridge {
             return reply
         case .success(let vaultRoot):
             do {
-                let entries = try SyncConflictResolver.list(vaultRoot: vaultRoot)
+                let entries = try SyncConflictResolver.list(vaultRoot: vaultRoot, reconcile: true)
                 return .success(ConflictListReply(conflicts: entries))
             } catch {
                 return reply(for: error)

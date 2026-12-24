@@ -292,6 +292,14 @@ public enum NoteBlobSync {
                                 sql: "UPDATE notes SET sync_state = 'conflict' WHERE parent_item_key = ?",
                                 arguments: [work.item.key]
                             )
+                            try db.execute(
+                                sql: """
+                                INSERT INTO note_conflicts (item_key, file_name, updated_at)
+                                VALUES (?, ?, ?)
+                                ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at
+                                """,
+                                arguments: [work.item.key, conflictFileName, now]
+                            )
                         }
                         report.conflicts.append(NoteBlobConflict(
                             itemKey: work.item.key,

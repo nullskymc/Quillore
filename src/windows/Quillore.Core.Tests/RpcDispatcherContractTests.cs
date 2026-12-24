@@ -673,6 +673,36 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     }
 
     [Fact]
+    public async Task SyncStatus_CountsFromSQLiteWithoutScanningFolders_AndListConflictsReconciles()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Lazy Reconcile Paper" })).GetProperty("itemKey").GetString()!;
+
+        // Drop an unindexed conflict file on disk after initial vault open/backfill.
+        using (var lease = _vault.AcquireLease())
+        {
+            var folderPath = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemKey)!);
+            Directory.CreateDirectory(folderPath);
+            File.WriteAllText(
+                Path.Combine(folderPath, "notes.conflict-20260303.md"),
+                "<!-- quillore-conflict: remote -->\nExternal conflict body");
+        }
+
+        // sync.status must query SQLite only and NOT scan paper folders on disk.
+        var statusBefore = await CallOkAsync("sync.status");
+        Assert.Equal(0, statusBefore.GetProperty("conflicts").GetInt32());
+
+        // sync.listConflicts runs lazy reconciliation and indexes the external conflict file.
+        var listRes = await CallOkAsync("sync.listConflicts");
+        var conflicts = listRes.GetProperty("conflicts").EnumerateArray().ToList();
+        Assert.Single(conflicts);
+        Assert.Equal("External conflict body", conflicts[0].GetProperty("remoteContent").GetString());
+
+        // Subsequent sync.status now reflects the indexed conflict from SQLite.
+        var statusAfter = await CallOkAsync("sync.status");
+        Assert.Equal(1, statusAfter.GetProperty("conflicts").GetInt32());
+    }
+
+    [Fact]
     public async Task SyncRunNow_SerializesConcurrentCallsPerVaultAndReportsLiveStatusAndPendingCount()
     {
         var vaultDir = Path.Combine(_tempRoot, "sync-lock-vault");
