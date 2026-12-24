@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Quillore.Windows.Bridge;
 
 namespace Quillore.Windows.Core;
@@ -32,6 +33,14 @@ public sealed class GoogleDriveClient : IDisposable
     private const string AccClientSecret = "clientSecret";
     private const string AccEmail = "accountEmail";
     private const string AccName = "accountName";
+    internal const string AccSyncJwt = "syncJwt";
+
+    private static readonly TimeSpan SyncJwtExpiryLeeway = TimeSpan.FromSeconds(120);
+
+    private sealed record PersistedSyncJwt(
+        [property: JsonPropertyName("endpoint")] string Endpoint,
+        [property: JsonPropertyName("token")] string Token,
+        [property: JsonPropertyName("expiresAt")] double ExpiresAt);
 
     public const string UnauthorizedClientMessage =
         "SyncServer rejected this Google OAuth client (client_id_not_allowed). To sync, switch to Quillore's built-in Google sign-in, add your custom client ID to ALLOWED_GOOGLE_CLIENT_IDS on a self-hosted SyncServer, or configure a static sync token.";
@@ -44,9 +53,7 @@ public sealed class GoogleDriveClient : IDisposable
     private CancellationTokenSource? _loginCts;
     private int _disposed;
 
-    private string? _cachedSyncJwt;
-    private string? _cachedSyncEndpoint;
-    private DateTimeOffset _cachedSyncExpiry = DateTimeOffset.MinValue;
+    private readonly Dictionary<string, (string Jwt, DateTimeOffset Expiry)> _cachedSyncJwts = new(StringComparer.Ordinal);
 
     public GoogleDriveClient(ICredentialStore credentials, HttpClient? httpClient = null)
         : this(credentials, httpClient, openBrowser: null)
@@ -118,6 +125,7 @@ public sealed class GoogleDriveClient : IDisposable
         _credentials.Set(Service, AccClientId, cid);
         if (!string.IsNullOrEmpty(secret)) _credentials.Set(Service, AccClientSecret, secret);
         if (relogin) ClearSessionOnly();
+        else if (prev != cid) ClearSyncJwtCache();
 
         return WithRelogin(relogin);
     }
@@ -130,6 +138,7 @@ public sealed class GoogleDriveClient : IDisposable
         _credentials.Delete(Service, AccClientId);
         _credentials.Delete(Service, AccClientSecret);
         if (relogin) ClearSessionOnly();
+        else if (isCustom) ClearSyncJwtCache();
         return WithRelogin(relogin);
     }
 
@@ -174,9 +183,20 @@ public sealed class GoogleDriveClient : IDisposable
         _tokenLock.Wait();
         try
         {
-            _cachedSyncJwt = null;
-            _cachedSyncEndpoint = null;
-            _cachedSyncExpiry = DateTimeOffset.MinValue;
+            ClearSyncJwtCacheLocked();
+        }
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    private void ClearSyncJwtCache()
+    {
+        _tokenLock.Wait();
+        try
+        {
+            ClearSyncJwtCacheLocked();
         }
         finally
         {
@@ -332,9 +352,7 @@ public sealed class GoogleDriveClient : IDisposable
             await _tokenLock.WaitAsync(cts.Token);
             try
             {
-                _cachedSyncJwt = null;
-                _cachedSyncEndpoint = null;
-                _cachedSyncExpiry = DateTimeOffset.MinValue;
+                ClearSyncJwtCacheLocked();
             }
             finally
             {
@@ -427,12 +445,26 @@ public sealed class GoogleDriveClient : IDisposable
     public async Task<string> ExchangeForSyncJwtAsync(string syncEndpoint, bool forceRefresh = false, CancellationToken ct = default)
     {
         var normalized = ValidateSyncEndpoint(syncEndpoint);
+        var origin = PostgresSyncSettings.NormalizeOrigin(normalized);
 
         await _tokenLock.WaitAsync(ct);
         try
         {
-            if (!forceRefresh && _cachedSyncJwt is not null && _cachedSyncEndpoint == normalized && _cachedSyncExpiry > DateTimeOffset.UtcNow.AddSeconds(120))
-                return _cachedSyncJwt;
+            if (!forceRefresh)
+            {
+                if (_cachedSyncJwts.TryGetValue(origin, out var cachedEntry)
+                    && cachedEntry.Expiry > DateTimeOffset.UtcNow + SyncJwtExpiryLeeway)
+                {
+                    return cachedEntry.Jwt;
+                }
+
+                if (TryLoadPersistedSyncJwtLocked(origin, out var persistedJwt))
+                    return persistedJwt;
+            }
+            else
+            {
+                ClearSyncJwtCacheLocked();
+            }
 
             var googleToken = await GetValidAccessTokenCoreAsync(forceRefresh, ct);
             var (status, body) = await PostAuthExchangeAsync(normalized, googleToken, ct);
@@ -451,9 +483,10 @@ public sealed class GoogleDriveClient : IDisposable
             using var doc = JsonDocument.Parse(body);
             var jwt = doc.RootElement.GetProperty("token").GetString() ?? "";
             var ttl = doc.RootElement.TryGetProperty("expiresIn", out var ex) ? Math.Max(60, ex.GetInt32()) : 3600;
-            _cachedSyncJwt = jwt;
-            _cachedSyncEndpoint = normalized;
-            _cachedSyncExpiry = DateTimeOffset.UtcNow.AddSeconds(ttl);
+            var expiry = DateTimeOffset.UtcNow.AddSeconds(ttl);
+            _cachedSyncJwts[origin] = (jwt, expiry);
+            if (!string.IsNullOrEmpty(jwt))
+                TryPersistSyncJwtLocked(origin, jwt, expiry);
             return jwt;
         }
         finally
@@ -462,7 +495,82 @@ public sealed class GoogleDriveClient : IDisposable
         }
     }
 
-    internal static string ValidateSyncEndpoint(string syncEndpoint)
+    private bool TryLoadPersistedSyncJwtLocked(string origin, out string jwt)
+    {
+        jwt = "";
+        try
+        {
+            var raw = _credentials.Get(Service, AccSyncJwt);
+            if (string.IsNullOrWhiteSpace(raw))
+                return false;
+
+            var record = JsonSerializer.Deserialize<PersistedSyncJwt>(raw);
+            if (record is null
+                || string.IsNullOrWhiteSpace(record.Endpoint)
+                || !string.Equals(PostgresSyncSettings.NormalizeOrigin(record.Endpoint), origin, StringComparison.Ordinal)
+                || string.IsNullOrWhiteSpace(record.Token)
+                || !TryParseUnixSeconds(record.ExpiresAt, out var expiry)
+                || expiry <= DateTimeOffset.UtcNow + SyncJwtExpiryLeeway)
+            {
+                return false;
+            }
+
+            _cachedSyncJwts[origin] = (record.Token, expiry);
+            jwt = record.Token;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void TryPersistSyncJwtLocked(string origin, string jwt, DateTimeOffset expiry)
+    {
+        try
+        {
+            var record = new PersistedSyncJwt(origin, jwt, expiry.ToUnixTimeSeconds());
+            var json = JsonSerializer.Serialize(record);
+            _credentials.Set(Service, AccSyncJwt, json);
+        }
+        catch
+        {
+        }
+    }
+
+    private void ClearSyncJwtCacheLocked()
+    {
+        _cachedSyncJwts.Clear();
+        try
+        {
+            _credentials.Delete(Service, AccSyncJwt);
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool TryParseUnixSeconds(double unixSeconds, out DateTimeOffset result)
+    {
+        if (double.IsNaN(unixSeconds) || double.IsInfinity(unixSeconds))
+        {
+            result = default;
+            return false;
+        }
+
+        var msDouble = unixSeconds * 1000.0;
+        if (msDouble < DateTimeOffset.MinValue.ToUnixTimeMilliseconds()
+            || msDouble > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
+        {
+            result = default;
+            return false;
+        }
+
+        result = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Floor(msDouble));
+        return true;
+    }
+
+    public static string ValidateSyncEndpoint(string syncEndpoint)
     {
         if (string.IsNullOrWhiteSpace(syncEndpoint))
             throw new ArgumentException("Sync endpoint is required.", nameof(syncEndpoint));
@@ -471,13 +579,21 @@ public sealed class GoogleDriveClient : IDisposable
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
             throw new ArgumentException("Sync endpoint must be a valid absolute URL.", nameof(syncEndpoint));
 
-        if (!string.IsNullOrEmpty(uri.UserInfo))
+        var schemeSep = trimmed.IndexOf("://", StringComparison.Ordinal);
+        var authorityEnd = schemeSep >= 0 ? trimmed.IndexOfAny(['/', '?', '#'], schemeSep + 3) : -1;
+        var rawAuthority = schemeSep >= 0
+            ? (authorityEnd >= 0 ? trimmed[(schemeSep + 3)..authorityEnd] : trimmed[(schemeSep + 3)..])
+            : "";
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || rawAuthority.Contains('@'))
             throw new ArgumentException("Sync endpoint must not contain userinfo credentials.", nameof(syncEndpoint));
 
         var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var isLocalHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
             && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
+                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal)
+                || string.Equals(uri.Host, "::1", StringComparison.Ordinal)
+                || string.Equals(uri.Host, "[::1]", StringComparison.Ordinal));
 
         if (!isHttps && !isLocalHttp)
             throw new ArgumentException("Sync endpoint must use HTTPS (http is only permitted for localhost or 127.0.0.1).", nameof(syncEndpoint));

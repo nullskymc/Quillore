@@ -13,16 +13,40 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
         public VaultDatabase Db { get; }
         public PostgresSyncClient Pg { get; }
         public CancellationTokenSource Cts { get; } = new();
+        public SemaphoreSlim SyncGate { get; } = new(1, 1);
+
+        private readonly object _syncStatusLock = new();
+        private string _syncStatusState = "idle";
+        private long? _lastSyncedAt;
+        private string? _lastSyncError;
 
         private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         // Starts at 1 for coordinator ownership.
         private int _refCount = 1;
         private int _disposed;
 
-        public Session(VaultDatabase db, HttpClient? syncHttpClient = null)
+        public Session(VaultDatabase db, HttpClient? httpClient = null)
         {
             Db = db;
-            Pg = new PostgresSyncClient(db, syncHttpClient);
+            Pg = new PostgresSyncClient(db, httpClient);
+        }
+
+        public (string State, long? LastSyncedAt, string? LastError) GetSyncStatusSnapshot()
+        {
+            lock (_syncStatusLock)
+            {
+                return (_syncStatusState, _lastSyncedAt, _lastSyncError);
+            }
+        }
+
+        public void SetSyncStatus(string state, long? lastSyncedAt = null, string? lastError = null, bool preserveLastSyncedAt = false)
+        {
+            lock (_syncStatusLock)
+            {
+                _syncStatusState = state;
+                if (!preserveLastSyncedAt) _lastSyncedAt = lastSyncedAt;
+                _lastSyncError = lastError;
+            }
         }
 
         public bool TryAddRef()
@@ -70,6 +94,7 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
                 finally
                 {
                     Cts.Dispose();
+                    SyncGate.Dispose();
                     _drained.TrySetResult();
                 }
             }
@@ -86,11 +111,19 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             Db = session.Db;
             Pg = session.Pg;
             Token = session.Cts.Token;
+            SyncGate = session.SyncGate;
         }
 
         public VaultDatabase Db { get; }
         public PostgresSyncClient Pg { get; }
         public CancellationToken Token { get; }
+        public SemaphoreSlim SyncGate { get; }
+
+        public (string State, long? LastSyncedAt, string? LastError) GetSyncStatusSnapshot() =>
+            _session?.GetSyncStatusSnapshot() ?? ("idle", null, null);
+
+        public void SetSyncStatus(string state, long? lastSyncedAt = null, string? lastError = null, bool preserveLastSyncedAt = false) =>
+            _session?.SetSyncStatus(state, lastSyncedAt, lastError, preserveLastSyncedAt);
 
         public void Dispose()
         {
@@ -101,14 +134,14 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
 
     private readonly SemaphoreSlim _switchGate = new(1, 1);
     private readonly object _currentLock = new();
-    private readonly HttpClient? _syncHttpClient;
+    private readonly HttpClient? _httpClient;
     private Session? _current;
     private bool _closed;
 
-    public VaultSessionCoordinator(string initialVaultDir, HttpClient? syncHttpClient = null)
+    public VaultSessionCoordinator(string initialVaultDir, HttpClient? httpClient = null)
     {
-        _syncHttpClient = syncHttpClient;
-        _current = new Session(new VaultDatabase(initialVaultDir), _syncHttpClient);
+        _httpClient = httpClient;
+        _current = new Session(new VaultDatabase(initialVaultDir), _httpClient);
     }
 
     public string CurrentVaultRoot
@@ -156,7 +189,7 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             onBeforeSwitch?.Invoke();
 
             var newDb = await Task.Run(() => new VaultDatabase(newVaultDir)).ConfigureAwait(false);
-            var nextSession = new Session(newDb, _syncHttpClient);
+            var nextSession = new Session(newDb, _httpClient);
             Session? oldSession;
 
             lock (_currentLock)
