@@ -24,13 +24,21 @@ export function StatusPill({
   tone = "neutral",
   children,
   dot = true,
+  live,
 }: {
   tone?: PillTone
   children: ComponentChildren
   dot?: boolean
+  live?: "polite" | "assertive"
 }) {
+  const liveProps =
+    live === "assertive"
+      ? { role: "alert" as const, "aria-live": "assertive" as const, "aria-atomic": "true" as const }
+      : live === "polite"
+        ? { role: "status" as const, "aria-live": "polite" as const, "aria-atomic": "true" as const }
+        : {}
   return (
-    <span className={`s-pill ${tone}`}>
+    <span className={`s-pill ${tone}`} {...liveProps}>
       {dot ? <span className="s-pill-dot" aria-hidden="true" /> : null}
       {children}
     </span>

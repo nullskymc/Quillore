@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import { h, render, type VNode } from "preact"
 import { resolveCopyableHeadingAttrs } from "../src/components/a11y/copyable-heading.ts"
@@ -21,7 +22,7 @@ const { languagePref, t } = await import("../src/i18n.ts")
 const { AccessibleIconButton } = await import("../src/components/a11y/AccessibleIconButton.tsx")
 const { HighlightColorPicker } = await import("../src/components/a11y/HighlightColorPicker.tsx")
 const { ToolbarActionButton } = await import("../src/components/a11y/ToolbarActionButton.tsx")
-const { CopyField, SettingRow } = await import("../src/components/settings/SettingsPrimitives.tsx")
+const { CopyField, SettingRow, StatusPill } = await import("../src/components/settings/SettingsPrimitives.tsx")
 
 test("clampPaneValue clamps values within [min, max] and handles inverted bounds", () => {
   assert.equal(clampPaneValue(250, 200, 380), 250)
@@ -262,6 +263,68 @@ test("SettingRow renders <label htmlFor> when htmlFor is provided and <div> othe
   )
   assert.equal(titleDivs.length, 1)
   assert.equal(titleDivs[0].props.children, "Cache Policy")
+})
+
+test("StatusPill is non-live by default and emits role, aria-live, and aria-atomic when live is set", () => {
+  const staticPill = StatusPill({
+    tone: "ok",
+    dot: true,
+    children: "Connected",
+  }) as AnyVNode
+
+  assert.equal(staticPill.type, "span")
+  assert.equal(staticPill.props.className, "s-pill ok")
+  assert.equal(staticPill.props.role, undefined)
+  assert.equal(staticPill.props["aria-live"], undefined)
+  assert.equal(staticPill.props["aria-atomic"], undefined)
+
+  const politePill = StatusPill({
+    tone: "ok",
+    live: "polite",
+    children: "Saved",
+  }) as AnyVNode
+
+  assert.equal(politePill.props.role, "status")
+  assert.equal(politePill.props["aria-live"], "polite")
+  assert.equal(politePill.props["aria-atomic"], "true")
+
+  const assertivePill = StatusPill({
+    tone: "danger",
+    live: "assertive",
+    children: "Connection failed",
+  }) as AnyVNode
+
+  assert.equal(assertivePill.props.role, "alert")
+  assert.equal(assertivePill.props["aria-live"], "assertive")
+  assert.equal(assertivePill.props["aria-atomic"], "true")
+})
+
+test("PdfView inline status containers expose status/polite for loading and alert for errors", () => {
+  const source = readFileSync(new URL("../src/components/PdfView.tsx", import.meta.url), "utf8")
+  const inlineTags = [...source.matchAll(/<div\s+className="pdf-status-inline"[^>]*>[\s\S]*?<\/div>/g)].map((m) => m[0])
+
+  assert.equal(inlineTags.length, 4)
+
+  const loadingTags = inlineTags.filter((tag) => tag.includes('t("openingPdf")'))
+  assert.equal(loadingTags.length, 3)
+  for (const tag of loadingTags) {
+    assert.match(tag, /\brole="status"/)
+    assert.match(tag, /\baria-live="polite"/)
+  }
+
+  const errorTags = inlineTags.filter((tag) => tag.includes("{message}"))
+  assert.equal(errorTags.length, 1)
+  assert.match(errorTags[0], /\brole="alert"/)
+})
+
+test("AccountSection announces Postgres save/test results via announcePolite without double-live StatusPill", () => {
+  const source = readFileSync(new URL("../src/components/settings/AccountSection.tsx", import.meta.url), "utf8")
+  const announceCalls = source.match(/\bannouncePolite\(/g) ?? []
+  assert.ok(announceCalls.length >= 2, "Expected announcePolite calls in savePg and testPg")
+
+  const pgPillMatch = source.match(/\{pgTestMsg \? <StatusPill([^>]*)>\{pgTestMsg\}<\/StatusPill> : null\}/)
+  assert.ok(pgPillMatch, "Expected conditional pgTestMsg StatusPill")
+  assert.doesNotMatch(pgPillMatch[1], /\blive=/)
 })
 
 class TestMiniNode {
