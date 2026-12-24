@@ -12,6 +12,7 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
 {
     private readonly string _tempRoot;
     private readonly string _vaultDir;
+    private readonly string _userConfigPath;
     private readonly VaultSessionCoordinator _vault;
     private readonly InMemoryCredentialStore _credentials = new();
     private readonly S3BlobClient _blobs = new();
@@ -26,12 +27,13 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), $"quillore-delta-parity-{Guid.NewGuid():N}");
         _vaultDir = Path.Combine(_tempRoot, "vault");
+        _userConfigPath = Path.Combine(_tempRoot, "user-config", "config.json");
         Directory.CreateDirectory(_vaultDir);
         _vault = new VaultSessionCoordinator(_vaultDir);
         _google = new GoogleDriveClient(_credentials);
         _host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
         _http = new HttpClient(_httpHandler);
-        _rpc = new RpcDispatcher(_vault, _credentials, _blobs, _search, _google, _host, _http);
+        _rpc = new RpcDispatcher(_vault, _credentials, _blobs, _search, _google, _host, _http, userConfigPath: _userConfigPath);
     }
 
     public void Dispose()
@@ -341,7 +343,8 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
             reopenedSearch,
             _google,
             _host,
-            _http);
+            _http,
+            userConfigPath: _userConfigPath);
 
         var settingsAfterRestart = await CallOkAsync(reopenedRpc, "settings.get");
         var rulesAfterRestart = settingsAfterRestart.GetProperty("autoExportBib").EnumerateArray().ToList();
@@ -356,7 +359,7 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
         var colKey = (await CallOkAsync("collections.create", new { name = "Reading List" })).GetProperty("key").GetString()!;
         var colBib = Path.Combine(_tempRoot, "exports", "reading.bib");
         var allBib = Path.Combine(_tempRoot, "exports", "all.bib");
-        var unwritableDirPath = Path.Combine(_tempRoot, "exports", "blocked-dir");
+        var unwritableDirPath = Path.Combine(_tempRoot, "exports", "blocked-dir.bib");
         Directory.CreateDirectory(unwritableDirPath);
 
         // Bind a broken/unwritable rule (path is an existing directory) plus valid collection and "all" rules.
@@ -408,6 +411,202 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
         await CallOkAsync("items.purge", new { itemKeys = new[] { itemKey } });
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(allBib));
+    }
+
+    [Fact]
+    public async Task AutoExportBib_IgnoresUntrustedVaultSyncStateRules_AndPreservesExternalCanary()
+    {
+        var canaryTxtPath = Path.Combine(_tempRoot, "outside-canary.txt");
+        var canaryBibPath = Path.Combine(_tempRoot, "outside-canary.bib");
+        const string originalContent = "ORIGINAL_CANARY_CONTENT";
+        File.WriteAllText(canaryTxtPath, originalContent);
+        File.WriteAllText(canaryBibPath, originalContent);
+
+        // Seed untrusted vault sync_state['auto_export_bib_rules'] directly before opening RpcDispatcher.
+        var seededRules = JsonSerializer.Serialize(new[]
+        {
+            new { collectionKey = "all", outputPath = canaryTxtPath, enabled = true },
+            new { collectionKey = "all", outputPath = canaryBibPath, enabled = true },
+        });
+        using (var db = new VaultDatabase(_vaultDir))
+        {
+            db.SetSyncState("auto_export_bib_rules", seededRules);
+        }
+
+        var freshConfigPath = Path.Combine(_tempRoot, "fresh-user-config", "config.json");
+        using var reopenedVault = new VaultSessionCoordinator(_vaultDir);
+        using var reopenedSearch = new OnnxSearchService();
+        using var reopenedRpc = new RpcDispatcher(
+            reopenedVault,
+            _credentials,
+            _blobs,
+            reopenedSearch,
+            _google,
+            _host,
+            _http,
+            userConfigPath: freshConfigPath);
+
+        var settings = await CallOkAsync(reopenedRpc, "settings.get");
+        Assert.Empty(settings.GetProperty("autoExportBib").EnumerateArray());
+
+        var envelope = await reopenedRpc.HandleMessageAsync(JsonSerializer.Serialize(new
+        {
+            id = "verify-1",
+            method = "items.create",
+            @params = new { title = "Canary Verification Paper", itemType = "journalArticle", year = 2026 },
+        }));
+
+        Assert.True(envelope.response.ok, $"items.create failed: {envelope.response.error?.message}");
+        Assert.Equal(originalContent, File.ReadAllText(canaryTxtPath));
+        Assert.Equal(originalContent, File.ReadAllText(canaryBibPath));
+    }
+
+    [Fact]
+    public async Task AutoExportBib_RejectsUncDeviceRelativeNonBibAndSymlinkPaths()
+    {
+        var invalidPaths = new[]
+        {
+            @"\\evil-server\share\refs.bib",
+            "//evil-server/share/refs.bib",
+            @"\\?\C:\Windows\Temp\refs.bib",
+            @"\\.\C:\Windows\Temp\refs.bib",
+            "relative.bib",
+            Path.Combine("sub", "relative.bib"),
+            Path.Combine(_tempRoot, "not-bibtex.txt"),
+            Path.Combine(_tempRoot, "not-bibtex.exe"),
+            Path.Combine(_tempRoot, "no-extension"),
+        };
+
+        foreach (var badPath in invalidPaths)
+        {
+            var envelope = await _rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+            {
+                id = "bad-path",
+                method = "collections.setAutoExportBib",
+                @params = new { collectionKey = "all", outputPath = badPath, enabled = true },
+            }));
+
+            Assert.False(envelope.response.ok, $"Expected path '{badPath}' to be rejected.");
+            Assert.Equal("invalidFormat", envelope.response.error?.category);
+        }
+
+        // Symlink targeting a file outside must be rejected without modifying the target.
+        var symlinkTarget = Path.Combine(_tempRoot, "symlink-target.txt");
+        File.WriteAllText(symlinkTarget, "DO_NOT_OVERWRITE");
+        var symlinkBib = Path.Combine(_tempRoot, "link.bib");
+        var symlinkCreated = false;
+        try
+        {
+            File.CreateSymbolicLink(symlinkBib, symlinkTarget);
+            symlinkCreated = true;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        if (symlinkCreated)
+        {
+            var symEnvelope = await _rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+            {
+                id = "symlink-path",
+                method = "collections.setAutoExportBib",
+                @params = new { collectionKey = "all", outputPath = symlinkBib, enabled = true },
+            }));
+            Assert.False(symEnvelope.response.ok, "Expected symlink .bib target to be rejected.");
+            Assert.Equal("invalidFormat", symEnvelope.response.error?.category);
+            Assert.Equal("DO_NOT_OVERWRITE", File.ReadAllText(symlinkTarget));
+        }
+
+        // Nothing should have been persisted for any rejected path.
+        var settings = await CallOkAsync("settings.get");
+        Assert.Empty(settings.GetProperty("autoExportBib").EnumerateArray());
+
+        // Case-insensitive .BIB extension on a rooted local path is accepted.
+        var upperBibPath = Path.Combine(_tempRoot, "exports", "UPPER.BIB");
+        await CallOkAsync("collections.setAutoExportBib", new
+        {
+            collectionKey = "all",
+            outputPath = upperBibPath,
+            enabled = true,
+        });
+        Assert.True(File.Exists(upperBibPath));
+    }
+
+    [Fact]
+    public async Task AutoExportBib_RuntimeExportRefusesTamperedConfigAndPostBindSymlink()
+    {
+        var validBib = Path.Combine(_tempRoot, "exports", "valid.bib");
+        var tamperedTxt = Path.Combine(_tempRoot, "tampered.txt");
+        var symlinkTarget = Path.Combine(_tempRoot, "post-bind-target.txt");
+        var symlinkBib = Path.Combine(_tempRoot, "exports", "post-bind.bib");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(validBib)!);
+        File.WriteAllText(tamperedTxt, "ORIGINAL_TAMPERED");
+        File.WriteAllText(symlinkTarget, "ORIGINAL_SYMLINK_TARGET");
+
+        var rules = new List<object>
+        {
+            new { collectionKey = "all", outputPath = validBib, enabled = true },
+            new { collectionKey = "bad1", outputPath = tamperedTxt, enabled = true },
+            new { collectionKey = "bad2", outputPath = @"\\evil-server\share\refs.bib", enabled = true },
+        };
+
+        var symlinkCreated = false;
+        try
+        {
+            File.CreateSymbolicLink(symlinkBib, symlinkTarget);
+            symlinkCreated = true;
+            rules.Add(new { collectionKey = "bad3", outputPath = symlinkBib, enabled = true });
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(_userConfigPath)!);
+        var vaultKey = VaultConfigStore.NormalizeVaultKey(_vaultDir);
+        var configPayload = new Dictionary<string, object>
+        {
+            ["autoExportBib"] = new Dictionary<string, object>
+            {
+                [vaultKey] = rules,
+            },
+        };
+        File.WriteAllText(_userConfigPath, JsonSerializer.Serialize(configPayload));
+
+        await CallOkAsync("items.create", new { title = "Tamper Guard Paper", itemType = "journalArticle", year = 2026 });
+
+        Assert.Contains("Tamper Guard Paper", File.ReadAllText(validBib));
+        Assert.Equal("ORIGINAL_TAMPERED", File.ReadAllText(tamperedTxt));
+        if (symlinkCreated)
+        {
+            Assert.Equal("ORIGINAL_SYMLINK_TARGET", File.ReadAllText(symlinkTarget));
+        }
+    }
+
+    [Fact]
+    public async Task VaultConfigStore_SaveVaultRoot_PreservesAutoExportBibAndCustomKeys()
+    {
+        var bibPath = Path.Combine(_tempRoot, "exports", "preserve.bib");
+        Directory.CreateDirectory(Path.GetDirectoryName(_userConfigPath)!);
+        File.WriteAllText(_userConfigPath, JsonSerializer.Serialize(new { customSetting = "keep-me" }));
+
+        await CallOkAsync("collections.setAutoExportBib", new
+        {
+            collectionKey = "all",
+            outputPath = bibPath,
+            enabled = true,
+        });
+
+        var newVaultDir = Path.Combine(_tempRoot, "other-vault");
+        VaultConfigStore.SaveVaultRoot(newVaultDir, _userConfigPath);
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(_userConfigPath));
+        var root = doc.RootElement;
+        Assert.Equal(Path.GetFullPath(newVaultDir), root.GetProperty("vaultRoot").GetString());
+        Assert.Equal("keep-me", root.GetProperty("customSetting").GetString());
+
+        var settings = await CallOkAsync("settings.get");
+        var rules = settings.GetProperty("autoExportBib").EnumerateArray().ToList();
+        Assert.Single(rules);
+        Assert.Equal(bibPath, rules[0].GetProperty("outputPath").GetString());
     }
 
     private sealed class InMemoryCredentialStore : ICredentialStore
