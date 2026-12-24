@@ -3,11 +3,24 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace Quillore.Windows.Core.Search;
 
+/// <summary>
+/// Thrown when the underlying ONNX embedding session enters an unrecoverable or poisoned state
+/// (for example, DirectML fallback to CPU fails or the session can no longer serve inference).
+/// </summary>
+public sealed class EmbedderFaultException : Exception
+{
+    public EmbedderFaultException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
 internal interface ITextEmbedder : IDisposable
 {
     string EmbedderId { get; }
     string ExecutionProvider { get; }
     int Dimension { get; }
+    bool IsPoisoned => false;
     int TokenCount(string text);
     float[] Embed(string text, EmbeddingPurpose purpose);
 }
@@ -30,6 +43,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
     public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
     public string ExecutionProvider => _executionProvider;
     public int Dimension { get; }
+    public bool IsPoisoned => _poisoned;
 
     private readonly object _inferLock = new();
     private readonly string _modelPath;
@@ -43,6 +57,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
     private readonly Func<string, IOnnxInferenceRunner> _cpuSessionFactory;
     private IOnnxInferenceRunner? _session;
     private volatile string _executionProvider;
+    private volatile bool _poisoned;
     private bool _disposed;
 
     internal OnnxEmbedder(
@@ -181,6 +196,10 @@ public sealed class OnnxEmbedder : ITextEmbedder
         float[] vector;
         lock (_inferLock)
         {
+            if (_poisoned)
+            {
+                throw new EmbedderFaultException("ONNX embedder session is in a faulted state and must be reloaded.");
+            }
             if (_disposed || _session is null)
             {
                 throw new ObjectDisposedException(nameof(OnnxEmbedder));
@@ -189,19 +208,48 @@ public sealed class OnnxEmbedder : ITextEmbedder
             {
                 vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
             }
-            catch (Exception) when (string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal))
+            catch (Exception dmlEx) when (string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal))
             {
+                // Trip the process-wide DirectML circuit breaker so subsequent reloads
+                // after idle unloads stay on CPU without retrying DirectML.
+                OnnxModelInstaller.TripDirectMlCircuitBreaker();
+
                 // Runtime DirectML failure (e.g. GPU driver reset, TDR, or VRAM exhaustion):
                 // dispose the failed session, rebuild on CPU, and retry inference once.
                 var failedSession = _session;
                 _session = null;
                 try { failedSession.Dispose(); } catch { }
 
-                var cpuSession = _cpuSessionFactory(_modelPath);
+                IOnnxInferenceRunner cpuSession;
+                try
+                {
+                    cpuSession = _cpuSessionFactory(_modelPath);
+                }
+                catch (Exception cpuEx)
+                {
+                    _poisoned = true;
+                    throw new EmbedderFaultException(
+                        $"DirectML inference failed ({dmlEx.Message}) and CPU fallback initialization failed ({cpuEx.Message}).",
+                        cpuEx);
+                }
+
                 _session = cpuSession;
                 _executionProvider = "CPU";
 
-                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+                try
+                {
+                    vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+                }
+                catch (Exception cpuRunEx)
+                {
+                    _poisoned = true;
+                    var failedCpuSession = _session;
+                    _session = null;
+                    try { failedCpuSession.Dispose(); } catch { }
+                    throw new EmbedderFaultException(
+                        $"CPU fallback inference failed after DirectML fault: {cpuRunEx.Message}",
+                        cpuRunEx);
+                }
             }
         }
 
@@ -219,31 +267,50 @@ public sealed class OnnxEmbedder : ITextEmbedder
         }
     }
 
-    private static (InferenceSession Session, string Provider) CreateSessionWithFallback(string modelPath)
+    private static (InferenceSession Session, string Provider) CreateSessionWithFallback(string modelPath) =>
+        CreateSessionWithFallback(modelPath, CreateDirectMlSession, CreateCpuSession);
+
+    internal static (T Session, string Provider) CreateSessionWithFallback<T>(
+        string modelPath,
+        Func<string, T> directMlFactory,
+        Func<string, T> cpuFactory)
     {
         if (OnnxModelInstaller.IsDirectMlAvailable())
         {
-            SessionOptions? dmlOptions = null;
             try
             {
-                dmlOptions = new SessionOptions
-                {
-                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-                    EnableMemoryPattern = false,
-                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                };
-                dmlOptions.AppendExecutionProvider_DML(0);
-                var session = new InferenceSession(modelPath, dmlOptions);
-                dmlOptions.Dispose();
-                return (session, "DirectML");
+                return (directMlFactory(modelPath), "DirectML");
             }
             catch
             {
-                dmlOptions?.Dispose();
+                OnnxModelInstaller.TripDirectMlCircuitBreaker();
             }
         }
 
-        return (CreateCpuSession(modelPath), "CPU");
+        return (cpuFactory(modelPath), "CPU");
+    }
+
+    private static InferenceSession CreateDirectMlSession(string modelPath)
+    {
+        SessionOptions? dmlOptions = null;
+        try
+        {
+            dmlOptions = new SessionOptions
+            {
+                GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                EnableMemoryPattern = false,
+                ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+            };
+            dmlOptions.AppendExecutionProvider_DML(0);
+            var session = new InferenceSession(modelPath, dmlOptions);
+            dmlOptions.Dispose();
+            return session;
+        }
+        catch
+        {
+            dmlOptions?.Dispose();
+            throw;
+        }
     }
 
     private static InferenceSession CreateCpuSession(string modelPath)
