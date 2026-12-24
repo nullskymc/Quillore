@@ -294,7 +294,7 @@ enum EditBridge {
                     collectionKeys: collectionKeys,
                     tags: tags
                 )
-                let store = try? LibraryStore(vaultRoot: vaultRoot)
+                let store = try? LibraryStore.shared(vaultRoot: vaultRoot)
                 let item = try? store?.appItem(key: summary.itemKey)
                 return .success(IngestItemResult(
                     itemKey: summary.itemKey,
@@ -320,7 +320,7 @@ enum EditBridge {
                     collectionKeys: collectionKeys,
                     tags: tags
                 )
-                let store = try? LibraryStore(vaultRoot: vaultRoot)
+                let store = try? LibraryStore.shared(vaultRoot: vaultRoot)
                 let item = try? store?.appItem(key: summary.itemKey)
                 return .success(
                     ImportedPDFResult(
@@ -855,7 +855,7 @@ enum EditBridge {
             return .reply(reply)
         case .success(let url):
             do {
-                return .store(try LibraryStore(vaultRoot: url))
+                return .store(try LibraryStore.shared(vaultRoot: url))
             } catch {
                 return .reply(.failure(LocalizedBridgeError(message: "无法读取文献库", category: "vault")))
             }
@@ -992,7 +992,7 @@ extension EditBridge {
                 let proposal = try await service.proposeMetadataRefresh(vaultRoot: vaultRoot, itemKey: itemKey)
                 var delta: AppLibraryDelta?
                 if apply, !proposal.changes.isEmpty {
-                    let store = try LibraryStore(vaultRoot: vaultRoot)
+                    let store = try LibraryStore.shared(vaultRoot: vaultRoot)
                     try store.updateItem(key: itemKey, patch: proposal.patch)
                     if let updated = try store.appItem(key: itemKey) {
                         delta = AppLibraryDelta(upsertItems: [updated])
@@ -1025,7 +1025,7 @@ extension EditBridge {
             let rule = AutoExportBibRule(collectionKey: collectionKey, outputPath: outputPath, enabled: true)
             try configStore.setAutoExportBibRule(rule)
             if let vault = QuilloreVaultRoot.currentPath(),
-               let store = try? LibraryStore(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true)) {
+               let store = try? LibraryStore.shared(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true)) {
                 _ = try? AutoExportBibRunner.export(rule: rule, store: store)
             }
             let rules = try configStore.autoExportBibRules()
@@ -1199,7 +1199,7 @@ final class IngestQueueManager {
             }
             let outcome = await Task.detached { () -> Result<BibTeXImportSummary, Error> in
                 do {
-                    let store = try LibraryStore(vaultRoot: vaultRoot)
+                    let store = try LibraryStore.shared(vaultRoot: vaultRoot)
                     let summary = try store.importBibTeX(
                         from: URL(fileURLWithPath: spec.source),
                         collectionKeys: spec.collectionKeys,

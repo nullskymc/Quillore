@@ -11,6 +11,10 @@ private let zoteroPalette: [(name: String, hex: String)] = [
     ("Purple", "#a28ae5"),
 ]
 
+private struct SendablePDFDocumentBox: @unchecked Sendable {
+    let document: PDFDocument?
+}
+
 struct PDFReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var model: LibraryModel
@@ -23,9 +27,15 @@ struct PDFReaderView: View {
     @State private var currentPage: Int
     @State private var totalPages = 1
     @State private var selectedColor = "#ffd400"
-    @State private var annotations: [StoredAnnotation] = []
+    @State private var pdfDocument: PDFDocument?
+    @State private var isLoadingDocument = true
+    @State private var didFlushReadingPage = false
     @State private var pendingSelection: (pageIndex: Int, rects: [[Double]], pageHeight: Double, text: String)?
     @State private var errorMessage: String?
+
+    private var annotations: [StoredAnnotation] {
+        model.cachedAnnotations(attachmentKey: attachmentKey)
+    }
 
     init(
         model: LibraryModel,
@@ -46,19 +56,25 @@ struct PDFReaderView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PDFKitCanvas(
-                fileURL: fileURL,
-                initialPage: initialPage,
-                annotations: annotations,
-                onPageChanged: { page, count in
-                    currentPage = page
-                    totalPages = count
-                    model.recordReadingPage(attachmentKey: attachmentKey, page: page, markDirty: false)
-                },
-                onSelectionChanged: { payload in
-                    pendingSelection = payload
+            ZStack {
+                PDFKitCanvas(
+                    document: pdfDocument,
+                    initialPage: initialPage,
+                    annotations: annotations,
+                    onPageChanged: { page, count in
+                        currentPage = page
+                        totalPages = count
+                        model.scheduleReadingPage(attachmentKey: attachmentKey, page: page)
+                    },
+                    onSelectionChanged: { payload in
+                        pendingSelection = payload
+                    }
+                )
+
+                if isLoadingDocument && pdfDocument == nil {
+                    ProgressView()
                 }
-            )
+            }
 
             if let sel = pendingSelection {
                 HStack(spacing: 12) {
@@ -76,7 +92,6 @@ struct PDFReaderView: View {
                                         text: sel.text,
                                         color: swatch.hex
                                     )
-                                    annotations = model.listAnnotations(attachmentKey: attachmentKey)
                                     pendingSelection = nil
                                 } catch {
                                     errorMessage = error.localizedDescription
@@ -110,19 +125,54 @@ struct PDFReaderView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") {
-                    model.recordReadingPage(attachmentKey: attachmentKey, page: currentPage, markDirty: true)
-                    dismiss()
+                    didFlushReadingPage = true
+                    let key = attachmentKey
+                    let page = currentPage
+                    Task {
+                        await model.flushReadingPage(
+                            attachmentKey: key,
+                            page: page,
+                            markDirty: true
+                        )
+                        dismiss()
+                    }
                 }
             }
         }
-        .onAppear {
-            annotations = model.listAnnotations(attachmentKey: attachmentKey)
+        .task(id: fileURL) {
+            isLoadingDocument = true
+            let url = fileURL
+            let box = await Task.detached(priority: .userInitiated) {
+                SendablePDFDocumentBox(document: PDFDocument(url: url))
+            }.value
+            guard !Task.isCancelled else { return }
+            pdfDocument = box.document
+            if box.document == nil {
+                errorMessage = "Unable to open PDF document."
+            }
+            isLoadingDocument = false
+        }
+        .task(id: attachmentKey) {
+            await model.loadAnnotations(attachmentKey: attachmentKey)
+        }
+        .onDisappear {
+            guard !didFlushReadingPage else { return }
+            didFlushReadingPage = true
+            let key = attachmentKey
+            let page = currentPage
+            Task {
+                await model.flushReadingPage(
+                    attachmentKey: key,
+                    page: page,
+                    markDirty: true
+                )
+            }
         }
     }
 }
 
 private struct PDFKitCanvas: UIViewRepresentable {
-    let fileURL: URL
+    let document: PDFDocument?
     let initialPage: Int
     let annotations: [StoredAnnotation]
     let onPageChanged: (Int, Int) -> Void
@@ -137,16 +187,6 @@ private struct PDFKitCanvas: UIViewRepresentable {
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
-        if let doc = PDFDocument(url: fileURL) {
-            view.document = doc
-            let targetIndex = max(0, min(initialPage - 1, doc.pageCount - 1))
-            if let page = doc.page(at: targetIndex) {
-                view.go(to: page)
-            }
-            DispatchQueue.main.async {
-                onPageChanged(targetIndex + 1, doc.pageCount)
-            }
-        }
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.pageChanged(_:)),
@@ -160,12 +200,14 @@ private struct PDFKitCanvas: UIViewRepresentable {
             object: view
         )
         context.coordinator.pdfView = view
+        context.coordinator.setDocumentIfNeeded(document, initialPage: initialPage)
         context.coordinator.applyAnnotations(annotations)
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.setDocumentIfNeeded(document, initialPage: initialPage)
         context.coordinator.applyAnnotations(annotations)
     }
 
@@ -173,6 +215,7 @@ private struct PDFKitCanvas: UIViewRepresentable {
     final class Coordinator: NSObject {
         var parent: PDFKitCanvas
         weak var pdfView: PDFView?
+        private weak var loadedDocument: PDFDocument?
         private var overlayIDs: Set<String> = []
 
         init(_ parent: PDFKitCanvas) {
@@ -181,6 +224,24 @@ private struct PDFKitCanvas: UIViewRepresentable {
 
         deinit {
             NotificationCenter.default.removeObserver(self)
+        }
+
+        func setDocumentIfNeeded(_ doc: PDFDocument?, initialPage: Int) {
+            guard let view = pdfView else { return }
+            guard doc !== loadedDocument else { return }
+            loadedDocument = doc
+            overlayIDs.removeAll()
+            view.document = doc
+            if let doc {
+                let targetIndex = max(0, min(initialPage - 1, doc.pageCount - 1))
+                if let page = doc.page(at: targetIndex) {
+                    view.go(to: page)
+                }
+                let pageCount = doc.pageCount
+                Task { @MainActor [weak self] in
+                    self?.parent.onPageChanged(targetIndex + 1, pageCount)
+                }
+            }
         }
 
         func applyAnnotations(_ list: [StoredAnnotation]) {

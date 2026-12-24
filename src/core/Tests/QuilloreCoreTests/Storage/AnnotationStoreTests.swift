@@ -235,6 +235,57 @@ struct AnnotationStoreTests {
         #expect(listed[0].rects == located.rects)
     }
 
+    @Test func highlightEditsWriteAnnotationsWithoutScanningLibraryOrModifyingCollections() throws {
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        let layout = VaultLayout(root: harness.root)
+        let folder = try #require(try harness.library.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey])
+        })
+        let itemDir = try layout.url(relativePath: folder)
+        try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
+
+        // Place a sentinel symlink under collections/ that would be removed if reconcileSymlinks ran.
+        let sentinelDir = layout.collectionsDirectoryURL.appendingPathComponent("_Sentinel", isDirectory: true)
+        try FileManager.default.createDirectory(at: sentinelDir, withIntermediateDirectories: true)
+        let sentinelLink = sentinelDir.appendingPathComponent("untouched.pdf")
+        try FileManager.default.createSymbolicLink(atPath: sentinelLink.storagePath, withDestinationPath: "../../library/missing.pdf")
+
+        // Make library/ execute-only so contentsOfDirectory(library/) fails if indexItemDirectories() runs.
+        let libraryPath = layout.libraryDirectoryURL.storagePath
+        #expect(chmod(libraryPath, 0o111) == 0)
+        defer { _ = chmod(libraryPath, 0o755) }
+
+        let created = try harness.store.create(
+            attachmentKey: attachmentKey,
+            type: "highlight",
+            color: "#ffd400",
+            pageIndex: 0,
+            rects: [[10, 20, 100, 35]],
+            text: "scoped highlight",
+            comment: "first",
+            pageLabel: "1",
+            pageHeight: 792
+        )
+        let annotationsURL = itemDir.appendingPathComponent("annotations.json")
+        let afterCreate = try #require(JSONSerialization.jsonObject(with: try Data(contentsOf: annotationsURL)) as? [[String: Any]])
+        #expect(afterCreate.count == 1)
+        #expect(afterCreate[0]["key"] as? String == created.key)
+
+        _ = try harness.store.update(key: created.key, color: "#ff6666", comment: "second")
+        let afterUpdate = try #require(JSONSerialization.jsonObject(with: try Data(contentsOf: annotationsURL)) as? [[String: Any]])
+        #expect(afterUpdate.count == 1)
+        #expect(afterUpdate[0]["comment"] as? String == "second")
+
+        try harness.store.delete(key: created.key)
+        let afterDelete = try #require(JSONSerialization.jsonObject(with: try Data(contentsOf: annotationsURL)) as? [[String: Any]])
+        #expect(afterDelete.isEmpty)
+
+        // Collections directory was never modified: sentinel stays intact and no _Unfiled symlink was created.
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: sentinelLink.storagePath)) == "../../library/missing.pdf")
+        #expect(!FileManager.default.fileExists(atPath: layout.collectionsDirectoryURL.appendingPathComponent("_Unfiled").storagePath))
+    }
+
     private func annotationItem(position: String) -> [String: Any] {
         [
             "key": "HLIGHT82",
