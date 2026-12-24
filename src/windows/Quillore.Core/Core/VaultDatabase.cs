@@ -3335,37 +3335,6 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
         }
     }
 
-    public sealed record AutoExportBibRule(string collectionKey, string outputPath, bool enabled);
-
-    public List<AutoExportBibRule> GetAutoExportBibRules()
-    {
-        var raw = GetSyncState("auto_export_bib_rules", "[]");
-        try
-        {
-            return JsonSerializer.Deserialize<List<AutoExportBibRule>>(raw) ?? new List<AutoExportBibRule>();
-        }
-        catch
-        {
-            return new List<AutoExportBibRule>();
-        }
-    }
-
-    public (AutoExportBibRule? Rule, List<AutoExportBibRule> Rules) SetAutoExportBibRule(string collectionKey, string? outputPath, bool enabled)
-    {
-        var rules = GetAutoExportBibRules();
-        rules.RemoveAll(r => string.Equals(r.collectionKey, collectionKey, StringComparison.Ordinal));
-        AutoExportBibRule? added = null;
-        if (enabled)
-        {
-            if (string.IsNullOrWhiteSpace(outputPath))
-                throw new RpcException("Output path is required when enabling auto-export BibTeX.", "invalidFormat");
-            added = new AutoExportBibRule(collectionKey, outputPath.Trim(), true);
-            rules.Add(added);
-        }
-        SetSyncState("auto_export_bib_rules", JsonSerializer.Serialize(rules));
-        return (added, rules);
-    }
-
     private static string? SqliteTableForEntityType(string entityType) => entityType switch
     {
         "collection" => "collections",

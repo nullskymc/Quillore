@@ -34,6 +34,7 @@ public sealed class RpcDispatcher : IDisposable
     private readonly WindowEventHub? _eventHub;
     private readonly long? _subscriberId;
     private readonly string _appHost;
+    private readonly AutoExportBibStore _autoExportBibStore;
     private int _disposed;
 
     public RpcDispatcher(
@@ -46,7 +47,8 @@ public sealed class RpcDispatcher : IDisposable
         HttpClient? httpClient = null,
         string appHost = WebViewOriginPolicy.DefaultAppHost,
         WindowEventHub? eventHub = null,
-        long? subscriberId = null)
+        long? subscriberId = null,
+        string? userConfigPath = null)
     {
         _vault = vault;
         _credentials = credentials;
@@ -64,6 +66,7 @@ public sealed class RpcDispatcher : IDisposable
         _appHost = appHost;
         _eventHub = eventHub;
         _subscriberId = subscriberId;
+        _autoExportBibStore = new AutoExportBibStore(userConfigPath);
     }
 
     public void Dispose()
@@ -184,7 +187,7 @@ public sealed class RpcDispatcher : IDisposable
                         cachePolicy = NullIfEmpty(lease.Db.GetSyncState("cache_policy", "on_demand")),
                         activeBlobBackend = NullIfEmpty(lease.Db.GetSyncState("blob_backend")),
                     },
-                    autoExportBib = lease.Db.GetAutoExportBibRules(),
+                    autoExportBib = _autoExportBibStore.GetRules(lease.Db.VaultRoot),
                 }).ConfigureAwait(false);
 
             case "settings.getLanguage":
@@ -231,7 +234,14 @@ public sealed class RpcDispatcher : IDisposable
                     if (p.TryGetProperty("maxCacheGB", out var mc))
                         lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
-                        lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                    {
+                        var rawPath = lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
+                        LocalBlobSettings.SetPath(_credentials, lease.Db.VaultRoot, rawPath);
+                    }
+                    if (p.TryGetProperty("dismissLegacyLocalBlobPath", out var dismissLegacyLocal) && dismissLegacyLocal.ValueKind == JsonValueKind.True)
+                    {
+                        LocalBlobSettings.DismissLegacyPath(_credentials, lease.Db);
+                    }
                     string? activeEndpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
                     if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
                     {
@@ -1037,9 +1047,15 @@ public sealed class RpcDispatcher : IDisposable
             }
         }
 
+        string? validatedOutputPath = null;
+        if (enabled)
+        {
+            validatedOutputPath = AutoExportBibStore.ValidateOutputPath(outputPath);
+        }
+
         var result = await RunWithVaultAsync(lease =>
         {
-            var (rule, rules) = lease.Db.SetAutoExportBibRule(collectionKey, outputPath, enabled);
+            var (rule, rules) = _autoExportBibStore.SetRule(lease.Db.VaultRoot, collectionKey, validatedOutputPath, enabled);
             if (rule is not null)
             {
                 TryExportAutoExportBibRule(lease.Db, rule);
@@ -1050,12 +1066,12 @@ public sealed class RpcDispatcher : IDisposable
         return result;
     }
 
-    private static void RunAutoExportBibSafe(VaultDatabase db)
+    private void RunAutoExportBibSafe(VaultDatabase db)
     {
-        List<VaultDatabase.AutoExportBibRule> rules;
+        List<AutoExportBibRule> rules;
         try
         {
-            rules = db.GetAutoExportBibRules();
+            rules = _autoExportBibStore.GetRules(db.VaultRoot);
         }
         catch
         {
@@ -1069,9 +1085,13 @@ public sealed class RpcDispatcher : IDisposable
         }
     }
 
-    private static void TryExportAutoExportBibRule(VaultDatabase db, VaultDatabase.AutoExportBibRule rule)
+    private static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule)
     {
-        if (string.IsNullOrWhiteSpace(rule.outputPath)) return;
+        if (!AutoExportBibStore.TryValidateOutputPath(rule.outputPath, out var destPath, out _))
+        {
+            return;
+        }
+
         string? tempPath = null;
         try
         {
@@ -1083,11 +1103,16 @@ public sealed class RpcDispatcher : IDisposable
             var entries = LibraryCliService.ExportBibTeX(db, normalizedCollection, null);
             var body = string.Join("\n", entries.Select(e => e.Bibtex));
 
-            var destPath = rule.outputPath.Trim();
             var dir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
+            }
+
+            // Re-validate immediately before moving in case a symlink/reparse point appeared.
+            if (!AutoExportBibStore.TryValidateOutputPath(destPath, out _, out _))
+            {
+                return;
             }
 
             var tempDir = string.IsNullOrEmpty(dir) ? "." : dir;
@@ -1459,7 +1484,7 @@ public sealed class RpcDispatcher : IDisposable
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
             return string.IsNullOrWhiteSpace(localRoot) ? null : new LocalBlobStoreAdapter(_blobs, localRoot);
         }
 
@@ -1492,7 +1517,7 @@ public sealed class RpcDispatcher : IDisposable
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
             if (string.IsNullOrWhiteSpace(localRoot))
                 throw new RpcException("Local blob directory is not configured.", "vault");
             return new LocalBlobStoreAdapter(_blobs, localRoot);
@@ -1532,6 +1557,8 @@ public sealed class RpcDispatcher : IDisposable
     {
         var endpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, db);
         var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(_credentials, db);
+        var localBlobPath = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
+        var pendingLegacyLocalBlobPath = LocalBlobSettings.GetPendingLegacyPath(_credentials, db);
         var tokenSet = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(_credentials, endpoint));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
         double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
@@ -1540,7 +1567,8 @@ public sealed class RpcDispatcher : IDisposable
             activeBlobBackend = NullIfEmpty(db.GetSyncState("blob_backend")) ?? "none",
             cachePolicy = NullIfEmpty(db.GetSyncState("cache_policy")) ?? "on_demand",
             maxCacheGB = maxGb,
-            localBlobPath = NullIfEmpty(db.GetSyncState("local_blob_path")),
+            localBlobPath,
+            pendingLegacyLocalBlobPath,
             postgresSyncURL = endpoint,
             pendingLegacyPostgresSyncURL = pendingLegacy,
             postgresTokenConfigured = tokenSet,

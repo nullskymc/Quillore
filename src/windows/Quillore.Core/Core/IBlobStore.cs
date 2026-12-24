@@ -277,7 +277,7 @@ public sealed class LocalBlobStoreAdapter : IBlobStore
     public LocalBlobStoreAdapter(S3BlobClient client, string localRoot)
     {
         _client = client;
-        _localRoot = localRoot;
+        _localRoot = S3BlobClient.ValidateLocalRoot(localRoot);
     }
 
     public string BackendKind => "local";

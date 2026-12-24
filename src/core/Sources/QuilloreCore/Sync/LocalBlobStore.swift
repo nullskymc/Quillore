@@ -13,7 +13,13 @@ public final class LocalBlobStore: BlobStore, @unchecked Sendable {
         if VaultGuard.isProductionVault(url: directory) {
             throw BlobStoreError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        self.directory = directory.standardizedFileURL
+        try BlobStoreFactory.rejectSymlinkPath(directory)
+        let standardized = directory.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+            throw BlobStoreError.notADirectory(standardized.path)
+        }
+        self.directory = standardized
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
         encoder.outputFormatting = [.sortedKeys]

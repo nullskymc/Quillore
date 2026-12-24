@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Quillore.Windows.Core;
 
@@ -8,6 +9,9 @@ namespace Quillore.Windows.Core;
 /// </summary>
 public static class VaultConfigStore
 {
+    private static readonly object ConfigLock = new();
+    private static readonly JsonSerializerOptions WriteJsonOptions = new() { WriteIndented = true };
+
     public static string DefaultVaultDir() =>
         Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -26,6 +30,25 @@ public static class VaultConfigStore
             ".config",
             "quillore",
             "config.json");
+
+    public static string NormalizeVaultKey(string vaultRoot)
+    {
+        var trimmed = vaultRoot.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var full = Path.GetFullPath(ExpandHome(trimmed));
+            return Path.TrimEndingDirectorySeparator(full);
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
 
     public static string ResolveVaultRoot(string? explicitVault)
     {
@@ -49,19 +72,72 @@ public static class VaultConfigStore
         return DefaultVaultDir();
     }
 
-    public static void SaveVaultRoot(string vaultRoot)
+    public static void SaveVaultRoot(string vaultRoot) =>
+        SaveVaultRoot(vaultRoot, WindowsConfigPath());
+
+    public static void SaveVaultRoot(string vaultRoot, string configPath)
     {
         var full = Path.GetFullPath(vaultRoot);
-        var configPath = WindowsConfigPath();
-        var dir = Path.GetDirectoryName(configPath)!;
-        Directory.CreateDirectory(dir);
+        MutateConfigObject(configPath, root =>
+        {
+            root["vaultRoot"] = full;
+        });
+    }
+
+    internal static JsonObject ReadConfigObject(string configPath)
+    {
+        lock (ConfigLock)
+        {
+            return ReadConfigObjectUnlocked(configPath);
+        }
+    }
+
+    internal static void MutateConfigObject(string configPath, Action<JsonObject> mutate)
+    {
+        lock (ConfigLock)
+        {
+            var root = ReadConfigObjectUnlocked(configPath);
+            mutate(root);
+            WriteConfigObjectUnlocked(configPath, root);
+        }
+    }
+
+    private static JsonObject ReadConfigObjectUnlocked(string configPath)
+    {
+        try
+        {
+            if (!File.Exists(configPath)) return new JsonObject();
+            var raw = File.ReadAllText(configPath);
+            if (string.IsNullOrWhiteSpace(raw)) return new JsonObject();
+            var node = JsonNode.Parse(raw);
+            return node as JsonObject ?? new JsonObject();
+        }
+        catch
+        {
+            return new JsonObject();
+        }
+    }
+
+    private static void WriteConfigObjectUnlocked(string configPath, JsonObject root)
+    {
+        var dir = Path.GetDirectoryName(configPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
 
         var tempPath = configPath + $".{Guid.NewGuid():N}.tmp";
-        var payload = JsonSerializer.Serialize(
-            new { vaultRoot = full },
-            new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(tempPath, payload);
-        File.Move(tempPath, configPath, overwrite: true);
+        try
+        {
+            var payload = root.ToJsonString(WriteJsonOptions);
+            File.WriteAllText(tempPath, payload);
+            File.Move(tempPath, configPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
+        }
     }
 
     public static string ExpandHome(string path)
