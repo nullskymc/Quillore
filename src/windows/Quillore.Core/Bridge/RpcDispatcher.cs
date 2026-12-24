@@ -166,6 +166,7 @@ public sealed class RpcDispatcher
                         cachePolicy = NullIfEmpty(lease.Db.GetSyncState("cache_policy", "on_demand")),
                         activeBlobBackend = NullIfEmpty(lease.Db.GetSyncState("blob_backend")),
                     },
+                    autoExportBib = lease.Db.GetAutoExportBibRules(),
                 }).ConfigureAwait(false);
 
             case "settings.getLanguage":
@@ -332,6 +333,7 @@ public sealed class RpcDispatcher
                             throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
                         var (provider, mode) = ResolveSyncTokenProvider(url, null);
                         var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
+                        RunAutoExportBibSafe(lease.Db);
                         _host.EmitEvent("sync.status", new
                         {
                             state = "idle",
@@ -363,6 +365,7 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.ResolveConflict(conflictId, strategy, mergedContent);
+                    RunAutoExportBibSafe(lease.Db);
                     return (object)new { id = conflictId, resolved = true };
                 }).ConfigureAwait(false);
             }
@@ -510,7 +513,12 @@ public sealed class RpcDispatcher
             {
                 var name = RequireString(p, "name", "Collection name is required.");
                 var parentKey = ReadOptionalString(p, "parentKey");
-                return await RunWithVaultAsync(lease => lease.Db.CreateCollection(name, parentKey)).ConfigureAwait(false);
+                return await RunWithVaultAsync(lease =>
+                {
+                    var created = lease.Db.CreateCollection(name, parentKey);
+                    RunAutoExportBibSafe(lease.Db);
+                    return created;
+                }).ConfigureAwait(false);
             }
 
             case "collections.rename":
@@ -520,7 +528,9 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameCollection(collectionKey, name);
-                    return (object)new { ok = true, key = collectionKey, collectionKey, name };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildCollectionUpsertDelta(collectionKey);
+                    return (object)new { ok = true, key = collectionKey, collectionKey, name, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -529,8 +539,11 @@ public sealed class RpcDispatcher
                 var collectionKey = RequireFirstString(p, "Missing collectionKey.", "collectionKey", "key");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var childKeys = lease.Db.GetChildCollectionKeys(collectionKey);
                     lease.Db.DeleteEntity("collections", "collection", collectionKey);
-                    return (object)new { ok = true, collectionKey };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildCollectionDeleteDelta(collectionKey, childKeys);
+                    return (object)new { ok = true, collectionKey, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -538,20 +551,29 @@ public sealed class RpcDispatcher
                 return await HandleSetAutoExportBibAsync(p, ct).ConfigureAwait(false);
 
             case "items.create":
-                return await RunWithVaultAsync(lease => lease.Db.CreateItem(p)).ConfigureAwait(false);
+                return await RunWithVaultAsync(lease =>
+                {
+                    var created = lease.Db.CreateItem(p);
+                    RunAutoExportBibSafe(lease.Db);
+                    return created;
+                }).ConfigureAwait(false);
 
             case "items.update":
                 return await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItem(p);
-                    return (object)new { ok = true, itemKey };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemUpsertDelta(itemKey);
+                    return (object)new { ok = true, itemKey, delta };
                 }).ConfigureAwait(false);
 
             case "items.updateState":
                 return await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItemState(p);
-                    return (object)new { ok = true, itemKey };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemUpsertDelta(itemKey);
+                    return (object)new { ok = true, itemKey, delta };
                 }).ConfigureAwait(false);
 
             case "items.organize":
@@ -564,6 +586,7 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(new[] { itemKey }, addCols, rmCols, addTags, rmTags);
+                    RunAutoExportBibSafe(lease.Db);
                     return lease.Db.GetItemMembership(itemKey);
                 }).ConfigureAwait(false);
             }
@@ -578,7 +601,9 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(itemKeys, addCols, rmCols, addTags, rmTags);
-                    return (object)new { ok = true, itemKeys };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
+                    return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -588,7 +613,9 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.TrashItems(itemKeys);
-                    return (object)new { ok = true, itemKeys };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
+                    return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -598,7 +625,9 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RestoreItems(itemKeys);
-                    return (object)new { ok = true, itemKeys };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
+                    return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -608,7 +637,9 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.PurgeItems(itemKeys);
-                    return (object)new { ok = true, itemKeys };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsRemoveDelta(itemKeys);
+                    return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -630,8 +661,11 @@ public sealed class RpcDispatcher
                 var to = RequireString(p, "to", "Target tag name is required.");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var affectedKeys = lease.Db.GetItemKeysWithTag(from);
                     lease.Db.RenameTag(from, to);
-                    return (object)new { ok = true, from, to };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsUpsertDelta(affectedKeys);
+                    return (object)new { ok = true, from, to, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -640,8 +674,11 @@ public sealed class RpcDispatcher
                 var tag = RequireString(p, "tag", "Tag name is required.");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var affectedKeys = lease.Db.GetItemKeysWithTag(tag);
                     lease.Db.DeleteTag(tag);
-                    return (object)new { ok = true, tag };
+                    RunAutoExportBibSafe(lease.Db);
+                    var delta = lease.Db.BuildItemsUpsertDelta(affectedKeys);
+                    return (object)new { ok = true, tag, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -659,9 +696,13 @@ public sealed class RpcDispatcher
                 var itemKey = RequireString(p, "itemKey", "Missing itemKey.");
                 var picked = ReadOptionalString(p, "path") ?? await _host.PickPdfAsync(ct).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
-                var attKey = await RunWithVaultAsync(lease => lease.Db.ImportLocalPdf(itemKey, picked)).ConfigureAwait(false);
+                var (attKey, delta) = await RunWithVaultAsync(lease =>
+                {
+                    var key = lease.Db.ImportLocalPdf(itemKey, picked);
+                    return (key, lease.Db.BuildItemUpsertDelta(itemKey));
+                }).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(attKey);
-                return new { cancelled = false, attachmentKey = attKey };
+                return new { cancelled = false, attachmentKey = attKey, delta };
             }
 
             case "attachments.addFile":
@@ -683,18 +724,18 @@ public sealed class RpcDispatcher
                 }
                 if (paths.Count == 0) return new { cancelled = true };
 
-                var keys = await RunWithVaultAsync(lease =>
+                var (keys, delta) = await RunWithVaultAsync(lease =>
                 {
                     var added = new List<string>(paths.Count);
                     foreach (var path in paths)
                     {
                         added.Add(lease.Db.ImportLocalFile(itemKey, path));
                     }
-                    return added;
+                    return (added, lease.Db.BuildItemUpsertDelta(itemKey));
                 }).ConfigureAwait(false);
 
                 foreach (var attKey in keys) TriggerBackgroundIndexIfReady(attKey);
-                return new { cancelled = false, attachmentKey = keys[0], attachmentKeys = keys };
+                return new { cancelled = false, attachmentKey = keys[0], attachmentKeys = keys, delta };
             }
 
             case "attachments.addLink":
@@ -702,8 +743,12 @@ public sealed class RpcDispatcher
                 var itemKey = RequireString(p, "itemKey", "Missing itemKey.");
                 var url = RequireString(p, "url", "URL is required.");
                 var title = ReadOptionalString(p, "title");
-                var attKey = await RunWithVaultAsync(lease => lease.Db.AddLinkAttachment(itemKey, url, title)).ConfigureAwait(false);
-                return new { cancelled = false, attachmentKey = attKey };
+                var (attKey, delta) = await RunWithVaultAsync(lease =>
+                {
+                    var key = lease.Db.AddLinkAttachment(itemKey, url, title);
+                    return (key, lease.Db.BuildItemUpsertDelta(itemKey));
+                }).ConfigureAwait(false);
+                return new { cancelled = false, attachmentKey = attKey, delta };
             }
 
             case "attachments.rename":
@@ -712,8 +757,10 @@ public sealed class RpcDispatcher
                 var title = RequireString(p, "title", "Attachment title is required.");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var parentItemKey = lease.Db.GetAttachmentParentItemKey(attachmentKey);
                     lease.Db.RenameAttachment(attachmentKey, title);
-                    return (object)new { ok = true, attachmentKey, title };
+                    var delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null;
+                    return (object)new { ok = true, attachmentKey, title, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -724,7 +771,8 @@ public sealed class RpcDispatcher
                 return await RunWithVaultAsync(lease =>
                 {
                     lease.Db.SetPrimaryAttachment(itemKey, attachmentKey);
-                    return (object)new { ok = true, itemKey, primaryAttachmentKey = attachmentKey };
+                    var delta = lease.Db.BuildItemUpsertDelta(itemKey);
+                    return (object)new { ok = true, itemKey, primaryAttachmentKey = attachmentKey, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -733,8 +781,10 @@ public sealed class RpcDispatcher
                 var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
                 return await RunWithVaultAsync(lease =>
                 {
+                    var parentItemKey = lease.Db.GetAttachmentParentItemKey(attachmentKey);
                     lease.Db.DeleteAttachment(attachmentKey);
-                    return (object)new { ok = true, attachmentKey };
+                    var delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null;
+                    return (object)new { ok = true, attachmentKey, delta };
                 }).ConfigureAwait(false);
             }
 
@@ -843,15 +893,67 @@ public sealed class RpcDispatcher
         return await RunWithVaultAsync(lease =>
         {
             var (rule, rules) = lease.Db.SetAutoExportBibRule(collectionKey, outputPath, enabled);
-            if (rule is not null && !string.IsNullOrWhiteSpace(rule.outputPath))
+            if (rule is not null)
             {
-                var entries = LibraryCliService.ExportBibTeX(lease.Db, collectionKey, null);
-                var dir = Path.GetDirectoryName(rule.outputPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(rule.outputPath, string.Join("\n", entries.Select(e => e.Bibtex)));
+                TryExportAutoExportBibRule(lease.Db, rule);
             }
             return (object)new { cancelled = false, rule, rules };
         }).ConfigureAwait(false);
+    }
+
+    private static void RunAutoExportBibSafe(VaultDatabase db)
+    {
+        List<VaultDatabase.AutoExportBibRule> rules;
+        try
+        {
+            rules = db.GetAutoExportBibRules();
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (var rule in rules)
+        {
+            if (!rule.enabled || string.IsNullOrWhiteSpace(rule.outputPath)) continue;
+            TryExportAutoExportBibRule(db, rule);
+        }
+    }
+
+    private static void TryExportAutoExportBibRule(VaultDatabase db, VaultDatabase.AutoExportBibRule rule)
+    {
+        if (string.IsNullOrWhiteSpace(rule.outputPath)) return;
+        string? tempPath = null;
+        try
+        {
+            var rawCollection = rule.collectionKey?.Trim();
+            var normalizedCollection = string.IsNullOrEmpty(rawCollection)
+                || string.Equals(rawCollection, "all", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : rawCollection;
+            var entries = LibraryCliService.ExportBibTeX(db, normalizedCollection, null);
+            var body = string.Join("\n", entries.Select(e => e.Bibtex));
+
+            var destPath = rule.outputPath.Trim();
+            var dir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var tempDir = string.IsNullOrEmpty(dir) ? "." : dir;
+            tempPath = Path.Combine(tempDir, $".{Path.GetFileName(destPath)}.{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(tempPath, body);
+            File.Move(tempPath, destPath, overwrite: true);
+            tempPath = null;
+        }
+        catch
+        {
+            if (tempPath is not null)
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
     }
 
     private async Task<object> HandleIngestAsync(JsonElement p, CancellationToken ct)
@@ -886,7 +988,9 @@ public sealed class RpcDispatcher
             {
                 TriggerBackgroundIndexIfReady(attKey);
             }
-            return (object)new { itemKey, title = title ?? source, duplicate };
+            RunAutoExportBibSafe(lease.Db);
+            var delta = !string.IsNullOrEmpty(itemKey) ? lease.Db.BuildItemUpsertDelta(itemKey) : null;
+            return (object)new { itemKey, title = title ?? source, duplicate, delta };
         }).ConfigureAwait(false);
     }
 
@@ -924,6 +1028,8 @@ public sealed class RpcDispatcher
                 tags);
             var attKey = lease.Db.ImportLocalPdf(created.item_key, Path.GetFullPath(picked));
             TriggerBackgroundIndexIfReady(attKey);
+            RunAutoExportBibSafe(lease.Db);
+            var delta = lease.Db.BuildItemUpsertDelta(created.item_key);
             return (object)new
             {
                 cancelled = false,
@@ -931,6 +1037,7 @@ public sealed class RpcDispatcher
                 attachmentKey = attKey,
                 title,
                 duplicate = false,
+                delta,
             };
         }).ConfigureAwait(false);
     }
@@ -992,6 +1099,7 @@ public sealed class RpcDispatcher
         }
 
         bool applied = false;
+        object? delta = null;
         if (apply && changes.Count > 0)
         {
             var patchObj = new Dictionary<string, object?> { ["itemKey"] = itemKey };
@@ -1003,11 +1111,18 @@ public sealed class RpcDispatcher
             if (fetched.Authors.Count > 0) patchObj["authors"] = fetched.Authors;
             using var patchDoc = JsonDocument.Parse(JsonSerializer.Serialize(patchObj));
             var patchEl = patchDoc.RootElement.Clone();
-            await RunWithVaultAsync(lease => lease.Db.UpdateItem(patchEl)).ConfigureAwait(false);
+            delta = await RunWithVaultAsync(lease =>
+            {
+                lease.Db.UpdateItem(patchEl);
+                RunAutoExportBibSafe(lease.Db);
+                return lease.Db.BuildItemUpsertDelta(itemKey);
+            }).ConfigureAwait(false);
             applied = true;
         }
 
-        return new { source, changes, applied };
+        return applied
+            ? (object)new { source, changes, applied, delta }
+            : new { source, changes, applied };
     }
 
     private async Task<object> HandleRevealItemAsync(JsonElement p)

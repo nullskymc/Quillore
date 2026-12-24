@@ -655,6 +655,29 @@ LIMIT 1";
         return cmd.ExecuteScalar() as string;
     }
 
+    public string? GetAttachmentParentItemKey(string attachmentKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT parent_item_key FROM attachments WHERE zotero_key = $k LIMIT 1";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public List<string> GetItemKeysWithTag(string tag)
+    {
+        var trimmed = tag.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return new List<string>();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT DISTINCT item_key FROM item_tags WHERE tag_name = $tag ORDER BY item_key";
+        cmd.Parameters.AddWithValue("$tag", trimmed);
+        var keys = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) keys.Add(r.GetString(0));
+        return keys;
+    }
+
     public object? GetCollection(string key)
     {
         using var conn = OpenReadConnection();
@@ -717,6 +740,54 @@ LIMIT 1";
         return new
         {
             upsertItems = items,
+        };
+    }
+
+    public object BuildItemsRemoveDelta(IEnumerable<string> itemKeys)
+    {
+        var distinctKeys = itemKeys
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return new
+        {
+            removeItemKeys = distinctKeys,
+        };
+    }
+
+    public object BuildCollectionUpsertDelta(string collectionKey)
+    {
+        var collection = GetCollection(collectionKey);
+        return new
+        {
+            upsertCollections = collection is not null ? new[] { collection } : Array.Empty<object>(),
+        };
+    }
+
+    public object BuildCollectionDeleteDelta(string collectionKey, IReadOnlyList<string>? previousChildKeys = null)
+    {
+        var reparented = new List<object>();
+        if (previousChildKeys is not null)
+        {
+            foreach (var childKey in previousChildKeys)
+            {
+                var col = GetCollection(childKey);
+                if (col is not null) reparented.Add(col);
+            }
+        }
+
+        if (reparented.Count > 0)
+        {
+            return new
+            {
+                removeCollectionKeys = new[] { collectionKey },
+                upsertCollections = reparented,
+            };
+        }
+
+        return new
+        {
+            removeCollectionKeys = new[] { collectionKey },
         };
     }
 
@@ -1785,7 +1856,13 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
             using var r = cmd.ExecuteReader();
             while (r.Read()) tags.Add(r.GetString(0));
         }
-        return new { itemKey, collectionKeys, tags };
+        return new
+        {
+            itemKey,
+            collectionKeys,
+            tags,
+            delta = BuildItemUpsertDelta(itemKey),
+        };
     }
 
     public void RenameTag(string from, string to)
