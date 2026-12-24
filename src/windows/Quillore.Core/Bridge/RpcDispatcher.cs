@@ -48,13 +48,13 @@ public sealed class RpcDispatcher
         _search = search;
         _google = google;
         _host = host;
-        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
-        _appHost = appHost;
         var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
         if (!string.IsNullOrWhiteSpace(savedProxy))
         {
             try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
         }
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
+        _appHost = appHost;
     }
 
     /// <summary>
@@ -213,12 +213,24 @@ public sealed class RpcDispatcher
                         lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
                         lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                    string? activeEndpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
                     if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
-                        lease.Db.SetSyncState("pg_sync_url", pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() ?? "" : "");
+                    {
+                        var rawUrl = pgUrl.ValueKind == JsonValueKind.String ? pgUrl.GetString() : null;
+                        activeEndpoint = PostgresSyncSettings.SetEndpoint(_credentials, rawUrl);
+                    }
+                    if (p.TryGetProperty("dismissLegacyPostgresSyncURL", out var dismissLegacy) && dismissLegacy.ValueKind == JsonValueKind.True)
+                    {
+                        PostgresSyncSettings.DismissLegacyEndpoint(_credentials, lease.Db);
+                    }
                     if (p.TryGetProperty("postgresSyncToken", out var pgTok) && pgTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pgTok.GetString()))
-                        _credentials.Set(PgService, "jwt", pgTok.GetString()!.Trim());
+                    {
+                        if (string.IsNullOrEmpty(activeEndpoint))
+                            throw new RpcException("Configure a PostgreSQL sync endpoint before saving a static sync token.", "invalidFormat");
+                        PostgresSyncSettings.SetStaticToken(_credentials, activeEndpoint, pgTok.GetString()!.Trim());
+                    }
                     if (p.TryGetProperty("clearPostgresToken", out var clr) && clr.ValueKind == JsonValueKind.True)
-                        _credentials.Delete(PgService, "jwt");
+                        PostgresSyncSettings.DeleteStaticToken(_credentials, activeEndpoint);
                     if (p.TryGetProperty("proxyURL", out var px))
                     {
                         var rawProxy = px.ValueKind == JsonValueKind.String ? px.GetString() : "";
@@ -235,8 +247,11 @@ public sealed class RpcDispatcher
             case "settings.testPostgresSync":
                 return await RunWithVaultAsync(async lease =>
                 {
-                    var url = ReadOptionalString(p, "postgresSyncURL")
-                        ?? FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                    var explicitUrl = ReadOptionalString(p, "postgresSyncURL");
+                    var url = explicitUrl ?? PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
+                    if (string.IsNullOrWhiteSpace(url))
+                        throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
+                    url = GoogleDriveClient.ValidateSyncEndpoint(url);
                     var manualTok = ReadOptionalString(p, "postgresSyncToken");
                     var (provider, mode) = ResolveSyncTokenProvider(url, manualTok);
                     var el = await lease.Pg.StatusAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
@@ -274,8 +289,8 @@ public sealed class RpcDispatcher
                 var status = await _google.LoginAsync().ConfigureAwait(false);
                 await RunWithVaultAsync(lease =>
                 {
-                    if (string.IsNullOrEmpty(lease.Db.GetSyncState("pg_sync_url")))
-                        lease.Db.SetSyncState("pg_sync_url", DefaultPgSyncUrl);
+                    if (string.IsNullOrEmpty(PostgresSyncSettings.GetEndpoint(_credentials)))
+                        PostgresSyncSettings.SetEndpoint(_credentials, DefaultPgSyncUrl);
                     if (string.IsNullOrEmpty(lease.Db.GetSyncState("blob_backend")))
                     {
                         lease.Db.SetSyncState("blob_backend", "gdrive");
@@ -312,7 +327,9 @@ public sealed class RpcDispatcher
                     _host.EmitEvent("sync.status", new { state = "syncing" });
                     try
                     {
-                        var url = FirstNonEmpty(lease.Db.GetSyncState("pg_sync_url"), DefaultPgSyncUrl);
+                        var url = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
+                        if (string.IsNullOrWhiteSpace(url))
+                            throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
                         var (provider, mode) = ResolveSyncTokenProvider(url, null);
                         var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
                         _host.EmitEvent("sync.status", new
@@ -1071,6 +1088,12 @@ public sealed class RpcDispatcher
             return resolved;
         }).ConfigureAwait(false);
 
+        if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+        {
+            var revealed = _host.RevealInFileManager(fullPath);
+            return new { opened = false, revealed, kind = "file" };
+        }
+
         var openedFile = _host.OpenLocalFile(fullPath);
         return new { opened = openedFile, kind = "file" };
     }
@@ -1153,7 +1176,9 @@ public sealed class RpcDispatcher
 
     private object BuildBlobConfigReply(VaultDatabase db)
     {
-        var tokenSet = !string.IsNullOrEmpty(_credentials.Get(PgService, "jwt"));
+        var endpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, db);
+        var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(_credentials, db);
+        var tokenSet = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(_credentials, endpoint));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
         double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
         return new
@@ -1162,20 +1187,22 @@ public sealed class RpcDispatcher
             cachePolicy = NullIfEmpty(db.GetSyncState("cache_policy")) ?? "on_demand",
             maxCacheGB = maxGb,
             localBlobPath = NullIfEmpty(db.GetSyncState("local_blob_path")),
-            postgresSyncURL = NullIfEmpty(db.GetSyncState("pg_sync_url")),
+            postgresSyncURL = endpoint,
+            pendingLegacyPostgresSyncURL = pendingLegacy,
             postgresTokenConfigured = tokenSet,
             postgresAuthMode = authMode,
-            proxyURL = _credentials.Get(ProxySettings.Service, ProxySettings.Account) ?? "",
+            proxyURL = ProxySettings.MaskCredentials(_credentials.Get(ProxySettings.Service, ProxySettings.Account)),
         };
     }
 
     private (Func<bool, Task<string>> provider, string mode) ResolveSyncTokenProvider(string endpoint, string? manualOverride)
     {
+        var normalized = GoogleDriveClient.ValidateSyncEndpoint(endpoint);
         if (!string.IsNullOrWhiteSpace(manualOverride))
             return (_ => Task.FromResult(manualOverride.Trim()), "token");
         if (_google.HasRefreshToken)
-            return (force => _google.ExchangeForSyncJwtAsync(endpoint, force), "google");
-        var saved = _credentials.Get(PgService, "jwt");
+            return (force => _google.ExchangeForSyncJwtAsync(normalized, force), "google");
+        var saved = PostgresSyncSettings.GetStaticToken(_credentials, normalized);
         if (!string.IsNullOrWhiteSpace(saved))
             return (_ => Task.FromResult(saved.Trim()), "token");
         throw new RpcException("Please sign in with Google under Account & Sync first.", "vault");

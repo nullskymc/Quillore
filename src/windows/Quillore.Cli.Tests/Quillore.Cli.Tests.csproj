@@ -18,4 +18,8 @@
     <ProjectReference Include="..\Quillore.Cli\Quillore.Cli.csproj" />
     <ProjectReference Include="..\Quillore.Core\Quillore.Core.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Quillore.Cli.Launcher\LauncherRunner.cs" Link="Launcher\LauncherRunner.cs" />
+  </ItemGroup>
 </Project>

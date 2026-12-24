@@ -237,4 +237,80 @@ public sealed class LibraryCliServiceTests : IDisposable
         Assert.Equal(db.VaultRoot, report.vault_root);
         Assert.Equal(db.DbPath, report.db_path);
     }
+
+    [Fact]
+    public void SafeResolve_ResolvesPathsInsideVaultAndRejectsTraversalOrAbsolutePaths()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+
+        var resolved = LibraryCliService.SafeResolve(db, "library/ITEM1/paper.pdf");
+        Assert.NotNull(resolved);
+        Assert.StartsWith(Path.GetFullPath(db.VaultRoot), resolved!, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(Path.Combine("library", "ITEM1", "paper.pdf"), resolved!, StringComparison.OrdinalIgnoreCase);
+
+        var backslashResolved = LibraryCliService.SafeResolve(db, @"library\ITEM1\notes.md");
+        Assert.NotNull(backslashResolved);
+        Assert.StartsWith(Path.GetFullPath(db.VaultRoot), backslashResolved!, StringComparison.OrdinalIgnoreCase);
+
+        // Path traversal, absolute paths, UNC paths, and blank values must be rejected (null)
+        Assert.Null(LibraryCliService.SafeResolve(db, ""));
+        Assert.Null(LibraryCliService.SafeResolve(db, "   "));
+        Assert.Null(LibraryCliService.SafeResolve(db, "../outside.pdf"));
+        Assert.Null(LibraryCliService.SafeResolve(db, "library/../../outside.pdf"));
+        Assert.Null(LibraryCliService.SafeResolve(db, @"C:\Windows\System32\cmd.exe"));
+        Assert.Null(LibraryCliService.SafeResolve(db, @"\\server\share\secret.pdf"));
+        Assert.Null(LibraryCliService.SafeResolve(db, "//server/share/secret.pdf"));
+    }
+
+    [Fact]
+    public void ReadItem_IgnoresAttachmentWithTraversalRelPath()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var outsidePdf = Path.Combine(Path.GetDirectoryName(_vaultRoot)!, $"outside-{Guid.NewGuid():N}.pdf");
+        TestPdfBuilder.CreatePdf(outsidePdf, new[] { "Top secret outside vault content." });
+
+        try
+        {
+            var created = LibraryCliService.CreateItemFull(
+                db,
+                title: "Traversal Guard Test",
+                itemType: "journalArticle",
+                authors: new List<string> { "Grace Hopper" },
+                year: 2025,
+                venue: null,
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Hopper2025",
+                cols: new List<string>(),
+                tags: new List<string>());
+
+            var traversalRel = Path.Combine("..", Path.GetFileName(outsidePdf));
+            lock (db.SyncRoot)
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, title, version, sync_state, updated_at)
+VALUES ('TRAV0001', $pk, 'outside.pdf', 'application/pdf', $rp, 'present', 'imported_file', 'outside.pdf', 0, 'dirty', 1)";
+                cmd.Parameters.AddWithValue("$pk", created.item_key);
+                cmd.Parameters.AddWithValue("$rp", traversalRel);
+                cmd.ExecuteNonQuery();
+            }
+
+            var ex = Assert.Throws<CliErrorException>(() => LibraryCliService.ReadItem(
+                db,
+                idOrPath: created.item_key,
+                pagesSpec: null,
+                includeOutline: false,
+                includeNotes: false,
+                includeAnnotations: false,
+                maxChars: 4000));
+            Assert.Equal(4, ex.ExitCode);
+        }
+        finally
+        {
+            try { File.Delete(outsidePdf); } catch { }
+        }
+    }
 }

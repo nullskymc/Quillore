@@ -42,9 +42,7 @@ public sealed class GoogleDriveClient
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private CancellationTokenSource? _loginCts;
 
-    private string? _cachedSyncJwt;
-    private string? _cachedSyncEndpoint;
-    private DateTimeOffset _cachedSyncExpiry = DateTimeOffset.MinValue;
+    private readonly Dictionary<string, (string Jwt, DateTimeOffset Expiry)> _cachedSyncJwts = new(StringComparer.Ordinal);
 
     public GoogleDriveClient(ICredentialStore credentials, HttpClient? httpClient = null)
         : this(credentials, httpClient, openBrowser: null)
@@ -160,9 +158,7 @@ public sealed class GoogleDriveClient
         _tokenLock.Wait();
         try
         {
-            _cachedSyncJwt = null;
-            _cachedSyncEndpoint = null;
-            _cachedSyncExpiry = DateTimeOffset.MinValue;
+            _cachedSyncJwts.Clear();
         }
         finally
         {
@@ -318,9 +314,7 @@ public sealed class GoogleDriveClient
             await _tokenLock.WaitAsync(cts.Token);
             try
             {
-                _cachedSyncJwt = null;
-                _cachedSyncEndpoint = null;
-                _cachedSyncExpiry = DateTimeOffset.MinValue;
+                _cachedSyncJwts.Clear();
             }
             finally
             {
@@ -413,12 +407,17 @@ public sealed class GoogleDriveClient
     public async Task<string> ExchangeForSyncJwtAsync(string syncEndpoint, bool forceRefresh = false, CancellationToken ct = default)
     {
         var normalized = ValidateSyncEndpoint(syncEndpoint);
+        var origin = PostgresSyncSettings.NormalizeOrigin(normalized);
 
         await _tokenLock.WaitAsync(ct);
         try
         {
-            if (!forceRefresh && _cachedSyncJwt is not null && _cachedSyncEndpoint == normalized && _cachedSyncExpiry > DateTimeOffset.UtcNow.AddSeconds(120))
-                return _cachedSyncJwt;
+            if (!forceRefresh
+                && _cachedSyncJwts.TryGetValue(origin, out var cachedEntry)
+                && cachedEntry.Expiry > DateTimeOffset.UtcNow.AddSeconds(120))
+            {
+                return cachedEntry.Jwt;
+            }
 
             var googleToken = await GetValidAccessTokenCoreAsync(forceRefresh, ct);
             var (status, body) = await PostAuthExchangeAsync(normalized, googleToken, ct);
@@ -437,9 +436,7 @@ public sealed class GoogleDriveClient
             using var doc = JsonDocument.Parse(body);
             var jwt = doc.RootElement.GetProperty("token").GetString() ?? "";
             var ttl = doc.RootElement.TryGetProperty("expiresIn", out var ex) ? Math.Max(60, ex.GetInt32()) : 3600;
-            _cachedSyncJwt = jwt;
-            _cachedSyncEndpoint = normalized;
-            _cachedSyncExpiry = DateTimeOffset.UtcNow.AddSeconds(ttl);
+            _cachedSyncJwts[origin] = (jwt, DateTimeOffset.UtcNow.AddSeconds(ttl));
             return jwt;
         }
         finally
@@ -448,7 +445,7 @@ public sealed class GoogleDriveClient
         }
     }
 
-    internal static string ValidateSyncEndpoint(string syncEndpoint)
+    public static string ValidateSyncEndpoint(string syncEndpoint)
     {
         if (string.IsNullOrWhiteSpace(syncEndpoint))
             throw new ArgumentException("Sync endpoint is required.", nameof(syncEndpoint));
@@ -457,13 +454,21 @@ public sealed class GoogleDriveClient
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
             throw new ArgumentException("Sync endpoint must be a valid absolute URL.", nameof(syncEndpoint));
 
-        if (!string.IsNullOrEmpty(uri.UserInfo))
+        var schemeSep = trimmed.IndexOf("://", StringComparison.Ordinal);
+        var authorityEnd = schemeSep >= 0 ? trimmed.IndexOfAny(['/', '?', '#'], schemeSep + 3) : -1;
+        var rawAuthority = schemeSep >= 0
+            ? (authorityEnd >= 0 ? trimmed[(schemeSep + 3)..authorityEnd] : trimmed[(schemeSep + 3)..])
+            : "";
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || rawAuthority.Contains('@'))
             throw new ArgumentException("Sync endpoint must not contain userinfo credentials.", nameof(syncEndpoint));
 
         var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var isLocalHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
             && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
+                || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal)
+                || string.Equals(uri.Host, "::1", StringComparison.Ordinal)
+                || string.Equals(uri.Host, "[::1]", StringComparison.Ordinal));
 
         if (!isHttps && !isLocalHttp)
             throw new ArgumentException("Sync endpoint must use HTTPS (http is only permitted for localhost or 127.0.0.1).", nameof(syncEndpoint));

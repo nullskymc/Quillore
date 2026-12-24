@@ -489,12 +489,13 @@ public sealed class OnnxSearchService : IDisposable
         finally
         {
             _stateLock.Release();
-            _stateLock.Dispose();
         }
 
         toRelease?.Release();
-        _installGate.Dispose();
-        _indexGate.Dispose();
+        // Intentionally do not dispose _stateLock, _installGate, or _indexGate:
+        // AvailableWaitHandle is never accessed (so no OS handle is allocated), and
+        // disposing a SemaphoreSlim while concurrent callers may be awaiting WaitAsync
+        // or releasing in finally blocks can strand waiters forever on ObjectDisposedException.
     }
 
     private EmbedderLease AcquireLeaseLocked(RefCountedEmbedder holder)

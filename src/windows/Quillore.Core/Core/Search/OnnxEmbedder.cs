@@ -105,24 +105,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
             bool hasPositionIds = inputMeta.ContainsKey("position_ids");
             var emptyPastKv = BuildEmptyPastKvInputs(inputMeta);
 
-            string outputName;
-            if (outputMeta.ContainsKey("last_hidden_state"))
-            {
-                outputName = "last_hidden_state";
-            }
-            else if (outputMeta.ContainsKey("embedding"))
-            {
-                outputName = "embedding";
-            }
-            else if (outputMeta.ContainsKey("sentence_embedding"))
-            {
-                outputName = "sentence_embedding";
-            }
-            else
-            {
-                outputName = outputMeta.Keys.FirstOrDefault()
-                    ?? throw new InvalidDataException("ONNX model exposes no output tensors.");
-            }
+            string outputName = SelectOutputName(outputMeta.Keys);
 
             int dimension = OnnxEmbeddingContract.VectorDimension;
             if (outputMeta.TryGetValue(outputName, out var outMeta))
@@ -329,63 +312,99 @@ public sealed class OnnxEmbedder : ITextEmbedder
         return list;
     }
 
+    internal static string SelectOutputName(IEnumerable<string> availableOutputNames)
+    {
+        string? first = null;
+        bool hasEmbedding = false;
+        bool hasSentenceEmbedding = false;
+
+        foreach (var name in availableOutputNames)
+        {
+            first ??= name;
+            if (string.Equals(name, "last_hidden_state", StringComparison.Ordinal))
+            {
+                return "last_hidden_state";
+            }
+            if (string.Equals(name, "embedding", StringComparison.Ordinal))
+            {
+                hasEmbedding = true;
+            }
+            else if (string.Equals(name, "sentence_embedding", StringComparison.Ordinal))
+            {
+                hasSentenceEmbedding = true;
+            }
+        }
+
+        if (hasEmbedding) return "embedding";
+        if (hasSentenceEmbedding) return "sentence_embedding";
+        return first ?? throw new InvalidDataException("ONNX model exposes no output tensors.");
+    }
+
+    internal static float[] PoolTensor(Tensor<Float16> tensor, int lastTokenIndex)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = (float)tensor[0, tokIdx, i];
+            }
+            return vec;
+        }
+        if (dims.Length == 2)
+        {
+            int hidden = dims[1];
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = (float)tensor[0, i];
+            }
+            return vec;
+        }
+        throw new InvalidOperationException($"Unsupported Float16 output rank: {dims.Length}");
+    }
+
+    internal static float[] PoolTensor(Tensor<float> tensor, int lastTokenIndex)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = tensor[0, tokIdx, i];
+            }
+            return vec;
+        }
+        if (dims.Length == 2)
+        {
+            int hidden = dims[1];
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = tensor[0, i];
+            }
+            return vec;
+        }
+        throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
+    }
+
     private static float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
     {
         if (outputValue.ElementType == TensorElementType.Float16)
         {
-            var tensor = outputValue.AsTensor<Float16>();
-            var dims = tensor.Dimensions;
-            if (dims.Length == 3)
-            {
-                int seqLen = dims[1];
-                int hidden = dims[2];
-                int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = (float)tensor[0, tokIdx, i];
-                }
-                return vec;
-            }
-            if (dims.Length == 2)
-            {
-                int hidden = dims[1];
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = (float)tensor[0, i];
-                }
-                return vec;
-            }
-            throw new InvalidOperationException($"Unsupported Float16 output rank: {dims.Length}");
+            return PoolTensor(outputValue.AsTensor<Float16>(), lastTokenIndex);
         }
         else
         {
-            var tensor = outputValue.AsTensor<float>();
-            var dims = tensor.Dimensions;
-            if (dims.Length == 3)
-            {
-                int seqLen = dims[1];
-                int hidden = dims[2];
-                int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = tensor[0, tokIdx, i];
-                }
-                return vec;
-            }
-            if (dims.Length == 2)
-            {
-                int hidden = dims[1];
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = tensor[0, i];
-                }
-                return vec;
-            }
-            throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
+            return PoolTensor(outputValue.AsTensor<float>(), lastTokenIndex);
         }
     }
 }
