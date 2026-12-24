@@ -44,13 +44,13 @@ import {
   type SortBy,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { FilterChip } from "./AriaPrimitives"
 import { BatchActionBar } from "./BatchActionBar"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
-  CloseIcon,
   GridIcon,
   ListCompactIcon,
   PanelRightIcon,
@@ -622,22 +622,29 @@ export function TopicDesk(): JSX.Element {
           {activeTags.length > 0 || yearFilter !== null ? (
             <div className="desk-active-tags">
               {yearFilter !== null ? (
-                <button
-                  type="button"
+                <FilterChip
                   className="desk-tag-chip"
+                  removeLabel={t("removeYearFilterAria", yearFilter)}
+                  title={t("removeYearFilterAria", yearFilter)}
+                  iconSize={10}
                   onClick={() => {
                     deskYearFilter.value = null
                   }}
                 >
                   <span>{yearFilter}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ) : null}
               {activeTags.map((tag) => (
-                <button key={tag} type="button" className="desk-tag-chip" onClick={() => toggleTagFilter(tag)}>
+                <FilterChip
+                  key={tag}
+                  className="desk-tag-chip"
+                  removeLabel={t("removeTagFilterAria", tag)}
+                  title={t("removeTagFilterAria", tag)}
+                  iconSize={10}
+                  onClick={() => toggleTagFilter(tag)}
+                >
                   <span>#{tag}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ))}
               <button
                 type="button"

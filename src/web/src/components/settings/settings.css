@@ -809,6 +809,13 @@
   color: var(--text-3);
 }
 
+.s-field-error {
+  margin-top: 5px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--danger-text);
+}
+
 .s-check {
   display: inline-flex;
   align-items: center;
