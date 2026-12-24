@@ -158,7 +158,7 @@ public enum SyncConflictResolver {
                 db,
                 sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL"
             )
-            return rows.map { (key: $0["zotero_key"], folderRelPath: ($0["folder_rel_path"] as String?) ?? "") }
+            return rows.map { (key: $0["zotero_key"] as String, folderRelPath: ($0["folder_rel_path"] as String?) ?? "") }
         }
 
         let layout = VaultLayout(root: store.vaultRoot)
@@ -256,7 +256,7 @@ public enum SyncConflictResolver {
                     key: row["zotero_key"] as String,
                     title: (row["title"] as String?) ?? "",
                     folderRelPath: (row["folder_rel_path"] as String?) ?? "",
-                    hasConflictFlag: ((row["has_flag"] as? Int) ?? 0) != 0
+                    hasConflictFlag: ((row["has_flag"] as Int?) ?? 0) != 0
                 )
             }
             return (indexed, candidates)
