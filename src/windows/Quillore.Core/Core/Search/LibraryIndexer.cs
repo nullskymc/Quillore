@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Microsoft.Data.Sqlite;
 
 namespace Quillore.Windows.Core.Search;
 
@@ -42,6 +43,12 @@ public static class LibraryIndexer
         string RelPath,
         string FullPath,
         string? CachedSha256);
+
+    private sealed record IndexedAttachmentState(
+        string ContentSha256,
+        string EmbedderId,
+        long? FileSizeBytes,
+        long? FileMtimeMs);
 
     public static IndexStats GetStats(VaultDatabase db, bool isIndexing)
     {
@@ -144,12 +151,21 @@ WHERE i.trashed_at IS NULL
         ITextEmbedder embedder,
         bool rebuild,
         Action<IndexProgress>? onProgress,
-        CancellationToken ct)
+        CancellationToken ct) =>
+        IndexLibraryAsync(db, embedder, rebuild, onProgress, ct, computeSha256: null);
+
+    internal static Task<IndexSummary> IndexLibraryAsync(
+        VaultDatabase db,
+        ITextEmbedder embedder,
+        bool rebuild,
+        Action<IndexProgress>? onProgress,
+        CancellationToken ct,
+        Func<string, string>? computeSha256)
     {
         return Task.Run(() =>
         {
-            var candidates = LoadLocalPdfCandidates(db, singleAttachmentKey: null);
-            return RunCandidates(db, embedder, candidates, rebuild, onProgress, ct);
+            var (candidates, indexedByAtt) = LoadIndexingInputs(db, singleAttachmentKey: null);
+            return RunCandidates(db, embedder, candidates, indexedByAtt, rebuild, onProgress, ct, computeSha256);
         }, ct);
     }
 
@@ -166,12 +182,21 @@ WHERE i.trashed_at IS NULL
         ITextEmbedder embedder,
         string attachmentKey,
         Action<IndexProgress>? onProgress,
-        CancellationToken ct)
+        CancellationToken ct) =>
+        IndexSingleAttachmentAsync(db, embedder, attachmentKey, onProgress, ct, computeSha256: null);
+
+    internal static Task<IndexSummary> IndexSingleAttachmentAsync(
+        VaultDatabase db,
+        ITextEmbedder embedder,
+        string attachmentKey,
+        Action<IndexProgress>? onProgress,
+        CancellationToken ct,
+        Func<string, string>? computeSha256)
     {
         return Task.Run(() =>
         {
-            var candidates = LoadLocalPdfCandidates(db, singleAttachmentKey: attachmentKey);
-            return RunCandidates(db, embedder, candidates, rebuild: false, onProgress, ct);
+            var (candidates, indexedByAtt) = LoadIndexingInputs(db, singleAttachmentKey: attachmentKey);
+            return RunCandidates(db, embedder, candidates, indexedByAtt, rebuild: false, onProgress, ct, computeSha256);
         }, ct);
     }
 
@@ -179,10 +204,14 @@ WHERE i.trashed_at IS NULL
         VaultDatabase db,
         ITextEmbedder embedder,
         List<PdfCandidate> candidates,
+        Dictionary<string, IndexedAttachmentState> indexedByAtt,
         bool rebuild,
         Action<IndexProgress>? onProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, string>? computeSha256)
     {
+        var hashFile = computeSha256 ?? ComputeFileSha256;
+        var pendingMetadataBackfills = new List<(string AttachmentKey, long FileSizeBytes, long FileMtimeMs)>();
         int indexed = 0;
         int skipped = 0;
         int failed = 0;
@@ -202,9 +231,47 @@ WHERE i.trashed_at IS NULL
 
             try
             {
-                var sha = ComputeFileSha256(candidate.FullPath);
-                if (!rebuild && IsUpToDate(db, candidate.AttachmentKey, sha, embedder.EmbedderId))
+                bool hasFileMetadata = TryGetFileMetadata(
+                    candidate.FullPath,
+                    out long fileSizeBytes,
+                    out long fileMtimeMs);
+
+                indexedByAtt.TryGetValue(candidate.AttachmentKey, out var indexedState);
+                bool embedderMatches = indexedState is not null
+                    && string.Equals(indexedState.EmbedderId, embedder.EmbedderId, StringComparison.Ordinal);
+                bool cachedShaCompatible = indexedState is not null
+                    && (string.IsNullOrWhiteSpace(candidate.CachedSha256)
+                        || string.Equals(candidate.CachedSha256, indexedState.ContentSha256, StringComparison.OrdinalIgnoreCase));
+
+                if (!rebuild
+                    && hasFileMetadata
+                    && indexedState is not null
+                    && embedderMatches
+                    && cachedShaCompatible
+                    && indexedState.FileSizeBytes.HasValue
+                    && indexedState.FileMtimeMs.HasValue
+                    && indexedState.FileSizeBytes.Value == fileSizeBytes
+                    && indexedState.FileMtimeMs.Value == fileMtimeMs)
                 {
+                    skipped++;
+                    onProgress?.Invoke(new IndexProgress(
+                        "indexing", indexed, skipped, failed, total, candidate.Title, null));
+                    continue;
+                }
+
+                var sha = hashFile(candidate.FullPath);
+                if (!rebuild
+                    && indexedState is not null
+                    && embedderMatches
+                    && string.Equals(indexedState.ContentSha256, sha, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (hasFileMetadata
+                        && (indexedState.FileSizeBytes != fileSizeBytes
+                            || indexedState.FileMtimeMs != fileMtimeMs))
+                    {
+                        pendingMetadataBackfills.Add((candidate.AttachmentKey, fileSizeBytes, fileMtimeMs));
+                    }
+
                     skipped++;
                     onProgress?.Invoke(new IndexProgress(
                         "indexing", indexed, skipped, failed, total, candidate.Title, null));
@@ -226,7 +293,14 @@ WHERE i.trashed_at IS NULL
                     embedded.Add((chunk, bytes));
                 }
 
-                SaveAttachmentChunks(db, candidate, sha, embedder.EmbedderId, embedded);
+                SaveAttachmentChunks(
+                    db,
+                    candidate,
+                    sha,
+                    embedder.EmbedderId,
+                    hasFileMetadata ? fileSizeBytes : null,
+                    hasFileMetadata ? fileMtimeMs : null,
+                    embedded);
                 indexed++;
             }
             catch (OperationCanceledException)
@@ -242,6 +316,11 @@ WHERE i.trashed_at IS NULL
             }
         }
 
+        if (pendingMetadataBackfills.Count > 0)
+        {
+            FlushMetadataBackfills(db, pendingMetadataBackfills);
+        }
+
         var stats = GetStats(db, isIndexing: false);
         onProgress?.Invoke(new IndexProgress(
             cancelled ? "cancelled" : "done",
@@ -249,42 +328,79 @@ WHERE i.trashed_at IS NULL
         return new IndexSummary(indexed, skipped, failed, total, cancelled, stats);
     }
 
-    private static List<PdfCandidate> LoadLocalPdfCandidates(VaultDatabase db, string? singleAttachmentKey)
+    private static (List<PdfCandidate> Candidates, Dictionary<string, IndexedAttachmentState> IndexedByAtt) LoadIndexingInputs(
+        VaultDatabase db,
+        string? singleAttachmentKey)
     {
         var rows = new List<(string AttKey, string ItemKey, string Title, string RelPath, string? Sha)>();
-        lock (db.SyncRoot)
+        var indexedByAtt = new Dictionary<string, IndexedAttachmentState>(StringComparer.Ordinal);
+
+        using (var conn = db.OpenReadConnection())
+        using (var tx = conn.BeginTransaction(deferred: true))
         {
-            using var cmd = db.Connection.CreateCommand();
-            if (!string.IsNullOrEmpty(singleAttachmentKey))
+            using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"
+                cmd.Transaction = tx;
+                if (!string.IsNullOrEmpty(singleAttachmentKey))
+                {
+                    cmd.CommandText = @"
 SELECT a.zotero_key, a.parent_item_key, i.title, a.rel_path, a.sha256
 FROM attachments a
 JOIN items i ON i.zotero_key = a.parent_item_key
 WHERE a.zotero_key = $ak AND i.trashed_at IS NULL
   AND (LOWER(a.content_type) = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')";
-                cmd.Parameters.AddWithValue("$ak", singleAttachmentKey);
-            }
-            else
-            {
-                cmd.CommandText = @"
+                    cmd.Parameters.AddWithValue("$ak", singleAttachmentKey);
+                }
+                else
+                {
+                    cmd.CommandText = @"
 SELECT a.zotero_key, a.parent_item_key, i.title, a.rel_path, a.sha256
 FROM attachments a
 JOIN items i ON i.zotero_key = a.parent_item_key
 WHERE i.trashed_at IS NULL
   AND (LOWER(a.content_type) = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
 ORDER BY i.updated_at DESC, a.zotero_key";
+                }
+
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    rows.Add((
+                        r.GetString(0),
+                        r.GetString(1),
+                        r.IsDBNull(2) ? "" : r.GetString(2),
+                        r.IsDBNull(3) ? "" : r.GetString(3),
+                        r.IsDBNull(4) ? null : r.GetString(4)));
+                }
             }
 
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            using (var idxCmd = conn.CreateCommand())
             {
-                rows.Add((
-                    r.GetString(0),
-                    r.GetString(1),
-                    r.IsDBNull(2) ? "" : r.GetString(2),
-                    r.IsDBNull(3) ? "" : r.GetString(3),
-                    r.IsDBNull(4) ? null : r.GetString(4)));
+                idxCmd.Transaction = tx;
+                if (!string.IsNullOrEmpty(singleAttachmentKey))
+                {
+                    idxCmd.CommandText = @"
+SELECT attachment_key, content_sha256, embedder_id, file_size_bytes, file_mtime_ms
+FROM attachment_index
+WHERE attachment_key = $ak";
+                    idxCmd.Parameters.AddWithValue("$ak", singleAttachmentKey);
+                }
+                else
+                {
+                    idxCmd.CommandText = @"
+SELECT attachment_key, content_sha256, embedder_id, file_size_bytes, file_mtime_ms
+FROM attachment_index";
+                }
+
+                using var r = idxCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    indexedByAtt[r.GetString(0)] = new IndexedAttachmentState(
+                        ContentSha256: r.GetString(1),
+                        EmbedderId: r.GetString(2),
+                        FileSizeBytes: r.IsDBNull(3) ? null : r.GetInt64(3),
+                        FileMtimeMs: r.IsDBNull(4) ? null : r.GetInt64(4));
+                }
             }
         }
 
@@ -302,21 +418,60 @@ ORDER BY i.updated_at DESC, a.zotero_key";
             }
             catch { }
         }
-        return list;
+        return (list, indexedByAtt);
     }
 
-    private static bool IsUpToDate(VaultDatabase db, string attachmentKey, string sha256, string embedderId)
+    private static bool TryGetFileMetadata(string filePath, out long fileSizeBytes, out long fileMtimeMs)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists)
+            {
+                fileSizeBytes = 0;
+                fileMtimeMs = 0;
+                return false;
+            }
+            fileSizeBytes = info.Length;
+            fileMtimeMs = new DateTimeOffset(DateTime.SpecifyKind(info.LastWriteTimeUtc, DateTimeKind.Utc))
+                .ToUnixTimeMilliseconds();
+            return true;
+        }
+        catch
+        {
+            fileSizeBytes = 0;
+            fileMtimeMs = 0;
+            return false;
+        }
+    }
+
+    private static void FlushMetadataBackfills(
+        VaultDatabase db,
+        List<(string AttachmentKey, long FileSizeBytes, long FileMtimeMs)> backfills)
     {
         lock (db.SyncRoot)
         {
+            using var tx = db.Connection.BeginTransaction();
             using var cmd = db.Connection.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = @"
-SELECT content_sha256, embedder_id FROM attachment_index WHERE attachment_key = $ak";
-            cmd.Parameters.AddWithValue("$ak", attachmentKey);
-            using var r = cmd.ExecuteReader();
-            if (!r.Read()) return false;
-            return string.Equals(r.GetString(0), sha256, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(r.GetString(1), embedderId, StringComparison.Ordinal);
+UPDATE attachment_index
+SET file_size_bytes = $sz,
+    file_mtime_ms = $mt
+WHERE attachment_key = $ak";
+            var pSz = cmd.Parameters.Add("$sz", SqliteType.Integer);
+            var pMt = cmd.Parameters.Add("$mt", SqliteType.Integer);
+            var pAk = cmd.Parameters.Add("$ak", SqliteType.Text);
+
+            foreach (var (attachmentKey, fileSizeBytes, fileMtimeMs) in backfills)
+            {
+                pSz.Value = fileSizeBytes;
+                pMt.Value = fileMtimeMs;
+                pAk.Value = attachmentKey;
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
         }
     }
 
@@ -325,6 +480,8 @@ SELECT content_sha256, embedder_id FROM attachment_index WHERE attachment_key = 
         PdfCandidate candidate,
         string sha256,
         string embedderId,
+        long? fileSizeBytes,
+        long? fileMtimeMs,
         List<(TextChunk Chunk, byte[] VectorBytes)> embedded)
     {
         var nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -379,16 +536,20 @@ VALUES ($rid, $cid, $ik, $ts)";
             {
                 up.Transaction = tx;
                 up.CommandText = @"
-INSERT INTO attachment_index (attachment_key, content_sha256, embedder_id, indexed_at)
-VALUES ($ak, $sh, $em, $t)
+INSERT INTO attachment_index (attachment_key, content_sha256, embedder_id, indexed_at, file_size_bytes, file_mtime_ms)
+VALUES ($ak, $sh, $em, $t, $sz, $mt)
 ON CONFLICT(attachment_key) DO UPDATE SET
   content_sha256 = excluded.content_sha256,
   embedder_id = excluded.embedder_id,
-  indexed_at = excluded.indexed_at";
+  indexed_at = excluded.indexed_at,
+  file_size_bytes = excluded.file_size_bytes,
+  file_mtime_ms = excluded.file_mtime_ms";
                 up.Parameters.AddWithValue("$ak", candidate.AttachmentKey);
                 up.Parameters.AddWithValue("$sh", sha256);
                 up.Parameters.AddWithValue("$em", embedderId);
                 up.Parameters.AddWithValue("$t", nowSec);
+                up.Parameters.AddWithValue("$sz", (object?)fileSizeBytes ?? DBNull.Value);
+                up.Parameters.AddWithValue("$mt", (object?)fileMtimeMs ?? DBNull.Value);
                 up.ExecuteNonQuery();
             }
 
@@ -396,7 +557,7 @@ ON CONFLICT(attachment_key) DO UPDATE SET
         }
     }
 
-    private static string ComputeFileSha256(string filePath)
+    internal static string ComputeFileSha256(string filePath)
     {
         using var sha = SHA256.Create();
         using var fs = File.OpenRead(filePath);
