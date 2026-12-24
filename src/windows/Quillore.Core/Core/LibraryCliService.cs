@@ -528,7 +528,7 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                 annCount = Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
             }
 
-            var folderPath = folderRel.Length > 0 ? (SafeResolve(db, folderRel) ?? db.VaultRoot) : db.VaultRoot;
+            var folderPath = folderRel.Length > 0 ? SafeResolve(db, folderRel) ?? db.VaultRoot : db.VaultRoot;
             return new ItemDetailDto(
                 item_key: itemKey,
                 cite_key: citeKey,
@@ -597,9 +597,8 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                 var rel = db.GetAttachmentRelPath(attKey);
                 if (!string.IsNullOrEmpty(rel))
                 {
-                    var candidate = SafeResolve(db, rel)
-                        ?? throw new CliErrorException(1, $"Attachment path for item {itemKey} escapes vault root: {rel}");
-                    if (File.Exists(candidate)) pdfPath = candidate;
+                    var candidate = SafeResolve(db, rel);
+                    if (candidate is not null && File.Exists(candidate)) pdfPath = candidate;
                 }
             }
             if (pdfPath is null && !includeNotes && !includeAnnotations)
@@ -1644,11 +1643,11 @@ FROM annotations WHERE parent_item_key = $k ORDER BY page_index, sort_index, zot
         return result;
     }
 
-    private static string? SafeResolve(VaultDatabase db, string rel)
+    internal static string? SafeResolve(VaultDatabase db, string rel)
     {
+        if (string.IsNullOrWhiteSpace(rel)) return null;
         try { return db.ResolveSafePath(rel); }
-        catch (UnauthorizedAccessException) { return null; }
-        catch (ArgumentException) { return null; }
+        catch { return null; }
     }
 
     private static string CollapseWs(string text) =>
