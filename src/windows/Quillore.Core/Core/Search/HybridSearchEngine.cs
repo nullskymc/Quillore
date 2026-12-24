@@ -54,6 +54,7 @@ public sealed record RrfConfig(
 /// </summary>
 public static class HybridSearchEngine
 {
+    private const int SqlBatchSize = 400;
     private static readonly Regex YearTokenRegex = new(@"\b(?:19|20)\d{2}\b", RegexOptions.Compiled);
 
     private sealed record ItemRow(
@@ -62,7 +63,6 @@ public static class HybridSearchEngine
         int? Year,
         string? CiteKey,
         string ArxivId,
-        string AbstractText,
         string? PrimaryAttachmentKey);
 
     private sealed record DensePassageCandidate(string ChunkId, float DenseScore, int Rank);
@@ -104,7 +104,9 @@ public static class HybridSearchEngine
         var ftsMatch = SearchTextTokenizer.BuildFtsMatchQuery(cleaned);
         var fallbackKeywords = SearchTextTokenizer.ExtractQueryKeywords(cleaned);
 
-        var items = FetchFilteredItems(db, request.CollectionKey, request.Tag, yearRange);
+        using var conn = db.OpenReadConnection();
+
+        var items = FetchFilteredItems(conn, request.CollectionKey, request.Tag, yearRange);
         if (items.Count == 0)
         {
             return new SearchResponseDto(new List<SearchHitDto>(), mode, sw.ElapsedMilliseconds, warning);
@@ -166,9 +168,9 @@ public static class HybridSearchEngine
         var bodyPaperRank = new Dictionary<string, int>(StringComparer.Ordinal);
         var bodyPassagesByItem = new Dictionary<string, List<BodyPassageCandidate>>(StringComparer.Ordinal);
 
-        if (mode != "semantic" && ftsMatch is not null && TableExists(db, "fts_chunks"))
+        if (mode != "semantic" && ftsMatch is not null && TableExists(conn, "fts_chunks"))
         {
-            var bodyChunks = FetchBodyBm25Chunks(db, ftsMatch, allowedKeys, cfg.BodyCandidateLimit, passagePoolLimit);
+            var bodyChunks = FetchBodyBm25Chunks(conn, ftsMatch, allowedKeys, cfg.BodyCandidateLimit, passagePoolLimit);
             var bestBody = new Dictionary<string, double>(StringComparer.Ordinal);
             var order = new List<string>();
 
@@ -213,7 +215,7 @@ public static class HybridSearchEngine
             var metaByItem = new Dictionary<string, (double Identifier, double Bm25)>(StringComparer.Ordinal);
             if (ftsMatch is not null)
             {
-                foreach (var (itemKey, bm25) in FetchMetaBm25Items(db, ftsMatch, allowedKeys, cfg.MetaCandidateLimit))
+                foreach (var (itemKey, bm25) in FetchMetaBm25Items(conn, ftsMatch, allowedKeys, cfg.MetaCandidateLimit))
                 {
                     metaByItem[itemKey] = (0.0, bm25);
                 }
@@ -343,10 +345,13 @@ public static class HybridSearchEngine
             }
         }
 
-        var hydrated = FetchChunkTexts(db, chunkIdsToHydrate);
-        var fallbacks = FetchFallbackChunks(db, itemsNeedingFallback, fallbackKeywords);
+        var hydrated = FetchChunkTexts(conn, chunkIdsToHydrate);
+        var fallbacks = FetchFallbackChunks(conn, itemsNeedingFallback, fallbackKeywords);
 
-        var hits = new List<SearchHitDto>(topPapers.Count);
+        var preparedHits = new List<(RankedPaper Paper, List<SearchPassageDto> Passages, string? AttachmentKey, string Source)>(topPapers.Count);
+        var missingAttachmentKeys = new List<string>();
+        var itemsNeedingAbstract = new List<string>();
+
         foreach (var paper in topPapers)
         {
             var key = paper.Item.Key;
@@ -402,14 +407,45 @@ public static class HybridSearchEngine
 
             if (string.IsNullOrEmpty(attachmentKey))
             {
-                attachmentKey = db.GetPrimaryAttachmentKey(key);
+                attachmentKey = paper.Item.PrimaryAttachmentKey;
+            }
+            if (string.IsNullOrEmpty(attachmentKey))
+            {
+                missingAttachmentKeys.Add(key);
+            }
+            if (passages.Count == 0)
+            {
+                itemsNeedingAbstract.Add(key);
+            }
+
+            preparedHits.Add((paper, passages, attachmentKey, source));
+        }
+
+        var resolvedAttachments = VaultDatabase.GetPrimaryAttachmentKeys(conn, missingAttachmentKeys);
+        var abstractsByKey = FetchAbstracts(conn, itemsNeedingAbstract);
+
+        var hits = new List<SearchHitDto>(preparedHits.Count);
+        foreach (var (paper, passages, initialAttachmentKey, source) in preparedHits)
+        {
+            var key = paper.Item.Key;
+            var attachmentKey = initialAttachmentKey;
+            if (string.IsNullOrEmpty(attachmentKey) && resolvedAttachments.TryGetValue(key, out var resolvedAtt))
+            {
+                attachmentKey = resolvedAtt;
             }
 
             int? topPage = passages.Count > 0 ? passages[0].page : null;
-            string topSnippet = passages.Count > 0
-                ? passages[0].text
-                : OnnxEmbeddingContract.SanitizePassage(
-                    string.IsNullOrWhiteSpace(paper.Item.AbstractText) ? paper.Item.Title : paper.Item.AbstractText);
+            string topSnippet;
+            if (passages.Count > 0)
+            {
+                topSnippet = passages[0].text;
+            }
+            else
+            {
+                abstractsByKey.TryGetValue(key, out var abstractText);
+                topSnippet = OnnxEmbeddingContract.SanitizePassage(
+                    string.IsNullOrWhiteSpace(abstractText) ? paper.Item.Title : abstractText);
+            }
 
             hits.Add(new SearchHitDto(
                 itemKey: key,
@@ -447,7 +483,7 @@ public static class HybridSearchEngine
     }
 
     private static List<ItemRow> FetchFilteredItems(
-        VaultDatabase db,
+        SqliteConnection conn,
         string? collectionKey,
         string? tag,
         (int Start, int End)? yearRange)
@@ -456,61 +492,74 @@ public static class HybridSearchEngine
         HashSet<string>? allowedByCollection = null;
         HashSet<string>? allowedByTag = null;
 
-        using (var conn = db.OpenReadConnection())
+        if (!string.IsNullOrWhiteSpace(collectionKey))
         {
-            if (!string.IsNullOrWhiteSpace(collectionKey))
+            var subtree = CollectSubtree(conn, collectionKey.Trim());
+            allowedByCollection = new HashSet<string>(StringComparer.Ordinal);
+            if (subtree.Count > 0)
             {
-                var subtree = CollectSubtree(conn, collectionKey.Trim());
-                allowedByCollection = new HashSet<string>(StringComparer.Ordinal);
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT collection_key, item_key FROM collection_items";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
+                var subtreeList = subtree.ToList();
+                for (int i = 0; i < subtreeList.Count; i += SqlBatchSize)
                 {
-                    if (subtree.Contains(r.GetString(0))) allowedByCollection.Add(r.GetString(1));
+                    int count = Math.Min(SqlBatchSize, subtreeList.Count - i);
+                    using var cmd = conn.CreateCommand();
+                    var placeholders = new string[count];
+                    for (int j = 0; j < count; j++)
+                    {
+                        placeholders[j] = $"$c{j}";
+                        cmd.Parameters.AddWithValue(placeholders[j], subtreeList[i + j]);
+                    }
+                    cmd.CommandText = $@"
+SELECT DISTINCT item_key
+FROM collection_items
+WHERE collection_key IN ({string.Join(", ", placeholders)})";
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        allowedByCollection.Add(r.GetString(0));
+                    }
                 }
             }
+        }
 
-            if (!string.IsNullOrWhiteSpace(tag))
-            {
-                allowedByTag = new HashSet<string>(StringComparer.Ordinal);
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT item_key FROM item_tags WHERE tag_name = $t COLLATE NOCASE";
-                cmd.Parameters.AddWithValue("$t", tag.Trim());
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) allowedByTag.Add(r.GetString(0));
-            }
+        if (!string.IsNullOrWhiteSpace(tag))
+        {
+            allowedByTag = new HashSet<string>(StringComparer.Ordinal);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT item_key FROM item_tags WHERE tag_name = $t COLLATE NOCASE";
+            cmd.Parameters.AddWithValue("$t", tag.Trim());
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) allowedByTag.Add(r.GetString(0));
+        }
 
-            using (var cmd = conn.CreateCommand())
-            {
-                var sql = @"
-SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, ''), IFNULL(abstract, ''), primary_attachment_key
+        using (var cmd = conn.CreateCommand())
+        {
+            var sql = @"
+SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, ''), primary_attachment_key
 FROM items
 WHERE trashed_at IS NULL";
-                if (yearRange.HasValue)
-                {
-                    sql += " AND year >= $y1 AND year <= $y2";
-                    cmd.Parameters.AddWithValue("$y1", yearRange.Value.Start);
-                    cmd.Parameters.AddWithValue("$y2", yearRange.Value.End);
-                }
-                sql += " ORDER BY zotero_key";
-                cmd.CommandText = sql;
+            if (yearRange.HasValue)
+            {
+                sql += " AND year >= $y1 AND year <= $y2";
+                cmd.Parameters.AddWithValue("$y1", yearRange.Value.Start);
+                cmd.Parameters.AddWithValue("$y2", yearRange.Value.End);
+            }
+            sql += " ORDER BY zotero_key";
+            cmd.CommandText = sql;
 
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var key = r.GetString(0);
-                    if (allowedByCollection is not null && !allowedByCollection.Contains(key)) continue;
-                    if (allowedByTag is not null && !allowedByTag.Contains(key)) continue;
-                    items.Add(new ItemRow(
-                        Key: key,
-                        Title: r.IsDBNull(1) ? "" : r.GetString(1),
-                        Year: r.IsDBNull(2) ? null : r.GetInt32(2),
-                        CiteKey: r.IsDBNull(3) ? null : r.GetString(3),
-                        ArxivId: r.GetString(4),
-                        AbstractText: r.GetString(5),
-                        PrimaryAttachmentKey: r.IsDBNull(6) ? null : r.GetString(6)));
-                }
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var key = r.GetString(0);
+                if (allowedByCollection is not null && !allowedByCollection.Contains(key)) continue;
+                if (allowedByTag is not null && !allowedByTag.Contains(key)) continue;
+                items.Add(new ItemRow(
+                    Key: key,
+                    Title: r.IsDBNull(1) ? "" : r.GetString(1),
+                    Year: r.IsDBNull(2) ? null : r.GetInt32(2),
+                    CiteKey: r.IsDBNull(3) ? null : r.GetString(3),
+                    ArxivId: r.GetString(4),
+                    PrimaryAttachmentKey: r.IsDBNull(5) ? null : r.GetString(5)));
             }
         }
         return items;
@@ -551,9 +600,8 @@ WHERE trashed_at IS NULL";
         return result;
     }
 
-    private static bool TableExists(VaultDatabase db, string name)
+    private static bool TableExists(SqliteConnection conn, string name)
     {
-        using var conn = db.OpenReadConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $n";
         cmd.Parameters.AddWithValue("$n", name);
@@ -561,7 +609,7 @@ WHERE trashed_at IS NULL";
     }
 
     private static List<BodyChunkMatch> FetchBodyBm25Chunks(
-        VaultDatabase db,
+        SqliteConnection conn,
         string matchExpr,
         HashSet<string>? allowedItemKeys,
         int paperLimit,
@@ -576,7 +624,6 @@ WHERE trashed_at IS NULL";
         int scanned = 0;
         int maxScan = Math.Max(paperLimit * maxPassagesPerPaper * 40, 10_000);
 
-        using (var conn = db.OpenReadConnection())
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
@@ -610,7 +657,7 @@ ORDER BY rank, chunk_id";
     }
 
     private static List<(string ItemKey, double Bm25)> FetchMetaBm25Items(
-        VaultDatabase db,
+        SqliteConnection conn,
         string matchExpr,
         HashSet<string> allowedItemKeys,
         int limit)
@@ -618,7 +665,6 @@ ORDER BY rank, chunk_id";
         var best = new Dictionary<string, double>(StringComparer.Ordinal);
         if (limit <= 0 || allowedItemKeys.Count == 0) return new List<(string, double)>();
 
-        using (var conn = db.OpenReadConnection())
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
@@ -647,75 +693,99 @@ ORDER BY rank, item_key";
             .ToList();
     }
 
-    private static Dictionary<string, HydratedChunk> FetchChunkTexts(VaultDatabase db, HashSet<string> chunkIds)
+    private static Dictionary<string, HydratedChunk> FetchChunkTexts(SqliteConnection conn, HashSet<string> chunkIds)
     {
         var result = new Dictionary<string, HydratedChunk>(chunkIds.Count, StringComparer.Ordinal);
         if (chunkIds.Count == 0) return result;
 
         var sorted = chunkIds.OrderBy(x => x, StringComparer.Ordinal).ToList();
-        const int batchSize = 400;
 
-        using (var conn = db.OpenReadConnection())
+        for (int i = 0; i < sorted.Count; i += SqlBatchSize)
         {
-            for (int i = 0; i < sorted.Count; i += batchSize)
+            int count = Math.Min(SqlBatchSize, sorted.Count - i);
+            using var cmd = conn.CreateCommand();
+            var placeholders = new string[count];
+            for (int j = 0; j < count; j++)
             {
-                var batch = sorted.Skip(i).Take(batchSize).ToList();
-                using var cmd = conn.CreateCommand();
-                var placeholders = new string[batch.Count];
-                for (int j = 0; j < batch.Count; j++)
-                {
-                    placeholders[j] = $"$c{j}";
-                    cmd.Parameters.AddWithValue(placeholders[j], batch[j]);
-                }
-                cmd.CommandText = $@"
+                placeholders[j] = $"$c{j}";
+                cmd.Parameters.AddWithValue(placeholders[j], sorted[i + j]);
+            }
+            cmd.CommandText = $@"
 SELECT chunk_id, attachment_key, page_num, chunk_index, text_content
 FROM chunks
 WHERE chunk_id IN ({string.Join(", ", placeholders)})";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var id = r.GetString(0);
-                    result[id] = new HydratedChunk(id, r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetString(4));
-                }
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var id = r.GetString(0);
+                result[id] = new HydratedChunk(id, r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetString(4));
             }
         }
         return result;
     }
 
     private static Dictionary<string, HydratedChunk> FetchFallbackChunks(
-        VaultDatabase db,
+        SqliteConnection conn,
         List<string> itemKeys,
         List<string> keywords)
     {
         var result = new Dictionary<string, HydratedChunk>(StringComparer.Ordinal);
         if (itemKeys.Count == 0) return result;
 
-        using (var conn = db.OpenReadConnection())
+        var distinctKeys = itemKeys.Distinct(StringComparer.Ordinal).ToList();
+
+        for (int i = 0; i < distinctKeys.Count; i += SqlBatchSize)
         {
-            foreach (var itemKey in itemKeys)
+            int count = Math.Min(SqlBatchSize, distinctKeys.Count - i);
+            var candidatesByItem = new Dictionary<string, List<HydratedChunk>>(count, StringComparer.Ordinal);
+
+            using (var cmd = conn.CreateCommand())
             {
-                var list = new List<HydratedChunk>();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
-SELECT chunk_id, attachment_key, page_num, chunk_index, text_content
-FROM chunks
-WHERE item_key = $ik
-ORDER BY page_num, chunk_index, chunk_id
-LIMIT 20";
-                cmd.Parameters.AddWithValue("$ik", itemKey);
+                var placeholders = new string[count];
+                for (int j = 0; j < count; j++)
+                {
+                    placeholders[j] = $"$ik{j}";
+                    cmd.Parameters.AddWithValue(placeholders[j], distinctKeys[i + j]);
+                }
+                cmd.CommandText = $@"
+SELECT item_key, chunk_id, attachment_key, page_num, chunk_index, text_content
+FROM (
+    SELECT
+        item_key,
+        chunk_id,
+        attachment_key,
+        page_num,
+        chunk_index,
+        text_content,
+        ROW_NUMBER() OVER (PARTITION BY item_key ORDER BY page_num, chunk_index, chunk_id) AS rn
+    FROM chunks
+    WHERE item_key IN ({string.Join(", ", placeholders)})
+)
+WHERE rn <= 20
+ORDER BY item_key, rn";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
-                    list.Add(new HydratedChunk(r.GetString(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetString(4)));
+                    var itemKey = r.GetString(0);
+                    if (!candidatesByItem.TryGetValue(itemKey, out var list))
+                    {
+                        list = new List<HydratedChunk>();
+                        candidatesByItem[itemKey] = list;
+                    }
+                    list.Add(new HydratedChunk(r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetString(5)));
                 }
+            }
+
+            foreach (var (itemKey, list) in candidatesByItem)
+            {
                 if (list.Count == 0) continue;
 
                 HydratedChunk best = list[0];
                 int bestHits = KeywordHits(keywords, best.Text);
                 double bestQual = PassageQualityMultiplier(best.Text, best.PageNumber);
-                for (int i = 1; i < list.Count; i++)
+                for (int k = 1; k < list.Count; k++)
                 {
-                    var c = list[i];
+                    var c = list[k];
                     int hits = KeywordHits(keywords, c.Text);
                     double qual = PassageQualityMultiplier(c.Text, c.PageNumber);
                     if (hits > bestHits || (hits == bestHits && qual > bestQual))
@@ -728,6 +798,39 @@ LIMIT 20";
                 result[itemKey] = best;
             }
         }
+        return result;
+    }
+
+    private static Dictionary<string, string> FetchAbstracts(
+        SqliteConnection conn,
+        IReadOnlyCollection<string> itemKeys)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (itemKeys.Count == 0) return result;
+
+        var distinctKeys = itemKeys.Distinct(StringComparer.Ordinal).ToList();
+
+        for (int i = 0; i < distinctKeys.Count; i += SqlBatchSize)
+        {
+            int count = Math.Min(SqlBatchSize, distinctKeys.Count - i);
+            using var cmd = conn.CreateCommand();
+            var placeholders = new string[count];
+            for (int j = 0; j < count; j++)
+            {
+                placeholders[j] = $"$k{j}";
+                cmd.Parameters.AddWithValue(placeholders[j], distinctKeys[i + j]);
+            }
+            cmd.CommandText = $@"
+SELECT zotero_key, IFNULL(abstract, '')
+FROM items
+WHERE zotero_key IN ({string.Join(", ", placeholders)})";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                result[r.GetString(0)] = r.GetString(1);
+            }
+        }
+
         return result;
     }
 

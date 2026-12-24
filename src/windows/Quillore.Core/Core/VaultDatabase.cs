@@ -61,6 +61,8 @@ public sealed class VaultDatabase : IDisposable
     internal void IncrementWriteGeneration() =>
         Interlocked.Increment(ref _localWriteGeneration);
 
+    internal Action<SqliteConnection>? OnReadConnectionOpened { get; set; }
+
     public SqliteConnection OpenReadConnection()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -71,6 +73,7 @@ public sealed class VaultDatabase : IDisposable
             using var pragma = conn.CreateCommand();
             pragma.CommandText = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;";
             pragma.ExecuteNonQuery();
+            OnReadConnectionOpened?.Invoke(conn);
             return conn;
         }
         catch
@@ -791,6 +794,45 @@ LIMIT 1";
             cmd.Parameters.AddWithValue("$k", itemKey);
             return cmd.ExecuteScalar() as string;
         }
+    }
+
+    internal static Dictionary<string, string> GetPrimaryAttachmentKeys(
+        SqliteConnection conn,
+        IReadOnlyCollection<string> itemKeys)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (itemKeys.Count == 0) return result;
+
+        var distinct = itemKeys.Distinct(StringComparer.Ordinal).ToList();
+        const int batchSize = 400;
+
+        for (int i = 0; i < distinct.Count; i += batchSize)
+        {
+            int count = Math.Min(batchSize, distinct.Count - i);
+            using var cmd = conn.CreateCommand();
+            var placeholders = new string[count];
+            for (int j = 0; j < count; j++)
+            {
+                placeholders[j] = $"$k{j}";
+                cmd.Parameters.AddWithValue(placeholders[j], distinct[i + j]);
+            }
+            cmd.CommandText = $@"
+SELECT parent_item_key, MIN(zotero_key)
+FROM attachments
+WHERE parent_item_key IN ({string.Join(", ", placeholders)})
+  AND (LOWER(content_type) = 'application/pdf' OR LOWER(filename) LIKE '%.pdf')
+GROUP BY parent_item_key";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (!r.IsDBNull(1))
+                {
+                    result[r.GetString(0)] = r.GetString(1);
+                }
+            }
+        }
+
+        return result;
     }
 
     public static string BuildNotePreview(string? markdown, int maxLength = 200)
