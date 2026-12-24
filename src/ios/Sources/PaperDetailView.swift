@@ -29,7 +29,7 @@ struct PaperDetailView: View {
 
     private var annotations: [StoredAnnotation] {
         guard let pdf = primaryPDF else { return [] }
-        return model.listAnnotations(attachmentKey: pdf.key)
+        return model.cachedAnnotations(attachmentKey: pdf.key)
     }
 
     var body: some View {
@@ -170,7 +170,7 @@ struct PaperDetailView: View {
                         .swipeActions {
                             Button("Delete", role: .destructive) {
                                 Task {
-                                    try? await model.deleteAnnotation(key: ann.key)
+                                    try? await model.deleteAnnotation(key: ann.key, attachmentKey: pdf.key)
                                 }
                             }
                         }
@@ -180,6 +180,10 @@ struct PaperDetailView: View {
         }
         .navigationTitle("Paper")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: primaryPDF?.key) {
+            guard let key = primaryPDF?.key else { return }
+            await model.loadAnnotations(attachmentKey: key)
+        }
         .sheet(item: $readerTarget) { target in
             NavigationStack {
                 PDFReaderView(
