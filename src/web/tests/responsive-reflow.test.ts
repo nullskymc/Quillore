@@ -106,14 +106,14 @@ test("notion-note.css wraps note formatting toolbar below 640px", () => {
 
 test("layout components suppress inline width overrides on narrow viewports", () => {
   assert.match(appTsx, /useNarrowViewport\(\)/)
-  assert.match(appTsx, /!isNarrowViewport\s*&&\s*sidebarWidth\.value\s*!==\s*null/)
+  assert.match(appTsx, /!isNarrowViewport\s*&&\s*(?:sidebarWidth\.value|effectiveSidebarWidth)\s*!==\s*null/)
 
   assert.match(topicDeskTsx, /useNarrowViewport\(\)/)
   assert.match(topicDeskTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
   assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
-  assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*currentCompanionWidth\}/)
+  assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.match(companionPaneTsx, /style=\{width\s*!=\s*null\s*\?\s*\{\s*width:\s*`\$\{width\}px`\s*\}\s*:\s*undefined\}/)
 })

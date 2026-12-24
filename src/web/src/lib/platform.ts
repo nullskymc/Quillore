@@ -58,7 +58,7 @@ export type ShortcutToken = "mod" | "shift" | "alt" | "enter" | (string & {})
 export function resolveCurrentPlatform(platform?: PlatformName): PlatformName {
   if (platform) return platform
   if (typeof document !== "undefined") {
-    const attr = document.documentElement.dataset.platform
+    const attr = document.documentElement?.dataset?.platform
     if (attr === "macos" || attr === "windows" || attr === "linux") {
       return attr
     }
