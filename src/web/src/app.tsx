@@ -7,6 +7,7 @@ import {
   setDeepLinkListener,
   setExternalFileDragListener,
   setIngestProgressListener,
+  setPdfExcerptToNoteListener,
   setPdfShortcutListener,
   vaultRevision,
 } from "./bridge"
@@ -50,6 +51,7 @@ import {
   deskDrawerOpen,
   deskOrderedKeyIndex,
   deskOrderedKeys,
+  enqueuePdfExcerpt,
   enterStudio,
   externalDragActive,
   flushPendingDeepLink,
@@ -395,6 +397,9 @@ export function App() {
       const key = (payload as { key?: unknown }).key
       if (typeof key === "string") triggerShortcutKey(key.toLowerCase())
     })
+    setPdfExcerptToNoteListener((payload) => {
+      enqueuePdfExcerpt(payload)
+    })
     setDeepLinkListener((payload) => {
       const parsed = parseDeepLinkPayload(payload)
       if (parsed) applyDeepLink(parsed)
@@ -453,6 +458,7 @@ export function App() {
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       setPdfShortcutListener(() => {})
+      setPdfExcerptToNoteListener(() => {})
       setDeepLinkListener(() => {})
       setIngestProgressListener(() => {})
       setExternalFileDragListener(() => {})
