@@ -597,8 +597,9 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                 var rel = db.GetAttachmentRelPath(attKey);
                 if (!string.IsNullOrEmpty(rel))
                 {
-                    var candidate = SafeResolve(db, rel);
-                    if (candidate is not null && File.Exists(candidate)) pdfPath = candidate;
+                    var candidate = SafeResolve(db, rel)
+                        ?? throw new CliErrorException(1, $"Attachment path for item {itemKey} escapes vault root: {rel}");
+                    if (File.Exists(candidate)) pdfPath = candidate;
                 }
             }
             if (pdfPath is null && !includeNotes && !includeAnnotations)
@@ -1241,16 +1242,27 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
             var created = CreateItemFull(db, meta.Title, "preprint", meta.Authors, meta.Year, "arXiv", null, arxivId, $"https://arxiv.org/abs/{arxivId}", meta.Abstract, null, cols, tags);
             var itemKey = created.item_key;
             string? attKey = null;
+            string? warning = null;
+            var tmpPdf = Path.Combine(Path.GetTempPath(), $"quillore-{arxivId.Replace('/', '_')}-{Guid.NewGuid():N}.pdf");
             try
             {
                 var pdfBytes = await http.GetByteArrayAsync($"https://arxiv.org/pdf/{arxivId}.pdf", ct);
-                var tmpPdf = Path.Combine(Path.GetTempPath(), $"quillore-{arxivId.Replace('/', '_')}.pdf");
                 await File.WriteAllBytesAsync(tmpPdf, pdfBytes, ct);
-                try { attKey = db.ImportLocalPdf(itemKey, tmpPdf); }
-                finally { try { File.Delete(tmpPdf); } catch { } }
+                attKey = db.ImportLocalPdf(itemKey, tmpPdf);
             }
-            catch { }
-            return new { item_key = itemKey, attachment_key = attKey, arxiv_id = arxivId, title = meta.Title, deduplicated = false };
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                warning = $"PDF download/import failed for arXiv:{arxivId}: {ex.Message}";
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tmpPdf)) File.Delete(tmpPdf);
+                }
+                catch { }
+            }
+            return new { item_key = itemKey, attachment_key = attKey, arxiv_id = arxivId, title = meta.Title, deduplicated = false, warning };
         }
 
         var doi = NormalizeDoi(trimmed);
