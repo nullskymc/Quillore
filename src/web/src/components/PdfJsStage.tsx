@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
-import { ZOTERO_COLORS } from "../annotation-geometry"
+import { DEFAULT_HIGHLIGHT_COLOR, ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
 import { showEditToast } from "../edit-state"
 import { t } from "../i18n"
@@ -362,7 +362,7 @@ function PdfJsPage({
                       top: box.top + "px",
                       width: box.width + "px",
                       height: box.height + "px",
-                      backgroundColor: ann.color || "#ffd400",
+                      backgroundColor: ann.color || DEFAULT_HIGHLIGHT_COLOR,
                     }}
                   />
                 )

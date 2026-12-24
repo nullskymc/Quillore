@@ -51,7 +51,7 @@ public enum SyncConflictResolver {
     }
 
     public static func list(vaultRoot: URL) throws -> [SyncConflictEntry] {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let outbox = try SyncOutbox(database: store.database)
         let outboxConflicts = try outbox.conflicts()
         var entries: [SyncConflictEntry] = []
@@ -159,7 +159,7 @@ public enum SyncConflictResolver {
             guard let rowID = Int64(rawID) else {
                 throw LibraryError.invalidArgument("无效的冲突条目标识: \(id)")
             }
-            let store = try LibraryStore(vaultRoot: vaultRoot)
+            let store = try LibraryStore.shared(vaultRoot: vaultRoot)
             let outbox = try SyncOutbox(database: store.database)
             switch strategy {
             case .keepRemote:
@@ -191,7 +191,7 @@ public enum SyncConflictResolver {
         }
         let fileName = parts.count > 1 ? String(parts[1]) : ""
 
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let folderRelPath: String = try store.database.read { db in
             guard let rel = try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey]) else {
                 throw LibraryError.itemNotFound(itemKey)
