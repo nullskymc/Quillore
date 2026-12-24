@@ -26,7 +26,7 @@ public partial class App : Application
         primary.Activate();
     }
 
-    internal IDisposable RegisterWindow(MainWindow window, bool isPrimary)
+    internal WindowEventSubscription RegisterWindow(MainWindow window, bool isPrimary)
     {
         var services = _services ?? throw new InvalidOperationException("VaultServices has not been initialized.");
         lock (_windowsLock)

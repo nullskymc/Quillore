@@ -168,3 +168,52 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.match(pdfViewTsx, /const occluded =[\s\S]*?companionDrawer/)
   assert.match(pdfViewTsx, /\[\s*phase,\s*occluded,\s*outlineOpen,\s*findOpen,\s*companion,\s*companionDrawer/)
 })
+
+test("styles.css routes header insets through CSS variables across platforms and viewports", () => {
+  assert.match(stylesCss, /:root\s*\{\s*--titlebar-inset-start:\s*84px;\s*--titlebar-inset-end:\s*12px;\s*\}/)
+
+  const fullscreenInsets = extractBlock(stylesCss, 'html[data-fullscreen="true"] {')
+  assert.match(fullscreenInsets, /--titlebar-inset-start:\s*14px;/)
+
+  const platformInsets = extractBlock(stylesCss, 'html[data-platform="windows"],\nhtml[data-platform="linux"] {')
+  assert.match(platformInsets, /--titlebar-inset-start:\s*12px;/)
+  assert.match(platformInsets, /--titlebar-inset-end:\s*12px;/)
+
+  const overlayInsets = extractBlock(stylesCss, 'html[data-titlebar-overlay="true"] {')
+  assert.match(overlayInsets, /--titlebar-inset-end:\s*140px;/)
+
+  const sidebarBar = extractBlock(stylesCss, ".sidebar-bar {")
+  assert.match(sidebarBar, /padding-left:\s*var\(--titlebar-inset-start\)/)
+  assert.match(sidebarBar, /padding-right:\s*10px/)
+  assert.doesNotMatch(sidebarBar, /--titlebar-inset-end/)
+
+  const deskHeader = extractBlock(stylesCss, ".desk-header {")
+  assert.match(deskHeader, /padding-right:\s*max\(14px,\s*var\(--titlebar-inset-end\)\)/)
+
+  const deskHeaderTrafficPad = extractBlock(stylesCss, ".desk-header.traffic-pad {")
+  assert.match(deskHeaderTrafficPad, /padding-left:\s*var\(--titlebar-inset-start\)/)
+
+  const studioTopbar = extractBlock(stylesCss, ".studio-topbar {")
+  assert.match(studioTopbar, /padding:\s*0\s+var\(--titlebar-inset-end\)\s+0\s+var\(--titlebar-inset-start\)/)
+
+  // High-specificity platform selectors must not override header padding or shadow @media (max-width: 640px).
+  assert.doesNotMatch(stylesCss, /html\[data-platform="(?:windows|linux)"\]\s+\.sidebar-bar/)
+  assert.doesNotMatch(stylesCss, /html\[data-platform="(?:windows|linux)"\]\s+\.desk-header\.traffic-pad/)
+
+  // Studio responsive breakpoints must be ordered 900px -> 720px -> 640px so narrower rules win.
+  const studio900Idx = stylesCss.lastIndexOf("@media (max-width: 900px)")
+  const studio720Idx = stylesCss.indexOf("@media (max-width: 720px)")
+  const narrow640Idx = stylesCss.indexOf("@media (max-width: 640px)")
+  assert.ok(studio900Idx !== -1 && studio720Idx !== -1 && narrow640Idx !== -1)
+  assert.ok(studio900Idx < studio720Idx, "Expected @media (max-width: 900px) before @media (max-width: 720px)")
+  assert.ok(studio720Idx < narrow640Idx, "Expected @media (max-width: 720px) before @media (max-width: 640px)")
+
+  const studio900Block = extractBlock(stylesCss.slice(studio900Idx), "@media (max-width: 900px)")
+  const studio900Topbar = extractBlock(studio900Block, ".studio-topbar {")
+  assert.match(studio900Topbar, /padding:\s*6px\s+var\(--titlebar-inset-end\)\s+6px\s+var\(--titlebar-inset-start\)/)
+
+  const narrow640Block = extractBlock(stylesCss, "@media (max-width: 640px)")
+  const narrowSidebarBar = extractBlock(narrow640Block, ".sidebar-bar {")
+  assert.match(narrowSidebarBar, /padding-left:\s*12px/)
+  assert.match(narrowSidebarBar, /padding-right:\s*12px/)
+})

@@ -600,4 +600,352 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
             }
         }
     }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_RapidMultiKeyCalls_CoalescesAndIndexesAllKeysAndDisposesAllLeases()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new List<string>();
+        var indexedLock = new object();
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    await allowFirstFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                lock (indexedLock)
+                {
+                    indexedKeys.Add(attKey);
+                    if (indexedKeys.Count == 4)
+                    {
+                        allDone.TrySetResult();
+                    }
+                }
+
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        int lease1Disposed = 0, lease2Disposed = 0, lease3Disposed = 0, lease4Disposed = 0;
+        var lastLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => Interlocked.Increment(ref lease1Disposed)));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(service.IsIndexing);
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref lease2Disposed)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT3", null, new CallbackDisposable(() => Interlocked.Increment(ref lease3Disposed)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT4", null, new CallbackDisposable(() =>
+        {
+            Interlocked.Increment(ref lease4Disposed);
+            lastLeaseDisposed.TrySetResult();
+        }));
+
+        // Superseded pending leases must be disposed immediately, while active and latest pending remain held.
+        Assert.Equal(0, Volatile.Read(ref lease1Disposed));
+        Assert.Equal(1, Volatile.Read(ref lease2Disposed));
+        Assert.Equal(1, Volatile.Read(ref lease3Disposed));
+        Assert.Equal(0, Volatile.Read(ref lease4Disposed));
+
+        allowFirstFinish.TrySetResult();
+        await allDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await lastLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Wait briefly for worker finally block to clear IsIndexing.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1", "ATT2", "ATT3", "ATT4" }, indexedKeys);
+        Assert.Equal(1, Volatile.Read(ref lease1Disposed));
+        Assert.Equal(1, Volatile.Read(ref lease2Disposed));
+        Assert.Equal(1, Volatile.Read(ref lease3Disposed));
+        Assert.Equal(1, Volatile.Read(ref lease4Disposed));
+    }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_DuplicatePendingKeys_CoalescesToSinglePassAndDisposesSupersededLeases()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new ConcurrentQueue<string>();
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    await allowFirstFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                indexedKeys.Enqueue(attKey);
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        int disposedCount = 0;
+        var finalLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT3", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() =>
+        {
+            Interlocked.Increment(ref disposedCount);
+            finalLeaseDisposed.TrySetResult();
+        }));
+
+        // 3 superseded pending leases disposed immediately.
+        Assert.Equal(3, Volatile.Read(ref disposedCount));
+
+        allowFirstFinish.TrySetResult();
+        await finalLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1", "ATT2", "ATT3" }, indexedKeys.ToArray());
+        Assert.Equal(5, Volatile.Read(ref disposedCount));
+    }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_FullLibraryRequestSubsumesPendingSingleKeys()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fullLibraryRan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var singleKeys = new ConcurrentQueue<string>();
+        int fullLibraryCalls = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexLibraryAsync: (database, embedder, rebuild, onProgress, ct) =>
+            {
+                Interlocked.Increment(ref fullLibraryCalls);
+                fullLibraryRan.TrySetResult();
+                return Task.FromResult(new IndexSummary(2, 0, 0, 2, false, LibraryIndexer.GetStats(database, false)));
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    await allowFirstFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                singleKeys.Enqueue(attKey);
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        int disposedCount = 0;
+        var lastLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT3", null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, null, null, new CallbackDisposable(() => Interlocked.Increment(ref disposedCount)));
+        service.TriggerBackgroundIndexIfReady(db, "ATT4", null, new CallbackDisposable(() =>
+        {
+            Interlocked.Increment(ref disposedCount);
+            lastLeaseDisposed.TrySetResult();
+        }));
+
+        allowFirstFinish.TrySetResult();
+        await fullLibraryRan.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await lastLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1" }, singleKeys.ToArray());
+        Assert.Equal(1, Volatile.Read(ref fullLibraryCalls));
+        Assert.Equal(5, Volatile.Read(ref disposedCount));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TriggerBackgroundIndexIfReady_InvalidateVaultOrDispose_ClearsPendingQueueAndDisposesLeasesImmediately(bool disposeService)
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new ConcurrentQueue<string>();
+
+        var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                indexedKeys.Enqueue(attKey);
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        firstCancelled.TrySetResult();
+                        await allowFirstExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        throw;
+                    }
+                }
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        try
+        {
+            var lease1Disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int lease2Disposed = 0;
+            int lease3Disposed = 0;
+
+            service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => lease1Disposed.TrySetResult()));
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref lease2Disposed)));
+            service.TriggerBackgroundIndexIfReady(db, "ATT3", null, new CallbackDisposable(() => Interlocked.Increment(ref lease3Disposed)));
+
+            Assert.Equal(1, Volatile.Read(ref lease2Disposed));
+            Assert.Equal(0, Volatile.Read(ref lease3Disposed));
+
+            if (disposeService)
+            {
+                service.Dispose();
+            }
+            else
+            {
+                service.InvalidateVault();
+            }
+
+            // Pending lease MUST be disposed synchronously before the active worker even exits.
+            Assert.Equal(1, Volatile.Read(ref lease3Disposed));
+            await firstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            allowFirstExit.TrySetResult();
+            await lease1Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (service.IsIndexing && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.False(service.IsIndexing);
+            Assert.Equal(new[] { "ATT1" }, indexedKeys.ToArray());
+        }
+        finally
+        {
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task IndexLibraryAsync_ClearsObsoletePendingKeys_AndDrainsWorkQueuedDuringExplicitPass()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bgCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var explicitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowExplicitFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postExplicitIndexed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var singleKeys = new ConcurrentQueue<string>();
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexLibraryAsync: async (database, embedder, rebuild, onProgress, ct) =>
+            {
+                explicitEntered.TrySetResult();
+                await allowExplicitFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                singleKeys.Enqueue(attKey);
+                if (attKey == "ATT1")
+                {
+                    bgEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        bgCancelled.TrySetResult();
+                        throw;
+                    }
+                }
+                else if (attKey == "ATT3")
+                {
+                    postExplicitIndexed.TrySetResult();
+                }
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        var lease1Disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int lease2Disposed = 0;
+        var lease3Disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => lease1Disposed.TrySetResult()));
+        await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref lease2Disposed)));
+        Assert.Equal(0, Volatile.Read(ref lease2Disposed));
+
+        // Explicit IndexLibraryAsync supersedes ATT1 and clears obsolete pending ATT2 (disposing lease2 immediately).
+        var explicitTask = service.IndexLibraryAsync(db, rebuild: false, onProgress: null);
+        Assert.Equal(1, Volatile.Read(ref lease2Disposed));
+        await bgCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await lease1Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await explicitEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // New PDF arrives while explicit IndexLibraryAsync is in-flight.
+        service.TriggerBackgroundIndexIfReady(db, "ATT3", null, new CallbackDisposable(() => lease3Disposed.TrySetResult()));
+
+        allowExplicitFinish.TrySetResult();
+        await explicitTask;
+
+        // ATT3 must be drained automatically after explicit pass finishes, and lease3 must be disposed.
+        await postExplicitIndexed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await lease3Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1", "ATT3" }, singleKeys.ToArray());
+    }
 }

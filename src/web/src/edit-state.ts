@@ -248,18 +248,21 @@ export async function appendExcerptToNote(
 }
 
 export const DEFAULT_TOAST_DURATION_MS = 2000
-export const UNDO_TOAST_DURATION_MS = 6000
 
 let toastTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 let toastRemainingMs = 0
 let toastStartedAt = 0
 let toastPaused = false
 
-function startToastTimer(): void {
+function clearToastTimer(): void {
   if (toastTimer !== undefined) {
     globalThis.clearTimeout(toastTimer)
     toastTimer = undefined
   }
+}
+
+function startToastTimer(): void {
+  clearToastTimer()
   if (!editToast.value || toastPaused) return
   const delay = Math.max(0, toastRemainingMs)
   toastStartedAt = Date.now()
@@ -273,20 +276,24 @@ function startToastTimer(): void {
 }
 
 export function dismissEditToast(): void {
-  if (toastTimer !== undefined) {
-    globalThis.clearTimeout(toastTimer)
-    toastTimer = undefined
-  }
+  clearToastTimer()
   toastRemainingMs = 0
   toastStartedAt = 0
   toastPaused = false
   editToast.value = null
 }
 
+export function triggerEditToastUndo(): boolean {
+  const undo = editToast.value?.undo
+  if (!undo) return false
+  dismissEditToast()
+  undo()
+  return true
+}
+
 export function pauseEditToast(): void {
   if (!editToast.value || toastPaused || toastTimer === undefined) return
-  globalThis.clearTimeout(toastTimer)
-  toastTimer = undefined
+  clearToastTimer()
   const elapsed = Date.now() - toastStartedAt
   toastRemainingMs = Math.max(0, toastRemainingMs - elapsed)
   toastPaused = true
@@ -303,9 +310,16 @@ export function resumeEditToast(): void {
 }
 
 export function showEditToast(message: string, undo?: () => void, duration?: number): void {
-  const effectiveDuration = duration ?? (undo ? UNDO_TOAST_DURATION_MS : DEFAULT_TOAST_DURATION_MS)
+  clearToastTimer()
   editToast.value = undo ? { message, undo } : { message }
-  announcePolite(message)
+  announcePolite(undo ? `${message} — ${t("undoShortcut")}` : message)
+  if (undo) {
+    toastRemainingMs = 0
+    toastStartedAt = 0
+    toastPaused = false
+    return
+  }
+  const effectiveDuration = duration ?? DEFAULT_TOAST_DURATION_MS
   toastRemainingMs = effectiveDuration
   toastPaused = false
   startToastTimer()

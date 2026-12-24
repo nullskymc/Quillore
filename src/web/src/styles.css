@@ -80,10 +80,6 @@ html[data-window-focused="false"] .row.selected {
   background: var(--hover);
 }
 
-html[data-fullscreen="true"] .sidebar-bar {
-  padding-left: 14px;
-}
-
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation-duration: var(--dur-basic);
@@ -113,6 +109,45 @@ a { color: inherit; text-decoration: none; }
 .target-24 {
   min-width: var(--target-min);
   min-height: var(--target-min);
+}
+
+/* Shared accessible control boundaries (WCAG 2.2 SC 1.4.11) */
+.control-field,
+.control-search,
+.control-button {
+  border: 1px solid transparent;
+  background: var(--control-surface);
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px var(--control-border);
+}
+.control-search:focus-within {
+  background: var(--raised);
+  box-shadow: 0 0 0 2px var(--reader), 0 0 0 3.5px var(--focus-ring);
+}
+.control-button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.control-field:disabled,
+.control-button:disabled {
+  opacity: 0.55;
+}
+@media (forced-colors: active) {
+  .control-field,
+  .control-search,
+  .control-button,
+  .modal-input,
+  .modal-select,
+  .modal-textarea,
+  .modal-example-chip,
+  .modal-btn.secondary,
+  .s-input,
+  .tag-search,
+  .desk-search,
+  .desk-pill-btn,
+  .edit-field {
+    border-color: ButtonBorder;
+  }
 }
 
 kbd {
@@ -236,7 +271,7 @@ kbd {
   border-right: 0.5px solid var(--hairline-strong);
 }
 /* Leaves the traffic-light lane free. */
-.sidebar-bar { justify-content: flex-end; padding-left: 84px; padding-right: 10px; }
+.sidebar-bar { justify-content: flex-end; padding-left: var(--titlebar-inset-start); padding-right: 10px; }
 .sidebar-scroll {
   padding: 8px 8px 16px 10px;
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 14px), transparent 100%);
@@ -427,9 +462,11 @@ button.disclosure:hover { color: var(--text); }
   align-items: center;
   gap: 5px;
   padding: 0 7px;
+  border: 1px solid transparent;
   border-radius: var(--radius-2);
-  background: var(--well);
-  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  background: var(--control-surface);
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px var(--control-border);
   color: var(--text-3);
 }
 .tag-search:focus-within {
@@ -564,6 +601,7 @@ button.disclosure:hover { color: var(--text); }
   text-align: left;
 }
 .sync-link:hover { text-decoration: underline; }
+.sync-link:disabled { opacity: 0.55; cursor: default; text-decoration: none; }
 .sync-now { flex: none; width: 26px; height: 26px; }
 .sync-now:disabled { opacity: 0.45; cursor: default; }
 .sync-now:disabled:hover { background: none; color: inherit; }
@@ -1355,15 +1393,13 @@ button.tag {
   justify-content: space-between;
   gap: 8px 10px;
   padding: 8px 14px;
+  padding-right: max(14px, var(--titlebar-inset-end));
   border-bottom: 0.5px solid var(--hairline);
   background: var(--list);
   overflow: visible;
 }
 .desk-header.traffic-pad {
-  padding-left: 84px;
-}
-html[data-fullscreen="true"] .desk-header.traffic-pad {
-  padding-left: 14px;
+  padding-left: var(--titlebar-inset-start);
 }
 
 .desk-header-left {
@@ -1410,9 +1446,11 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   gap: 5px;
   height: 28px;
   padding: 0 8px;
+  border: 1px solid transparent;
   border-radius: var(--radius-2);
-  background: var(--well);
-  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
+  background: var(--control-surface);
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px var(--control-border);
   color: var(--text-2);
   flex: 1 1 140px;
   width: auto;
@@ -1444,9 +1482,11 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   gap: 4px;
   height: 28px;
   padding: 0 9px;
+  border: 1px solid transparent;
   border-radius: var(--radius-2);
-  background: var(--well);
-  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
+  background: var(--control-surface);
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px var(--control-border);
   font-size: 12px;
   color: var(--text-2);
   white-space: nowrap;
@@ -1455,6 +1495,14 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .desk-pill-btn:hover {
   background: var(--hover);
   color: var(--text);
+}
+.desk-pill-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.desk-pill-btn:disabled:hover {
+  background: var(--well);
+  color: var(--text-2);
 }
 .desk-pill-btn.active {
   background: var(--accent-soft);
@@ -1589,6 +1637,39 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   color: var(--text-2);
 }
 .desk-trash-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.desk-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  border-bottom: 0.5px solid var(--hairline);
+  background: color-mix(in srgb, var(--warn) 10%, var(--reader));
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.desk-error-banner-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.desk-error-banner-title {
+  font-weight: 600;
+  color: var(--warn);
+}
+.desk-error-banner-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-word;
+}
+.desk-error-banner-actions {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1955,6 +2036,24 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .desk-empty-sub {
   font-size: 12.5px;
   color: var(--text-3);
+}
+.desk-empty-error {
+  gap: 6px;
+  max-width: 420px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+.desk-empty-error .desk-empty-title {
+  color: var(--warn);
+}
+.desk-empty-error .desk-empty-sub {
+  color: var(--text-2);
+  word-break: break-word;
+}
+.desk-empty-actions {
+  margin-top: 8px;
+  display: flex;
+  justify-content: center;
 }
 
 /* Digest Card Grid */
@@ -2577,16 +2676,13 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-  padding: 0 12px 0 84px;
+  padding: 0 var(--titlebar-inset-end) 0 var(--titlebar-inset-start);
   border-bottom: 0.5px solid var(--hairline);
   background: var(--chrome);
   -webkit-backdrop-filter: blur(20px) saturate(1.4);
   backdrop-filter: blur(20px) saturate(1.4);
   user-select: none;
   z-index: var(--z-sticky);
-}
-:root[data-fullscreen="true"] .studio-topbar {
-  padding-left: 14px;
 }
 .studio-top-left {
   display: flex;
@@ -2621,29 +2717,6 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-}
-@media (max-width: 720px) {
-  .studio-topbar,
-  :root[data-fullscreen="true"] .studio-topbar {
-    display: flex;
-    flex-wrap: wrap;
-    height: auto;
-    min-height: 44px;
-    padding: 6px 8px;
-    gap: 4px 6px;
-    justify-content: space-between;
-  }
-  .studio-top-left {
-    flex: 1 1 100%;
-  }
-  .studio-top-left:empty {
-    display: none;
-  }
-  .studio-top-center,
-  .studio-top-right {
-    flex-wrap: wrap;
-    justify-content: flex-start;
-  }
 }
 .studio-page-form {
   display: inline-flex;
@@ -2829,10 +2902,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
     justify-content: space-between;
     row-gap: 6px;
     column-gap: 8px;
-    padding: 6px 12px 6px 84px;
-  }
-  :root[data-fullscreen="true"] .studio-topbar {
-    padding-left: 14px;
+    padding: 6px var(--titlebar-inset-end) 6px var(--titlebar-inset-start);
   }
   .studio-top-left {
     flex: 1 1 140px;
@@ -2854,6 +2924,28 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   .companion-pane {
     min-width: min(320px, 100%);
     max-width: 68%;
+  }
+}
+@media (max-width: 720px) {
+  .studio-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 44px;
+    padding: 6px 8px;
+    gap: 4px 6px;
+    justify-content: space-between;
+  }
+  .studio-top-left {
+    flex: 1 1 100%;
+  }
+  .studio-top-left:empty {
+    display: none;
+  }
+  .studio-top-center,
+  .studio-top-right {
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 }
 .companion-count {
@@ -3212,19 +3304,45 @@ a.wiki-link:hover {
   align-items: flex-end;
   gap: 8px;
 }
+.ingest-pill-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 2px;
+  border-radius: var(--radius-pill);
+  background: var(--raised-strong);
+  box-shadow: var(--shadow-popover);
+  max-width: min(320px, calc(100vw - 36px));
+}
 .ingest-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 12px;
+  height: 28px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: var(--raised-strong);
+  background: transparent;
   color: var(--text);
   font-size: 12px;
   font-weight: 550;
-  box-shadow: var(--shadow-popover);
+  min-width: 0;
   max-width: 280px;
+}
+.ingest-pill:hover {
+  background: var(--hover);
+}
+.ingest-pill-dismiss {
+  flex: none;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+}
+.ingest-pill-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 .ingest-pill-text {
   overflow: hidden;
@@ -3445,30 +3563,27 @@ a.wiki-link:hover {
 }
 
 /*
- * Platform hooks. macOS keeps its existing hardcoded insets; these variables are
- * only consumed by the windows/linux rules below, so macOS pixels are unchanged.
+ * Platform titlebar inset hooks. Header rules consume --titlebar-inset-start
+ * and --titlebar-inset-end directly so macOS windowed/fullscreen pixels stay
+ * unchanged while Windows and Linux align cleanly across viewports.
  */
 :root {
   --titlebar-inset-start: 84px;
-  --titlebar-inset-end: 10px;
+  --titlebar-inset-end: 12px;
+}
+
+html[data-fullscreen="true"] {
+  --titlebar-inset-start: 14px;
 }
 
 html[data-platform="windows"],
 html[data-platform="linux"] {
   --titlebar-inset-start: 12px;
+  --titlebar-inset-end: 12px;
+}
+
+html[data-titlebar-overlay="true"] {
   --titlebar-inset-end: 140px;
-}
-
-html[data-platform="windows"] .sidebar-bar,
-html[data-platform="linux"] .sidebar-bar,
-html[data-platform="windows"] .desk-header.traffic-pad,
-html[data-platform="linux"] .desk-header.traffic-pad {
-  padding-left: var(--titlebar-inset-start);
-}
-
-html[data-platform="windows"] .sidebar-bar,
-html[data-platform="linux"] .sidebar-bar {
-  padding-right: var(--titlebar-inset-end);
 }
 
 /* ---------- Pane Error Boundaries ---------- */

@@ -22,6 +22,8 @@ const storageShim = {
   },
 }
 
+const fakeDataset: Record<string, string | undefined> = { platform: "macos" }
+
 ;(globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ = false
 ;(globalThis as Record<string, unknown>).localStorage = storageShim
 ;(globalThis as Record<string, unknown>).window = {
@@ -33,9 +35,32 @@ const storageShim = {
   addEventListener: () => {},
   removeEventListener: () => {},
 }
+if (typeof (globalThis as { document?: unknown }).document === "undefined") {
+  ;(globalThis as { document?: unknown }).document = {
+    documentElement: {
+      dataset: fakeDataset,
+      lang: "en",
+    },
+  }
+}
+if (typeof (globalThis as { HTMLElement?: unknown }).HTMLElement === "undefined") {
+  class FakeHTMLElement {
+    tagName: string
+    isContentEditable: boolean
+    constructor(tagName = "DIV", isContentEditable = false) {
+      this.tagName = tagName
+      this.isContentEditable = isContentEditable
+    }
+  }
+  ;(globalThis as { HTMLElement?: unknown }).HTMLElement = FakeHTMLElement
+}
 
 const editState = await import("../src/edit-state")
 const i18n = await import("../src/i18n")
+const liveAnnouncer = await import("../src/live-announcer")
+const { EditToast } = await import("../src/components/EditToast")
+const { onKeyDown } = await import("../src/app")
+const state = await import("../src/state")
 
 function walkSourceFiles(dir: string, out: string[] = []): string[] {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -125,11 +150,13 @@ test("openBatchTagModal and closeBatchTagModal toggle editModalOpen", () => {
   assert.equal(editState.editModalOpen.value, false)
 })
 
-test("showEditToast uses 6000ms for undoable toasts, 2000ms for standard toasts, and supports pause/resume", () => {
+test("showEditToast persists undoable toasts, runs triggerEditToastUndo once, and keeps timed informational toasts with pause/resume", () => {
   const scheduled: Array<{ fn: () => void; delay: number; cleared: boolean }> = []
   const origSetTimeout = globalThis.setTimeout
   const origClearTimeout = globalThis.clearTimeout
   const origDateNow = Date.now
+  const prevLang = i18n.languagePref.value
+  const prevPlatform = document.documentElement.dataset.platform
 
   let now = 1000
   Date.now = () => now
@@ -144,51 +171,248 @@ test("showEditToast uses 6000ms for undoable toasts, 2000ms for standard toasts,
   }) as typeof clearTimeout
 
   try {
-    // Standard toast defaults to 2000ms
+    i18n.languagePref.value = "en"
+    document.documentElement.dataset.platform = "macos"
+    liveAnnouncer.clearAnnouncements()
+
+    // Standard informational toast defaults to 2000ms and supports pause/resume
     editState.showEditToast("Saved")
     assert.equal(editState.editToast.value?.message, "Saved")
-    assert.equal(scheduled.at(-1)?.delay, 2000)
+    assert.equal(liveAnnouncer.politeAnnouncement.value, "Saved")
+    assert.equal(scheduled.length, 1)
+    assert.equal(scheduled[0].delay, editState.DEFAULT_TOAST_DURATION_MS)
 
-    // Undoable toast defaults to 6000ms
-    let undone = false
-    editState.showEditToast("Moved 2 items to Trash", () => {
-      undone = true
-    })
-    assert.equal(editState.editToast.value?.message, "Moved 2 items to Trash")
-    assert.equal(scheduled.at(-1)?.delay, 6000)
-
-    // Advance 1500ms and pause
-    now += 1500
+    // Advance 600ms and pause
+    now += 600
     editState.pauseEditToast()
-    assert.equal(scheduled.at(-1)?.cleared, true)
+    assert.equal(scheduled[0].cleared, true)
     assert.notEqual(editState.editToast.value, null)
 
     // Wait 5000ms while paused — toast remains visible
     now += 5000
     assert.notEqual(editState.editToast.value, null)
 
-    // Resume schedules remaining 4500ms
+    // Resume schedules remaining 1400ms
     editState.resumeEditToast()
-    assert.equal(scheduled.at(-1)?.delay, 4500)
-    assert.equal(scheduled.at(-1)?.cleared, false)
+    assert.equal(scheduled.length, 2)
+    assert.equal(scheduled[1].delay, 1400)
+    assert.equal(scheduled[1].cleared, false)
 
-    // Fire timer -> dismisses toast
-    scheduled.at(-1)?.fn()
-    assert.equal(editState.editToast.value, null)
-    assert.equal(undone, false)
+    // Replacing a timed toast with an undoable toast clears the prior timer and schedules none
+    let undoCalls = 0
+    let toastWasClearedBeforeUndo = false
+    editState.showEditToast("Moved 2 items to Trash", () => {
+      undoCalls += 1
+      toastWasClearedBeforeUndo = editState.editToast.value === null
+    })
+    assert.equal(scheduled[1].cleared, true)
+    assert.equal(scheduled.length, 2, "undoable toast must not schedule an auto-dismiss timer")
+    assert.equal(editState.editToast.value?.message, "Moved 2 items to Trash")
+    assert.equal(liveAnnouncer.politeAnnouncement.value, "Moved 2 items to Trash — Undo (⌘Z)")
 
-    // Explicit dismiss clears active timer and toast
-    editState.showEditToast("Another", () => {})
-    const active = scheduled.at(-1)
-    editState.dismissEditToast()
-    assert.equal(active?.cleared, true)
+    // Pause/resume on persistent undo toast does not dismiss or schedule timers
+    editState.pauseEditToast()
+    editState.resumeEditToast()
+    assert.equal(scheduled.length, 2)
+    assert.notEqual(editState.editToast.value, null)
+
+    // triggerEditToastUndo clears toast before invoking undo and only runs once
+    assert.equal(editState.triggerEditToastUndo(), true)
+    assert.equal(undoCalls, 1)
+    assert.equal(toastWasClearedBeforeUndo, true)
     assert.equal(editState.editToast.value, null)
+    assert.equal(editState.triggerEditToastUndo(), false)
+    assert.equal(undoCalls, 1)
+
+    // A newly triggered toast cleanly replaces a persistent undo toast
+    editState.showEditToast("Persistent undo", () => {
+      undoCalls += 1
+    })
+    assert.equal(scheduled.length, 2)
+    editState.showEditToast("Copied")
+    assert.equal(editState.editToast.value?.message, "Copied")
+    assert.equal(editState.editToast.value?.undo, undefined)
+    assert.equal(scheduled.length, 3)
+    assert.equal(scheduled[2].delay, 2000)
+
+    // triggerEditToastUndo is a no-op on non-undo toasts
+    assert.equal(editState.triggerEditToastUndo(), false)
+    assert.equal(editState.editToast.value?.message, "Copied")
+
+    // Fire timer -> dismisses informational toast
+    scheduled[2].fn()
+    assert.equal(editState.editToast.value, null)
+    assert.equal(undoCalls, 1)
   } finally {
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
     Date.now = origDateNow
+    i18n.languagePref.value = prevLang
+    if (prevPlatform === undefined) delete document.documentElement.dataset.platform
+    else document.documentElement.dataset.platform = prevPlatform
+    editState.dismissEditToast()
+    liveAnnouncer.clearAnnouncements()
+  }
+})
+
+test("EditToast renders platform shortcut label, aria-keyshortcuts, and invokes triggerEditToastUndo once", () => {
+  type AnyVNode = { type: unknown; props: Record<string, unknown> }
+  const collect = (node: unknown, out: AnyVNode[] = []): AnyVNode[] => {
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item, out)
+      return out
+    }
+    if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return out
+    const vnode = node as AnyVNode
+    out.push(vnode)
+    if (vnode.props?.children !== undefined) collect(vnode.props.children, out)
+    return out
+  }
+
+  const prevPlatform = document.documentElement.dataset.platform
+  const prevLang = i18n.languagePref.value
+  try {
+    i18n.languagePref.value = "en"
+    document.documentElement.dataset.platform = "windows"
+
+    let undoCount = 0
+    editState.showEditToast("Removed from collection", () => {
+      undoCount += 1
+    })
+
+    const tree = EditToast() as unknown as AnyVNode
+    assert.equal(tree.props.className, "edit-toast")
+    assert.equal(tree.props.role, undefined)
+    assert.equal(tree.props["aria-live"], undefined)
+
+    const nodes = collect(tree)
+    const undoBtn = nodes.find((n) => n.type === "button" && n.props["aria-keyshortcuts"] === "Control+Z Meta+Z")
+    assert.ok(undoBtn, "expected Undo button with aria-keyshortcuts")
+    const kbd = nodes.find((n) => n.type === "kbd")
+    assert.ok(kbd, "expected shortcut <kbd> element")
+    assert.equal(kbd.props.children, "Ctrl+Z")
+
+    ;(undoBtn.props.onClick as () => void)()
+    ;(undoBtn.props.onClick as () => void)()
+    assert.equal(undoCount, 1)
+    assert.equal(editState.editToast.value, null)
+  } finally {
+    i18n.languagePref.value = prevLang
+    if (prevPlatform === undefined) delete document.documentElement.dataset.platform
+    else document.documentElement.dataset.platform = prevPlatform
     editState.dismissEditToast()
   }
+})
+
+test("onKeyDown handles Mod+Z for active undo toast and Escape for toast dismissal with proper guards", () => {
+  const makeEvent = (overrides: Record<string, unknown>) => {
+    let prevented = false
+    const ev = {
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      key: "",
+      code: "",
+      target: null,
+      preventDefault() {
+        prevented = true
+        ev.defaultPrevented = true
+      },
+      ...overrides,
+    }
+    return { ev: ev as unknown as KeyboardEvent, wasPrevented: () => prevented }
+  }
+
+  try {
+    state.settingsOpen.value = false
+    state.commandPaletteOpen.value = false
+    state.conflictsModalOpen.value = false
+    state.standaloneMode.value = false
+    state.deskDrawerMode.value = false
+    state.deskDrawerOpen.value = false
+    state.clearDeskSelection()
+
+    let undoCount = 0
+    editState.showEditToast("Moved to Trash", () => {
+      undoCount += 1
+    })
+
+    // Ignored when typing in an input, textarea, or contentEditable (CodeMirror)
+    const FakeEl = globalThis.HTMLElement as unknown as new (tag: string, editable?: boolean) => HTMLElement
+    for (const target of [new FakeEl("INPUT"), new FakeEl("TEXTAREA"), new FakeEl("DIV", true)]) {
+      const { ev, wasPrevented } = makeEvent({ metaKey: true, key: "z", target })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(undoCount, 0)
+    }
+
+    // Ignored when command palette or modal is open
+    state.commandPaletteOpen.value = true
+    {
+      const { ev, wasPrevented } = makeEvent({ ctrlKey: true, key: "z" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(undoCount, 0)
+    }
+    state.commandPaletteOpen.value = false
+
+    // Triggers undo once on Mod+Z when unblocked
+    {
+      const { ev, wasPrevented } = makeEvent({ metaKey: true, key: "z" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      assert.equal(undoCount, 1)
+      assert.equal(editState.editToast.value, null)
+    }
+
+    // Escape already consumed by SlideOverDrawer/modalStack in capture phase does not dismiss toast
+    editState.showEditToast("Still visible", () => {})
+    {
+      const { ev } = makeEvent({ key: "Escape", defaultPrevented: true })
+      onKeyDown(ev)
+      assert.notEqual(editState.editToast.value, null)
+    }
+
+    // Escape is ignored for toast dismissal while command palette or conflicts modal is open
+    state.commandPaletteOpen.value = true
+    {
+      const { ev, wasPrevented } = makeEvent({ key: "Escape" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.notEqual(editState.editToast.value, null)
+    }
+    state.commandPaletteOpen.value = false
+
+    // Escape dismisses active toast when nothing else consumes it
+    {
+      const { ev, wasPrevented } = makeEvent({ key: "Escape" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      assert.equal(editState.editToast.value, null)
+    }
+  } finally {
+    state.settingsOpen.value = false
+    state.commandPaletteOpen.value = false
+    state.conflictsModalOpen.value = false
+    state.deskDrawerMode.value = false
+    state.deskDrawerOpen.value = false
+    state.clearDeskSelection()
+    editState.dismissEditToast()
+  }
+})
+
+test("IngestQueuePill removes 8000ms auto-clear timer and exposes accessible dismiss button when collapsed", () => {
+  const source = fs.readFileSync(path.join(WEB_SRC_DIR, "components/IngestQueuePill.tsx"), "utf8")
+  assert.equal(/\bsetTimeout\s*\(/.test(source), false, "IngestQueuePill must not auto-clear jobs via setTimeout")
+  assert.ok(source.includes("ingest-pill-dismiss"), "IngestQueuePill must render collapsed pill dismiss button")
+  assert.ok(source.includes('aria-label={t("dismissIngestQueue")}'), "Dismiss button must have localized aria-label")
+  // Ensure dismiss button is a sibling of DisclosureButton, never nested inside it
+  const disclosureCloseIdx = source.indexOf("</DisclosureButton>")
+  const dismissBtnIdx = source.indexOf("ingest-pill-dismiss")
+  assert.ok(disclosureCloseIdx > 0 && dismissBtnIdx > disclosureCloseIdx, "Dismiss button must not be nested inside DisclosureButton")
 })
 
 test("batch toast and confirmation i18n keys are distinct and accurate in English and Chinese", () => {

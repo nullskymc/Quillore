@@ -27,7 +27,7 @@ import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoun
 import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
-import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
+import { anyEditModalOpen, dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { scrollDeskToKey } from "./lib/desk-navigation"
@@ -196,7 +196,7 @@ function triggerShortcutKey(key: string): boolean {
   return false
 }
 
-function onKeyDown(event: KeyboardEvent): void {
+export function onKeyDown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   const mod = event.metaKey || event.ctrlKey
   if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
@@ -205,6 +205,21 @@ function onKeyDown(event: KeyboardEvent): void {
     return
   }
   if (settingsOpen.value || anyEditModalOpen()) return
+  if (
+    mod &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    event.key.toLowerCase() === "z" &&
+    !typingIn(event.target) &&
+    !commandPaletteOpen.value &&
+    !conflictsModalOpen.value &&
+    editToast.value?.undo
+  ) {
+    event.preventDefault()
+    triggerEditToastUndo()
+    return
+  }
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
     const key = deskActiveKey.value ?? visibleSelectedItemKeys.value[0]
     if (key && !standaloneMode.value) {
@@ -298,6 +313,18 @@ function onKeyDown(event: KeyboardEvent): void {
       void invokePdfController("goForward", (ctrl) => ctrl.goForward())
       return
     }
+  }
+  if (
+    event.key === "Escape" &&
+    !event.isComposing &&
+    !typingIn(event.target) &&
+    !commandPaletteOpen.value &&
+    !conflictsModalOpen.value &&
+    editToast.value
+  ) {
+    event.preventDefault()
+    dismissEditToast()
+    return
   }
   if (mod && !event.altKey && !event.shiftKey && triggerShortcutKey(event.key.toLowerCase())) {
     event.preventDefault()
