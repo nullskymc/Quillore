@@ -39,6 +39,8 @@ public sealed partial class MainWindow : Window
     private CoreWebView2? _coreWebView;
     private bool _webViewEventsAttached;
     private bool _fallbackNewWindowAttached;
+    private bool _navigationCompleted;
+    private QuilloreDeepLink? _pendingDeepLink;
     private volatile bool _isClosing;
 
     internal MainWindow(App app, VaultServices services, bool isPrimary, string? startQuery = null)
@@ -104,6 +106,7 @@ public sealed partial class MainWindow : Window
         {
             core.WebResourceRequested -= OnAssetRequested;
             core.NavigationStarting -= OnNavigationStarting;
+            core.NavigationCompleted -= OnNavigationCompleted;
             core.NewWindowRequested -= OnNewWindowRequested;
             core.WebMessageReceived -= OnWebMessageReceived;
             _webViewEventsAttached = false;
@@ -122,6 +125,24 @@ public sealed partial class MainWindow : Window
         {
             if (_isClosing) return;
             Close();
+        });
+    }
+
+    internal void FocusAndDeliverDeepLink(QuilloreDeepLink deepLink)
+    {
+        if (_isClosing) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosing) return;
+            Activate();
+            if (_navigationCompleted && _bridge.IsReady)
+            {
+                EmitEvent("app.deepLink", deepLink.ToBridgePayload());
+            }
+            else
+            {
+                _pendingDeepLink = deepLink;
+            }
         });
     }
 
@@ -229,6 +250,8 @@ public sealed partial class MainWindow : Window
                 core.WebResourceRequested += OnAssetRequested;
                 core.NavigationStarting -= OnNavigationStarting;
                 core.NavigationStarting += OnNavigationStarting;
+                core.NavigationCompleted -= OnNavigationCompleted;
+                core.NavigationCompleted += OnNavigationCompleted;
                 core.NewWindowRequested -= OnNewWindowRequested;
                 core.NewWindowRequested += OnNewWindowRequested;
                 core.WebMessageReceived -= OnWebMessageReceived;
@@ -390,6 +413,18 @@ public sealed partial class MainWindow : Window
         if (decision == WebViewNavigationDecision.CancelAndOpenExternal && externalUri is not null)
         {
             TryOpenExternalBrowser(externalUri);
+        }
+    }
+
+    private void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        if (_isClosing || !args.IsSuccess) return;
+        _navigationCompleted = true;
+        var pending = _pendingDeepLink;
+        if (pending is not null)
+        {
+            _pendingDeepLink = null;
+            EmitEvent("app.deepLink", pending.ToBridgePayload());
         }
     }
 

@@ -85,13 +85,20 @@ public static class LibraryCliService
         @"(10\.\d{4,9}/[^\s]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public static string MakeDeepLink(string itemKey, int? page = null, string? tab = null, string? noteKey = null, string? annotationKey = null)
+    public static string MakeDeepLink(
+        string itemKey,
+        int? page = null,
+        string? tab = null,
+        string? noteKey = null,
+        string? annotationKey = null,
+        bool newWindow = false)
     {
         var query = new List<string> { $"item={Uri.EscapeDataString(itemKey)}" };
         if (page.HasValue) query.Add($"page={page.Value}");
         if (!string.IsNullOrEmpty(tab)) query.Add($"tab={Uri.EscapeDataString(tab)}");
         if (!string.IsNullOrEmpty(noteKey)) query.Add($"note={Uri.EscapeDataString(noteKey)}");
         if (!string.IsNullOrEmpty(annotationKey)) query.Add($"annotation={Uri.EscapeDataString(annotationKey)}");
+        if (newWindow) query.Add("window=new");
         return "quillore://open?" + string.Join('&', query);
     }
 
