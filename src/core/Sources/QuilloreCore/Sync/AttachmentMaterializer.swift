@@ -77,14 +77,16 @@ public actor AttachmentMaterializer {
     public static func make(
         vaultRoot: URL,
         transport: any HTTPTransport,
-        keychain: any KeychainStore
+        keychain: any KeychainStore,
+        userConfigDirectory: URL = QuilloreUserConfigStore.defaultDirectory()
     ) async throws -> AttachmentMaterializer? {
         let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let store = try await BlobStoreFactory.make(
             vaultRoot: vaultRoot,
             config: config,
             transport: transport,
-            keychain: keychain
+            keychain: keychain,
+            userConfigDirectory: userConfigDirectory
         )
         return AttachmentMaterializer(vaultRoot: vaultRoot, store: store)
     }

@@ -47,7 +47,8 @@ public enum VaultDoctor {
         vaultRoot: URL,
         fix: Bool = false,
         keychain: any KeychainStore,
-        modelDirectory: URL = EmbeddingContract.defaultModelDirectory
+        modelDirectory: URL = EmbeddingContract.defaultModelDirectory,
+        userConfigDirectory: URL = QuilloreUserConfigStore.defaultDirectory()
     ) throws -> VaultDoctorReport {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
@@ -100,7 +101,7 @@ public enum VaultDoctor {
         }
         checks.append(model(modelDirectory))
         checks.append(driveCredential(keychain))
-        let config = configChecks(vaultRoot: vaultRoot, keychain: keychain)
+        let config = configChecks(vaultRoot: vaultRoot, keychain: keychain, userConfigDirectory: userConfigDirectory)
         checks.append(contentsOf: config)
         let ok = !checks.contains { $0.status == .error }
         return VaultDoctorReport(ok: ok, checks: checks)
@@ -443,7 +444,11 @@ public enum VaultDoctor {
         return VaultDoctorCheck(name: "credentials.gdrive", status: .ok, message: "有 refresh token（\(mode)）")
     }
 
-    private static func configChecks(vaultRoot: URL, keychain: any KeychainStore) -> [VaultDoctorCheck] {
+    private static func configChecks(
+        vaultRoot: URL,
+        keychain: any KeychainStore,
+        userConfigDirectory: URL
+    ) -> [VaultDoctorCheck] {
         let url = VaultLayout(root: vaultRoot).configURL
         guard FileManager.default.fileExists(atPath: url.storagePath) else {
             return [
@@ -464,17 +469,23 @@ public enum VaultDoctor {
         if config.cachePolicy != "full" && config.cachePolicy != "on_demand" {
             file = VaultDoctorCheck(name: "config.file", status: .warn, message: "cachePolicy 不是 full 或 on_demand")
         }
-        let backend = configBackend(config, keychain: keychain)
+        let backend = configBackend(config, vaultRoot: vaultRoot, keychain: keychain, userConfigDirectory: userConfigDirectory)
         return [file, backend]
     }
 
-    private static func configBackend(_ config: VaultBlobConfig, keychain: any KeychainStore) -> VaultDoctorCheck {
+    private static func configBackend(
+        _ config: VaultBlobConfig,
+        vaultRoot: URL,
+        keychain: any KeychainStore,
+        userConfigDirectory: URL
+    ) -> VaultDoctorCheck {
         guard let backend = config.activeBlobBackend else {
             return VaultDoctorCheck(name: "config.backend", status: .ok, message: "未配置 Blob 后端")
         }
         switch backend {
         case "local":
-            if let path = config.localBlobPath, !path.isEmpty {
+            let userConfig = QuilloreUserConfigStore(directory: userConfigDirectory)
+            if let path = try? userConfig.localBlobPath(forVaultRoot: vaultRoot), !path.isEmpty {
                 return VaultDoctorCheck(name: "config.backend", status: .ok, message: "local 后端已配置路径")
             }
             return VaultDoctorCheck(name: "config.backend", status: .error, message: "local 后端缺少 localBlobPath")

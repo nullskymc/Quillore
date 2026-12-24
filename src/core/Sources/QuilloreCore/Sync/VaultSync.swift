@@ -393,7 +393,8 @@ public enum VaultSync {
             vaultRoot: vaultRoot,
             config: config,
             transport: dependencies.transport,
-            keychain: dependencies.keychain
+            keychain: dependencies.keychain,
+            userConfigDirectory: dependencies.userConfigDirectory
         )
     }
 
