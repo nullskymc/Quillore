@@ -112,7 +112,7 @@ public struct SearchServiceStatus: Equatable, Sendable {
 
 /// Loads the embedding model and chunk `VectorMatrix` on the first semantic or hybrid query,
 /// reuses them across later queries (invalidating the matrix automatically via SQLite
-/// `PRAGMA data_version` on external writes), and drops both after `idle` with no queries.
+/// `cache_versions` chunk generation on chunk or trash changes), and drops both after `idle` with no queries.
 /// When a remote search host is configured, hybrid/semantic searches route to `RemoteSearchClient`
 /// and automatically fall back to local lexical (FTS5) search on timeout or host failure.
 public actor QuilloreSearchService {
@@ -130,7 +130,7 @@ public actor QuilloreSearchService {
     private var embedder: LoadedEmbedder?
     private var embedderLoadTask: Task<LoadedEmbedder, Error>?
     private var cachedStore: (vaultRoot: URL, fileNumber: UInt64?, store: LibraryStore)?
-    private var cachedMatrix: (vaultRoot: URL, dataVersion: Int64, writeGeneration: UInt64, matrix: VectorMatrix)?
+    private var cachedMatrix: (vaultRoot: URL, chunkGeneration: Int64, matrix: VectorMatrix)?
     private var cachedRemoteTransport: (timeout: TimeInterval, transport: any HTTPTransport)?
     private var epoch = 0
     private var releaseTask: Task<Void, Never>?
@@ -526,23 +526,18 @@ public actor QuilloreSearchService {
     }
 
     private func borrowMatrix(vaultRoot: URL, store: LibraryStore) async throws -> VectorMatrix {
-        let (dataVersion, writeGeneration): (Int64, UInt64) = try store.database.read { database in
-            let version = try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? 0
-            return (version, store.database.writeGeneration)
-        }
+        let chunkGeneration = try store.database.chunkGeneration()
         if let cached = cachedMatrix,
            cached.vaultRoot == vaultRoot,
-           cached.dataVersion == dataVersion,
-           cached.writeGeneration == writeGeneration {
+           cached.chunkGeneration == chunkGeneration {
             return cached.matrix
         }
-        let (loaded, versionAfterLoad, generationAfterLoad): (VectorMatrix, Int64, UInt64) = try store.database.read { database in
-            let version = try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? dataVersion
-            let generation = store.database.writeGeneration
+        let (loaded, generationAfterLoad): (VectorMatrix, Int64) = try store.database.read { database in
+            let generation = try DatabaseStore.chunkGeneration(in: database)
             let matrix = try VectorMatrix.load(from: database, dimension: matrixDimension)
-            return (matrix, version, generation)
+            return (matrix, generation)
         }
-        cachedMatrix = (vaultRoot, versionAfterLoad, generationAfterLoad, loaded)
+        cachedMatrix = (vaultRoot, generationAfterLoad, loaded)
         if let onMatrixLoad {
             await onMatrixLoad()
         }

@@ -323,6 +323,47 @@ final class StorageDatabaseTests: XCTestCase {
         }
     }
 
+    func testApplySchemaUpgradesV1AndV2VaultsWithCacheVersionsAndTriggers() throws {
+        for legacyVersion in [1, 2] {
+            let databaseURL = try makeDatabaseURL()
+            let legacy = try DatabaseQueue(path: databaseURL.storagePath)
+            try legacy.write { database in
+                try database.execute(sql: "PRAGMA user_version = \(legacyVersion)")
+                try database.execute(
+                    sql: """
+                    CREATE TABLE items (
+                        zotero_key TEXT PRIMARY KEY,
+                        item_type TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        year INTEGER,
+                        arxiv_id TEXT,
+                        cite_key TEXT,
+                        folder_rel_path TEXT NOT NULL,
+                        raw_zotero_json TEXT NOT NULL DEFAULT '{}',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+            }
+            try legacy.close()
+
+            let store = try DatabaseStore(path: databaseURL)
+            try store.applySchema()
+
+            XCTAssertEqual(try store.chunkGeneration(), 0)
+            try store.read { database in
+                let version = try Int.fetchOne(database, sql: "PRAGMA user_version")
+                XCTAssertEqual(version, DatabaseStore.schemaVersion)
+                let triggers = Set(try String.fetchAll(database, sql: "SELECT name FROM sqlite_master WHERE type = 'trigger'"))
+                XCTAssertTrue(triggers.contains("trg_chunks_gen_insert"))
+                XCTAssertTrue(triggers.contains("trg_chunks_gen_update"))
+                XCTAssertTrue(triggers.contains("trg_chunks_gen_delete"))
+                XCTAssertTrue(triggers.contains("trg_items_trash_chunks_gen"))
+            }
+        }
+    }
+
     func testLibraryStoreSharedCachesPerVaultAndSharesAcrossConcurrentCallers() async throws {
         let vaultRoot = try makeVaultRoot()
         let unstandardizedRoot = vaultRoot
