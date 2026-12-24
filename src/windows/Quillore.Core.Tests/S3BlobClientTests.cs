@@ -258,4 +258,161 @@ public sealed class S3BlobClientTests : IDisposable
         await client.DeleteFromLocalAsync(blobRoot, "library/ITEM1/renamed.pdf");
         Assert.Null(await client.StatLocalAsync(blobRoot, "library/ITEM1/renamed.pdf"));
     }
+
+    [Theory]
+    [InlineData("<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>", "InternalError", "We encountered an internal error. Please try again.")]
+    [InlineData("   \n\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>", "SlowDown", "Reduce your request rate.")]
+    public async Task MoveObjectAsync_ThrowsAndDoesNotDeleteSource_WhenCopyReturnsHttp200WithXmlError(
+        string errorXml,
+        string expectedCode,
+        string expectedMessage)
+    {
+        var requests = new List<(string Method, string Path)>();
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            requests.Add((req.Method.Method, req.RequestUri!.AbsolutePath));
+
+            if (req.Method == HttpMethod.Head)
+            {
+                var headResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                headResp.Content.Headers.ContentLength = 128;
+                headResp.Headers.TryAddWithoutValidation("ETag", "\"source-etag\"");
+                headResp.Headers.TryAddWithoutValidation("x-amz-meta-sha256", "abc123");
+                return Task.FromResult(headResp);
+            }
+
+            if (req.Method == HttpMethod.Put)
+            {
+                var copyResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(errorXml, Encoding.UTF8, "application/xml"),
+                };
+                // Even if an HTTP ETag header is present, an <Error> body must fail the move.
+                copyResp.Headers.TryAddWithoutValidation("ETag", "\"header-etag\"");
+                return Task.FromResult(copyResp);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+        }));
+
+        var client = new S3BlobClient(http);
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.MoveObjectAsync(
+                "https://s3.example.com", "us-east-1", "my-bucket",
+                "library/A/doc.pdf", "library/B/doc.pdf", "ak", "sk"));
+
+        Assert.Contains(expectedCode, ex.Message);
+        Assert.Contains(expectedMessage, ex.Message);
+        Assert.DoesNotContain(requests, r => r.Method == "DELETE");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   \n\t  ")]
+    [InlineData("<CopyObjectResult><ETag>\"truncated\"")]
+    [InlineData("not xml at all")]
+    [InlineData("<UnexpectedResult><ETag>\"etag-1\"</ETag></UnexpectedResult>")]
+    [InlineData("<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>")]
+    [InlineData("<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag></ETag></CopyObjectResult>")]
+    [InlineData("<CopyObjectResult><ETag>\"\"</ETag></CopyObjectResult>")]
+    [InlineData("<CopyObjectResult><ETag>\"   \"</ETag></CopyObjectResult>")]
+    public async Task MoveObjectAsync_ThrowsAndDoesNotDeleteSource_WhenCopyBodyIsEmptyMalformedOrMissingEtag(string copyBody)
+    {
+        var requests = new List<(string Method, string Path)>();
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            requests.Add((req.Method.Method, req.RequestUri!.AbsolutePath));
+
+            if (req.Method == HttpMethod.Head)
+            {
+                var headResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                headResp.Content.Headers.ContentLength = 64;
+                headResp.Headers.TryAddWithoutValidation("ETag", "\"source-etag\"");
+                headResp.Headers.TryAddWithoutValidation("x-amz-meta-sha256", "abc123");
+                return Task.FromResult(headResp);
+            }
+
+            if (req.Method == HttpMethod.Put)
+            {
+                var copyResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(copyBody, Encoding.UTF8, "application/xml"),
+                };
+                // An HTTP ETag header must not mask a missing or invalid CopyObjectResult body.
+                copyResp.Headers.TryAddWithoutValidation("ETag", "\"header-etag\"");
+                return Task.FromResult(copyResp);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+        }));
+
+        var client = new S3BlobClient(http);
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.MoveObjectAsync(
+                "https://s3.example.com", "us-east-1", "my-bucket",
+                "library/A/doc.pdf", "library/B/doc.pdf", "ak", "sk"));
+
+        Assert.DoesNotContain(requests, r => r.Method == "DELETE");
+    }
+
+    [Theory]
+    [InlineData("<CopyObjectResult><ETag>\"copied-etag-plain\"</ETag></CopyObjectResult>", "copied-etag-plain")]
+    [InlineData("  \n\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;copied-etag-ns&quot;</ETag></CopyObjectResult>", "copied-etag-ns")]
+    public async Task MoveObjectAsync_SucceedsAndDeletesSource_WhenCopyReturnsValidCopyObjectResult(
+        string copyXml,
+        string expectedEtag)
+    {
+        var requests = new List<(string Method, string Path)>();
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            requests.Add((req.Method.Method, req.RequestUri!.AbsolutePath));
+
+            if (req.Method == HttpMethod.Head)
+            {
+                var headResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                headResp.Content.Headers.ContentLength = 256;
+                headResp.Headers.TryAddWithoutValidation("ETag", "\"source-etag\"");
+                headResp.Headers.TryAddWithoutValidation("x-amz-meta-sha256", "sha-256-val");
+                return Task.FromResult(headResp);
+            }
+
+            if (req.Method == HttpMethod.Put)
+            {
+                var copyResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(copyXml, Encoding.UTF8, "application/xml"),
+                };
+                copyResp.Headers.TryAddWithoutValidation("ETag", "\"header-etag\"");
+                return Task.FromResult(copyResp);
+            }
+
+            if (req.Method == HttpMethod.Delete)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new S3BlobClient(http);
+        var moved = await client.MoveObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket",
+            "library/A/doc.pdf", "library/B/doc.pdf", "ak", "sk");
+
+        Assert.Equal("library/B/doc.pdf", moved.ObjectKey);
+        Assert.Equal(expectedEtag, moved.Etag);
+        Assert.Equal(256, moved.SizeBytes);
+        Assert.Equal("sha-256-val", moved.Sha256);
+        Assert.Equal(new[] { "HEAD", "PUT", "DELETE" }, requests.Select(r => r.Method).ToArray());
+        Assert.Equal("/my-bucket/library/A/doc.pdf", requests[2].Path);
+    }
 }
