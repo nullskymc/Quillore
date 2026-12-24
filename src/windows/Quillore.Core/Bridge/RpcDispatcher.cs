@@ -819,7 +819,10 @@ public sealed class RpcDispatcher : IDisposable
             {
                 var key = RequireString(p, "attachmentKey", "Missing attachmentKey.");
                 var localState = await RunWithVaultAsync(async lease =>
-                    await EnsureAttachmentDownloadedAsync(lease.Db, key).ConfigureAwait(false)).ConfigureAwait(false);
+                {
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                    return await EnsureAttachmentDownloadedAsync(lease.Db, key, linkedCts.Token).ConfigureAwait(false);
+                }).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(key);
                 NotifyVaultChanged();
                 return new { attachmentKey = key, localState };
@@ -933,7 +936,7 @@ public sealed class RpcDispatcher : IDisposable
             }
 
             case "attachments.open":
-                return await HandleOpenAttachmentAsync(p).ConfigureAwait(false);
+                return await HandleOpenAttachmentAsync(p, ct).ConfigureAwait(false);
 
             case "attachments.reveal":
                 return await HandleRevealAttachmentAsync(p).ConfigureAwait(false);
@@ -1110,6 +1113,7 @@ public sealed class RpcDispatcher : IDisposable
 
         var result = await RunWithVaultAsync(async lease =>
         {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
             var rawResult = await LibraryCliService.IngestAsync(
                 lease.Db,
                 source,
@@ -1118,7 +1122,7 @@ public sealed class RpcDispatcher : IDisposable
                 offline: false,
                 dryRun: false,
                 http: _http,
-                ct: ct).ConfigureAwait(false);
+                ct: linkedCts.Token).ConfigureAwait(false);
 
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
             var root = doc.RootElement;
@@ -1319,7 +1323,7 @@ public sealed class RpcDispatcher : IDisposable
         return new { ok = true, revealed };
     }
 
-    private async Task<object> HandleOpenAttachmentAsync(JsonElement p)
+    private async Task<object> HandleOpenAttachmentAsync(JsonElement p, CancellationToken ct)
     {
         var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
         var target = await RunWithVaultAsync(lease => lease.Db.GetAttachmentTarget(attachmentKey)).ConfigureAwait(false)
@@ -1345,7 +1349,8 @@ public sealed class RpcDispatcher : IDisposable
             var resolved = lease.Db.ResolveSafePath(target.RelPath);
             if (!File.Exists(resolved))
             {
-                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey).ConfigureAwait(false);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey, linkedCts.Token).ConfigureAwait(false);
             }
             if (!File.Exists(resolved))
             {

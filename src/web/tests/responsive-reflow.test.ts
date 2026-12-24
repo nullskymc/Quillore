@@ -6,6 +6,7 @@ import { resolve } from "node:path"
 const WEB_SRC = resolve(import.meta.dirname, "../src")
 const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
 const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
+const menusModalsCss = readFileSync(resolve(WEB_SRC, "components/menus-modals.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
 const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
 const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
@@ -117,6 +118,19 @@ test("notion-note.css wraps note formatting toolbar below 640px", () => {
   const toolbar = extractBlock(narrowBlock, ".notion-workspace .notion-toolbar {")
   assert.match(toolbar, /flex-wrap:\s*wrap/)
   assert.match(toolbar, /overflow-x:\s*visible/)
+})
+
+test("menus-modals.css stacks modal grids to single column and tightens padding below 520px", () => {
+  const narrowBlock = extractBlock(menusModalsCss, "@media (max-width: 520px)")
+
+  const backdrop = extractBlock(narrowBlock, ".modal-backdrop {")
+  assert.match(backdrop, /padding:\s*10px/)
+
+  const body = extractBlock(narrowBlock, ".modal-body {")
+  assert.match(body, /padding:\s*14px\s+12px\s+16px/)
+
+  const grids = extractBlock(narrowBlock, ".modal-grid-2,\n  .modal-grid-3 {")
+  assert.match(grids, /grid-template-columns:\s*1fr/)
 })
 
 test("layout components suppress inline width overrides on narrow viewports", () => {

@@ -146,14 +146,14 @@ public sealed class CliProgramTests : IDisposable
         Assert.Equal(0, exitCode);
         Assert.Empty(launched);
 
-        // Without --json and without --url, the launcher IS invoked
+        // Without --json and without --url, the launcher IS invoked (and --page infers tab=read)
         exitCode = await Program.RunAsync(
             new[] { "open", itemKey, "--page", "4", "--vault", _vaultRoot },
             openUrlHandler: url => launched.Add(url));
 
         Assert.Equal(0, exitCode);
         Assert.Single(launched);
-        Assert.Equal($"quillore://open?item={itemKey}&page=4", launched[0]);
+        Assert.Equal($"quillore://open?item={itemKey}&page=4&tab=read", launched[0]);
     }
 
     [Fact]
@@ -178,14 +178,248 @@ public sealed class CliProgramTests : IDisposable
                 tags: new List<string>()).item_key;
         }
 
-        var (exitCode, stdoutBytes, _) = RunCliProcess("open", itemKey, "--vault", _vaultRoot, "--json");
+        var (exitCode, stdoutBytes, _) = RunCliProcess("open", itemKey, "--page", "5", "--new-window", "--vault", _vaultRoot, "--json");
 
         Assert.Equal(0, exitCode);
         AssertNoUtf8Bom(stdoutBytes);
 
         using var doc = JsonDocument.Parse(stdoutBytes);
-        Assert.Equal(itemKey, doc.RootElement.GetProperty("item_key").GetString());
-        Assert.Equal($"quillore://open?item={itemKey}", doc.RootElement.GetProperty("url").GetString());
+        var root = doc.RootElement;
+        Assert.Equal("Shannon1948", root.GetProperty("cite_key").GetString());
+        Assert.Equal($"quillore://open?item={itemKey}&page=5&tab=read&window=new", root.GetProperty("deep_link").GetString());
+        Assert.Equal(itemKey, root.GetProperty("item_key").GetString());
+        Assert.False(root.GetProperty("launched").GetBoolean());
+        Assert.True(root.GetProperty("new_window").GetBoolean());
+        Assert.Equal(5, root.GetProperty("page").GetInt32());
+        Assert.Equal("read", root.GetProperty("tab").GetString());
+        Assert.Equal("Open JSON Paper", root.GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public async Task Open_InfersTabsAndPropagatesLaunchErrors()
+    {
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db,
+                title: "Tab Inference Paper",
+                itemType: "journalArticle",
+                authors: new List<string> { "Ada Lovelace" },
+                year: 1843,
+                venue: "Notes",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Lovelace1843",
+                cols: new List<string>(),
+                tags: new List<string>()).item_key;
+        }
+
+        var launched = new List<string>();
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "open", itemKey, "--note", "NOTE1", "--vault", _vaultRoot },
+            openUrlHandler: url => launched.Add(url)));
+        Assert.Equal($"quillore://open?item={itemKey}&tab=notes&note=NOTE1", launched[^1]);
+
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "open", itemKey, "--annotation", "ANN1", "--vault", _vaultRoot },
+            openUrlHandler: url => launched.Add(url)));
+        Assert.Equal($"quillore://open?item={itemKey}&tab=read&annotation=ANN1", launched[^1]);
+
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "open", itemKey, "--page", "3", "--tab", "overview", "--vault", _vaultRoot },
+            openUrlHandler: url => launched.Add(url)));
+        Assert.Equal($"quillore://open?item={itemKey}&page=3&tab=overview", launched[^1]);
+
+        // Invalid page returns exit 2
+        Assert.Equal(2, await Program.RunAsync(
+            new[] { "open", itemKey, "--page", "0", "--vault", _vaultRoot }));
+
+        // Launch failure must return non-zero instead of silently exiting 0
+        var failedExit = await Program.RunAsync(
+            new[] { "open", itemKey, "--vault", _vaultRoot },
+            openUrlHandler: _ => throw new InvalidOperationException("No protocol handler registered"));
+        Assert.NotEqual(0, failedExit);
+    }
+
+    [Fact]
+    public async Task Render_WithValidOptions_EmitsMacOsCompatibleJsonAndValidatesBounds()
+    {
+        var pdfPath = Path.Combine(_vaultRoot, "sample.pdf");
+        await File.WriteAllBytesAsync(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+        var outDir = Path.Combine(_vaultRoot, "renders");
+
+        var fakeRasterizer = new FakePdfPageRasterizer();
+
+        // Invalid DPI rejected with exit 2
+        Assert.Equal(2, await Program.RunAsync(
+            new[] { "render", pdfPath, "--pages", "1", "--dpi", "50", "--json" },
+            pdfRasterizer: fakeRasterizer));
+        Assert.Equal(2, await Program.RunAsync(
+            new[] { "render", pdfPath, "--pages", "1", "--dpi", "301", "--json" },
+            pdfRasterizer: fakeRasterizer));
+
+        // Missing --pages rejected with exit 2
+        Assert.Equal(2, await Program.RunAsync(
+            new[] { "render", pdfPath, "--json" },
+            pdfRasterizer: fakeRasterizer));
+
+        // Missing PDF rejected with exit 4
+        Assert.Equal(4, await Program.RunAsync(
+            new[] { "render", Path.Combine(_vaultRoot, "missing.pdf"), "--pages", "1", "--json" },
+            pdfRasterizer: fakeRasterizer));
+
+        // Valid render writes PNGs and matches macOS JSON schema
+        var originalOut = Console.Out;
+        using var sw = new StringWriter();
+        Console.SetOut(sw);
+        int exitCode;
+        try
+        {
+            exitCode = await Program.RunAsync(
+                new[] { "render", pdfPath, "--pages", "1-2,1", "--dpi", "150", "--out", outDir, "--json" },
+                pdfRasterizer: fakeRasterizer);
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
+
+        Assert.Equal(0, exitCode);
+        using var doc = JsonDocument.Parse(sw.ToString());
+        var root = doc.RootElement;
+        Assert.Equal(Path.GetFullPath(pdfPath), root.GetProperty("path").GetString());
+        Assert.Equal(150, root.GetProperty("dpi").GetInt32());
+        var pages = root.GetProperty("pages");
+        Assert.Equal(2, pages.GetArrayLength());
+        Assert.Equal(1, pages[0].GetProperty("page").GetInt32());
+        Assert.Equal(1275, pages[0].GetProperty("width").GetInt32());
+        Assert.Equal(1650, pages[0].GetProperty("height").GetInt32());
+        var pngPath = pages[0].GetProperty("image_path").GetString()!;
+        Assert.True(File.Exists(pngPath));
+        var pngBytes = await File.ReadAllBytesAsync(pngPath);
+        Assert.True(pngBytes.Length >= 8 && pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47);
+    }
+
+    [Fact]
+    public async Task Serve_StartsEnforcesBearerAuthServesSearchAndStopsCleanly()
+    {
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            LibraryCliService.CreateItemFull(
+                db,
+                title: "Quantum Error Correction Survey",
+                itemType: "journalArticle",
+                authors: new List<string> { "Peter Shor" },
+                year: 1995,
+                venue: "PhysRevA",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: "Fault-tolerant quantum error correction codes.",
+                citeKey: "Shor1995",
+                cols: new List<string>(),
+                tags: new List<string>());
+        }
+
+        // Missing token fails with exit 2
+        var prevEnv = Environment.GetEnvironmentVariable("QUILLORE_REMOTE_TOKEN");
+        try
+        {
+            Environment.SetEnvironmentVariable("QUILLORE_REMOTE_TOKEN", null);
+            var emptyStore = new InMemoryCredentialStore();
+            Assert.Equal(2, await Program.RunAsync(
+                new[] { "serve", "--vault", _vaultRoot, "--port", "0", "--quiet" },
+                credentialStore: emptyStore));
+
+            // Invalid idle-timeout fails with exit 2
+            Assert.Equal(2, await Program.RunAsync(
+                new[] { "serve", "--vault", _vaultRoot, "--token", "secret", "--idle-timeout", "0", "--quiet" },
+                credentialStore: emptyStore));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("QUILLORE_REMOTE_TOKEN", prevEnv);
+        }
+
+        using var cts = new CancellationTokenSource();
+        var portTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serveTask = Program.RunAsync(
+            new[] { "serve", "--vault", _vaultRoot, "--host", "127.0.0.1", "--port", "0", "--token", "test-secret", "--quiet" },
+            serveCancellationToken: cts.Token,
+            onServeStarted: port => portTcs.TrySetResult(port));
+
+        int port = await portTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(port > 0);
+
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+        // 1. /healthz works without auth
+        var healthResp = await http.GetAsync("/healthz");
+        Assert.Equal(System.Net.HttpStatusCode.OK, healthResp.StatusCode);
+
+        // 2. /rpc without auth returns 401
+        var unauthResp = await http.PostAsync("/rpc", new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"health.ping\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+
+        // 3. /rpc with wrong token returns 401
+        using (var wrongReq = new HttpRequestMessage(HttpMethod.Post, "/rpc")
+        {
+            Content = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"health.ping\"}", Encoding.UTF8, "application/json"),
+        })
+        {
+            wrongReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "wrong-secret");
+            var wrongResp = await http.SendAsync(wrongReq);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, wrongResp.StatusCode);
+        }
+
+        // 4. /rpc with valid token serves search.query
+        using (var searchReq = new HttpRequestMessage(HttpMethod.Post, "/rpc")
+        {
+            Content = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"method\":\"search.query\",\"params\":{\"query\":\"Quantum Error Correction\",\"mode\":\"lexical\",\"top\":5}}", Encoding.UTF8, "application/json"),
+        })
+        {
+            searchReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "test-secret");
+            var searchResp = await http.SendAsync(searchReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, searchResp.StatusCode);
+            var body = await searchResp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal("2.0", doc.RootElement.GetProperty("jsonrpc").GetString());
+            Assert.Equal("q1", doc.RootElement.GetProperty("id").GetString());
+            var results = doc.RootElement.GetProperty("result").GetProperty("results");
+            Assert.True(results.GetArrayLength() >= 1);
+            Assert.Equal("Shor1995", results[0].GetProperty("cite_key").GetString());
+        }
+
+        // 5. Graceful shutdown on cancellation
+        cts.Cancel();
+        var serveExit = await serveTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, serveExit);
+    }
+
+    private sealed class FakePdfPageRasterizer : IPdfPageRasterizer
+    {
+        private static readonly byte[] MinimalPngHeader = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+        public Task<RenderDocumentDto> RenderAsync(
+            string pdfPath,
+            IReadOnlyList<int> pages,
+            int dpi,
+            string outputDirectory,
+            CancellationToken ct = default)
+        {
+            Directory.CreateDirectory(outputDirectory);
+            var rendered = new List<RenderedPageDto>(pages.Count);
+            foreach (var p in pages)
+            {
+                var path = Path.Combine(outputDirectory, $"page-{p}.png");
+                File.WriteAllBytes(path, MinimalPngHeader);
+                rendered.Add(new RenderedPageDto(p, path, (int)Math.Round(8.5 * dpi), (int)Math.Round(11.0 * dpi)));
+            }
+            return Task.FromResult(new RenderDocumentDto(pdfPath, dpi, rendered));
+        }
     }
 
     [Fact]

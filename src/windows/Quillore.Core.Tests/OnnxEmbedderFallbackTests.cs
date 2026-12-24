@@ -1,16 +1,25 @@
+using System.Text.Json;
 using Microsoft.ML.OnnxRuntime;
+using Quillore.Windows.Core;
 using Quillore.Windows.Core.Search;
 using Xunit;
 
 namespace Quillore.Core.Tests;
 
+[Collection("OnnxModelInstallerEnvTests")]
 public sealed class OnnxEmbedderFallbackTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly QwenBpeTokenizer _tokenizer;
+    private readonly string? _origForceCpu;
 
     public OnnxEmbedderFallbackTests()
     {
+        _origForceCpu = Environment.GetEnvironmentVariable("QUILLORE_ONNX_CPU");
+        Environment.SetEnvironmentVariable("QUILLORE_ONNX_CPU", null);
+        OnnxModelInstaller.DirectMlProbeOverride = null;
+        OnnxModelInstaller.ResetDirectMlCircuitBreakerForTests();
+
         _tempDir = Path.Combine(Path.GetTempPath(), $"quillore-embedder-fallback-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempDir);
         var tokPath = Path.Combine(_tempDir, OnnxEmbeddingContract.TokenizerFileName);
@@ -22,6 +31,9 @@ public sealed class OnnxEmbedderFallbackTests : IDisposable
 
     public void Dispose()
     {
+        OnnxModelInstaller.DirectMlProbeOverride = null;
+        OnnxModelInstaller.ResetDirectMlCircuitBreakerForTests();
+        Environment.SetEnvironmentVariable("QUILLORE_ONNX_CPU", _origForceCpu);
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
@@ -104,6 +116,168 @@ public sealed class OnnxEmbedderFallbackTests : IDisposable
         Assert.Contains("CPU runtime fault", ex.Message, StringComparison.Ordinal);
         Assert.Equal(0, fallbackFactoryCalls);
         Assert.Equal("CPU", embedder.ExecutionProvider);
+    }
+
+    [Fact]
+    public void Embed_DirectMlFallbackCpuFactoryThrows_MarksPoisonedTripsCircuitBreakerAndThrowsEmbedderFaultException()
+    {
+        OnnxModelInstaller.DirectMlProbeOverride = () => true;
+        var failedDmlRunner = new StubInferenceRunner(_ => throw new InvalidOperationException("DirectML DXGI_ERROR_DEVICE_HUNG"));
+
+        using var embedder = new OnnxEmbedder(
+            session: failedDmlRunner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: _tokenizer,
+            executionProvider: "DirectML",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            cpuSessionFactory: _ => throw new InvalidOperationException("CPU fallback init failed"));
+
+        var firstEx = Assert.Throws<EmbedderFaultException>(() => embedder.Embed("hello", EmbeddingPurpose.Passage));
+        Assert.Contains("CPU fallback init failed", firstEx.Message, StringComparison.Ordinal);
+        Assert.True(embedder.IsPoisoned);
+        Assert.True(failedDmlRunner.IsDisposed);
+        Assert.True(OnnxModelInstaller.IsDirectMlCircuitBroken);
+        Assert.False(OnnxModelInstaller.IsDirectMlAvailable());
+
+        // Subsequent calls throw EmbedderFaultException (never ObjectDisposedException).
+        Assert.Throws<EmbedderFaultException>(() => embedder.Embed("world", EmbeddingPurpose.Passage));
+    }
+
+    [Fact]
+    public async Task DirectMlCircuitBreaker_TripsOnRuntimeFailure_StaysOnCpuAfterIdleUnloadAndReload()
+    {
+        OnnxModelInstaller.DirectMlProbeOverride = () => true;
+        var vaultRoot = Path.Combine(_tempDir, "vault");
+        Directory.CreateDirectory(vaultRoot);
+        using var db = new VaultDatabase(vaultRoot);
+        SeedSingleChunk(db);
+
+        int dmlFactoryCalls = 0;
+        int cpuFactoryCalls = 0;
+        var createdEmbedders = new List<OnnxEmbedder>();
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                var (runner, provider) = OnnxEmbedder.CreateSessionWithFallback<IOnnxInferenceRunner>(
+                    "/fake/model.onnx",
+                    directMlFactory: _ =>
+                    {
+                        dmlFactoryCalls++;
+                        return new StubInferenceRunner(_ => throw new InvalidOperationException("DirectML TDR timeout"));
+                    },
+                    cpuFactory: _ =>
+                    {
+                        cpuFactoryCalls++;
+                        return new StubInferenceRunner(_ => new[] { 1f, 0f, 0f, 0f });
+                    });
+
+                var emb = new OnnxEmbedder(
+                    session: runner,
+                    modelPath: "/fake/model.onnx",
+                    tokenizer: _tokenizer,
+                    executionProvider: provider,
+                    dimension: 4,
+                    inputsAreInt32: false,
+                    fixedSequenceLength: null,
+                    hasPositionIds: false,
+                    outputName: "last_hidden_state",
+                    emptyPastKvInputs: new List<NamedOnnxValue>(),
+                    cpuSessionFactory: _ =>
+                    {
+                        cpuFactoryCalls++;
+                        return new StubInferenceRunner(_ => new[] { 1f, 0f, 0f, 0f });
+                    });
+                createdEmbedders.Add(emb);
+                return emb;
+            });
+
+        // Before failure, DirectML is reported as available.
+        var initialStatus = service.GetModelStatus();
+        Assert.Equal("DirectML GPU", initialStatus.acceleratorLabel);
+        Assert.True(initialStatus.neuralEngineAvailable);
+
+        // First query starts on DirectML, faults at runtime, falls back to CPU, and trips the circuit breaker.
+        var firstResp = await service.QueryAsync(db, new SearchRequest("hello", Mode: "hybrid"));
+        Assert.Null(firstResp.warning);
+        Assert.NotEmpty(firstResp.results);
+        Assert.Equal(1, dmlFactoryCalls);
+        Assert.Equal(1, cpuFactoryCalls);
+        Assert.Single(createdEmbedders);
+        Assert.Equal("CPU", createdEmbedders[0].ExecutionProvider);
+        Assert.True(OnnxModelInstaller.IsDirectMlCircuitBroken);
+
+        // Trigger 60-second idle unload; embedder is now unloaded.
+        service.OnIdleTick();
+
+        // Even while unloaded, GetModelStatus must report ONNX CPU and neuralEngineAvailable=false.
+        var unloadedStatus = service.GetModelStatus();
+        Assert.Equal("ONNX CPU", unloadedStatus.acceleratorLabel);
+        Assert.False(unloadedStatus.neuralEngineAvailable);
+
+        // Next query reloads the embedder; it must start directly on CPU without calling DirectML again.
+        var secondResp = await service.QueryAsync(db, new SearchRequest("hello", Mode: "hybrid"));
+        Assert.Null(secondResp.warning);
+        Assert.NotEmpty(secondResp.results);
+        Assert.Equal(1, dmlFactoryCalls);
+        Assert.Equal(2, cpuFactoryCalls);
+        Assert.Equal(2, createdEmbedders.Count);
+        Assert.Equal("CPU", createdEmbedders[1].ExecutionProvider);
+        Assert.Equal("ONNX CPU", service.GetModelStatus().acceleratorLabel);
+    }
+
+    [Fact]
+    public void IsDirectMlAvailable_PreservesQuilloreOnnxCpuOverride()
+    {
+        OnnxModelInstaller.DirectMlProbeOverride = () => true;
+        Assert.True(OnnxModelInstaller.IsDirectMlAvailable());
+
+        Environment.SetEnvironmentVariable("QUILLORE_ONNX_CPU", "1");
+        Assert.False(OnnxModelInstaller.IsDirectMlAvailable());
+        Assert.Equal("ONNX CPU", new OnnxModelInstaller().GetStatus().acceleratorLabel);
+
+        Environment.SetEnvironmentVariable("QUILLORE_ONNX_CPU", null);
+        Assert.True(OnnxModelInstaller.IsDirectMlAvailable());
+    }
+
+    private static void SeedSingleChunk(VaultDatabase db)
+    {
+        using var itemDoc = JsonDocument.Parse("""{"title":"Hello Paper","kind":"journalArticle","year":2025}""");
+        var itemObj = db.CreateItem(itemDoc.RootElement);
+        var itemKey = itemObj.GetType().GetProperty("key")!.GetValue(itemObj)!.ToString()!;
+
+        var pdfPath = Path.Combine(db.VaultRoot, "hello.pdf");
+        File.WriteAllBytes(pdfPath, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"u8.ToArray());
+        var attKey = db.ImportLocalPdf(itemKey, pdfPath);
+
+        lock (db.SyncRoot)
+        {
+            var vec = new[] { 1f, 0f, 0f, 0f };
+            var vecBytes = new byte[vec.Length * sizeof(float)];
+            Buffer.BlockCopy(vec, 0, vecBytes, 0, vecBytes.Length);
+            using var cmd = db.Connection.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO chunks (chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding)
+VALUES ('c1', $ik, $ak, 'sha', 1, 0, 'hello world semantic test', $emb)";
+            cmd.Parameters.AddWithValue("$ik", itemKey);
+            cmd.Parameters.AddWithValue("$ak", attKey);
+            cmd.Parameters.AddWithValue("$emb", vecBytes);
+            cmd.ExecuteNonQuery();
+
+            using var fts = db.Connection.CreateCommand();
+            fts.CommandText = @"
+INSERT INTO fts_chunks (rowid, chunk_id, item_key, text_segmented)
+VALUES (last_insert_rowid(), 'c1', $ik, $txt)";
+            fts.Parameters.AddWithValue("$ik", itemKey);
+            fts.Parameters.AddWithValue("$txt", SearchTextTokenizer.TokenizeForIndex("hello world semantic test"));
+            fts.ExecuteNonQuery();
+        }
     }
 
     private sealed class StubInferenceRunner(Func<IReadOnlyCollection<NamedOnnxValue>, float[]> onRun) : IOnnxInferenceRunner

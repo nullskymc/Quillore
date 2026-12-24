@@ -981,6 +981,193 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.EndsWith("inert_marker.cmd", _host.RevealedPaths[0], StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task AttachmentsMaterialize_CancelledPromptlyByVaultSwitch()
+    {
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var blockingHttp = new HttpClient(new AsyncDelegateHttpMessageHandler(async (_, ct) =>
+        {
+            requestStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                observedCancel.TrySetResult();
+                throw;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        var vaultA = Path.Combine(_tempRoot, "vault-mat-a");
+        var vaultB = Path.Combine(_tempRoot, "vault-mat-b");
+        Directory.CreateDirectory(vaultA);
+        Directory.CreateDirectory(vaultB);
+
+        await using var vault = new VaultSessionCoordinator(vaultA);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(RpcDispatcher.S3Service, "endpoint", "https://s3.example.invalid");
+        creds.Set(RpcDispatcher.S3Service, "bucket", "quillore-test");
+        creds.Set(RpcDispatcher.S3Service, "accessKeyId", "ak");
+        creds.Set(RpcDispatcher.S3Service, "secretAccessKey", "sk");
+
+        using var blobs = new S3BlobClient(blockingHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, blockingHttp);
+        var host = new FakeRpcHostAdapter(vaultA);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, blockingHttp);
+
+        string attKey;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "s3");
+            var pdfPath = Path.Combine(_tempRoot, "remote-only.pdf");
+            await File.WriteAllBytesAsync(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Remote Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            var relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "mat-1", method = "attachments.materialize", @params = new { attachmentKey = attKey } });
+        var materializeTask = rpc.HandleMessageAsync(reqJson);
+
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var switchTask = vault.SwitchVaultAsync(vaultB);
+
+        await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await switchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var reply = await materializeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(reply.response.ok);
+    }
+
+    [Fact]
+    public async Task AttachmentsOpen_CancelledPromptlyByBeginClose()
+    {
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var blockingHttp = new HttpClient(new AsyncDelegateHttpMessageHandler(async (_, ct) =>
+        {
+            requestStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                observedCancel.TrySetResult();
+                throw;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        var vaultDir = Path.Combine(_tempRoot, "vault-open-cancel");
+        Directory.CreateDirectory(vaultDir);
+
+        await using var vault = new VaultSessionCoordinator(vaultDir);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(RpcDispatcher.S3Service, "endpoint", "https://s3.example.invalid");
+        creds.Set(RpcDispatcher.S3Service, "bucket", "quillore-test");
+        creds.Set(RpcDispatcher.S3Service, "accessKeyId", "ak");
+        creds.Set(RpcDispatcher.S3Service, "secretAccessKey", "sk");
+
+        using var blobs = new S3BlobClient(blockingHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, blockingHttp);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, blockingHttp);
+
+        string attKey;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "s3");
+            var pdfPath = Path.Combine(_tempRoot, "remote-open.pdf");
+            await File.WriteAllBytesAsync(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Remote Open Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            var relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "open-1", method = "attachments.open", @params = new { attachmentKey = attKey } });
+        var openTask = rpc.HandleMessageAsync(reqJson);
+
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var closeTask = vault.BeginClose();
+
+        await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await closeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var reply = await openTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(reply.response.ok);
+        Assert.Empty(host.OpenedLocalFiles);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ItemsIngest_CancelledPromptlyByVaultSwitchOrCallerToken(bool cancelViaVaultSwitch)
+    {
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var blockingHttp = new HttpClient(new AsyncDelegateHttpMessageHandler(async (_, ct) =>
+        {
+            requestStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                observedCancel.TrySetResult();
+                throw;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        var vaultA = Path.Combine(_tempRoot, $"vault-ingest-a-{cancelViaVaultSwitch}");
+        var vaultB = Path.Combine(_tempRoot, $"vault-ingest-b-{cancelViaVaultSwitch}");
+        Directory.CreateDirectory(vaultA);
+        Directory.CreateDirectory(vaultB);
+
+        await using var vault = new VaultSessionCoordinator(vaultA);
+        var creds = new InMemoryCredentialStore();
+        using var blobs = new S3BlobClient(blockingHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, blockingHttp);
+        var host = new FakeRpcHostAdapter(vaultA);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, blockingHttp);
+
+        using var callerCts = new CancellationTokenSource();
+        var reqJson = JsonSerializer.Serialize(new { id = "ing-1", method = "items.ingest", @params = new { source = "2301.00001" } });
+        var ingestTask = rpc.HandleMessageAsync(reqJson, callerCts.Token);
+
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        if (cancelViaVaultSwitch)
+        {
+            var switchTask = vault.SwitchVaultAsync(vaultB);
+            await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await switchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        else
+        {
+            callerCts.Cancel();
+            await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var reply = await ingestTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(reply.response.ok);
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _store = new();

@@ -335,14 +335,18 @@ Object.defineProperty(globalThis, "__QUILLORE_DEV_PDF__", { configurable: true, 
 
 const {
   GlobalContextMenu,
+  activeContextMenuId,
+  activeContextMenuTrigger,
   closeContextMenu,
   contextMenuOpen,
   findFirstEnabledIndex,
   findLastEnabledIndex,
   findNextEnabledIndex,
   getContextMenuItemRole,
+  getContextMenuTriggerState,
   openContextMenuAt,
 } = await import("../src/components/ContextMenu.tsx")
+const { getBridgeTransport, setBridgeTransport } = await import("../src/bridge.ts")
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 3; i += 1) {
@@ -660,6 +664,162 @@ test("Focus restoration skips disconnected triggers and newly opened dialogs", a
     assert.equal(contextMenuOpen.value, false)
     assertActiveElement(dialogInput, "dialogInput")
   } finally {
+    cleanup()
+  }
+})
+
+test("ContextMenu tracks active trigger identity, assigns role=menu id, and clears state on close", async () => {
+  const { host, trigger, cleanup } = mountMenu()
+  try {
+    assert.equal(activeContextMenuTrigger.value, null)
+    assert.equal(activeContextMenuId.value, null)
+    assert.deepEqual(getContextMenuTriggerState("desk-filter-menu"), {
+      expanded: false,
+      controls: undefined,
+    })
+
+    openContextMenuAt(
+      40,
+      40,
+      [{ type: "item", label: "Sort by Year", onSelect: () => {} }],
+      {
+        triggerId: "desk-filter-menu",
+        menuId: "desk-filter-menu",
+        triggerElement: trigger as unknown as HTMLElement,
+      },
+    )
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    assert.equal(activeContextMenuTrigger.value, "desk-filter-menu")
+    assert.equal(activeContextMenuId.value, "desk-filter-menu")
+    assert.deepEqual(getContextMenuTriggerState("desk-filter-menu"), {
+      expanded: true,
+      controls: "desk-filter-menu",
+    })
+    assert.deepEqual(getContextMenuTriggerState("other-menu"), {
+      expanded: false,
+      controls: undefined,
+    })
+
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    assert.equal(rootMenu.getAttribute("id"), "desk-filter-menu")
+
+    closeContextMenu({ restoreFocus: true })
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    assert.equal(activeContextMenuTrigger.value, null)
+    assert.equal(activeContextMenuId.value, null)
+    assert.deepEqual(getContextMenuTriggerState("desk-filter-menu"), {
+      expanded: false,
+      controls: undefined,
+    })
+    assertActiveElement(trigger, "trigger")
+  } finally {
+    cleanup()
+  }
+})
+
+test("ContextMenu clears active trigger when native bridge menu settles and falls back to web menu on bridge error", async () => {
+  const { host, trigger, cleanup } = mountMenu()
+  const prevTransport = getBridgeTransport()
+  const posted: Array<{ id: string; method: string; params?: Record<string, unknown> }> = []
+  let inboundListener: ((msg: unknown) => void) | null = null
+
+  setBridgeTransport({
+    kind: "mock",
+    isAvailable: () => true,
+    post: (request) => {
+      posted.push(request as { id: string; method: string; params?: Record<string, unknown> })
+    },
+    onMessage: (listener) => {
+      inboundListener = listener
+      return () => {
+        inboundListener = null
+      }
+    },
+  })
+
+  try {
+    let selected = false
+    openContextMenuAt(
+      24,
+      36,
+      [{ type: "item", label: "Copy BibTeX", onSelect: () => (selected = true) }],
+      {
+        triggerId: "inspector-cite-menu",
+        menuId: "inspector-cite-menu",
+        triggerElement: trigger as unknown as HTMLElement,
+      },
+    )
+
+    // While native bridge menu is open: expanded=true, but no web DOM menu -> controls=undefined
+    assert.equal(contextMenuOpen.value, false)
+    assert.equal(activeContextMenuTrigger.value, "inspector-cite-menu")
+    assert.deepEqual(getContextMenuTriggerState("inspector-cite-menu"), {
+      expanded: true,
+      controls: undefined,
+    })
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0]!.method, "system.showContextMenu")
+
+    // Native bridge resolves with item selection -> active trigger clears before callback runs
+    inboundListener!({
+      kind: "reply",
+      response: { id: posted[0]!.id, ok: true, result: { selectedId: "m-0" } },
+    })
+    await flush()
+
+    assert.equal(selected, true)
+    assert.equal(activeContextMenuTrigger.value, null)
+    assert.deepEqual(getContextMenuTriggerState("inspector-cite-menu"), {
+      expanded: false,
+      controls: undefined,
+    })
+
+    // Native bridge rejects -> falls back to web menu with menuId and controls
+    openContextMenuAt(
+      24,
+      36,
+      [{ type: "item", label: "Fallback Item", onSelect: () => {} }],
+      {
+        triggerId: "reader-cite-menu",
+        menuId: "reader-cite-menu",
+        triggerElement: trigger as unknown as HTMLElement,
+      },
+    )
+    assert.equal(posted.length, 2)
+    assert.deepEqual(getContextMenuTriggerState("reader-cite-menu"), {
+      expanded: true,
+      controls: undefined,
+    })
+
+    inboundListener!({
+      kind: "reply",
+      response: { id: posted[1]!.id, ok: false, error: { message: "bridge unavailable" } },
+    })
+    await flush()
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    assert.equal(contextMenuOpen.value, true)
+    assert.deepEqual(getContextMenuTriggerState("reader-cite-menu"), {
+      expanded: true,
+      controls: "reader-cite-menu",
+    })
+    const fallbackMenu = host.querySelectorAll('[role="menu"]')[0]!
+    assert.equal(fallbackMenu.getAttribute("id"), "reader-cite-menu")
+
+    closeContextMenu()
+    assert.equal(contextMenuOpen.value, false)
+    assert.equal(activeContextMenuTrigger.value, null)
+    assert.deepEqual(getContextMenuTriggerState("reader-cite-menu"), {
+      expanded: false,
+      controls: undefined,
+    })
+  } finally {
+    setBridgeTransport(prevTransport)
     cleanup()
   }
 })

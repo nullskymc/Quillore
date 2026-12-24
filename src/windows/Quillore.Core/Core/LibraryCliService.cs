@@ -85,13 +85,20 @@ public static class LibraryCliService
         @"(10\.\d{4,9}/[^\s]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public static string MakeDeepLink(string itemKey, int? page = null, string? tab = null, string? noteKey = null, string? annotationKey = null)
+    public static string MakeDeepLink(
+        string itemKey,
+        int? page = null,
+        string? tab = null,
+        string? noteKey = null,
+        string? annotationKey = null,
+        bool newWindow = false)
     {
         var query = new List<string> { $"item={Uri.EscapeDataString(itemKey)}" };
         if (page.HasValue) query.Add($"page={page.Value}");
         if (!string.IsNullOrEmpty(tab)) query.Add($"tab={Uri.EscapeDataString(tab)}");
         if (!string.IsNullOrEmpty(noteKey)) query.Add($"note={Uri.EscapeDataString(noteKey)}");
         if (!string.IsNullOrEmpty(annotationKey)) query.Add($"annotation={Uri.EscapeDataString(annotationKey)}");
+        if (newWindow) query.Add("window=new");
         return "quillore://open?" + string.Join('&', query);
     }
 
@@ -1347,7 +1354,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         {
             xml = await http.GetStringAsync($"https://export.arxiv.org/api/query?id_list={Uri.EscapeDataString(arxivId)}", ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             throw new CliErrorException(5, $"Failed to reach arXiv API: {ex.Message}", ex);
         }
@@ -1377,7 +1384,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         {
             json = await http.GetStringAsync($"https://api.crossref.org/works/{Uri.EscapeDataString(doi)}", ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             throw new CliErrorException(5, $"Failed to reach Crossref API: {ex.Message}", ex);
         }

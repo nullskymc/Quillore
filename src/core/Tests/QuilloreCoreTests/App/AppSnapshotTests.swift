@@ -391,4 +391,66 @@ struct AppSnapshotTests {
         let snapshot2 = try LibraryStore.appSnapshot(vaultRoot: root)
         #expect(snapshot2.items.first { $0.key == "ITEM0001" }?.title == "Delta Paper Updated")
     }
+
+    @Test func multiKilobyteNoteWithLeadingMarkdownGeneratesPreviewAndLoadsFullBody() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-app-note-prefix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(vaultRoot: root)
+        let now: Int64 = 1_700_000_000
+        let paragraphs = (0..<60).map { idx in
+            "Paragraph \(idx): **Key result** from [Benchmark \(idx)](https://example.com/\(idx)) using `substr` prefix reads."
+        }
+        let longBody = """
+        ---
+        title: Deep Notes
+        tags: [performance, sqlite]
+        ---
+
+        # Reading Summary
+        <!-- internal comment -->
+
+        """ + paragraphs.joined(separator: "\n\n")
+        #expect(longBody.utf8.count > 4096)
+
+        try store.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, venue,
+                    folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEMLONG', 'journalArticle', 'Prefix Read Paper', '[]', 2025, 'SIGMOD',
+                          'library/prefix', '{}', ?, ?)
+                """,
+                arguments: [now, now]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                VALUES ('NOTELONG', 'ITEMLONG', 'Deep Notes', ?, ?)
+                """,
+                arguments: [longBody, now]
+            )
+        }
+
+        let snapshot = try LibraryStore.appSnapshot(vaultRoot: root)
+        let item = try #require(snapshot.items.first { $0.key == "ITEMLONG" })
+        #expect(item.notes.count == 1)
+        let note = item.notes[0]
+        #expect(note.markdown == nil)
+        #expect(!note.preview.isEmpty)
+        #expect(note.preview.count <= 200)
+        #expect(note.preview.hasSuffix("…"))
+        #expect(note.preview.contains("Paragraph 0: Key result from Benchmark 0 using substr prefix reads."))
+        #expect(!note.preview.contains("**"))
+        #expect(!note.preview.contains("https://example.com/0"))
+
+        let singleItem = try #require(try store.appItem(key: "ITEMLONG"))
+        #expect(singleItem == item)
+
+        let fullNote = try #require(try LibraryStore.note(vaultRoot: root, key: "NOTELONG"))
+        #expect(fullNote.key == "NOTELONG")
+        #expect(fullNote.itemKey == "ITEMLONG")
+        #expect(fullNote.markdown == longBody)
+    }
 }
