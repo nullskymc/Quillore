@@ -93,8 +93,22 @@ jobs:
         run: make test
 
   windows:
-    name: Windows WinUI 3 build (x64)
-    runs-on: windows-latest
+    name: Windows WinUI 3 build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            arch: x64
+            rid: win-x64
+            runner: windows-latest
+            pe_machine: '0x8664'
+          - platform: ARM64
+            arch: arm64
+            rid: win-arm64
+            runner: windows-11-arm
+            pe_machine: '0xAA64'
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -126,19 +140,74 @@ jobs:
           dotnet test src/windows/Quillore.Cli.Tests/Quillore.Cli.Tests.csproj -c Release --verbosity normal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Publish Quillore.Windows (win-x64)
+      - name: Publish Quillore.Windows (${{ matrix.rid }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           dotnet --info
-          & src/windows/build.ps1 -Configuration Release -Platform x64 -SkipWebBuild
+          & src/windows/build.ps1 -Configuration Release -Platform ${{ matrix.platform }} -SkipWebBuild
 
-      - name: Smoke-test packaged CLI and verify runtime deduplication
+      - name: Smoke-test packaged CLI, verify PE architecture, and verify runtime deduplication
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $OutDir = Resolve-Path "src/windows/dist/win-x64"
+          $OutDir = Resolve-Path "src/windows/dist/${{ matrix.rid }}"
           $CliExe = Join-Path $OutDir "cli\quillore.exe"
+          $ExpectedMachine = [uint16]${{ matrix.pe_machine }}
+
+          foreach ($rel in @("Quillore.exe", "quillore-cli.exe", "cli\quillore.exe", "WebDist\index.html")) {
+            if (-not (Test-Path (Join-Path $OutDir $rel))) {
+              throw "Missing expected packaged file: $rel"
+            }
+          }
+
+          function Assert-PeBinary {
+            param(
+              [string]$Path,
+              [uint16]$ExpectedPeMachine,
+              [switch]$RequireNativeNoClr
+            )
+            $fs = [System.IO.File]::OpenRead($Path)
+            try {
+              $br = [System.IO.BinaryReader]::new($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) {
+                throw "$Path is not a valid PE binary (missing MZ signature)"
+              }
+              $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+              $peOffset = $br.ReadInt32()
+              $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+              if ($br.ReadUInt32() -ne 0x00004550) {
+                throw "$Path is not a valid PE binary (missing PE signature)"
+              }
+              $machine = $br.ReadUInt16()
+              if ($machine -ne $ExpectedPeMachine) {
+                throw ("Expected PE machine 0x{0:X4} for {1}, got 0x{2:X4}" -f $ExpectedPeMachine, $Path, $machine)
+              }
+              if ($RequireNativeNoClr) {
+                $fs.Seek($peOffset + 24, [System.IO.SeekOrigin]::Begin) | Out-Null
+                $optMagic = $br.ReadUInt16()
+                if ($optMagic -ne 0x020B) {
+                  throw ("Expected PE32+ optional header (0x020B) for native launcher {0}, got 0x{1:X4}" -f $Path, $optMagic)
+                }
+                $fs.Seek($peOffset + 24 + 108, [System.IO.SeekOrigin]::Begin) | Out-Null
+                $numRvaAndSizes = $br.ReadUInt32()
+                if ($numRvaAndSizes -gt 14) {
+                  $fs.Seek($peOffset + 24 + 112 + (14 * 8), [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $clrRva = $br.ReadUInt32()
+                  $clrSize = $br.ReadUInt32()
+                  if ($clrRva -ne 0 -or $clrSize -ne 0) {
+                    throw "$Path contains a CLR runtime header (RVA=$clrRva, Size=$clrSize); expected a native binary without .NET Framework dependency"
+                  }
+                }
+              }
+            } finally {
+              $fs.Dispose()
+            }
+          }
+
+          Assert-PeBinary -Path (Join-Path $OutDir "Quillore.exe") -ExpectedPeMachine $ExpectedMachine
+          Assert-PeBinary -Path (Join-Path $OutDir "quillore-cli.exe") -ExpectedPeMachine $ExpectedMachine
+          Assert-PeBinary -Path $CliExe -ExpectedPeMachine $ExpectedMachine -RequireNativeNoClr
 
           function Invoke-PackagedCliJson {
             param(
@@ -171,7 +240,7 @@ jobs:
           try {
             $version = $versionDoc.RootElement.GetProperty("version").GetString()
             if ([string]::IsNullOrWhiteSpace($version)) { throw "Empty version in JSON output" }
-            Write-Host "Packaged CLI version smoke check passed: version=$version"
+            Write-Host "Packaged CLI version smoke check passed (${{ matrix.rid }}): version=$version"
           } finally {
             $versionDoc.Dispose()
           }
@@ -204,7 +273,7 @@ jobs:
               if ($issueCount -ne 0) {
                 throw "Expected 0 doctor issues, got $issueCount"
               }
-              Write-Host "Packaged CLI doctor smoke check passed: integrity=$integrity embedder=$embedderId"
+              Write-Host "Packaged CLI doctor smoke check passed (${{ matrix.rid }}): integrity=$integrity embedder=$embedderId"
             } finally {
               $doctorDoc.Dispose()
             }
@@ -219,20 +288,22 @@ jobs:
             if ($matches.Count -ne 1) {
               throw "Expected exactly 1 copy of $dll in $OutDir, found $($matches.Count): $($matches.FullName -join ', ')"
             }
+            Assert-PeBinary -Path $matches[0].FullName -ExpectedPeMachine $ExpectedMachine
           }
 
       - name: Package zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Compress-Archive -Path src/windows/dist/win-x64/* -DestinationPath Quillore-win-x64.zip -Force
+          $Zip = "Quillore-${{ matrix.rid }}.zip"
+          Compress-Archive -Path src/windows/dist/${{ matrix.rid }}/* -DestinationPath $Zip -Force
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "Quillore-win-x64.zip"))
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $Zip))
           try {
             foreach ($dll in @("coreclr.dll", "hostfxr.dll", "onnxruntime.dll")) {
               $entries = @($zip.Entries | Where-Object { $_.Name -ieq $dll })
               if ($entries.Count -ne 1) {
-                throw "Expected exactly 1 copy of $dll in Quillore-win-x64.zip, found $($entries.Count): $($entries.FullName -join ', ')"
+                throw "Expected exactly 1 copy of $dll in $Zip, found $($entries.Count): $($entries.FullName -join ', ')"
               }
             }
           } finally {
@@ -242,7 +313,7 @@ jobs:
       - name: Upload Windows CI artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Quillore-win-x64
-          path: Quillore-win-x64.zip
+          name: Quillore-${{ matrix.rid }}
+          path: Quillore-${{ matrix.rid }}.zip
           retention-days: 7
           if-no-files-found: error

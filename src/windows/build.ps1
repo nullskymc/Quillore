@@ -35,6 +35,7 @@ Push-Location $PSScriptRoot
 $Arch = $Platform.ToLower()
 $RelOut = "dist\win-$Arch"
 $CliStage = "dist\cli-stage-$Arch"
+if (Test-Path $RelOut) { Remove-Item -Recurse -Force $RelOut }
 if (Test-Path $CliStage) { Remove-Item -Recurse -Force $CliStage }
 
 dotnet publish "Quillore.Windows\Quillore.Windows.csproj" `
@@ -98,12 +99,13 @@ if ($publishExit -eq 0) {
 
   Remove-Item -Recurse -Force $CliStage
 
-  Write-Host "2d. Building thin CLI launcher (cli\quillore.exe)..."
+  Write-Host "2d. Publishing native CLI launcher (cli\quillore.exe)..."
   $CliOut = Join-Path $RelOut "cli"
   if (Test-Path $CliOut) { Remove-Item -Recurse -Force $CliOut }
-  dotnet build "Quillore.Cli.Launcher\Quillore.Cli.Launcher.csproj" `
+  dotnet publish "Quillore.Cli.Launcher\Quillore.Cli.Launcher.csproj" `
     -c $Configuration `
     -p:Platform=$Platform `
+    -r "win-$Arch" `
     -o $CliOut
   $publishExit = $LASTEXITCODE
 }
@@ -113,12 +115,63 @@ if (-not (Test-Path (Join-Path $OutDir "Quillore.exe"))) { throw "Missing Quillo
 if (-not (Test-Path (Join-Path $OutDir "quillore-cli.exe"))) { throw "Missing quillore-cli.exe" }
 if (-not (Test-Path (Join-Path $OutDir "cli\quillore.exe"))) { throw "Missing cli\quillore.exe" }
 
-Write-Host "2e. Verifying shared runtime deduplication..."
+Write-Host "2e. Verifying shared runtime deduplication and PE architecture headers..."
+$ExpectedMachine = if ($Platform -eq "ARM64") { [uint16]0xAA64 } else { [uint16]0x8664 }
+
+function Assert-PeBinary {
+  param(
+    [string]$Path,
+    [uint16]$ExpectedPeMachine,
+    [switch]$RequireNativeNoClr
+  )
+  $fs = [System.IO.File]::OpenRead($Path)
+  try {
+    $br = [System.IO.BinaryReader]::new($fs)
+    if ($br.ReadUInt16() -ne 0x5A4D) {
+      throw "$Path is not a valid PE binary (missing MZ signature)"
+    }
+    $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $peOffset = $br.ReadInt32()
+    $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+    if ($br.ReadUInt32() -ne 0x00004550) {
+      throw "$Path is not a valid PE binary (missing PE signature)"
+    }
+    $machine = $br.ReadUInt16()
+    if ($machine -ne $ExpectedPeMachine) {
+      throw ("Expected PE machine 0x{0:X4} for {1}, got 0x{2:X4}" -f $ExpectedPeMachine, $Path, $machine)
+    }
+    if ($RequireNativeNoClr) {
+      $fs.Seek($peOffset + 24, [System.IO.SeekOrigin]::Begin) | Out-Null
+      $optMagic = $br.ReadUInt16()
+      if ($optMagic -ne 0x020B) {
+        throw ("Expected PE32+ optional header (0x020B) for native launcher {0}, got 0x{1:X4}" -f $Path, $optMagic)
+      }
+      $fs.Seek($peOffset + 24 + 108, [System.IO.SeekOrigin]::Begin) | Out-Null
+      $numRvaAndSizes = $br.ReadUInt32()
+      if ($numRvaAndSizes -gt 14) {
+        $fs.Seek($peOffset + 24 + 112 + (14 * 8), [System.IO.SeekOrigin]::Begin) | Out-Null
+        $clrRva = $br.ReadUInt32()
+        $clrSize = $br.ReadUInt32()
+        if ($clrRva -ne 0 -or $clrSize -ne 0) {
+          throw "$Path contains a CLR runtime header (RVA=$clrRva, Size=$clrSize); expected a native binary without .NET Framework dependency"
+        }
+      }
+    }
+  } finally {
+    $fs.Dispose()
+  }
+}
+
+Assert-PeBinary -Path (Join-Path $OutDir "Quillore.exe") -ExpectedPeMachine $ExpectedMachine
+Assert-PeBinary -Path (Join-Path $OutDir "quillore-cli.exe") -ExpectedPeMachine $ExpectedMachine
+Assert-PeBinary -Path (Join-Path $OutDir "cli\quillore.exe") -ExpectedPeMachine $ExpectedMachine -RequireNativeNoClr
+
 foreach ($dll in @("coreclr.dll", "hostfxr.dll", "onnxruntime.dll")) {
   $matches = @(Get-ChildItem -Path $OutDir -Recurse -Filter $dll)
   if ($matches.Count -ne 1) {
     throw "Expected exactly 1 copy of $dll in $OutDir, found $($matches.Count): $($matches.FullName -join ', ')"
   }
+  Assert-PeBinary -Path $matches[0].FullName -ExpectedPeMachine $ExpectedMachine
 }
 
 Write-Host "3. Bundling WebApp/dist..."

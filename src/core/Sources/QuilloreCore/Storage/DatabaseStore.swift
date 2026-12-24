@@ -7,10 +7,10 @@ import GRDB
 /// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items` and
 /// `fts_chunks`, and `chunks.embedding`) and gates migrations with `PRAGMA user_version`.
 public final class DatabaseStore: Sendable {
-    /// Schema version 3 adds `cache_versions` and chunk/trash generation triggers so existing
-    /// vaults from Windows (`PRAGMA user_version = 1`) and macOS (`PRAGMA user_version = 2`)
-    /// migrate idempotently on open.
-    public static let schemaVersion: Int = 3
+    /// Schema version 3 adds `note_conflicts` and `idx_notes_sync_state` for SQLite-indexed
+    /// conflict counting. Schema version 4 adds `cache_versions` and chunk/trash generation
+    /// triggers so existing vaults from v1/v2/v3 migrate idempotently on open.
+    public static let schemaVersion: Int = 4
 
     public let path: URL
     private let databaseQueue: DatabaseQueue
@@ -264,6 +264,7 @@ public final class DatabaseStore: Sendable {
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_notes_parent ON notes(parent_item_key)",
+        "CREATE INDEX IF NOT EXISTS idx_notes_sync_state ON notes(sync_state)",
         """
         CREATE TABLE IF NOT EXISTS annotations (
             zotero_key TEXT PRIMARY KEY,
@@ -394,6 +395,14 @@ public final class DatabaseStore: Sendable {
             deleted INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (entity_type, entity_key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS note_conflicts (
+            item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+            file_name TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (item_key, file_name)
         )
         """,
     ]

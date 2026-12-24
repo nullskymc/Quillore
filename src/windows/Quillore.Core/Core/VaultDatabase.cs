@@ -147,7 +147,7 @@ public sealed class VaultDatabase : IDisposable
     public string ResolveSafeFigurePath(string? annKey) =>
         WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
 
-    private const int CurrentSchemaVersion = 1;
+    private const int CurrentSchemaVersion = 2;
 
     private void ApplySchema()
     {
@@ -372,6 +372,15 @@ CREATE TABLE IF NOT EXISTS pending_blob_deletes (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS note_conflicts (
+    item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+    file_name TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (item_key, file_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_notes_sync_state ON notes(sync_state);
+
 UPDATE attachments SET local_state = 'present' WHERE local_state = 'local';
 ";
             cmd.ExecuteNonQuery();
@@ -471,7 +480,28 @@ CREATE TABLE IF NOT EXISTS pending_blob_deletes (
             pbd.ExecuteNonQuery();
         }
 
+        if (version < 2)
+        {
+            using var tx = _conn.BeginTransaction();
+            using (var mig = _conn.CreateCommand())
+            {
+                mig.Transaction = tx;
+                mig.CommandText = @"
+CREATE TABLE IF NOT EXISTS note_conflicts (
+    item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+    file_name TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (item_key, file_name)
+);
+CREATE INDEX IF NOT EXISTS idx_notes_sync_state ON notes(sync_state);
+";
+                mig.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
         EnsureAttachmentIndexMetadataColumns();
+        EnsureNoteConflictsBackfill();
 
         using (var trg = _conn.CreateCommand())
         {
@@ -491,6 +521,77 @@ END;";
             setVer.CommandText = $"PRAGMA user_version = {CurrentSchemaVersion};";
             setVer.ExecuteNonQuery();
         }
+    }
+
+    private const string NoteConflictsBackfilledKey = "note_conflicts_backfilled";
+
+    private void EnsureNoteConflictsBackfill()
+    {
+        using (var checkCmd = _conn.CreateCommand())
+        {
+            checkCmd.CommandText = "SELECT value FROM sync_state WHERE key = $k";
+            checkCmd.Parameters.AddWithValue("$k", NoteConflictsBackfilledKey);
+            if (string.Equals(checkCmd.ExecuteScalar() as string, "1", StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
+
+        var items = new List<(string Key, string FolderRel)>();
+        using (var sel = _conn.CreateCommand())
+        {
+            sel.CommandText = "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                items.Add((r.GetString(0), r.IsDBNull(1) ? "" : r.GetString(1)));
+            }
+        }
+
+        var discovered = new List<(string ItemKey, string FileName, long UpdatedAt)>();
+        foreach (var (key, folderRel) in items)
+        {
+            if (string.IsNullOrWhiteSpace(folderRel)) continue;
+            string folderPath;
+            try { folderPath = ResolveSafePath(folderRel); }
+            catch { continue; }
+            if (!Directory.Exists(folderPath)) continue;
+
+            foreach (var file in Directory.GetFiles(folderPath, "notes.conflict-*.md"))
+            {
+                var fileName = Path.GetFileName(file);
+                var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
+                discovered.Add((key, fileName, mtime));
+            }
+        }
+
+        var nowMs = NowMs();
+        using var tx = _conn.BeginTransaction();
+        foreach (var (itemKey, fileName, updatedAt) in discovered)
+        {
+            using var ins = _conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = @"
+INSERT INTO note_conflicts (item_key, file_name, updated_at)
+VALUES ($ik, $fn, $t)
+ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at";
+            ins.Parameters.AddWithValue("$ik", itemKey);
+            ins.Parameters.AddWithValue("$fn", fileName);
+            ins.Parameters.AddWithValue("$t", updatedAt);
+            ins.ExecuteNonQuery();
+        }
+        using (var mark = _conn.CreateCommand())
+        {
+            mark.Transaction = tx;
+            mark.CommandText = @"
+INSERT INTO sync_state (key, value, updated_at)
+VALUES ($k, '1', $t)
+ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at";
+            mark.Parameters.AddWithValue("$k", NoteConflictsBackfilledKey);
+            mark.Parameters.AddWithValue("$t", nowMs);
+            mark.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     private void EnsureAttachmentIndexMetadataColumns()
@@ -2944,8 +3045,117 @@ SELECT
         return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
     }
 
-    public List<SyncConflictEntry> ListConflicts()
+    public int CountConflicts()
     {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT
+  (SELECT COUNT(*) FROM sync_outbox WHERE last_error LIKE 'conflict:%') +
+  (SELECT COUNT(*) FROM (
+     SELECT nc.item_key AS item_key
+     FROM note_conflicts nc
+     JOIN items i ON i.zotero_key = nc.item_key
+     WHERE i.trashed_at IS NULL
+     UNION
+     SELECT n.parent_item_key AS item_key
+     FROM notes n
+     JOIN items i ON i.zotero_key = n.parent_item_key
+     WHERE n.sync_state = 'conflict'
+       AND i.trashed_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM sync_outbox o
+         WHERE o.entity_type = 'note' AND o.entity_key = n.zotero_key AND o.last_error LIKE 'conflict:%'
+       )
+  ))";
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+    }
+
+    public void ReconcileNoteConflicts()
+    {
+        var items = new List<(string Key, string FolderRel)>();
+        using (var conn = OpenReadConnection())
+        using (var sel = conn.CreateCommand())
+        {
+            sel.CommandText = "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                items.Add((r.GetString(0), r.IsDBNull(1) ? "" : r.GetString(1)));
+            }
+        }
+
+        var onDisk = new Dictionary<(string ItemKey, string FileName), long>();
+        foreach (var (key, folderRel) in items)
+        {
+            if (string.IsNullOrWhiteSpace(folderRel)) continue;
+            string folderPath;
+            try { folderPath = ResolveSafePath(folderRel); }
+            catch { continue; }
+            if (!Directory.Exists(folderPath)) continue;
+
+            foreach (var file in Directory.GetFiles(folderPath, "notes.conflict-*.md"))
+            {
+                var fileName = Path.GetFileName(file);
+                var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
+                onDisk[(key, fileName)] = mtime;
+            }
+        }
+
+        lock (_lock)
+        {
+            var existing = new HashSet<(string ItemKey, string FileName)>();
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT item_key, file_name FROM note_conflicts";
+                using var r = sel.ExecuteReader();
+                while (r.Read())
+                {
+                    existing.Add((r.GetString(0), r.GetString(1)));
+                }
+            }
+
+            var toDelete = existing.Where(k => !onDisk.ContainsKey(k)).ToList();
+            var toUpsert = onDisk.Where(kv => !existing.Contains(kv.Key)).ToList();
+            if (toDelete.Count == 0 && toUpsert.Count == 0)
+            {
+                return;
+            }
+
+            using var tx = _conn.BeginTransaction();
+            foreach (var (itemKey, fileName) in toDelete)
+            {
+                using var del = _conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM note_conflicts WHERE item_key = $ik AND file_name = $fn";
+                del.Parameters.AddWithValue("$ik", itemKey);
+                del.Parameters.AddWithValue("$fn", fileName);
+                del.ExecuteNonQuery();
+            }
+            foreach (var ((itemKey, fileName), updatedAt) in toUpsert)
+            {
+                using var ins = _conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = @"
+INSERT INTO note_conflicts (item_key, file_name, updated_at)
+VALUES ($ik, $fn, $t)
+ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at";
+                ins.Parameters.AddWithValue("$ik", itemKey);
+                ins.Parameters.AddWithValue("$fn", fileName);
+                ins.Parameters.AddWithValue("$t", updatedAt);
+                ins.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public List<SyncConflictEntry> ListConflicts(bool reconcile = false)
+    {
+        if (reconcile)
+        {
+            ReconcileNoteConflicts();
+        }
+
         var entries = new List<SyncConflictEntry>();
         using var conn = OpenReadConnection();
 
@@ -2981,10 +3191,45 @@ ORDER BY id ASC";
             }
         }
 
-        var itemFolders = new List<(string Key, string Title, string FolderRel, bool HasConflictFlag)>();
+        var indexedByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
+SELECT nc.item_key, nc.file_name
+FROM note_conflicts nc
+JOIN items i ON i.zotero_key = nc.item_key
+WHERE i.trashed_at IS NULL
+ORDER BY nc.item_key ASC, nc.file_name DESC";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var ik = r.GetString(0);
+                var fn = r.GetString(1);
+                if (!indexedByItem.TryGetValue(ik, out var list))
+                {
+                    list = new List<string>();
+                    indexedByItem[ik] = list;
+                }
+                list.Add(fn);
+            }
+        }
+
+        var candidateItems = new List<(string Key, string Title, string FolderRel, bool HasConflictFlag)>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
+WITH candidate_keys(item_key) AS (
+    SELECT nc.item_key
+    FROM note_conflicts nc
+    UNION
+    SELECT n.parent_item_key
+    FROM notes n
+    WHERE n.sync_state = 'conflict'
+      AND NOT EXISTS (
+        SELECT 1 FROM sync_outbox o
+        WHERE o.entity_type = 'note' AND o.entity_key = n.zotero_key AND o.last_error LIKE 'conflict:%'
+      )
+)
 SELECT i.zotero_key, i.title, i.folder_rel_path,
        EXISTS(
          SELECT 1 FROM notes n
@@ -2995,13 +3240,14 @@ SELECT i.zotero_key, i.title, i.folder_rel_path,
              WHERE o.entity_type = 'note' AND o.entity_key = n.zotero_key AND o.last_error LIKE 'conflict:%'
            )
        ) AS has_flag
-FROM items i
+FROM candidate_keys ck
+JOIN items i ON i.zotero_key = ck.item_key
 WHERE i.trashed_at IS NULL
 ORDER BY i.zotero_key";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
-                itemFolders.Add((
+                candidateItems.Add((
                     r.GetString(0),
                     r.IsDBNull(1) ? "" : r.GetString(1),
                     r.IsDBNull(2) ? "" : r.GetString(2),
@@ -3009,7 +3255,10 @@ ORDER BY i.zotero_key";
             }
         }
 
-        foreach (var item in itemFolders)
+        var staleRows = new List<(string ItemKey, string FileName)>();
+        var discoveredRows = new List<(string ItemKey, string FileName, long UpdatedAt)>();
+
+        foreach (var item in candidateItems)
         {
             string? folderPath = null;
             if (!string.IsNullOrWhiteSpace(item.FolderRel))
@@ -3017,24 +3266,71 @@ ORDER BY i.zotero_key";
                 try { folderPath = ResolveSafePath(item.FolderRel); } catch { }
             }
 
-            string[] conflictFiles = Array.Empty<string>();
-            if (folderPath is not null && Directory.Exists(folderPath))
+            var existingFiles = new List<(string FileName, string FullPath)>();
+            if (indexedByItem.TryGetValue(item.Key, out var indexedFiles))
             {
-                conflictFiles = Directory.GetFiles(folderPath, "notes.conflict-*.md")
-                    .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
-                    .ToArray();
+                foreach (var fn in indexedFiles)
+                {
+                    if (folderPath is null
+                        || string.IsNullOrWhiteSpace(fn)
+                        || !fn.StartsWith("notes.conflict-", StringComparison.Ordinal)
+                        || !fn.EndsWith(".md", StringComparison.Ordinal)
+                        || fn.IndexOfAny(new[] { '/', '\\' }) >= 0)
+                    {
+                        staleRows.Add((item.Key, fn));
+                        continue;
+                    }
+
+                    string fullPath;
+                    try { fullPath = ResolveSafePath(Path.Combine(item.FolderRel, fn)); }
+                    catch
+                    {
+                        staleRows.Add((item.Key, fn));
+                        continue;
+                    }
+
+                    if (File.Exists(fullPath))
+                    {
+                        existingFiles.Add((fn, fullPath));
+                    }
+                    else
+                    {
+                        staleRows.Add((item.Key, fn));
+                    }
+                }
             }
 
-            if (conflictFiles.Length == 0 && !item.HasConflictFlag) continue;
+            if (existingFiles.Count == 0 && item.HasConflictFlag && folderPath is not null && Directory.Exists(folderPath))
+            {
+                foreach (var file in Directory.GetFiles(folderPath, "notes.conflict-*.md")
+                    .OrderByDescending(Path.GetFileName, StringComparer.Ordinal))
+                {
+                    var fn = Path.GetFileName(file);
+                    existingFiles.Add((fn, file));
+                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
+                    discoveredRows.Add((item.Key, fn, mtime));
+                }
+            }
+
+            if (existingFiles.Count == 0 && !item.HasConflictFlag) continue;
 
             var localMarkdown = LoadLocalNotesMarkdown(conn, item.Key, folderPath);
-            if (conflictFiles.Length > 0)
+            if (existingFiles.Count > 0)
             {
-                var file = conflictFiles[0];
-                var fileName = Path.GetFileName(file);
-                var rawRemote = File.ReadAllText(file);
+                var (fileName, filePath) = existingFiles[0];
+                string rawRemote;
+                long mtime;
+                try
+                {
+                    rawRemote = File.ReadAllText(filePath);
+                    mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(filePath)).ToUnixTimeSeconds();
+                }
+                catch (IOException)
+                {
+                    staleRows.Add((item.Key, fileName));
+                    continue;
+                }
                 var remoteMarkdown = StripConflictBanner(rawRemote);
-                var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
                 entries.Add(new SyncConflictEntry(
                     id: $"note:{item.Key}:{fileName}",
                     kind: "note",
@@ -3060,6 +3356,37 @@ ORDER BY i.zotero_key";
                     localContent: localMarkdown,
                     remoteContent: localMarkdown,
                     updatedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+            }
+        }
+
+        if (staleRows.Count > 0 || discoveredRows.Count > 0)
+        {
+            lock (_lock)
+            {
+                using var tx = _conn.BeginTransaction();
+                foreach (var (itemKey, fileName) in staleRows)
+                {
+                    using var del = _conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM note_conflicts WHERE item_key = $ik AND file_name = $fn";
+                    del.Parameters.AddWithValue("$ik", itemKey);
+                    del.Parameters.AddWithValue("$fn", fileName);
+                    del.ExecuteNonQuery();
+                }
+                foreach (var (itemKey, fileName, updatedAt) in discoveredRows)
+                {
+                    using var ins = _conn.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = @"
+INSERT INTO note_conflicts (item_key, file_name, updated_at)
+VALUES ($ik, $fn, $t)
+ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at";
+                    ins.Parameters.AddWithValue("$ik", itemKey);
+                    ins.Parameters.AddWithValue("$fn", fileName);
+                    ins.Parameters.AddWithValue("$t", updatedAt);
+                    ins.ExecuteNonQuery();
+                }
+                tx.Commit();
             }
         }
 
@@ -3312,6 +3639,22 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
                 upd.Parameters.AddWithValue("$t", now);
                 upd.Parameters.AddWithValue("$k", itemKey);
                 upd.ExecuteNonQuery();
+            }
+            using (var delConflict = _conn.CreateCommand())
+            {
+                delConflict.Transaction = tx;
+                if (!string.IsNullOrEmpty(fileName))
+                {
+                    delConflict.CommandText = "DELETE FROM note_conflicts WHERE item_key = $k AND file_name = $fn";
+                    delConflict.Parameters.AddWithValue("$k", itemKey);
+                    delConflict.Parameters.AddWithValue("$fn", fileName);
+                }
+                else
+                {
+                    delConflict.CommandText = "DELETE FROM note_conflicts WHERE item_key = $k";
+                    delConflict.Parameters.AddWithValue("$k", itemKey);
+                }
+                delConflict.ExecuteNonQuery();
             }
             RefreshFtsItem(tx, itemKey);
             tx.Commit();

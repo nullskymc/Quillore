@@ -191,6 +191,7 @@ PRAGMA user_version = 0;
         [
             "idx_attachments_parent",
             "idx_notes_parent",
+            "idx_notes_sync_state",
             "idx_annotations_attachment",
             "idx_annotations_parent",
             "idx_collection_items_item",
@@ -204,7 +205,7 @@ PRAGMA user_version = 0;
             {
                 using var verCmd = db.Connection.CreateCommand();
                 verCmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(1L, Convert.ToInt64(verCmd.ExecuteScalar()));
+                Assert.Equal(2L, Convert.ToInt64(verCmd.ExecuteScalar()));
 
                 using var idxCmd = db.Connection.CreateCommand();
                 idxCmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'index';";
@@ -233,11 +234,11 @@ PRAGMA user_version = 0;
             {
                 using var verCmd = reopened.Connection.CreateCommand();
                 verCmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(1L, Convert.ToInt64(verCmd.ExecuteScalar()));
+                Assert.Equal(2L, Convert.ToInt64(verCmd.ExecuteScalar()));
 
                 // Simulate a future schema version and ensure reopening does not downgrade it.
                 using var bumpCmd = reopened.Connection.CreateCommand();
-                bumpCmd.CommandText = "PRAGMA user_version = 2;";
+                bumpCmd.CommandText = "PRAGMA user_version = 3;";
                 bumpCmd.ExecuteNonQuery();
             }
         }
@@ -248,7 +249,7 @@ PRAGMA user_version = 0;
             {
                 using var verCmd = futureReopened.Connection.CreateCommand();
                 verCmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(2L, Convert.ToInt64(verCmd.ExecuteScalar()));
+                Assert.Equal(3L, Convert.ToInt64(verCmd.ExecuteScalar()));
             }
         }
     }
@@ -988,5 +989,122 @@ VALUES ($k, 'journalArticle', $t, '[]', $y, $f, $now, $now)";
         Assert.Equal(1, rects.GetArrayLength());
         Assert.Equal(10, rects[0][0].GetInt32());
         Assert.Equal(40, rects[0][3].GetInt32());
+    }
+
+    [Fact]
+    public void NoteConflicts_BackfillsPreExistingFilesOnUpgrade_AndCountsWithoutDiskScan()
+    {
+        var vaultDir = NewVaultDir("note-conflicts-backfill");
+        string itemKey;
+        string folderPath;
+
+        using (var db = new VaultDatabase(vaultDir))
+        {
+            using var itemDoc = JsonDocument.Parse("""{"title":"Upgraded Conflict Paper","kind":"journalArticle"}""");
+            itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+            folderPath = db.ResolveSafePath(db.GetItemFolderRelPath(itemKey)!);
+            Directory.CreateDirectory(folderPath);
+            File.WriteAllText(
+                Path.Combine(folderPath, "notes.conflict-20260101.md"),
+                "<!-- quillore-conflict: remote -->\nPre-upgrade remote note");
+
+            // Simulate a pre-upgrade vault where the backfill has not run yet and note_conflicts is empty.
+            lock (db.SyncRoot)
+            {
+                using var resetCmd = db.Connection.CreateCommand();
+                resetCmd.CommandText = @"
+DELETE FROM note_conflicts;
+DELETE FROM sync_state WHERE key = 'note_conflicts_backfilled';
+PRAGMA user_version = 1;";
+                resetCmd.ExecuteNonQuery();
+            }
+        }
+
+        // Re-opening upgrades the schema and runs the one-time backfill.
+        using (var upgraded = new VaultDatabase(vaultDir))
+        {
+            Assert.Equal("1", upgraded.GetSyncState("note_conflicts_backfilled"));
+            Assert.Equal(1, upgraded.CountConflicts());
+
+            var listed = upgraded.ListConflicts();
+            Assert.Single(listed);
+            Assert.Equal($"note:{itemKey}:notes.conflict-20260101.md", listed[0].id);
+            Assert.Equal("Pre-upgrade remote note", listed[0].remoteContent);
+
+            // Create a second non-conflicted item and drop an unindexed conflict file on disk.
+            // CountConflicts() and ListConflicts(reconcile: false) must NOT scan non-conflicted folders.
+            using var secondDoc = JsonDocument.Parse("""{"title":"Unindexed Paper","kind":"journalArticle"}""");
+            var secondKey = GetStringProp(upgraded.CreateItem(secondDoc.RootElement), "key");
+            var secondFolder = upgraded.ResolveSafePath(upgraded.GetItemFolderRelPath(secondKey)!);
+            Directory.CreateDirectory(secondFolder);
+            File.WriteAllText(
+                Path.Combine(secondFolder, "notes.conflict-20260202.md"),
+                "<!-- quillore-conflict: remote -->\nExternally added conflict");
+
+            Assert.Equal(1, upgraded.CountConflicts());
+            Assert.Single(upgraded.ListConflicts(reconcile: false));
+
+            // Lazy reconciliation discovers the externally added conflict file and updates SQLite.
+            var reconciled = upgraded.ListConflicts(reconcile: true);
+            Assert.Equal(2, reconciled.Count);
+            Assert.Equal(2, upgraded.CountConflicts());
+        }
+    }
+
+    [Fact]
+    public void NoteConflicts_PrunesStaleRowsWhenFileDeletedExternally_AndResolvesCleanly()
+    {
+        using var db = new VaultDatabase(NewVaultDir("note-conflicts-prune"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Prune Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+        var folderPath = db.ResolveSafePath(db.GetItemFolderRelPath(itemKey)!);
+        Directory.CreateDirectory(folderPath);
+
+        var file1 = "notes.conflict-20260101.md";
+        var file2 = "notes.conflict-20260102.md";
+        var path1 = Path.Combine(folderPath, file1);
+        var path2 = Path.Combine(folderPath, file2);
+        File.WriteAllText(path1, "Remote 1");
+        File.WriteAllText(path2, "Remote 2");
+
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = @"
+INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES ($k, $f1, 100), ($k, $f2, 200);";
+            ins.Parameters.AddWithValue("$k", itemKey);
+            ins.Parameters.AddWithValue("$f1", file1);
+            ins.Parameters.AddWithValue("$f2", file2);
+            ins.ExecuteNonQuery();
+        }
+
+        Assert.Equal(1, db.CountConflicts());
+
+        // Manually delete file2 on disk; ListConflicts must prune the stale row without crashing and surface file1.
+        File.Delete(path2);
+        var afterDeleteOne = db.ListConflicts();
+        Assert.Single(afterDeleteOne);
+        Assert.Equal($"note:{itemKey}:{file1}", afterDeleteOne[0].id);
+
+        // Manually delete file1 on disk as well; ListConflicts prunes the last stale row.
+        File.Delete(path1);
+        Assert.Empty(db.ListConflicts());
+        Assert.Equal(0, db.CountConflicts());
+
+        // Verify ResolveConflict also removes note_conflicts rows.
+        File.WriteAllText(path1, "Remote again");
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = "INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES ($k, $f1, 300);";
+            ins.Parameters.AddWithValue("$k", itemKey);
+            ins.Parameters.AddWithValue("$f1", file1);
+            ins.ExecuteNonQuery();
+        }
+        Assert.Equal(1, db.CountConflicts());
+        db.ResolveConflict($"note:{itemKey}:{file1}", "keepLocal", null);
+        Assert.Equal(0, db.CountConflicts());
+        Assert.False(File.Exists(path1));
     }
 }

@@ -1,4 +1,4 @@
-import type { TargetedEvent } from "preact"
+import { Fragment, type TargetedEvent } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openAddItemModal, showEditToast } from "../edit-state"
@@ -87,7 +87,7 @@ function paletteOptionId(entry: PaletteEntry): string {
     : `palette-option-paper-${entry.item.key}`
 }
 
-const PALETTE_LISTBOX_ID = "command-palette-results"
+const PALETTE_RESULTS_ID = "command-palette-results"
 
 export function CommandPalette() {
   const open = commandPaletteOpen.value
@@ -253,6 +253,7 @@ export function CommandPalette() {
   const safeActiveIndex = Math.min(activeIndex, Math.max(0, entries.length - 1))
   const activeEntry = entries[safeActiveIndex]
   const activeOptionId = activeEntry ? paletteOptionId(activeEntry) : undefined
+  const showGrid = !error && entries.length > 0
 
   useEffect(() => {
     setActiveIndex(0)
@@ -340,10 +341,11 @@ export function CommandPalette() {
             ref={inputRef}
             type="text"
             role="combobox"
+            aria-haspopup="grid"
             aria-autocomplete="list"
-            aria-controls={PALETTE_LISTBOX_ID}
-            aria-expanded={entries.length > 0}
-            aria-activedescendant={activeOptionId}
+            aria-controls={showGrid ? PALETTE_RESULTS_ID : undefined}
+            aria-expanded={showGrid}
+            aria-activedescendant={showGrid ? activeOptionId : undefined}
             className="palette-input"
             aria-label={t("commandPaletteSearchLabel")}
             placeholder={t("commandPalettePlaceholder")}
@@ -372,13 +374,7 @@ export function CommandPalette() {
           ) : null}
         </div>
 
-        <div
-          id={PALETTE_LISTBOX_ID}
-          className="palette-results scroll"
-          role="listbox"
-          aria-label={t("commandPaletteAria")}
-          ref={listRef}
-        >
+        <div className="palette-results scroll" ref={listRef}>
           {loading && entries.length === 0 ? (
             <div className="palette-empty" role="status">{t("commandPaletteSearching")}</div>
           ) : error ? (
@@ -386,109 +382,125 @@ export function CommandPalette() {
           ) : entries.length === 0 ? (
             <div className="palette-empty" role="status">{t("commandPaletteNoResults")}</div>
           ) : (
-            entries.map((entry, index) => {
-              const isActive = index === safeActiveIndex
-              const rowId = paletteOptionId(entry)
-              const prevKind = index > 0 ? entries[index - 1]?.kind : null
-              const showSection =
-                !trimmed && entry.kind !== prevKind
-                  ? entry.kind === "paper"
-                    ? t("commandPalettePapers")
-                    : t("commandPaletteQuickActions")
-                  : null
+            <div
+              id={PALETTE_RESULTS_ID}
+              role="grid"
+              aria-label={t("commandPaletteAria")}
+            >
+              {entries.map((entry, index) => {
+                const isActive = index === safeActiveIndex
+                const rowId = paletteOptionId(entry)
+                const prevKind = index > 0 ? entries[index - 1]?.kind : null
+                const showSection =
+                  !trimmed && entry.kind !== prevKind
+                    ? entry.kind === "paper"
+                      ? t("commandPalettePapers")
+                      : t("commandPaletteQuickActions")
+                    : null
 
-              if (entry.kind === "action") {
+                if (entry.kind === "action") {
+                  return (
+                    <Fragment key={`action-${entry.action.id}`}>
+                      {showSection ? (
+                        <div role="row">
+                          <div className="palette-section" role="rowheader">
+                            {showSection}
+                          </div>
+                        </div>
+                      ) : null}
+                      <div
+                        id={rowId}
+                        role="row"
+                        aria-selected={isActive}
+                        data-palette-index={index}
+                        className={isActive ? "palette-row-wrapper active" : "palette-row-wrapper"}
+                        onMouseMove={(event) => handleRowPointerMove(event, index)}
+                      >
+                        <div
+                          role="gridcell"
+                          className="palette-row"
+                          onClick={() => executeEntry(entry, false)}
+                        >
+                          <span className="palette-row-icon">
+                            <ActionGlyph kind={entry.action.icon} />
+                          </span>
+                          <span className="palette-row-body">
+                            <span className="palette-row-title">{entry.action.label}</span>
+                          </span>
+                          {entry.action.shortcut ? <kbd className="palette-kbd">{entry.action.shortcut}</kbd> : null}
+                        </div>
+                      </div>
+                    </Fragment>
+                  )
+                }
+
+                const { item, hit } = entry
+                const meta = [authorShort(item.authors), item.year > 0 ? String(item.year) : "", item.venue].filter(Boolean).join(" · ")
+                const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
+                const passages = hit?.passages ? hit.passages.filter((p) => p.page !== null).slice(0, 4) : []
+
                 return (
-                  <div key={`action-${entry.action.id}`} role="none">
+                  <Fragment key={`paper-${item.key}`}>
                     {showSection ? (
-                      <div className="palette-section" role="presentation">
-                        {showSection}
+                      <div role="row">
+                        <div className="palette-section" role="rowheader">
+                          {showSection}
+                        </div>
                       </div>
                     ) : null}
                     <div
                       id={rowId}
-                      role="option"
+                      role="row"
                       aria-selected={isActive}
                       data-palette-index={index}
-                      className={isActive ? "palette-row active" : "palette-row"}
+                      className={isActive ? "palette-row-wrapper active" : "palette-row-wrapper"}
                       onMouseMove={(event) => handleRowPointerMove(event, index)}
-                      onClick={() => executeEntry(entry, false)}
                     >
-                      <span className="palette-row-icon">
-                        <ActionGlyph kind={entry.action.icon} />
-                      </span>
-                      <span className="palette-row-body">
-                        <span className="palette-row-title">{entry.action.label}</span>
-                      </span>
-                      {entry.action.shortcut ? <kbd className="palette-kbd">{entry.action.shortcut}</kbd> : null}
-                    </div>
-                  </div>
-                )
-              }
-
-              const { item, hit } = entry
-              const meta = [authorShort(item.authors), item.year > 0 ? String(item.year) : "", item.venue].filter(Boolean).join(" · ")
-              const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
-              const passages = hit?.passages ? hit.passages.filter((p) => p.page !== null).slice(0, 4) : []
-
-              return (
-                <div key={`paper-${item.key}`} role="none">
-                  {showSection ? (
-                    <div className="palette-section" role="presentation">
-                      {showSection}
-                    </div>
-                  ) : null}
-                  <div
-                    className={isActive ? "palette-row-wrapper active" : "palette-row-wrapper"}
-                    onMouseMove={(event) => handleRowPointerMove(event, index)}
-                  >
-                    <div
-                      id={rowId}
-                      role="option"
-                      aria-selected={isActive}
-                      data-palette-index={index}
-                      className="palette-row"
-                      onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
-                    >
-                      <span className="palette-row-icon">
-                        <DocIcon size={14} />
-                      </span>
-                      <span className="palette-row-body">
-                        <span className="palette-row-head">
-                          <span className="palette-row-title">{item.title}</span>
-                          {passages.length === 0 && hit?.page ? (
-                            <span className="row-page">p.{hit.page}</span>
+                      <div
+                        role="gridcell"
+                        className="palette-row"
+                        onClick={(event) => executeEntry(entry, event.metaKey || event.ctrlKey)}
+                      >
+                        <span className="palette-row-icon">
+                          <DocIcon size={14} />
+                        </span>
+                        <span className="palette-row-body">
+                          <span className="palette-row-head">
+                            <span className="palette-row-title">{item.title}</span>
+                            {passages.length === 0 && hit?.page ? (
+                              <span className="row-page">p.{hit.page}</span>
+                            ) : null}
+                          </span>
+                          {meta ? <span className="palette-row-meta">{meta}</span> : null}
+                          {hasSnippet && hit?.snippet ? (
+                            <span className="palette-row-snippet">{renderSnippet(hit.snippet, parsedQuery.queryText || trimmed)}</span>
                           ) : null}
                         </span>
-                        {meta ? <span className="palette-row-meta">{meta}</span> : null}
-                        {hasSnippet && hit?.snippet ? (
-                          <span className="palette-row-snippet">{renderSnippet(hit.snippet, parsedQuery.queryText || trimmed)}</span>
-                        ) : null}
-                      </span>
-                    </div>
-                    {passages.length > 0 && hit ? (
-                      <div className="palette-passages">
-                        {passages.map((passage, pIdx) => (
-                          <button
-                            key={`${passage.page}-${pIdx}`}
-                            type="button"
-                            className="palette-page-pill"
-                            title={passage.text}
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              close()
-                              openSearchHit(hit, passage.page)
-                            }}
-                          >
-                            p.{passage.page}
-                          </button>
-                        ))}
                       </div>
-                    ) : null}
-                  </div>
-                </div>
-              )
-            })
+                      {passages.length > 0 && hit ? (
+                        <div role="gridcell" className="palette-passages">
+                          {passages.map((passage, pIdx) => (
+                            <button
+                              key={`${passage.page}-${pIdx}`}
+                              type="button"
+                              className="palette-page-pill"
+                              title={passage.text}
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                close()
+                                openSearchHit(hit, passage.page)
+                              }}
+                            >
+                              p.{passage.page}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  </Fragment>
+                )
+              })}
+            </div>
           )}
         </div>
 
@@ -499,7 +511,9 @@ export function CommandPalette() {
           <span className="palette-hint">
             <kbd>Esc</kbd> {t("commandPaletteHintClose")}
           </span>
-          {loading && entries.length > 0 ? <span className="palette-status">{t("searching")}</span> : null}
+          <span className="palette-status" role="status" aria-live="polite">
+            {loading && entries.length > 0 ? t("searching") : ""}
+          </span>
         </footer>
     </ModalDialog>
   )

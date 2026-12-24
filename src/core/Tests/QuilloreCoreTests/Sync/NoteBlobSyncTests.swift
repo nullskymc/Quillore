@@ -139,6 +139,11 @@ struct NoteBlobSyncTests {
         let keptB = try storeB.storedNotes(itemKey: "ITEM0001")
         #expect(keptB.first { $0.key == "ZZZZ0001" }?.markdown.contains("LocalKeptText") == true)
         #expect(keptB.first { $0.key == "ZZZZ0001" }?.syncState == "conflict")
+        let indexedConflicts = try storeB.database.read { db in
+            try String.fetchAll(db, sql: "SELECT file_name FROM note_conflicts WHERE item_key = ?", arguments: ["ITEM0001"])
+        }
+        #expect(indexedConflicts == ["notes.conflict-20150830T123600Z.md"])
+        #expect(SyncConflictResolver.count(vaultRoot: vaultB) == 1)
 
         // 7. Local delete deletes remote; remote delete propagates to B
         try insertItem(storeA, key: "ITEM0002", title: "Delete Test")
