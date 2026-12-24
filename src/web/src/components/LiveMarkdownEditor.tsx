@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
-import { Compartment } from "@codemirror/state"
+import { Compartment, type Extension } from "@codemirror/state"
 import { EditorView, ViewPlugin, keymap, placeholder as cmPlaceholder, type ViewUpdate } from "@codemirror/view"
 import type { Ref } from "preact"
 import { useEffect, useImperativeHandle, useRef } from "preact/hooks"
@@ -39,6 +39,20 @@ export function buildEditorContentAttributes(
     }
   }
   return attrs
+}
+
+export function buildEditorContentExtensions(
+  ariaLabel: string,
+  comboboxProps?: LiveEditorComboboxProps | null,
+  placeholderText?: string,
+): Extension[] {
+  const extensions: Extension[] = [
+    EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
+  ]
+  if (placeholderText && !comboboxProps?.expanded) {
+    extensions.push(cmPlaceholder(placeholderText))
+  }
+  return extensions
 }
 
 export function LiveMarkdownEditor({
@@ -148,9 +162,8 @@ export function LiveMarkdownEditor({
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
         contentAttrsCompartment.of(
-          EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
+          buildEditorContentExtensions(ariaLabel, comboboxProps, placeholderText),
         ),
-        placeholderText ? cmPlaceholder(placeholderText) : [],
         engine.createStateField(),
         listener,
         domHandlers,
@@ -180,7 +193,7 @@ export function LiveMarkdownEditor({
     if (!view || !compartment) return
     view.dispatch({
       effects: compartment.reconfigure(
-        EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
+        buildEditorContentExtensions(ariaLabel, comboboxProps, placeholderText),
       ),
     })
     if (comboboxProps?.expanded) {
@@ -194,6 +207,7 @@ export function LiveMarkdownEditor({
     comboboxProps?.controlsId,
     comboboxProps?.activeDescendantId,
     comboboxProps?.autocomplete,
+    placeholderText,
   ])
 
   // Sync external document updates without disturbing IME composition

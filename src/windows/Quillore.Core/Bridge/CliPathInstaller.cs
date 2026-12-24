@@ -34,6 +34,42 @@ public static class CliPathInstaller
     private const uint WmSettingChange = 0x001A;
     private const uint SmtoAbortIfHung = 0x0002;
 
+    public const string ProtocolScheme = QuilloreDeepLink.Scheme;
+    public const string ProtocolRegistrySubKey = @"Software\Classes\quillore";
+    public const string ProtocolDescription = "URL:Quillore Protocol";
+
+    public interface IProtocolRegistryStore
+    {
+        void SetValue(string subKeyPath, string? valueName, string value);
+        string? GetValue(string subKeyPath, string? valueName);
+        void DeleteSubKeyTree(string subKeyPath);
+    }
+
+    private sealed class WindowsCurrentUserRegistryStore : IProtocolRegistryStore
+    {
+        public static readonly WindowsCurrentUserRegistryStore Instance = new();
+
+        public void SetValue(string subKeyPath, string? valueName, string value)
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            using var key = Registry.CurrentUser.CreateSubKey(subKeyPath, writable: true);
+            key.SetValue(valueName ?? "", value, RegistryValueKind.String);
+        }
+
+        public string? GetValue(string subKeyPath, string? valueName)
+        {
+            if (!OperatingSystem.IsWindows()) return null;
+            using var key = Registry.CurrentUser.OpenSubKey(subKeyPath, writable: false);
+            return key?.GetValue(valueName ?? "") as string;
+        }
+
+        public void DeleteSubKeyTree(string subKeyPath)
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            Registry.CurrentUser.DeleteSubKeyTree(subKeyPath, throwOnMissingSubKey: false);
+        }
+    }
+
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessageTimeoutW(
         IntPtr hWnd,
@@ -49,6 +85,68 @@ public static class CliPathInstaller
 
     public static string GetBundledCliPath() =>
         Path.Combine(GetBundledCliDir(), "quillore.exe");
+
+    public static string GetBundledAppPath() =>
+        Path.Combine(AppContext.BaseDirectory, "Quillore.exe");
+
+    public static string BuildProtocolCommand(string appExePath) =>
+        $"\"{Path.GetFullPath(appExePath)}\" \"%1\"";
+
+    public static string BuildProtocolIcon(string appExePath) =>
+        $"\"{Path.GetFullPath(appExePath)}\",0";
+
+    /// <summary>
+    /// Registers the per-user <c>quillore://</c> URI protocol under
+    /// <c>HKCU\Software\Classes\quillore</c> (no administrator privileges required).
+    /// </summary>
+    public static void RegisterProtocol(string? appExePath = null, IProtocolRegistryStore? registryStore = null)
+    {
+        var resolvedApp = string.IsNullOrWhiteSpace(appExePath) ? GetBundledAppPath() : appExePath;
+        var fullAppPath = Path.GetFullPath(resolvedApp);
+        var store = registryStore ?? WindowsCurrentUserRegistryStore.Instance;
+
+        store.SetValue(ProtocolRegistrySubKey, "", ProtocolDescription);
+        store.SetValue(ProtocolRegistrySubKey, "URL Protocol", "");
+        store.SetValue($@"{ProtocolRegistrySubKey}\DefaultIcon", "", BuildProtocolIcon(fullAppPath));
+        store.SetValue($@"{ProtocolRegistrySubKey}\shell\open\command", "", BuildProtocolCommand(fullAppPath));
+    }
+
+    public static bool TryRegisterProtocol(string? appExePath = null, IProtocolRegistryStore? registryStore = null)
+    {
+        try
+        {
+            var resolvedApp = string.IsNullOrWhiteSpace(appExePath) ? GetBundledAppPath() : appExePath;
+            if (registryStore is null && !OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+            if (registryStore is null && !File.Exists(resolvedApp))
+            {
+                return false;
+            }
+            RegisterProtocol(resolvedApp, registryStore);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void UnregisterProtocol(IProtocolRegistryStore? registryStore = null)
+    {
+        var store = registryStore ?? WindowsCurrentUserRegistryStore.Instance;
+        store.DeleteSubKeyTree(ProtocolRegistrySubKey);
+    }
+
+    public static bool IsProtocolRegistered(string? appExePath = null, IProtocolRegistryStore? registryStore = null)
+    {
+        var store = registryStore ?? WindowsCurrentUserRegistryStore.Instance;
+        var command = store.GetValue($@"{ProtocolRegistrySubKey}\shell\open\command", "");
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        if (string.IsNullOrWhiteSpace(appExePath)) return true;
+        return string.Equals(command.Trim(), BuildProtocolCommand(appExePath), StringComparison.OrdinalIgnoreCase);
+    }
 
     public static CliPathStatus GetStatus()
     {
@@ -141,6 +239,7 @@ public static class CliPathInstaller
         var newPath = ValidateAndBuildInstalledPath(rawMachinePath, rawUserPath, cliDir, force);
 
         WriteUserPath(newPath);
+        TryRegisterProtocol();
         BroadcastEnvironmentChange();
         return GetStatus();
     }
@@ -182,6 +281,7 @@ public static class CliPathInstaller
         var newPath = BuildUninstalledPath(rawUserPath, cliDir);
 
         WriteUserPath(newPath);
+        try { UnregisterProtocol(); } catch { }
         BroadcastEnvironmentChange();
         return GetStatus();
     }

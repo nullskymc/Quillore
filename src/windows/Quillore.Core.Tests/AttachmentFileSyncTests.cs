@@ -32,9 +32,12 @@ public sealed class AttachmentFileSyncTests : IDisposable
         public string BackendKind { get; }
         public ConcurrentDictionary<string, byte[]> Objects { get; } = new(StringComparer.Ordinal);
         public ConcurrentQueue<string> Operations { get; } = new();
+        public ConcurrentQueue<(string Operation, string ObjectKey, string? ProviderId)> ProviderCalls { get; } = new();
         public TimeSpan PutDelay { get; set; } = TimeSpan.Zero;
         public Func<string, bool>? FailPutPredicate { get; set; }
         public Func<string, bool>? FailDeletePredicate { get; set; }
+        public bool OmitProviderId { get; set; }
+        public bool SuppressStat { get; set; }
 
         private int _inFlight;
         private int _maxInFlight;
@@ -58,14 +61,15 @@ public sealed class AttachmentFileSyncTests : IDisposable
         public Task<BlobDescriptor?> StatAsync(string objectKey, string? providerId, CancellationToken ct = default)
         {
             Operations.Enqueue($"stat:{objectKey}");
-            if (!Objects.TryGetValue(objectKey, out var bytes))
+            ProviderCalls.Enqueue(("stat", objectKey, providerId));
+            if (SuppressStat || !Objects.TryGetValue(objectKey, out var bytes))
                 return Task.FromResult<BlobDescriptor?>(null);
             return Task.FromResult<BlobDescriptor?>(new BlobDescriptor(
                 objectKey,
                 bytes.LongLength,
                 null,
                 Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
-                $"id:{objectKey}",
+                OmitProviderId ? null : $"id:{objectKey}",
                 DateTimeOffset.UtcNow));
         }
 
@@ -91,7 +95,7 @@ public sealed class AttachmentFileSyncTests : IDisposable
                     bytes.LongLength,
                     null,
                     Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
-                    $"id:{objectKey}",
+                    OmitProviderId ? null : $"id:{objectKey}",
                     DateTimeOffset.UtcNow);
             }
             finally
@@ -111,11 +115,12 @@ public sealed class AttachmentFileSyncTests : IDisposable
             try
             {
                 Operations.Enqueue($"get:{objectKey}");
+                ProviderCalls.Enqueue(("get", objectKey, providerId));
                 if (!Objects.TryGetValue(objectKey, out var bytes))
                     throw new FileNotFoundException($"Missing remote object: {objectKey}");
                 using var ms = new MemoryStream(bytes, writable: false);
                 var (sha, size) = await BlobFileHelper.WriteVerifiedAtomicAsync(ms, destinationPath, objectKey, expectedSha256, ct: ct);
-                return new BlobDescriptor(objectKey, size, null, sha, $"id:{objectKey}", DateTimeOffset.UtcNow);
+                return new BlobDescriptor(objectKey, size, null, sha, OmitProviderId ? null : $"id:{objectKey}", DateTimeOffset.UtcNow);
             }
             finally
             {
@@ -130,6 +135,7 @@ public sealed class AttachmentFileSyncTests : IDisposable
             CancellationToken ct = default)
         {
             Operations.Enqueue($"move:{fromObjectKey}->{toObjectKey}");
+            ProviderCalls.Enqueue(("move", fromObjectKey, providerId));
             if (!Objects.TryRemove(fromObjectKey, out var bytes))
                 throw new FileNotFoundException($"Missing remote object: {fromObjectKey}");
             Objects[toObjectKey] = bytes;
@@ -138,13 +144,14 @@ public sealed class AttachmentFileSyncTests : IDisposable
                 bytes.LongLength,
                 null,
                 Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
-                $"id:{toObjectKey}",
+                OmitProviderId ? null : $"id:{toObjectKey}",
                 DateTimeOffset.UtcNow));
         }
 
         public Task DeleteAsync(string objectKey, string? providerId, CancellationToken ct = default)
         {
             Operations.Enqueue($"delete:{objectKey}");
+            ProviderCalls.Enqueue(("delete", objectKey, providerId));
             if (FailDeletePredicate?.Invoke(objectKey) == true)
                 throw new HttpRequestException("Simulated remote delete failure");
             Objects.TryRemove(objectKey, out _);
@@ -422,6 +429,437 @@ INSERT INTO attachments (
         Assert.False(store.Objects.ContainsKey(orphanKey));
         Assert.True(store.Objects.ContainsKey(liveKey));
         Assert.Empty(db.ListPendingBlobDeletes());
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_UploadsExistingLocalFilesEvenWhenHashMatches_AndRespectsDryRun()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var relPath = $"library/{itemKey}/switched.pdf";
+        var fullPath = db.ResolveSafePath(relPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\nswitched-backend\n%%EOF\n");
+        await File.WriteAllBytesAsync(fullPath, bytes);
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        var (_, mtime) = BlobFileHelper.GetFileMetadata(fullPath);
+
+        InsertAttachmentRow(db, "ATTSW001", itemKey, "switched.pdf", relPath, "present",
+            remoteBackend: "gdrive", remoteObjectKey: relPath, remoteProviderId: "gdrive-file-123",
+            sha256: sha, sizeBytes: bytes.LongLength);
+        db.UpdateAttachmentLocalMetadata("ATTSW001", bytes.LongLength, mtime);
+
+        var s3Store = new InMemoryBlobStore("s3");
+
+        // Dry run should accurately report 1 upload without mutating store or SQLite
+        var dryReport = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand", dryRun: true);
+        Assert.Equal(1, dryReport.Uploaded);
+        Assert.Equal(0, dryReport.Moved);
+        Assert.Empty(s3Store.Objects);
+        Assert.Equal("gdrive", db.FetchAttachmentsForSync().Single(r => r.Key == "ATTSW001").RemoteBackend);
+
+        // Real run uploads to S3 even though SHA-256, size, and mtime are unchanged
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+        Assert.Equal(1, report.Uploaded);
+        Assert.Empty(report.Failed);
+        Assert.True(s3Store.Objects.ContainsKey(relPath));
+        Assert.Equal(bytes, s3Store.Objects[relPath]);
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTSW001");
+        Assert.Equal("present", row.LocalState);
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(relPath, row.RemoteObjectKey);
+        Assert.Equal($"id:{relPath}", row.RemoteProviderId);
+
+        // Subsequent run on the same backend is a no-op
+        var secondRun = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+        Assert.Equal(0, secondRun.Uploaded);
+        Assert.False(secondRun.DidMutate);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_CaseInsensitiveBackendMatch_SkipsRedundantUpload()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var relPath = $"library/{itemKey}/case-match.pdf";
+        var fullPath = db.ResolveSafePath(relPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\ncase-match\n%%EOF\n");
+        await File.WriteAllBytesAsync(fullPath, bytes);
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        var (_, mtime) = BlobFileHelper.GetFileMetadata(fullPath);
+
+        InsertAttachmentRow(db, "ATTCS001", itemKey, "case-match.pdf", relPath, "present",
+            remoteBackend: "S3", remoteObjectKey: relPath, remoteProviderId: "id-s3",
+            sha256: sha, sizeBytes: bytes.LongLength);
+        db.UpdateAttachmentLocalMetadata("ATTCS001", bytes.LongLength, mtime);
+
+        var s3Store = new InMemoryBlobStore("s3");
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+
+        Assert.Equal(0, report.Uploaded);
+        Assert.False(report.DidMutate);
+        Assert.Empty(s3Store.Operations);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_SkipsPreviousKeyCleanupOnNewBackend_ButCleansUpOnSameBackend()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        // Attachment 1: switched from gdrive -> s3 with a different previous remote_object_key
+        var oldForeignKey = $"library/{itemKey}/foreign-old.pdf";
+        var newForeignRel = $"library/{itemKey}/foreign-new.pdf";
+        var foreignBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nforeign-content\n%%EOF\n");
+        var foreignPath = db.ResolveSafePath(newForeignRel);
+        Directory.CreateDirectory(Path.GetDirectoryName(foreignPath)!);
+        await File.WriteAllBytesAsync(foreignPath, foreignBytes);
+
+        InsertAttachmentRow(db, "ATTCLN01", itemKey, "foreign-new.pdf", newForeignRel, "present",
+            remoteBackend: "gdrive", remoteObjectKey: oldForeignKey, remoteProviderId: "gdrive-old-id",
+            sha256: Convert.ToHexString(SHA256.HashData(foreignBytes)).ToLowerInvariant(),
+            sizeBytes: foreignBytes.LongLength);
+
+        // Attachment 2: already on s3, local content changed and rel_path differs from previous remote_object_key
+        var oldSameKey = $"library/{itemKey}/same-old.pdf";
+        var newSameRel = $"library/{itemKey}/same-new.pdf";
+        var sameBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nsame-backend-updated\n%%EOF\n");
+        var samePath = db.ResolveSafePath(newSameRel);
+        await File.WriteAllBytesAsync(samePath, sameBytes);
+
+        InsertAttachmentRow(db, "ATTCLN02", itemKey, "same-new.pdf", newSameRel, "dirty",
+            remoteBackend: "s3", remoteObjectKey: oldSameKey, remoteProviderId: "s3-old-id",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            sizeBytes: 10);
+
+        var s3Store = new InMemoryBlobStore("s3");
+        s3Store.Objects[oldForeignKey] = Encoding.UTF8.GetBytes("unrelated-object-at-foreign-key");
+        s3Store.Objects[oldSameKey] = Encoding.UTF8.GetBytes("stale-s3-object");
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+
+        Assert.Equal(2, report.Uploaded);
+        Assert.Empty(report.Failed);
+
+        // Foreign previous key must NOT be statted or deleted on the new backend
+        Assert.True(s3Store.Objects.ContainsKey(oldForeignKey));
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ObjectKey == oldForeignKey);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-old-id");
+
+        // Same-backend previous key MUST be statted and deleted using its s3 provider ID
+        Assert.False(s3Store.Objects.ContainsKey(oldSameKey));
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "stat" && c.ObjectKey == oldSameKey && c.ProviderId == "s3-old-id");
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "delete" && c.ObjectKey == oldSameKey && c.ProviderId == "s3-old-id");
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_MoveNeverPassesForeignProviderId_AndUpdatesSqliteBackend()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var oldKey = $"library/{itemKey}/old-missing.pdf";
+        var newRel = $"library/{itemKey}/renamed-missing.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\nremote-moved\n%%EOF\n");
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        InsertAttachmentRow(db, "ATTMVS01", itemKey, "renamed-missing.pdf", newRel, "missing",
+            remoteBackend: "gdrive", remoteObjectKey: oldKey, remoteProviderId: "gdrive-prov-999",
+            sha256: sha, sizeBytes: bytes.LongLength);
+
+        var s3Store = new InMemoryBlobStore("s3") { OmitProviderId = true };
+        s3Store.Objects[oldKey] = bytes;
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+
+        Assert.Equal(1, report.Moved);
+        Assert.Equal(0, report.Uploaded);
+        Assert.Empty(report.Failed);
+        Assert.False(s3Store.Objects.ContainsKey(oldKey));
+        Assert.True(s3Store.Objects.ContainsKey(newRel));
+
+        // Neither StatAsync nor MoveAsync may receive the foreign gdrive provider ID
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "stat" && c.ObjectKey == oldKey && c.ProviderId is null);
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "move" && c.ObjectKey == oldKey && c.ProviderId is null);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-prov-999");
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTMVS01");
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(newRel, row.RemoteObjectKey);
+        Assert.Null(row.RemoteProviderId);
+    }
+
+    [Fact]
+    public async Task RunAsync_MoveFallback_UploadsLocalFileWhenRemoteObjectAbsentOnActiveBackend()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var oldKey = $"library/{itemKey}/missing-remote-old.pdf";
+        var newRel = $"library/{itemKey}/missing-remote-new.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\nfallback-upload\n%%EOF\n");
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        var localPath = db.ResolveSafePath(newRel);
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, bytes);
+        var (_, mtime) = BlobFileHelper.GetFileMetadata(localPath);
+
+        InsertAttachmentRow(db, "ATTMVF01", itemKey, "missing-remote-new.pdf", newRel, "present",
+            remoteBackend: "s3", remoteObjectKey: oldKey, remoteProviderId: "s3-old-prov",
+            sha256: sha, sizeBytes: bytes.LongLength);
+        db.UpdateAttachmentLocalMetadata("ATTMVF01", bytes.LongLength, mtime);
+
+        var s3Store = new InMemoryBlobStore("s3"); // oldKey is absent on S3
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+
+        Assert.Equal(0, report.Moved);
+        Assert.Equal(1, report.Uploaded);
+        Assert.Empty(report.Failed);
+        Assert.True(s3Store.Objects.ContainsKey(newRel));
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "stat" && c.ObjectKey == oldKey && c.ProviderId == "s3-old-prov");
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTMVF01");
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(newRel, row.RemoteObjectKey);
+        Assert.Equal($"id:{newRel}", row.RemoteProviderId);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_DryRunDoesNotDoubleCountPresentRenamedFile()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var oldKey = $"library/{itemKey}/old-dry.pdf";
+        var newRel = $"library/{itemKey}/new-dry.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\ndry-run-rename\n%%EOF\n");
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        var localPath = db.ResolveSafePath(newRel);
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, bytes);
+        var (_, mtime) = BlobFileHelper.GetFileMetadata(localPath);
+
+        InsertAttachmentRow(db, "ATTDRY01", itemKey, "new-dry.pdf", newRel, "present",
+            remoteBackend: "gdrive", remoteObjectKey: oldKey, remoteProviderId: "gdrive-dry-id",
+            sha256: sha, sizeBytes: bytes.LongLength);
+        db.UpdateAttachmentLocalMetadata("ATTDRY01", bytes.LongLength, mtime);
+
+        var s3Store = new InMemoryBlobStore("s3");
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand", dryRun: true);
+
+        Assert.Equal(1, report.Uploaded);
+        Assert.Equal(0, report.Moved);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-dry-id");
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_DiscoversMissingFileWithoutForeignProviderId()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var relPath = $"library/{itemKey}/discover-switch.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\ndiscovered-on-s3\n%%EOF\n");
+
+        InsertAttachmentRow(db, "ATTDSS01", itemKey, "discover-switch.pdf", relPath, "missing",
+            remoteBackend: "gdrive", remoteObjectKey: relPath, remoteProviderId: "gdrive-old-discover-id");
+
+        var s3Store = new InMemoryBlobStore("s3");
+        s3Store.Objects[relPath] = bytes;
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand");
+
+        Assert.Equal(1, report.Discovered);
+        Assert.Equal(0, report.Downloaded);
+        Assert.Empty(report.Failed);
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "stat" && c.ObjectKey == relPath && c.ProviderId is null);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-old-discover-id");
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTDSS01");
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(relPath, row.RemoteObjectKey);
+        Assert.Equal($"id:{relPath}", row.RemoteProviderId);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_DownloadsMissingFileWithoutForeignProviderId_AndOverwritesSqliteMetadata()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var relPath = $"library/{itemKey}/download-switch.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\ndownloaded-from-s3\n%%EOF\n");
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        InsertAttachmentRow(db, "ATTDLS01", itemKey, "download-switch.pdf", relPath, "missing",
+            remoteBackend: "gdrive", remoteObjectKey: relPath, remoteProviderId: "gdrive-stale-id",
+            sha256: sha, sizeBytes: bytes.LongLength);
+
+        var s3Store = new InMemoryBlobStore("s3");
+        s3Store.Objects[relPath] = bytes;
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "full");
+
+        Assert.Equal(1, report.Discovered);
+        Assert.Equal(1, report.Downloaded);
+        Assert.Empty(report.Failed);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-stale-id");
+
+        var localPath = db.ResolveSafePath(relPath);
+        Assert.True(File.Exists(localPath));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(localPath));
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTDLS01");
+        Assert.Equal("present", row.LocalState);
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(relPath, row.RemoteObjectKey);
+        Assert.Equal($"id:{relPath}", row.RemoteProviderId);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_DownloadStageDirectlyNeverPassesForeignProviderId_AndOverwritesSqliteMetadata()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var relPath = $"library/{itemKey}/direct-download-switch.pdf";
+        var bytes = Encoding.UTF8.GetBytes("%PDF-1.4\ndirect-download-from-s3\n%%EOF\n");
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        InsertAttachmentRow(db, "ATTDLS02", itemKey, "direct-download-switch.pdf", relPath, "missing",
+            remoteBackend: "gdrive", remoteObjectKey: relPath, remoteProviderId: "gdrive-direct-stale-id",
+            sha256: sha, sizeBytes: bytes.LongLength);
+
+        // Suppress StatAsync so DiscoverIfNeededAsync does not pre-update remote_backend before DownloadIfNeededAsync runs
+        var s3Store = new InMemoryBlobStore("s3") { SuppressStat = true, OmitProviderId = true };
+        s3Store.Objects[relPath] = bytes;
+
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "full");
+
+        Assert.Equal(0, report.Discovered);
+        Assert.Equal(1, report.Downloaded);
+        Assert.Empty(report.Failed);
+        Assert.Contains(s3Store.ProviderCalls, c => c.Operation == "get" && c.ObjectKey == relPath && c.ProviderId is null);
+        Assert.DoesNotContain(s3Store.ProviderCalls, c => c.ProviderId == "gdrive-direct-stale-id");
+
+        var localPath = db.ResolveSafePath(relPath);
+        Assert.True(File.Exists(localPath));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(localPath));
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTDLS02");
+        Assert.Equal("present", row.LocalState);
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(relPath, row.RemoteObjectKey);
+        Assert.Null(row.RemoteProviderId);
+    }
+
+    [Fact]
+    public void MarkAttachmentDownloaded_OverwritesStaleRemoteMetadata_IncludingClearingForeignProviderId()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+        var oldKey = $"library/{itemKey}/old.pdf";
+        var newKey = $"library/{itemKey}/new.pdf";
+        var sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("pdf"))).ToLowerInvariant();
+
+        InsertAttachmentRow(db, "ATTMKD01", itemKey, "new.pdf", newKey, "missing",
+            remoteBackend: "gdrive", remoteObjectKey: oldKey, remoteProviderId: "gdrive-foreign-provider",
+            sha256: sha, sizeBytes: 3);
+
+        var descriptor = new BlobDescriptor(newKey, 3, "etag-s3", sha, null, DateTimeOffset.UtcNow);
+        db.MarkAttachmentDownloaded("ATTMKD01", "s3", descriptor, sha, 3, 12345, 1000, 1000000);
+
+        var row = db.FetchAttachmentsForSync().Single(r => r.Key == "ATTMKD01");
+        Assert.Equal("present", row.LocalState);
+        Assert.Equal("s3", row.RemoteBackend);
+        Assert.Equal(newKey, row.RemoteObjectKey);
+        Assert.Null(row.RemoteProviderId);
+        Assert.Equal("etag-s3", row.RemoteEtag);
+    }
+
+    [Fact]
+    public async Task RunAsync_BackendSwitch_EvictionSkipsFilesBackedOnlyOnPreviousBackend()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var payload = new byte[600];
+        Array.Fill(payload, (byte)'B');
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+        string WriteLocal(string name)
+        {
+            var rel = $"library/{itemKey}/{name}";
+            var full = db.ResolveSafePath(rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllBytes(full, payload);
+            return rel;
+        }
+
+        var relOldGdrive = WriteLocal("gdrive-only.pdf");
+        var relNewS3 = WriteLocal("s3-backed.pdf");
+
+        // gdrive-only.pdf is older (lastAccessedAt: 10), but NOT backed up on active backend (s3)
+        InsertAttachmentRow(db, "ATTEVS01", itemKey, "gdrive-only.pdf", relOldGdrive, "present",
+            remoteBackend: "gdrive", remoteObjectKey: relOldGdrive, remoteProviderId: "gdrive-1",
+            sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 10);
+        // s3-backed.pdf is newer (lastAccessedAt: 200), backed up on active backend (s3)
+        InsertAttachmentRow(db, "ATTEVS02", itemKey, "s3-backed.pdf", relNewS3, "present",
+            remoteBackend: "s3", remoteObjectKey: relNewS3, remoteProviderId: $"id:{relNewS3}",
+            sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 200);
+
+        var (_, gdriveMtime) = BlobFileHelper.GetFileMetadata(db.ResolveSafePath(relOldGdrive));
+        var (_, s3Mtime) = BlobFileHelper.GetFileMetadata(db.ResolveSafePath(relNewS3));
+        db.UpdateAttachmentLocalMetadata("ATTEVS01", payload.LongLength, gdriveMtime);
+        db.UpdateAttachmentLocalMetadata("ATTEVS02", payload.LongLength, s3Mtime);
+
+        // Simulate upload failure for gdrive-only.pdf so it remains unbacked on s3 when eviction runs
+        var s3Store = new InMemoryBlobStore("s3")
+        {
+            FailPutPredicate = key => string.Equals(key, relOldGdrive, StringComparison.Ordinal),
+        };
+        s3Store.Objects[relNewS3] = payload;
+
+        // Total local bytes = 1200, limit = 700 -> must NOT evict ATTEVS01 (gdrive only), MUST evict ATTEVS02 (s3)
+        var report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "on_demand", maxCacheGb: 0.0000007);
+
+        Assert.Equal(1, report.Evicted);
+        Assert.True(File.Exists(db.ResolveSafePath(relOldGdrive)));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVS01"));
+        Assert.False(File.Exists(db.ResolveSafePath(relNewS3)));
+        Assert.Equal("missing", db.GetAttachmentLocalState("ATTEVS02"));
+    }
+
+    [Fact]
+    public async Task ProcessPendingDeletesAsync_PreservesInactiveBackendDeletesWhileDrainingActiveBackend()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var s3Key = $"library/{itemKey}/del-s3.pdf";
+        var gdriveKey = $"library/{itemKey}/del-gdrive.pdf";
+
+        InsertAttachmentRow(db, "ATTPD001", itemKey, "del-s3.pdf", s3Key, "present",
+            remoteBackend: "s3", remoteObjectKey: s3Key, remoteProviderId: "s3-prov");
+        db.DeleteAttachment("ATTPD001");
+
+        InsertAttachmentRow(db, "ATTPD002", itemKey, "del-gdrive.pdf", gdriveKey, "present",
+            remoteBackend: "gdrive", remoteObjectKey: gdriveKey, remoteProviderId: "gdrive-prov");
+        db.DeleteAttachment("ATTPD002");
+
+        var s3Store = new InMemoryBlobStore("s3");
+        s3Store.Objects[s3Key] = Encoding.UTF8.GetBytes("s3-data");
+        s3Store.Objects[gdriveKey] = Encoding.UTF8.GetBytes("unrelated-s3-data");
+
+        var deleted = await AttachmentFileSync.ProcessPendingDeletesAsync(db, s3Store);
+
+        Assert.Equal(1, deleted);
+        Assert.False(s3Store.Objects.ContainsKey(s3Key));
+        Assert.True(s3Store.Objects.ContainsKey(gdriveKey));
+
+        var remaining = db.ListPendingBlobDeletes();
+        var pendingGdrive = Assert.Single(remaining);
+        Assert.Equal("gdrive", pendingGdrive.RemoteBackend);
+        Assert.Equal(gdriveKey, pendingGdrive.RemoteObjectKey);
     }
 
     [Fact]

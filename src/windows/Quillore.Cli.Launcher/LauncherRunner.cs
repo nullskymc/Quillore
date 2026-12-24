@@ -103,12 +103,20 @@ namespace Quillore.Cli.Launcher
 
     /// <summary>
     /// Wraps a Windows Job Object configured with <c>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</c>
-    /// so that terminating the launcher process automatically terminates the child <c>quillore-cli.exe</c>.
+    /// plus breakaway flags so terminating the launcher cleans up <c>quillore-cli.exe</c>
+    /// without killing detached protocol handlers (such as <c>Quillore.Windows</c>) or OAuth browsers.
     /// </summary>
     internal sealed class ChildProcessJob : IDisposable
     {
         private const int JobObjectExtendedLimitInformation = 9;
-        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        internal const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800;
+        internal const uint JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x00001000;
+        internal const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+        internal const uint DefaultLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct IO_COUNTERS
@@ -166,10 +174,12 @@ namespace Quillore.Cli.Launcher
         private static extern bool CloseHandle(IntPtr hObject);
 
         private IntPtr _handle;
+        internal uint LimitFlags { get; }
 
-        private ChildProcessJob(IntPtr handle)
+        private ChildProcessJob(IntPtr handle, uint limitFlags)
         {
             _handle = handle;
+            LimitFlags = limitFlags;
         }
 
         internal static ChildProcessJob? TryCreate()
@@ -180,11 +190,12 @@ namespace Quillore.Cli.Launcher
                 return null;
             }
 
+            const uint limitFlags = DefaultLimitFlags;
             var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
             {
                 BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
                 {
-                    LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    LimitFlags = limitFlags,
                 },
             };
 
@@ -195,7 +206,7 @@ namespace Quillore.Cli.Launcher
                 return null;
             }
 
-            return new ChildProcessJob(handle);
+            return new ChildProcessJob(handle, limitFlags);
         }
 
         internal bool TryAssign(Process process)

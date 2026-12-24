@@ -3,6 +3,8 @@ import { viewportPxToPdfPointRect, type ViewportBox } from "./pdfMode"
 export const MIN_PDF_SCALE = 0.5
 export const MAX_PDF_SCALE = 3.0
 export const PDF_ZOOM_STEP = 0.15
+export const FIT_RESIZE_DEBOUNCE_MS = 150
+export const FIT_SCALE_EPSILON = 0.005
 
 export type PdfPageTextEntry = {
   page: number
@@ -65,6 +67,20 @@ export function computeFitPageScale(
   const availableW = Math.max(120, containerWidth - padding)
   const availableH = Math.max(120, containerHeight - padding)
   return clampScale(Math.min(availableW / pdfPageWidth, availableH / pdfPageHeight))
+}
+
+export function shouldCommitFitScale(
+  currentScale: number,
+  nextScale: number,
+  epsilon = FIT_SCALE_EPSILON,
+): boolean {
+  if (!Number.isFinite(nextScale)) return false
+  if (!Number.isFinite(currentScale)) return true
+  const curr = clampScale(currentScale)
+  const next = clampScale(nextScale)
+  if (next === curr) return false
+  const safeEpsilon = Number.isFinite(epsilon) ? Math.max(0, epsilon) : FIT_SCALE_EPSILON
+  return Math.abs(next - curr) + 1e-9 >= safeEpsilon
 }
 
 export function normalizeRotation(degrees: number): 0 | 90 | 180 | 270 {
