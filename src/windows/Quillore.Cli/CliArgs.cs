@@ -11,12 +11,13 @@ public sealed class CliArgs
         "json", "quiet", "tree", "unfiled", "stdin", "to-note", "stdout",
         "dry-run", "offline", "rebuild", "skip-verify", "outline",
         "notes", "annotations", "new-window", "help", "version",
+        "meta-only", "files", "reindex", "clear", "clear-token",
     };
 
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "vault", "mode", "top", "col", "tag", "year", "recent", "max-chars",
-        "pages", "dpi", "out", "host", "port", "token", "idle-timeout",
+        "pages", "dpi", "out", "host", "port", "token", "token-file", "idle-timeout",
         "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
         "note-key", "page", "text", "comment", "color", "title", "type",
         "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
@@ -121,6 +122,32 @@ public sealed class CliArgs
     }
 
     public bool HasFlag(string name) => _flags.Contains(name);
+
+    public IReadOnlyCollection<string> FlagNames => _flags;
+
+    public IReadOnlyCollection<string> OptionNames => _options.Keys;
+
+    public void ValidateAllowedArgs(IEnumerable<string> allowedFlags, IEnumerable<string> allowedOptions)
+    {
+        var flags = new HashSet<string>(allowedFlags, StringComparer.OrdinalIgnoreCase);
+        var options = new HashSet<string>(allowedOptions, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var flag in _flags)
+        {
+            if (!flags.Contains(flag))
+            {
+                throw new ArgumentException($"Unknown flag: --{flag}");
+            }
+        }
+
+        foreach (var option in _options.Keys)
+        {
+            if (!options.Contains(option))
+            {
+                throw new ArgumentException($"Unknown option: --{option}");
+            }
+        }
+    }
 
     public string? GetOption(string name) =>
         _options.TryGetValue(name, out var list) && list.Count > 0 ? list[^1] : null;

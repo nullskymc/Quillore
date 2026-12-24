@@ -32,6 +32,8 @@ internal static class Program
         Action<string>? openUrlHandler = null,
         Func<VaultDatabase, OnnxSearchService, DoctorReportDto>? doctorRunner = null,
         ICredentialStore? credentialStore = null,
+        Func<VaultDatabase, PostgresSyncClient>? pgClientFactory = null,
+        IBlobStore? blobStoreOverride = null,
         IPdfPageRasterizer? pdfRasterizer = null,
         CancellationToken serveCancellationToken = default,
         Action<int>? onServeStarted = null)
@@ -82,7 +84,6 @@ internal static class Program
                         throw new CliErrorException(2, $"Directory is not empty: {target}");
                     }
                     using var db = new VaultDatabase(target);
-                    VaultConfigStore.SaveVaultRoot(target);
                     Emit(json, quiet, new { vault_root = db.VaultRoot }, db.VaultRoot);
                     return 0;
                 }
@@ -265,7 +266,7 @@ internal static class Program
                     return HandleItem(args, json, quiet);
 
                 case "attach":
-                    return HandleAttach(args, json, quiet);
+                    return await HandleAttachAsync(args, json, quiet, credentialStore, blobStoreOverride);
 
                 case "collection":
                     return HandleCollection(args, json, quiet);
@@ -373,7 +374,7 @@ internal static class Program
                     return await HandleModelAsync(args, searchService, json, quiet);
 
                 case "sync":
-                    return await HandleSyncAsync(args, json, quiet, credentialStore);
+                    return await HandleSyncAsync(args, searchService, json, quiet, credentialStore, pgClientFactory, blobStoreOverride);
 
                 case "auth":
                     return await HandleAuthAsync(args, json, quiet, credentialStore);
@@ -389,6 +390,18 @@ internal static class Program
         {
             WriteError(json, ex.ExitCode, ex.Message);
             return ex.ExitCode;
+        }
+        catch (RpcException ex)
+        {
+            var code = ex.Category switch
+            {
+                "notFound" => 4,
+                "vault" => 3,
+                "invalid" or "invalidFormat" => 2,
+                _ => 1,
+            };
+            WriteError(json, code, ex.Message);
+            return code;
         }
         catch (ArgumentException ex)
         {
@@ -445,7 +458,11 @@ internal static class Program
             }
             case "create":
             {
-                var md = ReadNoteInput(args, required: false);
+                var md = ReadNoteInput(args, required: true);
+                if (string.IsNullOrWhiteSpace(md))
+                {
+                    throw new CliErrorException(2, "Provide non-empty note markdown via --text or --stdin.");
+                }
                 var res = LibraryCliService.SaveNoteForCli(db, id, null, md);
                 Emit(json, quiet, res, "created");
                 return 0;
@@ -453,7 +470,7 @@ internal static class Program
             case "delete":
             {
                 var key = chosenKey ?? throw new CliErrorException(2, "note delete requires a note key.");
-                var res = LibraryCliService.DeleteNote(db, key);
+                var res = LibraryCliService.DeleteNote(db, id, key);
                 Emit(json, quiet, res, $"deleted {key}");
                 return 0;
             }
@@ -490,14 +507,14 @@ internal static class Program
             case "update":
             {
                 var annKey = args.Positionals.Count >= 4 ? args.Positionals[3] : throw new CliErrorException(2, "annotate update requires <annKey>.");
-                var res = LibraryCliService.UpdateAnnotation(db, annKey, args.GetOption("comment"), args.GetOption("color"));
+                var res = LibraryCliService.UpdateAnnotation(db, id, annKey, args.GetOption("comment"), args.GetOption("color"));
                 Emit(json, quiet, res, $"updated {annKey}");
                 return 0;
             }
             case "delete":
             {
                 var annKey = args.Positionals.Count >= 4 ? args.Positionals[3] : throw new CliErrorException(2, "annotate delete requires <annKey>.");
-                var res = LibraryCliService.DeleteAnnotation(db, annKey);
+                var res = LibraryCliService.DeleteAnnotation(db, id, annKey);
                 Emit(json, quiet, res, $"deleted {annKey}");
                 return 0;
             }
@@ -565,7 +582,12 @@ internal static class Program
         }
     }
 
-    private static int HandleAttach(CliArgs args, bool json, bool quiet)
+    private static async Task<int> HandleAttachAsync(
+        CliArgs args,
+        bool json,
+        bool quiet,
+        ICredentialStore? credentialStore = null,
+        IBlobStore? blobStoreOverride = null)
     {
         if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore attach <add|delete> ...");
         var action = args.Positionals[1].ToLowerInvariant();
@@ -588,7 +610,30 @@ internal static class Program
             {
                 if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore attach delete <attachmentKey>");
                 var attKey = args.Positionals[2];
-                db.DeleteEntity("attachments", "attachment", attKey);
+                db.DeleteAttachment(attKey);
+                var creds = credentialStore ?? new DpapiCredentialStore();
+                using var google = new GoogleDriveClient(creds);
+                using var blobs = new S3BlobClient();
+                if (blobStoreOverride is not null)
+                {
+                    try
+                    {
+                        await AttachmentFileSync.ProcessPendingDeletesAsync(
+                            db,
+                            blobStoreOverride,
+                            dryRun: false,
+                            report: null,
+                            ct: CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // Leave queued in pending_blob_deletes for retry on next sync.
+                    }
+                }
+                else
+                {
+                    await VaultSyncService.TryDrainPendingBlobDeletesAsync(db, creds, google, blobs, CancellationToken.None);
+                }
                 Emit(json, quiet, new { deleted = attKey }, $"deleted {attKey}");
                 return 0;
             }
@@ -701,68 +746,319 @@ internal static class Program
         }
     }
 
-    private static async Task<int> HandleSyncAsync(CliArgs args, bool json, bool quiet, ICredentialStore? credentialStore = null)
+    private static async Task<int> HandleSyncAsync(
+        CliArgs args,
+        OnnxSearchService searchService,
+        bool json,
+        bool quiet,
+        ICredentialStore? credentialStore = null,
+        Func<VaultDatabase, PostgresSyncClient>? pgClientFactory = null,
+        IBlobStore? blobStoreOverride = null)
     {
-        var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
-        using var db = OpenVault(vaultRoot);
-        var creds = credentialStore ?? new DpapiCredentialStore();
-        var google = new GoogleDriveClient(creds);
-        var pg = new PostgresSyncClient(db);
+        bool explicitSubcommand = args.Positionals.Count >= 2;
+        var subcommand = explicitSubcommand ? args.Positionals[1].ToLowerInvariant() : "run";
 
-        var explicitEndpoint = args.GetOption("endpoint");
-        string? url;
-        if (!string.IsNullOrWhiteSpace(explicitEndpoint))
+        switch (subcommand)
         {
-            try
+            case "run":
             {
-                url = GoogleDriveClient.ValidateSyncEndpoint(explicitEndpoint);
+                int maxPositionals = explicitSubcommand ? 2 : 1;
+                if (args.Positionals.Count > maxPositionals)
+                {
+                    throw new CliErrorException(2, $"Unexpected argument for sync: {args.Positionals[maxPositionals]}");
+                }
+                args.ValidateAllowedArgs(
+                    allowedFlags: new[] { "json", "quiet", "meta-only", "files", "reindex", "dry-run" },
+                    allowedOptions: new[] { "vault", "endpoint" });
+
+                bool metaOnly = args.HasFlag("meta-only");
+                bool filesOnly = args.HasFlag("files");
+                if (metaOnly && filesOnly)
+                {
+                    throw new CliErrorException(2, "Cannot combine --meta-only and --files.");
+                }
+
+                var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+                using var db = OpenVault(vaultRoot);
+                var creds = credentialStore ?? new DpapiCredentialStore();
+                using var google = new GoogleDriveClient(creds);
+                using var blobs = new S3BlobClient();
+                using var pg = pgClientFactory is not null ? pgClientFactory(db) : new PostgresSyncClient(db);
+
+                var options = new VaultSyncOptions(
+                    MetaOnly: metaOnly,
+                    FilesOnly: filesOnly,
+                    Reindex: args.HasFlag("reindex"),
+                    DryRun: args.HasFlag("dry-run"),
+                    ExplicitEndpoint: args.GetOption("endpoint"),
+                    RunIndexing: true);
+
+                Action<VaultSyncProgress>? onProgress = quiet
+                    ? null
+                    : p => Console.Error.WriteLine($"{p.Phase} {p.Completed}/{p.Total} {p.Message}");
+
+                var result = await VaultSyncService.RunAsync(
+                    db,
+                    pg,
+                    creds,
+                    google,
+                    blobs,
+                    options,
+                    searchService: searchService,
+                    blobStoreOverride: blobStoreOverride,
+                    onProgress: onProgress,
+                    ct: CancellationToken.None);
+
+                if (result.DryRun)
+                {
+                    Emit(json, quiet, result, $"dry-run endpoint={result.Endpoint ?? "(none)"} blob_backend={result.BlobBackend ?? "none"}");
+                }
+                else
+                {
+                    Emit(json, quiet, result, JsonSerializer.Serialize(result, JsonOptions));
+                }
+                return 0;
             }
-            catch (ArgumentException ex)
+
+            case "local":
             {
-                throw new CliErrorException(2, ex.Message);
+                if (args.Positionals.Count != 3)
+                {
+                    throw new CliErrorException(2, "Usage: quillore sync local <directory>");
+                }
+                args.ValidateAllowedArgs(
+                    allowedFlags: new[] { "json", "quiet" },
+                    allowedOptions: new[] { "vault" });
+
+                var targetPath = Path.GetFullPath(VaultConfigStore.ExpandHome(args.Positionals[2]));
+                if (File.Exists(targetPath))
+                {
+                    throw new CliErrorException(2, $"Path is not a directory: {targetPath}");
+                }
+                if (!Directory.Exists(targetPath))
+                {
+                    throw new CliErrorException(4, $"Path does not exist: {targetPath}");
+                }
+
+                var objectCount = Directory.EnumerateFiles(targetPath, "*", SearchOption.AllDirectories)
+                    .Count(f => !Path.GetFileName(f).EndsWith(".partial", StringComparison.OrdinalIgnoreCase));
+
+                var payload = new { backend = "local", objects = objectCount, path = targetPath };
+                Emit(json, quiet, payload, $"backend: local\nobjects: {objectCount}\npath: {targetPath}");
+                return 0;
             }
-        }
-        else
-        {
-            url = PostgresSyncSettings.ResolveEndpoint(creds, db);
-        }
 
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(creds, db);
-            var hint = !string.IsNullOrEmpty(pendingLegacy)
-                ? $" Vault contains an untrusted legacy sync endpoint ({pendingLegacy}); pass --endpoint <url> or adopt it in Account & Sync settings."
-                : " Configure it in Account & Sync settings or pass --endpoint <url>.";
-            throw new CliErrorException(3, $"PostgreSQL sync endpoint is not configured.{hint}");
-        }
+            case "pg-config":
+            {
+                if (args.Positionals.Count != 2)
+                {
+                    throw new CliErrorException(2, "Usage: quillore sync pg-config [--url <url>] [--token <jwt> | --token-file <path>] [--clear] [--clear-token]");
+                }
+                args.ValidateAllowedArgs(
+                    allowedFlags: new[] { "json", "quiet", "clear", "clear-token" },
+                    allowedOptions: new[] { "vault", "url", "token", "token-file" });
 
-        var savedStaticJwt = PostgresSyncSettings.GetStaticToken(creds, url);
+                var explicitVault = args.GetOption("vault");
+                VaultDatabase? db = null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(explicitVault))
+                    {
+                        db = OpenVault(VaultConfigStore.ResolveVaultRoot(explicitVault));
+                    }
+                    else
+                    {
+                        var defaultRoot = VaultConfigStore.ResolveVaultRoot(null);
+                        var defaultDbPath = Path.Combine(defaultRoot, ".quillore", "library.sqlite");
+                        if (File.Exists(defaultDbPath))
+                        {
+                            db = new VaultDatabase(defaultRoot);
+                        }
+                    }
 
-        if (args.HasFlag("dry-run"))
-        {
-            Emit(json, quiet, new { dry_run = true, vault_root = db.VaultRoot, endpoint = url, auth_mode = google.HasRefreshToken ? "google" : (savedStaticJwt is not null ? "token" : "none") }, $"dry-run endpoint={url}");
-            return 0;
-        }
+                    var creds = credentialStore ?? new DpapiCredentialStore();
+                    bool clear = args.HasFlag("clear");
+                    bool clearToken = args.HasFlag("clear-token");
+                    var urlOpt = args.GetOption("url");
+                    var tokenOpt = args.GetOption("token");
+                    var tokenFileOpt = args.GetOption("token-file");
 
-        Func<bool, Task<string>> provider;
-        bool isGoogle = false;
-        if (google.HasRefreshToken)
-        {
-            provider = force => google.ExchangeForSyncJwtAsync(url, force);
-            isGoogle = true;
-        }
-        else if (savedStaticJwt is { Length: > 0 } savedJwt)
-        {
-            provider = _ => Task.FromResult(savedJwt.Trim());
-        }
-        else
-        {
-            throw new CliErrorException(3, "Not signed in. Run 'quillore auth gdrive login' or sign in via the Quillore app.");
-        }
+                    if (clear)
+                    {
+                        var prev = PostgresSyncSettings.GetEndpoint(creds);
+                        PostgresSyncSettings.SetEndpoint(creds, null);
+                        PostgresSyncSettings.DeleteStaticToken(creds, prev);
+                    }
+                    else
+                    {
+                        var activeEndpoint = PostgresSyncSettings.ResolveEndpoint(creds, db);
+                        if (urlOpt is not null)
+                        {
+                            activeEndpoint = PostgresSyncSettings.SetEndpoint(creds, urlOpt);
+                        }
 
-        var res = await pg.SyncAsync(url, provider, isGoogle);
-        Emit(json, quiet, res, JsonSerializer.Serialize(res, JsonOptions));
-        return 0;
+                        if (clearToken)
+                        {
+                            PostgresSyncSettings.DeleteStaticToken(creds, activeEndpoint);
+                        }
+
+                        if (!string.IsNullOrEmpty(tokenOpt) && !string.IsNullOrEmpty(tokenFileOpt))
+                        {
+                            throw new CliErrorException(2, "Pass only one of --token or --token-file.");
+                        }
+
+                        if (tokenFileOpt is not null)
+                        {
+                            if (string.IsNullOrWhiteSpace(activeEndpoint))
+                            {
+                                throw new CliErrorException(3, "PostgreSQL sync endpoint is not configured. Pass --url <url> first.");
+                            }
+                            var tokenPath = Path.GetFullPath(VaultConfigStore.ExpandHome(tokenFileOpt));
+                            if (!File.Exists(tokenPath))
+                            {
+                                throw new CliErrorException(4, $"Token file not found: {tokenPath}");
+                            }
+                            var raw = File.ReadAllText(tokenPath).Trim();
+                            if (string.IsNullOrEmpty(raw))
+                            {
+                                throw new CliErrorException(2, "Static sync JWT token cannot be empty.");
+                            }
+                            PostgresSyncSettings.SetStaticToken(creds, activeEndpoint, raw);
+                        }
+                        else if (tokenOpt is not null)
+                        {
+                            if (string.IsNullOrWhiteSpace(activeEndpoint))
+                            {
+                                throw new CliErrorException(3, "PostgreSQL sync endpoint is not configured. Pass --url <url> first.");
+                            }
+                            var raw = tokenOpt.Trim();
+                            if (string.IsNullOrEmpty(raw))
+                            {
+                                throw new CliErrorException(2, "Static sync JWT token cannot be empty.");
+                            }
+                            PostgresSyncSettings.SetStaticToken(creds, activeEndpoint, raw);
+                        }
+                    }
+
+                    var savedEndpoint = PostgresSyncSettings.GetEndpoint(creds);
+                    var tokenConfigured = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(creds, savedEndpoint));
+                    var payload = new
+                    {
+                        endpoint = savedEndpoint,
+                        tokenConfigured,
+                    };
+                    Emit(json, quiet, payload, $"endpoint: {savedEndpoint ?? "(none)"}\ntoken_configured: {tokenConfigured.ToString().ToLowerInvariant()}");
+                    return 0;
+                }
+                finally
+                {
+                    db?.Dispose();
+                }
+            }
+
+            case "pg-status":
+            {
+                if (args.Positionals.Count != 2)
+                {
+                    throw new CliErrorException(2, "Usage: quillore sync pg-status [--endpoint <url>]");
+                }
+                args.ValidateAllowedArgs(
+                    allowedFlags: new[] { "json", "quiet" },
+                    allowedOptions: new[] { "vault", "endpoint" });
+
+                var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+                using var db = OpenVault(vaultRoot);
+                var creds = credentialStore ?? new DpapiCredentialStore();
+                using var google = new GoogleDriveClient(creds);
+                using var pg = pgClientFactory is not null ? pgClientFactory(db) : new PostgresSyncClient(db);
+
+                var url = VaultSyncService.ResolveEndpoint(creds, db, args.GetOption("endpoint"));
+                if (string.IsNullOrWhiteSpace(url))
+                {
+                    throw new CliErrorException(3, "PostgreSQL sync endpoint is not configured. Configure it via 'quillore sync pg-config --url <url>' or pass --endpoint <url>.");
+                }
+
+                var (provider, authMode) = VaultSyncService.ResolveSyncTokenProvider(creds, google, url);
+                var status = await pg.StatusAsync(url, provider, authMode == "google", CancellationToken.None);
+                var localSeq = pg.ReadLastSeq();
+
+                string? userId = status.TryGetProperty("userId", out var uidEl) && uidEl.ValueKind == JsonValueKind.String
+                    ? uidEl.GetString()
+                    : null;
+                int schemaVersion = status.TryGetProperty("schemaVersion", out var svEl) && svEl.ValueKind == JsonValueKind.Number
+                    ? svEl.GetInt32()
+                    : 0;
+                long serverLatestSeq = status.TryGetProperty("latestSeq", out var lsEl) && lsEl.ValueKind == JsonValueKind.Number
+                    ? lsEl.GetInt64()
+                    : 0;
+                long serverTimeMs = status.TryGetProperty("serverTimeMs", out var stEl) && stEl.ValueKind == JsonValueKind.Number
+                    ? stEl.GetInt64()
+                    : 0;
+
+                var payload = new
+                {
+                    endpoint = url,
+                    authMode,
+                    userId,
+                    schemaVersion,
+                    serverLatestSeq,
+                    localSeq,
+                    serverTimeMs,
+                };
+                var lines = new List<string>
+                {
+                    $"endpoint: {url}",
+                    $"auth_mode: {authMode}",
+                };
+                if (!string.IsNullOrEmpty(userId)) lines.Add($"user_id: {userId}");
+                lines.Add($"schema_version: {schemaVersion}");
+                lines.Add($"server_latest_seq: {serverLatestSeq}");
+                lines.Add($"local_seq: {localSeq}");
+                Emit(json, quiet, payload, string.Join("\n", lines));
+                return 0;
+            }
+
+            case "pg-migrate":
+            {
+                if (args.Positionals.Count != 2)
+                {
+                    throw new CliErrorException(2, "Usage: quillore sync pg-migrate [--dry-run] [--endpoint <url>]");
+                }
+                args.ValidateAllowedArgs(
+                    allowedFlags: new[] { "json", "quiet", "dry-run" },
+                    allowedOptions: new[] { "vault", "endpoint" });
+
+                var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+                using var db = OpenVault(vaultRoot);
+                var creds = credentialStore ?? new DpapiCredentialStore();
+                using var google = new GoogleDriveClient(creds);
+                using var pg = pgClientFactory is not null ? pgClientFactory(db) : new PostgresSyncClient(db);
+
+                var url = VaultSyncService.ResolveEndpoint(creds, db, args.GetOption("endpoint"));
+                if (string.IsNullOrWhiteSpace(url))
+                {
+                    throw new CliErrorException(3, "PostgreSQL sync endpoint is not configured. Configure it via 'quillore sync pg-config --url <url>' or pass --endpoint <url>.");
+                }
+
+                var dryRun = args.HasFlag("dry-run");
+                var (provider, authMode) = VaultSyncService.ResolveSyncTokenProvider(creds, google, url);
+                var pushed = await pg.PushAsync(url, provider, authMode == "google", CancellationToken.None, forceAll: true, dryRun: dryRun);
+
+                var payload = new
+                {
+                    ok = true,
+                    dry_run = dryRun,
+                    endpoint = url,
+                    auth_mode = authMode,
+                    pushed,
+                };
+                Emit(json, quiet, payload, dryRun ? $"dry-run pg-migrate endpoint={url} mutations={pushed}" : $"pushed={pushed}");
+                return 0;
+            }
+
+            default:
+                throw new CliErrorException(2, $"Unknown sync subcommand: {subcommand}. Expected one of: run, local, pg-config, pg-status, pg-migrate.");
+        }
     }
 
     private static async Task<int> HandleAuthAsync(CliArgs args, bool json, bool quiet, ICredentialStore? credentialStore = null)
@@ -1093,7 +1389,7 @@ internal static class Program
     private static void Emit(bool json, bool quiet, object payload, string text)
     {
         if (json) WriteJson(payload);
-        else if (!quiet) Console.WriteLine(text);
+        else Console.WriteLine(text);
     }
 
     private static void WriteJson(object payload) =>
@@ -1139,7 +1435,7 @@ Commands:
   ingest <source>    Add arXiv ID, DOI, or local .pdf (--col, --tag, --dry-run, --offline)
   index              Build/update local ONNX vector index (--rebuild)
   model              status | install | uninstall
-  sync               Run PostgreSQL/PostgREST metadata sync (--dry-run)
+  sync               run | local | pg-config | pg-status | pg-migrate (--meta-only, --files, --reindex, --dry-run)
   auth gdrive        status | login | logout
   open <id>          Generate/open quillore:// deep link (--page, --tab, --note, --annotation, --new-window, --url)
   init <emptyDir>    Initialize a new empty vault

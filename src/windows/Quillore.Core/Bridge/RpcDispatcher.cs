@@ -370,47 +370,24 @@ public sealed class RpcDispatcher : IDisposable
                             pending = lease.Db.CountPendingSyncChanges(),
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                         });
-                        var url = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
-                        if (string.IsNullOrWhiteSpace(url))
-                            throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
-                        var (provider, mode) = ResolveSyncTokenProvider(url, null);
-                        // 1. Metadata pull
-                        var (pulled, pulledSeq) = await lease.Pg.PullAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
-
-                        // 2. Attachment file sync (upload, move, discover, download, evict, remote delete cleanup)
-                        AttachmentFileSyncReport? filesReport = null;
-                        var blobStore = TryResolveBlobStore(lease.Db);
-                        if (blobStore is not null)
-                        {
-                            var cachePolicy = FirstNonEmpty(lease.Db.GetSyncState("cache_policy"), "on_demand");
-                            var maxCacheGb = double.TryParse(
-                                lease.Db.GetSyncState("max_cache_gb"),
-                                System.Globalization.NumberStyles.Float,
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                out var parsedGb)
-                                ? parsedGb
-                                : 0.0;
-                            filesReport = await AttachmentFileSync.RunAsync(
-                                lease.Db,
-                                blobStore,
-                                cachePolicy,
-                                maxCacheGb,
-                                dryRun: false,
-                                ct: lease.Token).ConfigureAwait(false);
-                        }
-
-                        // 3. Metadata push (includes newly uploaded remote_backend / remote_object_key / remote_provider_id)
-                        var pushed = await lease.Pg.PushAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
+                        var syncResult = await VaultSyncService.RunAsync(
+                            lease.Db,
+                            lease.Pg,
+                            _credentials,
+                            _google,
+                            _blobs,
+                            new VaultSyncOptions(RunIndexing: false),
+                            ct: lease.Token,
+                            autoExportBibStore: _autoExportBibStore).ConfigureAwait(false);
 
                         var res = new
                         {
-                            ok = true,
-                            pulled,
-                            pushed,
-                            seq = Math.Max(pulledSeq, lease.Pg.ReadLastSeq()),
-                            files = filesReport,
+                            ok = syncResult.Ok,
+                            pulled = syncResult.Pulled,
+                            pushed = syncResult.Pushed,
+                            seq = syncResult.Seq,
+                            files = syncResult.Files,
                         };
-                        RunAutoExportBibSafe(lease.Db);
                         var syncedAt = VaultDatabase.NowMs();
                         lease.SetSyncStatus("idle", lastSyncedAt: syncedAt, lastError: null);
                         BroadcastEvent("sync.status", new
@@ -1066,69 +1043,11 @@ public sealed class RpcDispatcher : IDisposable
         return result;
     }
 
-    private void RunAutoExportBibSafe(VaultDatabase db)
-    {
-        List<AutoExportBibRule> rules;
-        try
-        {
-            rules = _autoExportBibStore.GetRules(db.VaultRoot);
-        }
-        catch
-        {
-            return;
-        }
+    private void RunAutoExportBibSafe(VaultDatabase db) =>
+        VaultSyncService.RunAutoExportBibSafe(db, _autoExportBibStore);
 
-        foreach (var rule in rules)
-        {
-            if (!rule.enabled || string.IsNullOrWhiteSpace(rule.outputPath)) continue;
-            TryExportAutoExportBibRule(db, rule);
-        }
-    }
-
-    private static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule)
-    {
-        if (!AutoExportBibStore.TryValidateOutputPath(rule.outputPath, out var destPath, out _))
-        {
-            return;
-        }
-
-        string? tempPath = null;
-        try
-        {
-            var rawCollection = rule.collectionKey?.Trim();
-            var normalizedCollection = string.IsNullOrEmpty(rawCollection)
-                || string.Equals(rawCollection, "all", StringComparison.OrdinalIgnoreCase)
-                ? null
-                : rawCollection;
-            var entries = LibraryCliService.ExportBibTeX(db, normalizedCollection, null);
-            var body = string.Join("\n", entries.Select(e => e.Bibtex));
-
-            var dir = Path.GetDirectoryName(destPath);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            // Re-validate immediately before moving in case a symlink/reparse point appeared.
-            if (!AutoExportBibStore.TryValidateOutputPath(destPath, out _, out _))
-            {
-                return;
-            }
-
-            var tempDir = string.IsNullOrEmpty(dir) ? "." : dir;
-            tempPath = Path.Combine(tempDir, $".{Path.GetFileName(destPath)}.{Guid.NewGuid():N}.tmp");
-            File.WriteAllText(tempPath, body);
-            File.Move(tempPath, destPath, overwrite: true);
-            tempPath = null;
-        }
-        catch
-        {
-            if (tempPath is not null)
-            {
-                try { File.Delete(tempPath); } catch { }
-            }
-        }
-    }
+    private static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule) =>
+        VaultSyncService.TryExportAutoExportBibRule(db, rule);
 
     private async Task<object> HandleIngestAsync(JsonElement p, CancellationToken ct)
     {
@@ -1471,87 +1390,14 @@ public sealed class RpcDispatcher : IDisposable
         return "present";
     }
 
-    private IBlobStore? TryResolveBlobStore(VaultDatabase db)
-    {
-        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "").Trim();
-        if (string.IsNullOrEmpty(backend) || string.Equals(backend, "none", StringComparison.OrdinalIgnoreCase))
-            return null;
+    private IBlobStore? TryResolveBlobStore(VaultDatabase db) =>
+        VaultSyncService.TryResolveBlobStore(db, _credentials, _google, _blobs);
 
-        if (string.Equals(backend, "gdrive", StringComparison.OrdinalIgnoreCase))
-        {
-            return _google.HasRefreshToken ? new GoogleDriveBlobStoreAdapter(_google) : null;
-        }
+    private IBlobStore ResolveBlobStoreOrThrow(VaultDatabase db) =>
+        VaultSyncService.ResolveBlobStoreOrThrow(db, _credentials, _google, _blobs);
 
-        if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
-        {
-            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
-            return string.IsNullOrWhiteSpace(localRoot) ? null : new LocalBlobStoreAdapter(_blobs, localRoot);
-        }
-
-        if (string.Equals(backend, "s3", StringComparison.OrdinalIgnoreCase))
-        {
-            var endpoint = _credentials.Get(S3Service, "endpoint");
-            var bucket = _credentials.Get(S3Service, "bucket");
-            var accessKey = _credentials.Get(S3Service, "accessKeyId");
-            var secretKey = _credentials.Get(S3Service, "secretAccessKey");
-            if (string.IsNullOrWhiteSpace(endpoint)
-                || string.IsNullOrWhiteSpace(bucket)
-                || string.IsNullOrWhiteSpace(accessKey)
-                || string.IsNullOrWhiteSpace(secretKey))
-            {
-                return null;
-            }
-            var region = _credentials.Get(S3Service, "region") ?? "auto";
-            var keyPrefix = _credentials.Get(S3Service, "keyPrefix") ?? "";
-            return new S3BlobStoreAdapter(_blobs, endpoint, region, bucket, accessKey, secretKey, keyPrefix);
-        }
-
-        return null;
-    }
-
-    private IBlobStore ResolveBlobStoreOrThrow(VaultDatabase db)
-    {
-        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "").Trim();
-        if (string.Equals(backend, "gdrive", StringComparison.OrdinalIgnoreCase))
-            return new GoogleDriveBlobStoreAdapter(_google);
-
-        if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
-        {
-            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
-            if (string.IsNullOrWhiteSpace(localRoot))
-                throw new RpcException("Local blob directory is not configured.", "vault");
-            return new LocalBlobStoreAdapter(_blobs, localRoot);
-        }
-
-        if (string.Equals(backend, "s3", StringComparison.OrdinalIgnoreCase))
-        {
-            var endpoint = _credentials.Get(S3Service, "endpoint") ?? throw new RpcException("S3 endpoint missing", "vault");
-            var region = _credentials.Get(S3Service, "region") ?? "auto";
-            var bucket = _credentials.Get(S3Service, "bucket") ?? throw new RpcException("S3 bucket missing", "vault");
-            var accessKey = _credentials.Get(S3Service, "accessKeyId") ?? throw new RpcException("S3 access key missing", "vault");
-            var secretKey = _credentials.Get(S3Service, "secretAccessKey") ?? throw new RpcException("S3 secret key missing", "vault");
-            var keyPrefix = _credentials.Get(S3Service, "keyPrefix") ?? "";
-            return new S3BlobStoreAdapter(_blobs, endpoint, region, bucket, accessKey, secretKey, keyPrefix);
-        }
-
-        throw new RpcException("No cloud storage backend configured for attachment downloads.", "vault");
-    }
-
-    private async Task TryDrainPendingBlobDeletesAsync(VaultDatabase db, CancellationToken ct)
-    {
-        try
-        {
-            var blobStore = TryResolveBlobStore(db);
-            if (blobStore is not null)
-            {
-                await AttachmentFileSync.ProcessPendingDeletesAsync(db, blobStore, dryRun: false, report: null, ct: ct).ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // Keep pending_blob_deletes queued for retry on the next sync.runNow.
-        }
-    }
+    private Task TryDrainPendingBlobDeletesAsync(VaultDatabase db, CancellationToken ct) =>
+        VaultSyncService.TryDrainPendingBlobDeletesAsync(db, _credentials, _google, _blobs, ct);
 
     private object BuildBlobConfigReply(VaultDatabase db)
     {
@@ -1577,18 +1423,8 @@ public sealed class RpcDispatcher : IDisposable
         };
     }
 
-    private (Func<bool, Task<string>> provider, string mode) ResolveSyncTokenProvider(string endpoint, string? manualOverride)
-    {
-        var normalized = GoogleDriveClient.ValidateSyncEndpoint(endpoint);
-        if (!string.IsNullOrWhiteSpace(manualOverride))
-            return (_ => Task.FromResult(manualOverride.Trim()), "token");
-        if (_google.HasRefreshToken)
-            return (force => _google.ExchangeForSyncJwtAsync(normalized, force), "google");
-        var saved = PostgresSyncSettings.GetStaticToken(_credentials, normalized);
-        if (!string.IsNullOrWhiteSpace(saved))
-            return (_ => Task.FromResult(saved.Trim()), "token");
-        throw new RpcException("Please sign in with Google under Account & Sync first.", "vault");
-    }
+    private (Func<bool, Task<string>> provider, string mode) ResolveSyncTokenProvider(string endpoint, string? manualOverride) =>
+        VaultSyncService.ResolveSyncTokenProvider(_credentials, _google, endpoint, manualOverride);
 
     private async Task<string> SwitchVaultAsync(string newVaultDir)
     {

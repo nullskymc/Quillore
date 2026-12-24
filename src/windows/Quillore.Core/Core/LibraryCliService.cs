@@ -698,6 +698,18 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
 
         lock (db.SyncRoot)
         {
+            if (!string.IsNullOrWhiteSpace(noteKey))
+            {
+                using var check = db.Connection.CreateCommand();
+                check.CommandText = "SELECT parent_item_key FROM notes WHERE zotero_key = $k";
+                check.Parameters.AddWithValue("$k", key);
+                var existingParent = check.ExecuteScalar() as string;
+                if (existingParent is not null && !string.Equals(existingParent, itemKey, StringComparison.Ordinal))
+                {
+                    throw new CliErrorException(4, $"Note {key} does not belong to item {itemKey}.");
+                }
+            }
+
             using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = @"
 INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at)
@@ -759,8 +771,9 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
         return SaveNoteForCli(db, itemKey, existingKey, combined);
     }
 
-    public static object DeleteNote(VaultDatabase db, string noteKey)
+    public static object DeleteNote(VaultDatabase db, string id, string noteKey)
     {
+        var expectedItemKey = ResolveItemKey(db, id);
         var trimmed = (noteKey ?? "").Trim();
         if (trimmed.Length == 0) throw new CliErrorException(2, "Note key is required.");
         string? itemKey = null;
@@ -772,6 +785,10 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
             itemKey = cmd.ExecuteScalar() as string;
         }
         if (itemKey is null) throw new CliErrorException(4, $"Note not found: {trimmed}");
+        if (!string.Equals(itemKey, expectedItemKey, StringComparison.Ordinal))
+        {
+            throw new CliErrorException(4, $"Note {trimmed} does not belong to item {expectedItemKey}.");
+        }
         db.DeleteEntity("notes", "note", trimmed);
         lock (db.SyncRoot) { db.RefreshFtsItem(null, itemKey); }
         return new { deleted = trimmed };
@@ -786,16 +803,26 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
     public static object AddAnnotation(VaultDatabase db, string id, int page1Based, string text, string? comment, string? color, bool toNote)
     {
         if (page1Based < 1) throw new CliErrorException(2, "--page must be >= 1.");
+        if (string.IsNullOrWhiteSpace(text)) throw new CliErrorException(2, "--text is required.");
         var itemKey = ResolveItemKey(db, id);
         var attKey = db.GetPrimaryAttachmentKey(itemKey)
             ?? throw new CliErrorException(4, $"No PDF attachment found for item {itemKey}.");
 
+        var relPath = db.GetAttachmentRelPath(attKey);
+        var pdfPath = !string.IsNullOrEmpty(relPath) ? SafeResolve(db, relPath) : null;
+        if (string.IsNullOrEmpty(pdfPath) || !File.Exists(pdfPath))
+        {
+            throw new CliErrorException(4, $"No local PDF found for item {itemKey}.");
+        }
+
+        var located = PdfQuoteLocator.Locate(pdfPath, page1Based, text);
+
         var key = VaultDatabase.NewZoteroKey();
         var now = VaultDatabase.NowMs();
-        var pageIndex = page1Based - 1;
+        var pageIndex = located.PageIndex;
         var chosenColor = string.IsNullOrWhiteSpace(color) ? "#ffd400" : color.Trim();
-        var posJson = JsonSerializer.Serialize(new { pageIndex, pageLabel = page1Based.ToString(), rects = Array.Empty<object>() });
-        var sortIndex = $"{Math.Clamp(pageIndex, 0, 99999):D5}|000000|00000";
+        var posJson = JsonSerializer.Serialize(new { pageIndex, pageLabel = page1Based.ToString(), rects = located.Rects });
+        var sortIndex = PdfQuoteLocator.BuildSortIndex(pageIndex, located.TextOffset, located.PageHeight, located.Rects);
 
         lock (db.SyncRoot)
         {
@@ -808,7 +835,7 @@ VALUES ($k, $ak, $pk, 'highlight', $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)
             cmd.Parameters.AddWithValue("$pk", itemKey);
             cmd.Parameters.AddWithValue("$co", chosenColor);
             cmd.Parameters.AddWithValue("$pi", pageIndex);
-            cmd.Parameters.AddWithValue("$tx", (object?)text ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$tx", text);
             cmd.Parameters.AddWithValue("$cm", (object?)comment ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$po", posJson);
             cmd.Parameters.AddWithValue("$si", sortIndex);
@@ -833,11 +860,13 @@ VALUES ($k, $ak, $pk, 'highlight', $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)
             text,
             comment,
             color = chosenColor,
+            rects = located.Rects,
         };
     }
 
-    public static object UpdateAnnotation(VaultDatabase db, string annKey, string? comment, string? color)
+    public static object UpdateAnnotation(VaultDatabase db, string id, string annKey, string? comment, string? color)
     {
+        var expectedItemKey = ResolveItemKey(db, id);
         var trimmed = (annKey ?? "").Trim();
         if (trimmed.Length == 0) throw new CliErrorException(2, "Annotation key is required.");
         string? itemKey;
@@ -850,6 +879,10 @@ VALUES ($k, $ak, $pk, 'highlight', $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)
                 itemKey = sel.ExecuteScalar() as string;
             }
             if (itemKey is null) throw new CliErrorException(4, $"Annotation not found: {trimmed}");
+            if (!string.Equals(itemKey, expectedItemKey, StringComparison.Ordinal))
+            {
+                throw new CliErrorException(4, $"Annotation {trimmed} does not belong to item {expectedItemKey}.");
+            }
 
             using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = @"
@@ -866,8 +899,9 @@ WHERE zotero_key = $k";
         return new { key = trimmed, updated = true };
     }
 
-    public static object DeleteAnnotation(VaultDatabase db, string annKey)
+    public static object DeleteAnnotation(VaultDatabase db, string id, string annKey)
     {
+        var expectedItemKey = ResolveItemKey(db, id);
         var trimmed = (annKey ?? "").Trim();
         if (trimmed.Length == 0) throw new CliErrorException(2, "Annotation key is required.");
         string? itemKey;
@@ -879,6 +913,10 @@ WHERE zotero_key = $k";
             itemKey = sel.ExecuteScalar() as string;
         }
         if (itemKey is null) throw new CliErrorException(4, $"Annotation not found: {trimmed}");
+        if (!string.Equals(itemKey, expectedItemKey, StringComparison.Ordinal))
+        {
+            throw new CliErrorException(4, $"Annotation {trimmed} does not belong to item {expectedItemKey}.");
+        }
         db.DeleteEntity("annotations", "annotation", trimmed);
         lock (db.SyncRoot) { db.RefreshFtsItem(null, itemKey); }
         return new { deleted = trimmed };
