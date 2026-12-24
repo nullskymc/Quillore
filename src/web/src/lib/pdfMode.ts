@@ -22,7 +22,7 @@ export function selectPdfRenderMode(opts?: {
 }): PdfRenderMode {
   const platform = (
     opts?.platform ??
-    (typeof document !== "undefined" ? document.documentElement.dataset.platform : undefined) ??
+    (typeof document !== "undefined" ? document.documentElement?.dataset?.platform : undefined) ??
     "macos"
   ).toLowerCase()
   const hasBridge = opts?.nativeBridgeAvailable ?? false
