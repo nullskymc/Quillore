@@ -610,9 +610,9 @@ function MinimalCard({
       <div className="minimal-card-head">
         <div className="minimal-card-title-wrap">
           {parts.shortName ? (
-            <h3 className="digest-shortname">{parts.shortName}</h3>
+            <h2 className="digest-shortname">{parts.shortName}</h2>
           ) : (
-            <h3 className="digest-fulltitle">{item.title}</h3>
+            <h2 className="digest-fulltitle">{item.title}</h2>
           )}
         </div>
         {!isTrashed ? (
