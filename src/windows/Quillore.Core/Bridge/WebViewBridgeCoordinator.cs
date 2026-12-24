@@ -24,6 +24,7 @@ public sealed class WebViewBridgeCoordinator
     private readonly string _appHost;
     private readonly Action<string, Exception>? _onError;
 
+    private readonly CancellationTokenSource _closingCts = new();
     private volatile bool _isReady;
     private volatile bool _isClosing;
     private int _isInitializing;
@@ -42,6 +43,7 @@ public sealed class WebViewBridgeCoordinator
 
     public bool IsReady => _isReady;
     public bool IsClosing => _isClosing;
+    public CancellationToken ClosingToken => _closingCts.Token;
 
     public void MarkReady()
     {
@@ -55,6 +57,7 @@ public sealed class WebViewBridgeCoordinator
     {
         _isClosing = true;
         _isReady = false;
+        try { _closingCts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     /// <summary>
@@ -132,6 +135,9 @@ public sealed class WebViewBridgeCoordinator
             var rawMessageJson = getMessageJson();
             var reply = await handleMessageAsync(rawMessageJson).ConfigureAwait(false);
             await SendReplyEnvelopeAsync(reply).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_isClosing)
+        {
         }
         catch (Exception ex)
         {
