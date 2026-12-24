@@ -299,7 +299,11 @@ export function StorageSection({
       {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
 
       <div className="s-savebar">
-        <span className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}>
+        <span
+          role="status"
+          aria-live="polite"
+          className={`s-savebar-status ${dirty ? "dirty" : savedNotice ? "saved" : ""}`}
+        >
           {dirty ? t("unsavedChanges") : t("configSynced")}
         </span>
         <div className="s-savebar-actions">
