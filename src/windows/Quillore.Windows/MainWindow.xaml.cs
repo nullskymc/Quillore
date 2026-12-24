@@ -32,7 +32,7 @@ public sealed partial class MainWindow : Window
     private readonly bool _isPrimary;
     private readonly RpcDispatcher _rpc;
     private readonly ExternalDropRouter _dropRouter;
-    private readonly IDisposable _hubSubscription;
+    private readonly WindowEventSubscription _hubSubscription;
     private readonly WebViewBridgeCoordinator _bridge;
     private readonly string? _startQuery;
 
@@ -76,7 +76,8 @@ public sealed partial class MainWindow : Window
             new WinUiRpcHostAdapter(this),
             httpClient: _services.ApiHttpClient,
             appHost: AppHost,
-            eventHub: _services.EventHub);
+            eventHub: _services.EventHub,
+            subscriberId: _hubSubscription.SubscriberId);
 
         Closed += OnWindowClosed;
         _ = InitializeWebViewAsync();
