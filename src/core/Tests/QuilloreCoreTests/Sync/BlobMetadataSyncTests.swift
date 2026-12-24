@@ -397,4 +397,5 @@ private final class ConcurrentOpTrackingBlobStore: BlobStore, @unchecked Sendabl
         lock.lock()
         inFlight -= 1
         lock.unlock()
+    }
 }
