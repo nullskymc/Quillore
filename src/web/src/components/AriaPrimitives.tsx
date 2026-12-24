@@ -1,4 +1,5 @@
 import type { ComponentChildren, JSX } from "preact"
+import { forwardRef } from "preact/compat"
 import { useRef } from "preact/hooks"
 import { CloseIcon } from "./Icons"
 
@@ -264,25 +265,31 @@ export interface DisclosureButtonProps extends Omit<JSX.HTMLAttributes<HTMLButto
   children?: ComponentChildren
 }
 
-export function DisclosureButton({
-  expanded,
-  controls,
-  disabled,
-  children,
-  ...rest
-}: DisclosureButtonProps) {
-  return (
-    <button
-      {...rest}
-      type="button"
-      disabled={disabled}
-      aria-expanded={expanded}
-      aria-controls={controls}
-    >
-      {children}
-    </button>
-  )
-}
+export const DisclosureButton = forwardRef<HTMLButtonElement, DisclosureButtonProps>(
+  function DisclosureButton(
+    {
+      expanded,
+      controls,
+      disabled,
+      children,
+      ...rest
+    },
+    ref,
+  ) {
+    return (
+      <button
+        {...rest}
+        ref={ref}
+        type="button"
+        disabled={disabled}
+        aria-expanded={expanded}
+        aria-controls={controls}
+      >
+        {children}
+      </button>
+    )
+  },
+)
 
 export interface FilterChipProps
   extends Omit<JSX.HTMLAttributes<HTMLButtonElement>, "type" | "aria-label" | "children"> {

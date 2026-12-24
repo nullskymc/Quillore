@@ -1,5 +1,5 @@
 import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
@@ -22,7 +22,8 @@ import {
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import type { NotionNoteEditor as NotionNoteEditorComponent } from "./NotionNoteEditor"
+import { computeAnchoredPosition, type AnchoredPositionResult } from "./anchored-position"
+import type { NotionNoteEditor as NotionNoteEditorComponent, WikiTooltipData } from "./NotionNoteEditor"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 
 type MetadataDiff = {
@@ -34,6 +35,52 @@ type MetadataDiff = {
 type RefreshPreview = {
   source: string
   changes: MetadataDiff[]
+}
+
+function WikiHoverCard({ tooltip }: { tooltip: WikiTooltipData }) {
+  const cardRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<AnchoredPositionResult | null>(null)
+
+  useLayoutEffect(() => {
+    const update = () => {
+      const el = cardRef.current
+      if (!el || typeof window === "undefined") return
+      const rect = el.getBoundingClientRect()
+      const width = rect.width || el.offsetWidth || 280
+      const height = rect.height || el.offsetHeight || 80
+      setPos(
+        computeAnchoredPosition({
+          anchor: tooltip.anchorRect,
+          overlay: { width, height },
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          side: "top",
+          align: "start",
+          offset: 8,
+          padding: 12,
+        }),
+      )
+    }
+    update()
+    window.addEventListener("resize", update)
+    return () => window.removeEventListener("resize", update)
+  }, [tooltip])
+
+  return (
+    <div
+      ref={cardRef}
+      className="wiki-hover-card"
+      data-side={pos?.side ?? "top"}
+      style={
+        pos
+          ? { left: `${pos.left}px`, top: `${pos.top}px` }
+          : { left: "0px", top: "0px", visibility: "hidden" }
+      }
+      role="tooltip"
+    >
+      <div className="wiki-hover-title">{tooltip.title}</div>
+      {tooltip.excerpt ? <div className="wiki-hover-insight">{tooltip.excerpt}</div> : null}
+    </div>
+  )
 }
 
 export function CompanionPane({
@@ -62,13 +109,7 @@ export function CompanionPane({
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
   const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
-  const [wikiTooltip, setWikiTooltip] = useState<{
-    key: string
-    title: string
-    excerpt: string
-    x: number
-    y: number
-  } | null>(null)
+  const [wikiTooltip, setWikiTooltip] = useState<WikiTooltipData | null>(null)
 
   const [refreshing, setRefreshing] = useState(false)
   const [applying, setApplying] = useState(false)
@@ -348,12 +389,7 @@ export function CompanionPane({
         </div>
       )}
 
-      {wikiTooltip ? (
-        <div className="wiki-hover-card" style={{ left: `${wikiTooltip.x}px`, top: `${wikiTooltip.y}px` }} role="tooltip">
-          <div className="wiki-hover-title">{wikiTooltip.title}</div>
-          {wikiTooltip.excerpt ? <div className="wiki-hover-insight">{wikiTooltip.excerpt}</div> : null}
-        </div>
-      ) : null}
+      {wikiTooltip ? <WikiHoverCard tooltip={wikiTooltip} /> : null}
     </aside>
   )
 }

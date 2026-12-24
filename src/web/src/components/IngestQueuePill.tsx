@@ -3,6 +3,7 @@ import { t } from "../i18n"
 import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { enterStudio, ingestJobs } from "../state"
 import type { IngestJob } from "../types"
+import { AnchoredPopover } from "./AnchoredPopover"
 import { DisclosureButton } from "./AriaPrimitives"
 import { CheckIcon, CloseIcon, SyncIcon } from "./Icons"
 
@@ -49,6 +50,7 @@ export function IngestQueuePill() {
   const jobs = ingestJobs.value
   const [expanded, setExpanded] = useState(false)
   const prevStatusesRef = useRef<Map<string, IngestJob["status"]>>(new Map())
+  const triggerRef = useRef<HTMLButtonElement>(null)
 
   const activeCount = jobs.filter((j) => j.status === "queued" || j.status === "running").length
   const failedCount = jobs.filter((j) => j.status === "failed").length
@@ -80,60 +82,72 @@ export function IngestQueuePill() {
 
   return (
     <div className="ingest-pill-wrap">
-      {expanded ? (
-        <div id="ingest-queue-drawer" className="ingest-drawer" role="region" aria-label={t("ingestQueueTitle")}>
-          <header className="ingest-drawer-head">
-            <span>{t("ingestQueueTitle")}</span>
-            <div className="ingest-drawer-actions">
-              {activeCount === 0 ? (
+      <AnchoredPopover
+        open={expanded}
+        onClose={() => setExpanded(false)}
+        anchorRef={triggerRef}
+        triggerRef={triggerRef}
+        side="top"
+        align="end"
+        offset={8}
+        padding={12}
+        id="ingest-queue-drawer"
+        className="ingest-drawer"
+        role="region"
+        ariaLabel={t("ingestQueueTitle")}
+      >
+        <header className="ingest-drawer-head">
+          <span>{t("ingestQueueTitle")}</span>
+          <div className="ingest-drawer-actions">
+            {activeCount === 0 ? (
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => {
+                  ingestJobs.value = []
+                  setExpanded(false)
+                }}
+              >
+                {t("close")}
+              </button>
+            ) : (
+              <button type="button" className="icon-btn" onClick={() => setExpanded(false)} aria-label={t("close")}>
+                <CloseIcon size={12} />
+              </button>
+            )}
+          </div>
+        </header>
+        <ul className="ingest-job-list">
+          {jobs.map((job) => (
+            <li key={job.jobId} className={`ingest-job-row status-${job.status}`}>
+              <div className="ingest-job-copy">
+                <span className="ingest-job-title" title={job.source}>
+                  {job.title || job.source}
+                </span>
+                <span className="ingest-job-meta">
+                  {statusLabel(job.status)}
+                  {job.error ? ` · ${job.error}` : ""}
+                </span>
+              </div>
+              {job.status === "done" && job.itemKey ? (
                 <button
                   type="button"
                   className="text-btn"
                   onClick={() => {
-                    ingestJobs.value = []
+                    enterStudio(job.itemKey!)
                     setExpanded(false)
                   }}
                 >
-                  {t("close")}
+                  {t("openNow")}
                 </button>
-              ) : (
-                <button type="button" className="icon-btn" onClick={() => setExpanded(false)} aria-label={t("close")}>
-                  <CloseIcon size={12} />
-                </button>
-              )}
-            </div>
-          </header>
-          <ul className="ingest-job-list">
-            {jobs.map((job) => (
-              <li key={job.jobId} className={`ingest-job-row status-${job.status}`}>
-                <div className="ingest-job-copy">
-                  <span className="ingest-job-title" title={job.source}>
-                    {job.title || job.source}
-                  </span>
-                  <span className="ingest-job-meta">
-                    {statusLabel(job.status)}
-                    {job.error ? ` · ${job.error}` : ""}
-                  </span>
-                </div>
-                {job.status === "done" && job.itemKey ? (
-                  <button
-                    type="button"
-                    className="text-btn"
-                    onClick={() => {
-                      enterStudio(job.itemKey!)
-                      setExpanded(false)
-                    }}
-                  >
-                    {t("openNow")}
-                  </button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      </AnchoredPopover>
 
       <DisclosureButton
+        ref={triggerRef}
         className="ingest-pill"
         expanded={expanded}
         controls="ingest-queue-drawer"
