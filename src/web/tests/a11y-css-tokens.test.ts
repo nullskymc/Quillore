@@ -14,7 +14,6 @@ const liveMarkdownCss = readFileSync(resolve(WEB_SRC, "components/live-markdown.
 const editingCss = readFileSync(resolve(WEB_SRC, "components/editing.css"), "utf8")
 const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
 const readerInspectorCss = readFileSync(resolve(WEB_SRC, "components/reader-inspector.css"), "utf8")
-const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 
 type Rgb = [number, number, number]
 
