@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
-import type { VNode } from "preact"
+import { h, render, type VNode } from "preact"
 import { resolveCopyableHeadingAttrs } from "../src/components/a11y/copyable-heading.ts"
 import { clampPaneValue, computePaneResizerKeyAction } from "../src/components/a11y/pane-resizer-math.ts"
 
@@ -21,7 +22,7 @@ const { languagePref, t } = await import("../src/i18n.ts")
 const { AccessibleIconButton } = await import("../src/components/a11y/AccessibleIconButton.tsx")
 const { HighlightColorPicker } = await import("../src/components/a11y/HighlightColorPicker.tsx")
 const { ToolbarActionButton } = await import("../src/components/a11y/ToolbarActionButton.tsx")
-const { SettingRow } = await import("../src/components/settings/SettingsPrimitives.tsx")
+const { CopyField, SettingRow, StatusPill } = await import("../src/components/settings/SettingsPrimitives.tsx")
 
 test("clampPaneValue clamps values within [min, max] and handles inverted bounds", () => {
   assert.equal(clampPaneValue(250, 200, 380), 250)
@@ -264,6 +265,211 @@ test("SettingRow renders <label htmlFor> when htmlFor is provided and <div> othe
   assert.equal(titleDivs[0].props.children, "Cache Policy")
 })
 
+test("StatusPill is non-live by default and emits role, aria-live, and aria-atomic when live is set", () => {
+  const staticPill = StatusPill({
+    tone: "ok",
+    dot: true,
+    children: "Connected",
+  }) as AnyVNode
+
+  assert.equal(staticPill.type, "span")
+  assert.equal(staticPill.props.className, "s-pill ok")
+  assert.equal(staticPill.props.role, undefined)
+  assert.equal(staticPill.props["aria-live"], undefined)
+  assert.equal(staticPill.props["aria-atomic"], undefined)
+
+  const politePill = StatusPill({
+    tone: "ok",
+    live: "polite",
+    children: "Saved",
+  }) as AnyVNode
+
+  assert.equal(politePill.props.role, "status")
+  assert.equal(politePill.props["aria-live"], "polite")
+  assert.equal(politePill.props["aria-atomic"], "true")
+
+  const assertivePill = StatusPill({
+    tone: "danger",
+    live: "assertive",
+    children: "Connection failed",
+  }) as AnyVNode
+
+  assert.equal(assertivePill.props.role, "alert")
+  assert.equal(assertivePill.props["aria-live"], "assertive")
+  assert.equal(assertivePill.props["aria-atomic"], "true")
+})
+
+test("PdfView inline status containers expose status/polite for loading and alert for errors", () => {
+  const source = readFileSync(new URL("../src/components/PdfView.tsx", import.meta.url), "utf8")
+  const inlineTags = [...source.matchAll(/<div\s+className="pdf-status-inline"[^>]*>[\s\S]*?<\/div>/g)].map((m) => m[0])
+
+  assert.equal(inlineTags.length, 4)
+
+  const loadingTags = inlineTags.filter((tag) => tag.includes('t("openingPdf")'))
+  assert.equal(loadingTags.length, 3)
+  for (const tag of loadingTags) {
+    assert.match(tag, /\brole="status"/)
+    assert.match(tag, /\baria-live="polite"/)
+  }
+
+  const errorTags = inlineTags.filter((tag) => tag.includes("{message}"))
+  assert.equal(errorTags.length, 1)
+  assert.match(errorTags[0], /\brole="alert"/)
+})
+
+test("AccountSection announces Postgres save/test results via announcePolite without double-live StatusPill", () => {
+  const source = readFileSync(new URL("../src/components/settings/AccountSection.tsx", import.meta.url), "utf8")
+  const announceCalls = source.match(/\bannouncePolite\(/g) ?? []
+  assert.ok(announceCalls.length >= 2, "Expected announcePolite calls in savePg and testPg")
+
+  const pgPillMatch = source.match(/\{pgTestMsg \? <StatusPill([^>]*)>\{pgTestMsg\}<\/StatusPill> : null\}/)
+  assert.ok(pgPillMatch, "Expected conditional pgTestMsg StatusPill")
+  assert.doesNotMatch(pgPillMatch[1], /\blive=/)
+})
+
+class TestMiniNode {
+  nodeType: number
+  parentNode: TestMiniElement | null = null
+  childNodes: TestMiniNode[] = []
+  constructor(nodeType: number) {
+    this.nodeType = nodeType
+  }
+  get firstChild(): TestMiniNode | null {
+    return this.childNodes[0] ?? null
+  }
+  get nextSibling(): TestMiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+  }
+}
+
+class TestMiniText extends TestMiniNode {
+  data: string
+  constructor(data: string) {
+    super(3)
+    this.data = data
+  }
+}
+
+class TestMiniElement extends TestMiniNode {
+  localName: string
+  attrs = new Map<string, string>()
+  tabIndex = -1
+  className = ""
+  constructor(tag: string) {
+    super(1)
+    this.localName = tag.toLowerCase()
+  }
+  get tagName(): string {
+    return this.localName.toUpperCase()
+  }
+  get children(): TestMiniElement[] {
+    return this.childNodes.filter((n): n is TestMiniElement => n instanceof TestMiniElement)
+  }
+  appendChild<T extends TestMiniNode>(node: T): T {
+    if (node.parentNode) node.parentNode.removeChild(node)
+    node.parentNode = this
+    this.childNodes.push(node)
+    return node
+  }
+  insertBefore<T extends TestMiniNode>(node: T, ref: TestMiniNode | null): T {
+    if (node.parentNode) node.parentNode.removeChild(node)
+    node.parentNode = this
+    if (!ref) {
+      this.childNodes.push(node)
+      return node
+    }
+    const idx = this.childNodes.indexOf(ref)
+    if (idx < 0) this.childNodes.push(node)
+    else this.childNodes.splice(idx, 0, node)
+    return node
+  }
+  removeChild<T extends TestMiniNode>(node: T): T {
+    const idx = this.childNodes.indexOf(node)
+    if (idx >= 0) this.childNodes.splice(idx, 1)
+    node.parentNode = null
+    return node
+  }
+  setAttribute(name: string, value: string): void {
+    const key = name.toLowerCase()
+    this.attrs.set(key, String(value))
+    if (key === "tabindex") this.tabIndex = Number(value)
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name.toLowerCase()) ?? null
+  }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name.toLowerCase())
+  }
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
+function findMiniElements(root: TestMiniElement, tag: string, out: TestMiniElement[] = []): TestMiniElement[] {
+  for (const child of root.children) {
+    if (child.localName === tag) out.push(child)
+    findMiniElements(child, tag, out)
+  }
+  return out
+}
+
+function withTestMiniDocument<T>(fn: (root: TestMiniElement) => T): T {
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  ;(globalThis as Record<string, unknown>).document = {
+    createElement: (tag: string) => new TestMiniElement(tag),
+    createElementNS: (_ns: string, tag: string) => new TestMiniElement(tag),
+    createTextNode: (text: string) => new TestMiniText(text),
+  }
+  const root = new TestMiniElement("div")
+  try {
+    return fn(root)
+  } finally {
+    render(null, root as unknown as Element)
+    ;(globalThis as Record<string, unknown>).document = prevDoc
+  }
+}
+
+test("CopyField sets tabIndex=0, role=region, and aria-label on code for custom and default labels", () => {
+  const prevLang = languagePref.value
+  try {
+    languagePref.value = "en"
+    withTestMiniDocument((root) => {
+      render(h(CopyField, { value: "javascript:void(0)", codeLabel: "Browser One-Click Bookmarklet" }), root as unknown as Element)
+      const codes = findMiniElements(root, "code")
+      assert.equal(codes.length, 1)
+      assert.equal(codes[0].tabIndex, 0)
+      assert.equal(codes[0].getAttribute("role"), "region")
+      assert.equal(codes[0].getAttribute("aria-label"), "Browser One-Click Bookmarklet")
+
+      const buttons = findMiniElements(root, "button")
+      assert.equal(buttons.length, 1)
+      assert.equal(buttons[0].getAttribute("aria-label"), "Copy")
+    })
+
+    withTestMiniDocument((root) => {
+      render(h(CopyField, { value: "export PATH=\"$HOME/.local/bin:$PATH\"" }), root as unknown as Element)
+      const codes = findMiniElements(root, "code")
+      assert.equal(codes.length, 1)
+      assert.equal(codes[0].tabIndex, 0)
+      assert.equal(codes[0].getAttribute("role"), "region")
+      assert.equal(codes[0].getAttribute("aria-label"), "Code snippet")
+    })
+
+    languagePref.value = "zh-Hans"
+    withTestMiniDocument((root) => {
+      render(h(CopyField, { value: "/Users/test/Quillore" }), root as unknown as Element)
+      const codes = findMiniElements(root, "code")
+      assert.equal(codes.length, 1)
+      assert.equal(codes[0].tabIndex, 0)
+      assert.equal(codes[0].getAttribute("role"), "region")
+      assert.equal(codes[0].getAttribute("aria-label"), "代码片段")
+    })
+  } finally {
+    languagePref.value = prevLang
+  }
+})
+
 test("All new accessibility i18n keys resolve to non-empty localized strings in en and zh", () => {
   const prevLang = languagePref.value
   const keys = [
@@ -280,6 +486,8 @@ test("All new accessibility i18n keys resolve to non-empty localized strings in 
     "resizeInspector",
     "resizeCompanion",
     "copyTitleAria",
+    "codeSnippet",
+    "cliPathCommandLabel",
   ] as const
 
   try {

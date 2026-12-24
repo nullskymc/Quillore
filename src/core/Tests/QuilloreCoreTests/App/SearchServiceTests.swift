@@ -262,6 +262,133 @@ struct SearchServiceTests {
         #expect(followUp.response.results.first?.itemKey == "ITEM0001")
         #expect(await loads.count == 1)
     }
+
+    @Test func vectorMatrixInvalidatesOnBothSharedInProcessWriteAndExternalConnectionWrite() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-shared-matrix-invalidation-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            LibraryStore.evictCached(vaultRoot: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let sharedStore = try LibraryStore.shared(vaultRoot: root)
+        let dim = EmbeddingContract.vectorDimension
+        var v1 = [Float](repeating: 0, count: dim)
+        v1[0] = 1
+        var v2 = [Float](repeating: 0, count: dim)
+        v2[0] = 0.99
+        v2[1] = sqrt(1 - 0.99 * 0.99)
+        var v3 = [Float](repeating: 0, count: dim)
+        v3[0] = 0.98
+        v3[1] = sqrt(1 - 0.98 * 0.98)
+
+        try sharedStore.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0001', 'preprint', 'First Paper', 'library/ITEM0001', '{}', 1, 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00001', 'ITEM0001', 'paper.pdf', 'application/pdf', 'library/ITEM0001/paper.pdf', 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c1', 'ITEM0001', 'ATT00001', 'abc', 1, 0, 'first paper passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v1)]
+            )
+        }
+
+        let matrixLoads = LoadCounter()
+        let queryVector = v1
+        let service = QuilloreSearchService(
+            loadTextEmbedder: { FixedTestEmbedder(vector: queryVector) },
+            onMatrixLoad: { await matrixLoads.add() },
+            idle: .seconds(60)
+        )
+
+        // 1st query: cold matrix load
+        let first = try await service.query(vaultRoot: root, query: "first", mode: .semantic, top: 5)
+        #expect(first.results.map(\.itemKey) == ["ITEM0001"])
+        #expect(await matrixLoads.count == 1)
+
+        // 2nd query with no writes: cache hit
+        let second = try await service.query(vaultRoot: root, query: "first again", mode: .semantic, top: 5)
+        #expect(second.results.map(\.itemKey) == ["ITEM0001"])
+        #expect(await matrixLoads.count == 1)
+
+        // In-process write through the same shared LibraryStore (PRAGMA data_version stays unchanged,
+        // DatabaseStore.writeGeneration increments)
+        let generationBefore = sharedStore.database.writeGeneration
+        try sharedStore.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0002', 'preprint', 'Second Paper', 'library/ITEM0002', '{}', 2, 2)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00002', 'ITEM0002', 'paper.pdf', 'application/pdf', 'library/ITEM0002/paper.pdf', 2)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c2', 'ITEM0002', 'ATT00002', 'def', 2, 0, 'second paper passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v2)]
+            )
+        }
+        #expect(sharedStore.database.writeGeneration == generationBefore + 1)
+
+        let third = try await service.query(vaultRoot: root, query: "both", mode: .semantic, top: 5)
+        #expect(third.results.map(\.itemKey) == ["ITEM0001", "ITEM0002"])
+        #expect(await matrixLoads.count == 2)
+
+        // Out-of-process / separate connection write through an uncached LibraryStore (bumps PRAGMA data_version)
+        let externalStore = try LibraryStore(vaultRoot: root)
+        try externalStore.database.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                ) VALUES ('ITEM0003', 'preprint', 'Third Paper', 'library/ITEM0003', '{}', 3, 3)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path, updated_at
+                ) VALUES ('ATT00003', 'ITEM0003', 'paper.pdf', 'application/pdf', 'library/ITEM0003/paper.pdf', 3)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                ) VALUES ('c3', 'ITEM0003', 'ATT00003', 'ghi', 3, 0, 'third paper passage', ?)
+                """,
+                arguments: [VectorMath.float32Data(v3)]
+            )
+        }
+
+        let fourth = try await service.query(vaultRoot: root, query: "all three", mode: .semantic, top: 5)
+        #expect(fourth.results.map(\.itemKey) == ["ITEM0001", "ITEM0002", "ITEM0003"])
+        #expect(await matrixLoads.count == 3)
+    }
 }
 
 private final class ReleasableTestEmbedder: TextEmbedder, @unchecked Sendable {

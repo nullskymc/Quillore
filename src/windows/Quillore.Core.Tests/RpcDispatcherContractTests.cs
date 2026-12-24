@@ -665,6 +665,127 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     }
 
     [Fact]
+    public async Task SyncRunNow_SerializesConcurrentCallsPerVaultAndReportsLiveStatusAndPendingCount()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "sync-lock-vault");
+        Directory.CreateDirectory(vaultDir);
+
+        int inFlight = 0;
+        int maxInFlight = 0;
+        int syncPushCalls = 0;
+        var firstSyncEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSync = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var http = new HttpClient(new AsyncDelegateHttpMessageHandler(async (req, _) =>
+        {
+            var current = Interlocked.Increment(ref inFlight);
+            try
+            {
+                int prevMax;
+                do
+                {
+                    prevMax = Volatile.Read(ref maxInFlight);
+                    if (current <= prevMax) break;
+                }
+                while (Interlocked.CompareExchange(ref maxInFlight, current, prevMax) != prevMax);
+
+                var path = req.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/rpc/sync_push"))
+                {
+                    var callNum = Interlocked.Increment(ref syncPushCalls);
+                    if (callNum == 1)
+                    {
+                        firstSyncEntered.TrySetResult();
+                        await releaseFirstSync.Task.ConfigureAwait(false);
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(new
+                        {
+                            schemaVersion = 2,
+                            serverSeq = 5L,
+                            applied = Array.Empty<object>(),
+                            conflicts = Array.Empty<object>(),
+                        }), Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        schemaVersion = 2,
+                        sinceSeq = 0L,
+                        nextSeq = 5L,
+                        hasMore = false,
+                        changes = new
+                        {
+                            collections = Array.Empty<object>(),
+                            items = Array.Empty<object>(),
+                            attachments = Array.Empty<object>(),
+                            notes = Array.Empty<object>(),
+                            annotations = Array.Empty<object>(),
+                        },
+                    }), Encoding.UTF8, "application/json"),
+                };
+            }
+            finally
+            {
+                Interlocked.Decrement(ref inFlight);
+            }
+        }));
+
+        using var vault = new VaultSessionCoordinator(vaultDir, http);
+        var creds = new InMemoryCredentialStore();
+        PostgresSyncSettings.SetEndpoint(creds, PostgresSyncSettings.DefaultEndpoint);
+        PostgresSyncSettings.SetStaticToken(creds, PostgresSyncSettings.DefaultEndpoint, "test-jwt");
+        using var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(creds);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        var rpc = new RpcDispatcher(vault, creds, new S3BlobClient(), search, google, host, http);
+
+        async Task<JsonElement> CallAsync(string method, object? parameters = null)
+        {
+            var req = parameters is null
+                ? JsonSerializer.Serialize(new { id = "r", method })
+                : JsonSerializer.Serialize(new { id = "r", method, @params = parameters });
+            var env = await rpc.HandleMessageAsync(req);
+            Assert.True(env.response.ok, $"RPC '{method}' failed: {env.response.error?.message}");
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(env.response.result));
+            return doc.RootElement.Clone();
+        }
+
+        // Create a dirty item and verify sync.status reports real pending count
+        await CallAsync("items.create", new { title = "Pending Paper" });
+        var beforeStatus = await CallAsync("sync.status");
+        Assert.Equal("idle", beforeStatus.GetProperty("state").GetString());
+        Assert.Equal(1, beforeStatus.GetProperty("pending").GetInt32());
+
+        // Start first sync (blocks inside rpc/sync_push)
+        var syncTask1 = CallAsync("sync.runNow");
+        await firstSyncEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While sync 1 is active, sync.status must report state == "syncing" and pending == 1
+        var duringStatus = await CallAsync("sync.status");
+        Assert.Equal("syncing", duringStatus.GetProperty("state").GetString());
+        Assert.Equal(1, duringStatus.GetProperty("pending").GetInt32());
+
+        // Trigger overlapping sync 2 on the same vault; it must wait on the per-vault SemaphoreSlim
+        var syncTask2 = CallAsync("sync.runNow");
+        await Task.Delay(50);
+        Assert.Equal(1, Volatile.Read(ref maxInFlight));
+        Assert.False(syncTask2.IsCompleted);
+
+        // Release sync 1 and await both
+        releaseFirstSync.TrySetResult();
+        await Task.WhenAll(syncTask1, syncTask2);
+
+        Assert.Equal(1, Volatile.Read(ref maxInFlight));
+        var afterStatus = await CallAsync("sync.status");
+        Assert.Equal("idle", afterStatus.GetProperty("state").GetString());
+    }
+
+    [Fact]
     public async Task SystemShowContextMenu_DelegatesToHostAdapter()
     {
         _host.NextContextMenuSelection = "menu-item-2";
@@ -681,6 +802,183 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         });
         Assert.Equal("menu-item-2", res.GetProperty("selectedId").GetString());
         Assert.Equal(3, _host.LastContextMenuItems.Count);
+    }
+
+    [Fact]
+    public async Task BlobConfig_MasksProxyCredentialsAndPreservesRawSecretWhenOmitted()
+    {
+        var previous = ProxySettings.Current;
+        try
+        {
+            var saved = await CallOkAsync("settings.saveBlobConfig", new
+            {
+                proxyURL = "http://alice:p%40ss%3Asecret@127.0.0.1:7890",
+            });
+            Assert.Equal("http://***:***@127.0.0.1:7890", saved.GetProperty("proxyURL").GetString());
+            Assert.Equal("http://alice:p%40ss%3Asecret@127.0.0.1:7890", _credentials.Get(ProxySettings.Service, ProxySettings.Account));
+
+            // Subsequent unrelated save omitting proxyURL must keep the stored credential intact.
+            var afterUnrelated = await CallOkAsync("settings.saveBlobConfig", new
+            {
+                postgresSyncURL = "https://sync.example.test",
+            });
+            Assert.Equal("http://***:***@127.0.0.1:7890", afterUnrelated.GetProperty("proxyURL").GetString());
+            Assert.Equal("http://alice:p%40ss%3Asecret@127.0.0.1:7890", _credentials.Get(ProxySettings.Service, ProxySettings.Account));
+
+            var loaded = await CallOkAsync("settings.blobConfig");
+            Assert.Equal("http://***:***@127.0.0.1:7890", loaded.GetProperty("proxyURL").GetString());
+        }
+        finally
+        {
+            ProxySettings.Configure(previous);
+        }
+    }
+
+    [Theory]
+    [InlineData(@"C:\vault\payload.exe")]
+    [InlineData(@"C:\vault\payload.EXE")]
+    [InlineData(@"C:\vault\payload.bat")]
+    [InlineData(@"C:\vault\payload.cmd")]
+    [InlineData(@"C:\vault\payload.CMD")]
+    [InlineData(@"C:\vault\payload.com")]
+    [InlineData(@"C:\vault\payload.ps1")]
+    [InlineData(@"C:\vault\payload.psm1")]
+    [InlineData(@"C:\vault\payload.psd1")]
+    [InlineData(@"C:\vault\payload.vbs")]
+    [InlineData(@"C:\vault\payload.vbe")]
+    [InlineData(@"C:\vault\payload.js")]
+    [InlineData(@"C:\vault\payload.jse")]
+    [InlineData(@"C:\vault\payload.wsf")]
+    [InlineData(@"C:\vault\payload.wsh")]
+    [InlineData(@"C:\vault\payload.hta")]
+    [InlineData(@"C:\vault\payload.lnk")]
+    [InlineData(@"C:\vault\payload.scr")]
+    [InlineData(@"C:\vault\payload.msi")]
+    [InlineData(@"C:\vault\payload.msp")]
+    [InlineData(@"C:\vault\payload.mst")]
+    [InlineData(@"C:\vault\payload.pif")]
+    [InlineData(@"C:\vault\payload.cpl")]
+    [InlineData(@"C:\vault\payload.reg")]
+    [InlineData(@"C:\vault\payload.inf")]
+    [InlineData(@"C:\vault\payload.msc")]
+    [InlineData(@"C:\vault\payload.jar")]
+    [InlineData(@"C:\vault\payload.jnlp")]
+    [InlineData(@"C:\vault\payload.appref-ms")]
+    [InlineData(@"C:\vault\payload.url")]
+    [InlineData(@"C:\vault\payload.scf")]
+    [InlineData(@"C:\vault\payload.sh")]
+    [InlineData(@"C:\vault\payload.command")]
+    [InlineData(@"C:\vault\payload.py")]
+    [InlineData(@"C:\vault\payload.rb")]
+    [InlineData(@"C:\vault\payload.pl")]
+    [InlineData(@"C:\vault\payload.php")]
+    [InlineData(@"C:\vault\payload.iso")]
+    [InlineData(@"C:\vault\payload.img")]
+    [InlineData(@"C:\vault\payload.vhd")]
+    [InlineData(@"C:\vault\payload.vhdx")]
+    [InlineData(@"C:\vault\payload.cab")]
+    [InlineData(@"C:\vault\payload.chm")]
+    [InlineData(@"C:\vault\payload.application")]
+    [InlineData(@"C:\vault\payload.gadget")]
+    [InlineData(@"C:\vault\payload.vb")]
+    [InlineData(@"C:\vault\payload.vba")]
+    [InlineData(@"C:\vault\payload.cmd.")]
+    [InlineData(@"C:\vault\payload.bat   ")]
+    [InlineData(@"C:\vault\payload.exe. . ")]
+    [InlineData(@"C:\vault\README")]
+    [InlineData(@"C:\vault\noext.")]
+    [InlineData(@"C:\vault\.hidden")]
+    [InlineData(@"C:\vault\notes.pdf:evil.exe")]
+    [InlineData(@"C:\vault\notes.pdf:$DATA")]
+    [InlineData(@"\\?\C:\vault\notes.pdf:stream")]
+    [InlineData("/tmp/vault/notes.pdf:stream")]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void SafeFileOpenPolicy_BlocksUnsafePaths(string path)
+    {
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(path));
+    }
+
+    [Theory]
+    [InlineData(@"C:\vault\paper.pdf")]
+    [InlineData(@"C:\vault\PAPER.PDF")]
+    [InlineData(@"\\?\C:\vault\paper.pdf")]
+    [InlineData(@"C:\vault\notes.txt")]
+    [InlineData(@"C:\vault\README.md")]
+    [InlineData(@"C:\vault\diagram.png")]
+    [InlineData(@"C:\vault\manuscript.docx")]
+    [InlineData("/tmp/vault/paper.pdf")]
+    public void SafeFileOpenPolicy_AllowsSafeDocumentExtensions(string path)
+    {
+        Assert.False(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(path));
+    }
+
+    [Fact]
+    public void SafeFileOpenPolicy_InspectsSymlinkTargetsAndFailsClosedOnLoops()
+    {
+        var linkDir = Path.Combine(_tempRoot, "symlinks");
+        Directory.CreateDirectory(linkDir);
+
+        var unsafeTarget = Path.Combine(linkDir, "runner.cmd");
+        File.WriteAllText(unsafeTarget, "@echo test\r\n");
+
+        var safeTarget = Path.Combine(linkDir, "real.pdf");
+        File.WriteAllText(safeTarget, "%PDF-1.4\n");
+
+        var linkToUnsafe = Path.Combine(linkDir, "disguised.pdf");
+        var linkToSafe = Path.Combine(linkDir, "safe-link.pdf");
+        var danglingToUnsafe = Path.Combine(linkDir, "dangling.pdf");
+        var loopA = Path.Combine(linkDir, "loop-a.pdf");
+        var loopB = Path.Combine(linkDir, "loop-b.pdf");
+
+        try
+        {
+            File.CreateSymbolicLink(linkToUnsafe, unsafeTarget);
+            File.CreateSymbolicLink(linkToSafe, safeTarget);
+            File.CreateSymbolicLink(danglingToUnsafe, Path.Combine(linkDir, "missing.bat"));
+            File.CreateSymbolicLink(loopA, loopB);
+            File.CreateSymbolicLink(loopB, loopA);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Windows environments without Developer Mode / SeCreateSymbolicLinkPrivilege
+            // cannot create symlinks in unprivileged test runs.
+            return;
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToUnsafe));
+        Assert.False(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToSafe));
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(danglingToUnsafe));
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(loopA));
+    }
+
+    [Fact]
+    public async Task AttachmentsOpen_RevealsDisguisedCmdAttachmentInsteadOfLaunching()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Attachment Policy Paper" }))
+            .GetProperty("itemKey").GetString()!;
+
+        var stagingDir = Path.Combine(_tempRoot, "staging-unsafe");
+        Directory.CreateDirectory(stagingDir);
+        var inertCmd = Path.Combine(stagingDir, "inert_marker.cmd");
+        File.WriteAllText(inertCmd, "@echo QUIL_MARKER\r\n");
+
+        _host.NextFilePaths = new[] { inertCmd };
+        var addRes = await CallOkAsync("attachments.addFile", new { itemKey });
+        var attachmentKey = addRes.GetProperty("attachmentKey").GetString()!;
+        await CallOkAsync("attachments.rename", new { attachmentKey, title = "Notes.pdf" });
+
+        var openRes = await CallOkAsync("attachments.open", new { attachmentKey });
+        Assert.False(openRes.GetProperty("opened").GetBoolean());
+        Assert.True(openRes.GetProperty("revealed").GetBoolean());
+        Assert.Equal("file", openRes.GetProperty("kind").GetString());
+        Assert.Empty(_host.OpenedLocalFiles);
+        Assert.Single(_host.RevealedPaths);
+        Assert.EndsWith("inert_marker.cmd", _host.RevealedPaths[0], StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class InMemoryCredentialStore : ICredentialStore
@@ -774,5 +1072,18 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
+    }
+
+    private sealed class AsyncDelegateHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
+
+        public AsyncDelegateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        {
+            _handler = handler;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            _handler(request, cancellationToken);
     }
 }

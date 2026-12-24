@@ -1,0 +1,771 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { h, render } from "preact"
+import type { Collection, LibraryItem } from "../src/types.ts"
+
+class MiniNode {
+  nodeType: number
+  parentNode: MiniElement | null = null
+  childNodes: MiniNode[] = []
+
+  constructor(nodeType: number) {
+    this.nodeType = nodeType
+  }
+
+  get firstChild(): MiniNode | null {
+    return this.childNodes[0] ?? null
+  }
+
+  get lastChild(): MiniNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null
+  }
+
+  get nextSibling(): MiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+  }
+
+  get previousSibling(): MiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null
+  }
+
+  get textContent(): string {
+    if (this instanceof MiniText) return this.data
+    return this.childNodes.map((child) => child.textContent).join("")
+  }
+
+  set textContent(value: string) {
+    for (const child of this.childNodes) child.parentNode = null
+    this.childNodes = value ? [new MiniText(value)] : []
+    if (this.childNodes[0] && this instanceof MiniElement) {
+      this.childNodes[0].parentNode = this
+    }
+  }
+}
+
+class MiniText extends MiniNode {
+  data: string
+
+  constructor(data: string) {
+    super(3)
+    this.data = String(data)
+  }
+
+  get nodeValue(): string {
+    return this.data
+  }
+
+  set nodeValue(value: string) {
+    this.data = String(value)
+  }
+}
+
+class MiniElement extends MiniNode {
+  tagName: string
+  nodeName: string
+  namespaceURI = "http://www.w3.org/1999/xhtml"
+  onclick: unknown = null
+  attributes = new Map<string, string>()
+  style: Record<string, string> = {}
+  dataset: Record<string, string> = {}
+  private listeners = new Map<string, Set<(event: unknown) => void>>()
+
+  constructor(tagName: string) {
+    super(1)
+    this.tagName = tagName.toUpperCase()
+    this.nodeName = this.tagName
+  }
+
+  get className(): string {
+    return this.attributes.get("class") ?? ""
+  }
+
+  set className(value: string) {
+    if (value) this.attributes.set("class", String(value))
+    else this.attributes.delete("class")
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value))
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name)
+  }
+
+  appendChild<T extends MiniNode>(node: T): T {
+    if (node.parentNode) node.parentNode.removeChild(node)
+    node.parentNode = this
+    this.childNodes.push(node)
+    return node
+  }
+
+  insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
+    if (node.parentNode) node.parentNode.removeChild(node)
+    node.parentNode = this
+    if (!ref) {
+      this.childNodes.push(node)
+      return node
+    }
+    const idx = this.childNodes.indexOf(ref)
+    if (idx < 0) this.childNodes.push(node)
+    else this.childNodes.splice(idx, 0, node)
+    return node
+  }
+
+  removeChild<T extends MiniNode>(node: T): T {
+    const idx = this.childNodes.indexOf(node)
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1)
+      node.parentNode = null
+    }
+    return node
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(listener)
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener)
+  }
+
+  dispatchEvent(event: { type: string; target?: unknown; currentTarget?: unknown; stopPropagation?: () => void; preventDefault?: () => void }): boolean {
+    const evt = {
+      stopPropagation() {},
+      preventDefault() {},
+      ...event,
+      target: event.target ?? this,
+      currentTarget: this,
+    }
+    const listeners = this.listeners.get(evt.type)
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        listener.call(this, evt)
+      }
+    }
+    return true
+  }
+
+  click(): void {
+    this.dispatchEvent({ type: "click" })
+  }
+
+  getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+  }
+
+  querySelectorAll(predicate: (el: MiniElement) => boolean): MiniElement[] {
+    const out: MiniElement[] = []
+    const walk = (node: MiniNode) => {
+      if (node instanceof MiniElement) {
+        if (predicate(node)) out.push(node)
+        for (const child of node.childNodes) walk(child)
+      }
+    }
+    walk(this)
+    return out
+  }
+}
+
+class MiniDocument {
+  body = new MiniElement("body")
+  documentElement = new MiniElement("html")
+
+  createElement(tagName: string): MiniElement {
+    return new MiniElement(tagName)
+  }
+
+  createElementNS(_ns: string, tagName: string): MiniElement {
+    return new MiniElement(tagName)
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text)
+  }
+
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
+if (typeof (globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ === "undefined") {
+  ;(globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ = false
+}
+
+const miniDocument = new MiniDocument()
+;(globalThis as Record<string, unknown>).document = miniDocument
+;(globalThis as Record<string, unknown>).HTMLElement = MiniElement
+;(globalThis as Record<string, unknown>).Node = MiniNode
+
+if (typeof (globalThis as Record<string, unknown>).window === "undefined") {
+  ;(globalThis as Record<string, unknown>).window = {
+    location: { search: "" },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    getSelection: () => null,
+  }
+}
+if (typeof (globalThis as Record<string, unknown>).localStorage === "undefined") {
+  const store = new Map<string, string>()
+  ;(globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, String(v)),
+    removeItem: (k: string) => store.delete(k),
+    clear: () => store.clear(),
+  }
+}
+if (typeof (globalThis as Record<string, unknown>).requestAnimationFrame === "undefined") {
+  ;(globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0)
+  ;(globalThis as Record<string, unknown>).cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) => clearTimeout(id)
+}
+
+const { MockTransport, setBridgeTransport } = await import("../src/lib/transport.ts")
+const { annotations, loadAnnotations } = await import("../src/annotations-state.ts")
+const { collectionsSignal, itemsSignal, libraryError, libraryPhase, vaultName } = await import("../src/library-data.ts")
+const { applyLibraryDelta, refreshLibrary } = await import("../src/load-library.ts")
+const { languagePref, t } = await import("../src/i18n.ts")
+const { companionOpen, companionTab, deskInspectorTab, syncStatus } = await import("../src/state.ts")
+const { SyncStatusBlock } = await import("../src/components/Collections.tsx")
+const { resolveBootGate } = await import("../src/app.tsx")
+const { CompanionPane } = await import("../src/components/CompanionPane.tsx")
+const { DeskInspector } = await import("../src/components/DeskInspector.tsx")
+const { executeCreateHighlight } = await import("../src/components/PdfJsStage.tsx")
+
+languagePref.value = "en"
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 10))
+}
+
+function makeRawItem(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    key: "ITEM0001",
+    title: "Paper One",
+    authors: ["Ada Lovelace"],
+    year: 2025,
+    venue: "NeurIPS",
+    kind: "conferencePaper",
+    doi: "10.1000/paper1",
+    arxiv: null,
+    abstract: "Original abstract",
+    tags: [],
+    collectionKeys: ["COL00001"],
+    attachments: [],
+    notes: [],
+    recent: false,
+    starred: false,
+    readStatus: "inbox",
+    trashedAt: null,
+    ...overrides,
+  }
+}
+
+function makeItem(overrides: Partial<LibraryItem> = {}): LibraryItem {
+  return {
+    key: "ITEM0001",
+    title: "Paper One",
+    authors: ["Ada Lovelace"],
+    year: 2025,
+    venue: "NeurIPS",
+    kind: "conferencePaper",
+    doi: "10.1000/paper1",
+    arxiv: null,
+    abstract: "Original abstract",
+    tags: [],
+    collectionKeys: ["COL00001"],
+    attachments: [],
+    notes: [],
+    recent: false,
+    starred: false,
+    readStatus: "inbox",
+    trashedAt: null,
+    ...overrides,
+  }
+}
+
+test("loadAnnotations ignores out-of-order responses and keeps only the latest attachment", async () => {
+  const transport = new MockTransport()
+  const pending = new Map<string, { id: number }>()
+  transport.onRequest = (req) => {
+    if (req.method === "annotations.list") {
+      const key = (req.params as { attachmentKey: string }).attachmentKey
+      pending.set(key, { id: req.id })
+    }
+  }
+  setBridgeTransport(transport)
+  annotations.value = []
+
+  try {
+    const reqA = loadAnnotations("ATT-A")
+    const reqB = loadAnnotations("ATT-B")
+
+    assert.ok(pending.has("ATT-A"))
+    assert.ok(pending.has("ATT-B"))
+
+    // Resolve B first, then A late
+    transport.respond(pending.get("ATT-B")!.id, [
+      { key: "ANN-B1", pageIndex: 0, text: "From B", rects: [[0, 0, 10, 10]] },
+    ])
+    await reqB
+    assert.deepEqual(
+      annotations.value.map((a) => a.key),
+      ["ANN-B1"],
+    )
+
+    transport.respond(pending.get("ATT-A")!.id, [
+      { key: "ANN-A1", pageIndex: 0, text: "Stale from A", rects: [[0, 0, 10, 10]] },
+    ])
+    await reqA
+    assert.deepEqual(
+      annotations.value.map((a) => a.key),
+      ["ANN-B1"],
+    )
+
+    // Clearing with empty key invalidates in-flight request
+    const reqC = loadAnnotations("ATT-C")
+    await loadAnnotations("")
+    assert.deepEqual(annotations.value, [])
+    transport.respond(pending.get("ATT-C")!.id, [
+      { key: "ANN-C1", pageIndex: 0, text: "Stale from C", rects: [[0, 0, 10, 10]] },
+    ])
+    await reqC
+    assert.deepEqual(annotations.value, [])
+  } finally {
+    setBridgeTransport(null)
+  }
+})
+
+test("refreshLibrary ignores out-of-order snapshots and snapshots superseded by applyLibraryDelta", async () => {
+  const transport = new MockTransport()
+  const pendingIds: number[] = []
+  transport.onRequest = (req) => {
+    if (req.method === "library.snapshot") {
+      pendingIds.push(req.id)
+    }
+  }
+  setBridgeTransport(transport)
+
+  try {
+    // 1. Out-of-order refreshLibrary responses
+    const snap1 = refreshLibrary()
+    const snap2 = refreshLibrary()
+    assert.equal(pendingIds.length, 2)
+
+    transport.respond(pendingIds[1], {
+      vaultRoot: "/vault/newer",
+      collections: [{ key: "COL2", name: "Newer", parentKey: null }],
+      items: [makeRawItem({ key: "ITEM-NEW", title: "Newer Snapshot Item" })],
+    })
+    await snap2
+    assert.equal(itemsSignal.value[0]?.key, "ITEM-NEW")
+    assert.equal(vaultName.value, "newer")
+    assert.equal(libraryPhase.value, "ready")
+
+    // Older snapshot resolves late -> must be ignored
+    transport.respond(pendingIds[0], {
+      vaultRoot: "/vault/older",
+      collections: [{ key: "COL1", name: "Older", parentKey: null }],
+      items: [makeRawItem({ key: "ITEM-OLD", title: "Stale Snapshot Item" })],
+    })
+    await snap1
+    assert.equal(itemsSignal.value[0]?.key, "ITEM-NEW")
+    assert.equal(vaultName.value, "newer")
+
+    // 2. Snapshot superseded by applyLibraryDelta
+    const snap3 = refreshLibrary()
+    assert.equal(pendingIds.length, 3)
+
+    const applied = applyLibraryDelta({
+      upsertItems: [makeRawItem({ key: "ITEM-NEW", title: "Updated via Local Delta" })],
+    })
+    assert.equal(applied, true)
+    assert.equal(itemsSignal.value[0]?.title, "Updated via Local Delta")
+
+    // In-flight snapshot started before delta resolves late -> must be ignored
+    transport.respond(pendingIds[2], {
+      vaultRoot: "/vault/stale",
+      collections: [],
+      items: [makeRawItem({ key: "ITEM-NEW", title: "Pre-Delta Stale Title" })],
+    })
+    await snap3
+    assert.equal(itemsSignal.value[0]?.title, "Updated via Local Delta")
+
+    // 3. Failed older snapshot superseded by applyLibraryDelta must not overwrite phase or libraryError
+    const snap4 = refreshLibrary()
+    assert.equal(pendingIds.length, 4)
+    applyLibraryDelta({
+      upsertItems: [makeRawItem({ key: "ITEM-NEW", title: "Delta Beats Stale Error" })],
+    })
+    transport.fail(pendingIds[3], { message: "Late timeout", category: "timeout" })
+    await snap4
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(libraryError.value, null)
+    assert.equal(itemsSignal.value[0]?.title, "Delta Beats Stale Error")
+  } finally {
+    setBridgeTransport(null)
+  }
+})
+
+test("refreshLibrary sets error phase on non-vault BridgeCallError while preserving loaded items, and unconfigured only on vault error", async () => {
+  const transport = new MockTransport()
+  let nextError: { message: string; category?: string } | null = null
+  transport.onRequest = (req) => {
+    if (req.method === "library.snapshot") {
+      if (nextError) {
+        transport.fail(req.id, nextError)
+      } else {
+        transport.respond(req.id, {
+          vaultRoot: "/Users/test/ResearchVault",
+          collections: [{ key: "COL00001", name: "Core", parentKey: null }],
+          items: [makeRawItem({ key: "ITEM0001", title: "Loaded Paper" })],
+        })
+      }
+    }
+  }
+  setBridgeTransport(transport)
+
+  try {
+    // Load initial snapshot -> ready
+    nextError = null
+    await refreshLibrary()
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(libraryError.value, null)
+    assert.equal(itemsSignal.value.length, 1)
+    assert.equal(collectionsSignal.value.length, 1)
+    assert.equal(vaultName.value, "ResearchVault")
+
+    // Transient non-vault bridge error -> error phase, items/collections/vaultName preserved
+    nextError = { message: "IPC request timed out", category: "timeout" }
+    await refreshLibrary()
+    assert.equal(libraryPhase.value, "error")
+    assert.equal(libraryError.value, "IPC request timed out")
+    assert.equal(itemsSignal.value.length, 1)
+    assert.equal(itemsSignal.value[0]?.title, "Loaded Paper")
+    assert.equal(collectionsSignal.value.length, 1)
+    assert.equal(vaultName.value, "ResearchVault")
+
+    // Recovery on next successful refresh -> ready, libraryError cleared
+    nextError = null
+    await refreshLibrary()
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(libraryError.value, null)
+
+    // Vault error -> unconfigured, items/collections cleared
+    nextError = { message: "Vault not configured", category: "vault" }
+    await refreshLibrary()
+    assert.equal(libraryPhase.value, "unconfigured")
+    assert.equal(libraryError.value, null)
+    assert.deepEqual(itemsSignal.value, [])
+    assert.deepEqual(collectionsSignal.value, [])
+    assert.equal(vaultName.value, "")
+  } finally {
+    setBridgeTransport(null)
+  }
+})
+
+test("SyncStatusBlock renders transient error label instead of sampleData/libraryNotConnected and resolveBootGate routes error to main", () => {
+  assert.equal(resolveBootGate("loading", false), "boot")
+  assert.equal(resolveBootGate("unconfigured", false), "onboarding")
+  assert.equal(resolveBootGate("error", false), "main")
+  assert.equal(resolveBootGate("ready", false), "main")
+  assert.equal(resolveBootGate("error", true), "onboarding")
+
+  const container = miniDocument.createElement("div")
+  vaultName.value = "MyVault"
+  libraryError.value = "Snapshot timed out"
+  syncStatus.value = { state: "idle", pending: 0, conflicts: 0, lastSyncedAt: Date.now() }
+
+  render(h(SyncStatusBlock, { phase: "error", count: 5, version: null }), container as unknown as Element)
+  const text = container.textContent
+  assert.ok(text.includes("MyVault"))
+  assert.ok(text.includes("Snapshot timed out"))
+  assert.ok(!text.includes(t("sampleData")))
+  assert.ok(!text.includes(t("libraryNotConnected")))
+
+  const dots = container.querySelectorAll((el) => el.className.includes("sync-dot"))
+  assert.equal(dots.length, 1)
+  assert.ok(dots[0].className.includes("bad"))
+
+  render(null, container as unknown as Element)
+})
+
+test("CompanionPane applies applied.delta and ignores stale metadata preview responses after item switch", async () => {
+  const transport = new MockTransport()
+  const pending = new Map<string, { id: number; apply: boolean }>()
+  transport.onRequest = (req) => {
+    if (req.method === "items.refreshMetadata") {
+      const params = req.params as { itemKey: string; apply: boolean }
+      pending.set(`${params.itemKey}:${params.apply ? "apply" : "check"}`, {
+        id: req.id,
+        apply: params.apply,
+      })
+    }
+  }
+  setBridgeTransport(transport)
+
+  const itemA = makeItem({ key: "ITEM-A", title: "Paper A" })
+  const itemB = makeItem({ key: "ITEM-B", title: "Paper B" })
+  itemsSignal.value = [itemA, itemB]
+  collectionsSignal.value = [{ key: "COL00001", name: "Core", parentKey: null } as Collection]
+  companionOpen.value = true
+  companionTab.value = "overview"
+
+  const container = miniDocument.createElement("div")
+  try {
+    render(
+      h(CompanionPane, {
+        item: itemA,
+        attachmentKey: null,
+        onJumpPage: () => {},
+        onFocusAnnotation: () => {},
+      }),
+      container as unknown as Element,
+    )
+
+    // Click the refresh metadata button for Paper A
+    const refreshBtn = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.textContent.includes(t("refreshPublishedMeta")),
+    )[0]
+    assert.ok(refreshBtn, "Expected refresh metadata button in CompanionPane")
+    refreshBtn.click()
+    await flushMicrotasks()
+    assert.ok(pending.has("ITEM-A:check"))
+
+    // Switch to Paper B before Paper A's lookup finishes
+    render(
+      h(CompanionPane, {
+        item: itemB,
+        attachmentKey: null,
+        onJumpPage: () => {},
+        onFocusAnnotation: () => {},
+      }),
+      container as unknown as Element,
+    )
+    await flushMicrotasks()
+
+    // Resolve Paper A's lookup late -> must be ignored on Paper B
+    transport.respond(pending.get("ITEM-A:check")!.id, {
+      source: "Crossref",
+      changes: [{ field: "title", oldValue: "Paper A", newValue: "Published Paper A" }],
+    })
+    await flushMicrotasks()
+
+    assert.equal(container.querySelectorAll((el) => el.className.includes("icp-refresh-preview")).length, 0)
+    assert.equal(container.querySelectorAll((el) => el.className.includes("icp-refresh-note")).length, 0)
+
+    // Now check and apply metadata on Paper B -> delta should update itemsSignal immediately
+    const refreshBtnB = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.textContent.includes(t("refreshPublishedMeta")),
+    )[0]
+    refreshBtnB.click()
+    await flushMicrotasks()
+    assert.ok(pending.has("ITEM-B:check"))
+
+    transport.respond(pending.get("ITEM-B:check")!.id, {
+      source: "Crossref",
+      changes: [{ field: "title", oldValue: "Paper B", newValue: "Published Paper B" }],
+    })
+    await flushMicrotasks()
+
+    const applyBtn = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.textContent.includes(t("refreshMetaApply")),
+    )[0]
+    assert.ok(applyBtn, "Expected Apply button for Paper B preview")
+    applyBtn.click()
+    await flushMicrotasks()
+    assert.ok(pending.has("ITEM-B:apply"))
+
+    transport.respond(pending.get("ITEM-B:apply")!.id, {
+      delta: {
+        upsertItems: [makeRawItem({ key: "ITEM-B", title: "Published Paper B", venue: "ICML" })],
+      },
+    })
+    await flushMicrotasks()
+
+    const updatedB = itemsSignal.value.find((entry) => entry.key === "ITEM-B")
+    assert.equal(updatedB?.title, "Published Paper B")
+    assert.equal(updatedB?.venue, "ICML")
+  } finally {
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("DeskInspector ignores stale metadata preview responses after switching selected item", async () => {
+  const transport = new MockTransport()
+  const pending = new Map<string, number>()
+  transport.onRequest = (req) => {
+    if (req.method === "items.refreshMetadata") {
+      const params = req.params as { itemKey: string; apply: boolean }
+      pending.set(`${params.itemKey}:${params.apply ? "apply" : "check"}`, req.id)
+    }
+  }
+  setBridgeTransport(transport)
+
+  const itemA = makeItem({ key: "ITEM-A", title: "Desk Paper A", abstract: "" })
+  const itemB = makeItem({ key: "ITEM-B", title: "Desk Paper B", abstract: "" })
+  deskInspectorTab.value = "abstract"
+
+  const container = miniDocument.createElement("div")
+  try {
+    render(h(DeskInspector, { item: itemA }), container as unknown as Element)
+
+    const refreshBtn = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.textContent.includes(t("refreshPublishedMeta")),
+    )[0]
+    assert.ok(refreshBtn, "Expected refresh metadata button in DeskInspector")
+    refreshBtn.click()
+    await flushMicrotasks()
+    assert.ok(pending.has("ITEM-A:check"))
+
+    // Switch selected item to Paper B before Paper A resolves
+    render(h(DeskInspector, { item: itemB }), container as unknown as Element)
+    await flushMicrotasks()
+
+    // Late response for Paper A must not appear in Paper B's inspector
+    transport.respond(pending.get("ITEM-A:check")!, {
+      source: "Crossref",
+      changes: [{ field: "venue", oldValue: "", newValue: "ICLR 2026" }],
+    })
+    await flushMicrotasks()
+
+    assert.equal(container.querySelectorAll((el) => el.className.includes("icp-refresh-preview")).length, 0)
+    assert.equal(container.querySelectorAll((el) => el.className.includes("icp-refresh-note")).length, 0)
+  } finally {
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("PdfJsStage executeCreateHighlight preserves selection on null or error and clears only on success", async () => {
+  const pendingSelection = {
+    pageNum: 2,
+    text: "Key theorem statement",
+    rects: [[10, 20, 100, 40] as [number, number, number, number]],
+    pageHeight: 792,
+    toolbarX: 50,
+    toolbarY: 100,
+  }
+
+  // Case 1: createAnnotation returns null -> preserve DOM selection & pendingSelection, notify error
+  {
+    let clearedDomSelection = false
+    let clearedPending = false
+    let selectedRectCalled = false
+    const toasts: string[] = []
+
+    const result = await executeCreateHighlight({
+      attachmentKey: "ATT-1",
+      parentItemKey: "ITEM-1",
+      color: "#ffd400",
+      pendingSelection,
+      onSelectRect: () => {
+        selectedRectCalled = true
+      },
+      create: async () => null,
+      notifyError: (msg) => toasts.push(msg),
+      clearSelection: () => {
+        clearedDomSelection = true
+      },
+      clearPendingSelection: () => {
+        clearedPending = true
+      },
+    })
+
+    assert.equal(result, null)
+    assert.equal(clearedDomSelection, false)
+    assert.equal(clearedPending, false)
+    assert.equal(selectedRectCalled, false)
+    assert.deepEqual(toasts, [t("operationFailed")])
+  }
+
+  // Case 2: createAnnotation rejects -> preserve DOM selection & pendingSelection, notify error message
+  {
+    let clearedDomSelection = false
+    let clearedPending = false
+    const toasts: string[] = []
+
+    const result = await executeCreateHighlight({
+      attachmentKey: "ATT-1",
+      parentItemKey: "ITEM-1",
+      color: "#ffd400",
+      pendingSelection,
+      create: async () => {
+        throw new Error("Bridge write failed")
+      },
+      notifyError: (msg) => toasts.push(msg),
+      clearSelection: () => {
+        clearedDomSelection = true
+      },
+      clearPendingSelection: () => {
+        clearedPending = true
+      },
+    })
+
+    assert.equal(result, null)
+    assert.equal(clearedDomSelection, false)
+    assert.equal(clearedPending, false)
+    assert.deepEqual(toasts, ["Bridge write failed"])
+  }
+
+  // Case 3: createAnnotation succeeds -> clear DOM selection & pendingSelection, no error toast
+  {
+    let clearedDomSelection = false
+    let clearedPending = false
+    let selectedRectCalled = false
+    const toasts: string[] = []
+    const savedAnnotation = {
+      key: "ANN-1",
+      type: "highlight",
+      color: "#ffd400",
+      pageIndex: 1,
+      rects: [[10, 20, 100, 40]],
+      text: "Key theorem statement",
+      comment: "",
+      pageLabel: "2",
+      syncState: "dirty",
+      updatedAt: 123,
+      sortIndex: "00001|000000|00000",
+    }
+
+    const result = await executeCreateHighlight({
+      attachmentKey: "ATT-1",
+      parentItemKey: "ITEM-1",
+      color: "#ffd400",
+      pendingSelection,
+      onSelectRect: () => {
+        selectedRectCalled = true
+      },
+      create: async () => savedAnnotation,
+      notifyError: (msg) => toasts.push(msg),
+      clearSelection: () => {
+        clearedDomSelection = true
+      },
+      clearPendingSelection: () => {
+        clearedPending = true
+      },
+    })
+
+    assert.deepEqual(result, savedAnnotation)
+    assert.equal(clearedDomSelection, true)
+    assert.equal(clearedPending, true)
+    assert.equal(selectedRectCalled, true)
+    assert.deepEqual(toasts, [])
+  }
+})

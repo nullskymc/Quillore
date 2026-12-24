@@ -811,7 +811,7 @@ export function PdfView({
         ) : null}
         {usePdfJs ? (
           phase !== "ready" ? (
-            <div className="pdf-status-inline">{t("openingPdf")}</div>
+            <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
           ) : pdfJsLoadError ? (
             <PaneErrorFallback
               paneName="PdfJsStage"
@@ -845,12 +845,12 @@ export function PdfView({
               />
             </PaneErrorBoundary>
           ) : (
-            <div className="pdf-status-inline">{t("openingPdf")}</div>
+            <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
           )
         ) : phase === "loading" ? (
-          <div className="pdf-status-inline">{t("openingPdf")}</div>
+          <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
         ) : phase === "error" ? (
-          <div className="pdf-status-inline">{message}</div>
+          <div className="pdf-status-inline" role="alert">{message}</div>
         ) : (
           <div className="pdf-native-stage" ref={stageSlotRef} />
         )}

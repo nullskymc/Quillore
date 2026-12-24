@@ -77,6 +77,8 @@ public sealed class OnnxSearchService : IDisposable
 
     private readonly OnnxModelInstaller _installer = new();
     private readonly SemaphoreSlim _stateLock = new(1, 1);
+    private readonly SemaphoreSlim _installGate = new(1, 1);
+    private readonly SemaphoreSlim _indexGate = new(1, 1);
     private readonly object _installCtsLock = new();
     private readonly object _indexCtsLock = new();
     private readonly object _idleTimerLock = new();
@@ -84,6 +86,8 @@ public sealed class OnnxSearchService : IDisposable
     private readonly Func<ITextEmbedder> _embedderFactory;
     private readonly Func<VaultDatabase, ITextEmbedder, bool, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>> _indexLibraryAsync;
     private readonly Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>> _indexSingleAttachmentAsync;
+    private readonly Func<string?, bool, Action<string, long, long>, CancellationToken, Task<ModelStatusDto>> _installModelAsync;
+    private readonly Func<ModelStatusDto> _uninstallModel;
     private readonly TimeSpan _idleTimeout;
 
     private RefCountedEmbedder? _embedderHolder;
@@ -101,7 +105,9 @@ public sealed class OnnxSearchService : IDisposable
             embedderFactory: null,
             idleTimeout: null,
             indexLibraryAsync: null,
-            indexSingleAttachmentAsync: null)
+            indexSingleAttachmentAsync: null,
+            installModelAsync: null,
+            uninstallModel: null)
     {
     }
 
@@ -110,13 +116,17 @@ public sealed class OnnxSearchService : IDisposable
         Func<ITextEmbedder>? embedderFactory = null,
         TimeSpan? idleTimeout = null,
         Func<VaultDatabase, ITextEmbedder, bool, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexLibraryAsync = null,
-        Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexSingleAttachmentAsync = null)
+        Func<VaultDatabase, ITextEmbedder, string, Action<IndexProgress>?, CancellationToken, Task<IndexSummary>>? indexSingleAttachmentAsync = null,
+        Func<string?, bool, Action<string, long, long>, CancellationToken, Task<ModelStatusDto>>? installModelAsync = null,
+        Func<ModelStatusDto>? uninstallModel = null)
     {
         _isInstalled = isInstalled ?? (() => _installer.IsInstalled());
         _embedderFactory = embedderFactory ?? (() => OnnxEmbedder.Load(OnnxEmbeddingContract.ResolvedModelDirectory()));
         _idleTimeout = idleTimeout ?? DefaultIdleTimeout;
         _indexLibraryAsync = indexLibraryAsync ?? LibraryIndexer.IndexLibraryAsync;
         _indexSingleAttachmentAsync = indexSingleAttachmentAsync ?? LibraryIndexer.IndexSingleAttachmentAsync;
+        _installModelAsync = installModelAsync ?? _installer.InstallAsync;
+        _uninstallModel = uninstallModel ?? _installer.Uninstall;
     }
 
     internal bool IsIndexing
@@ -172,19 +182,15 @@ public sealed class OnnxSearchService : IDisposable
         try
         {
             var (lease, matrix) = await EnsureLoadedAsync(db, ct);
-            try
+            SearchResponseDto result;
+            using (lease)
             {
-                using (lease)
-                {
-                    return await Task.Run(
-                        () => HybridSearchEngine.Search(db, request, lease.Embedder, matrix),
-                        ct);
-                }
+                result = await Task.Run(
+                    () => HybridSearchEngine.Search(db, request, lease.Embedder, matrix),
+                    ct);
             }
-            finally
-            {
-                TouchIdleTimer();
-            }
+            TouchIdleTimer();
+            return result;
         }
         catch (OperationCanceledException)
         {
@@ -192,6 +198,7 @@ public sealed class OnnxSearchService : IDisposable
         }
         catch (Exception ex)
         {
+            await InvalidateEmbedderAsync();
             return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
@@ -207,21 +214,37 @@ public sealed class OnnxSearchService : IDisposable
         Action<string, long, long> onProgress,
         CancellationToken ct = default)
     {
-        CancelModelInstall();
-        await InvalidateEmbedderAsync();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_installCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                cts.Dispose();
+                throw new ObjectDisposedException(nameof(OnnxSearchService));
+            }
+            var prev = _installCts;
             _installCts = cts;
+            SafeCancel(prev);
         }
 
+        bool gateAcquired = false;
         try
         {
-            return await _installer.InstallAsync(customUrl, skipVerify, onProgress, cts.Token);
+            await _installGate.WaitAsync(cts.Token);
+            gateAcquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            await InvalidateEmbedderAsync();
+            return await _installModelAsync(customUrl, skipVerify, onProgress, cts.Token);
         }
         finally
         {
+            if (gateAcquired)
+            {
+                SafeReleaseSemaphore(_installGate);
+            }
             lock (_installCtsLock)
             {
                 if (ReferenceEquals(_installCts, cts))
@@ -237,15 +260,32 @@ public sealed class OnnxSearchService : IDisposable
     {
         lock (_installCtsLock)
         {
-            _installCts?.Cancel();
+            SafeCancel(_installCts);
         }
     }
 
     public async Task<ModelStatusDto> UninstallModelAsync()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
         CancelModelInstall();
-        await InvalidateEmbedderAsync();
-        return _installer.Uninstall();
+        bool gateAcquired = false;
+        try
+        {
+            await _installGate.WaitAsync();
+            gateAcquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            await InvalidateEmbedderAsync();
+            return _uninstallModel();
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                SafeReleaseSemaphore(_installGate);
+            }
+        }
     }
 
     public async Task<IndexSummary> IndexLibraryAsync(
@@ -261,7 +301,6 @@ public sealed class OnnxSearchService : IDisposable
 
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        CancelIndexing();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_indexCtsLock)
         {
@@ -270,12 +309,19 @@ public sealed class OnnxSearchService : IDisposable
                 cts.Dispose();
                 throw new ObjectDisposedException(nameof(OnnxSearchService));
             }
+            var prev = _indexCts;
             _indexCts = cts;
             _isIndexing = true;
+            SafeCancel(prev);
         }
 
+        bool gateAcquired = false;
         try
         {
+            await _indexGate.WaitAsync(cts.Token);
+            gateAcquired = true;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             using var lease = await EnsureEmbedderAsync(cts.Token);
             StopIdleTimer();
             var summary = await _indexLibraryAsync(db, lease.Embedder, rebuild, onProgress, cts.Token);
@@ -284,6 +330,10 @@ public sealed class OnnxSearchService : IDisposable
         }
         finally
         {
+            if (gateAcquired)
+            {
+                SafeReleaseSemaphore(_indexGate);
+            }
             lock (_indexCtsLock)
             {
                 if (ReferenceEquals(_indexCts, cts))
@@ -324,8 +374,13 @@ public sealed class OnnxSearchService : IDisposable
 
         _ = Task.Run(async () =>
         {
+            bool gateAcquired = false;
             try
             {
+                await _indexGate.WaitAsync(cts.Token);
+                gateAcquired = true;
+                if (Volatile.Read(ref _disposed) != 0) return;
+
                 using var lease = await EnsureEmbedderAsync(cts.Token);
                 StopIdleTimer();
                 if (!string.IsNullOrEmpty(singleAttachmentKey))
@@ -344,6 +399,10 @@ public sealed class OnnxSearchService : IDisposable
             }
             finally
             {
+                if (gateAcquired)
+                {
+                    SafeReleaseSemaphore(_indexGate);
+                }
                 lock (_indexCtsLock)
                 {
                     if (ReferenceEquals(_indexCts, cts))
@@ -363,7 +422,7 @@ public sealed class OnnxSearchService : IDisposable
     {
         lock (_indexCtsLock)
         {
-            _indexCts?.Cancel();
+            SafeCancel(_indexCts);
         }
     }
 
@@ -434,6 +493,8 @@ public sealed class OnnxSearchService : IDisposable
         }
 
         toRelease?.Release();
+        _installGate.Dispose();
+        _indexGate.Dispose();
     }
 
     private EmbedderLease AcquireLeaseLocked(RefCountedEmbedder holder)
@@ -647,11 +708,25 @@ public sealed class OnnxSearchService : IDisposable
         toRelease?.Release();
     }
 
-    private void SafeReleaseStateLock()
+    private void SafeReleaseStateLock() => SafeReleaseSemaphore(_stateLock);
+
+    private static void SafeReleaseSemaphore(SemaphoreSlim semaphore)
     {
         try
         {
-            _stateLock.Release();
+            semaphore.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void SafeCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null) return;
+        try
+        {
+            cts.Cancel();
         }
         catch (ObjectDisposedException)
         {
