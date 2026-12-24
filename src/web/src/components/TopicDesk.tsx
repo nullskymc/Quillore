@@ -14,6 +14,8 @@ import {
   DESK_INSPECTOR_RATIO_MAX,
   DESK_INSPECTOR_RATIO_MIN,
   deskActiveKey,
+  deskDrawerMode,
+  deskDrawerOpen,
   deskFilterText,
   deskInspectorOpen,
   deskInspectorRatio,
@@ -27,6 +29,7 @@ import {
   selectedCollectionKey,
   selectedItemKeys,
   selectedTags,
+  setDeskDrawerOpen,
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
@@ -155,6 +158,9 @@ export function TopicDesk(): JSX.Element {
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
   const inspectorOpen = deskInspectorOpen.value
+  const isDrawerMode = deskDrawerMode.value
+  const drawerOpen = deskDrawerOpen.value
+  const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const inspectorRatio = deskInspectorRatio.value
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -542,13 +548,14 @@ export function TopicDesk(): JSX.Element {
                 <PlusIcon size={14} />
               </IconButton>
 
-              {!inspectorOpen || filteredItems.length === 0 ? (
+              {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
                 <IconButton
                   type="button"
                   size="1"
-                  variant="ghost"
-                  color="gray"
-                  aria-pressed={false}
+                  variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
+                  color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
+                  aria-pressed={inspectorVisible}
+                  aria-expanded={inspectorVisible}
                   title={`${t("toggleInspector")} (⌘I)`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
@@ -715,28 +722,39 @@ export function TopicDesk(): JSX.Element {
           <BatchActionBar />
         </div>
 
-        {inspectorOpen && filteredItems.length > 0 ? (
-          <>
-            <PaneResizer
-              className="desk-inspector-resizer"
-              label={t("resizeInspector")}
-              title={t("resizeTitle")}
-              value={Math.round(inspectorRatio * 100)}
-              min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
-              max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
-              step={2}
-              largeStep={8}
-              invertHorizontal
-              valueText={`${Math.round(inspectorRatio * 100)}%`}
-              onChange={(pct) => setDeskInspectorRatio(pct / 100)}
-              onReset={resetDeskInspectorRatio}
-              onPointerDown={startInspectorResize}
-            />
-            <DeskInspector
-              item={activePreviewItem}
-              style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
-            />
-          </>
+        {inspectorVisible && filteredItems.length > 0 ? (
+          isDrawerMode ? (
+            <>
+              <div
+                className="drawer-backdrop desk-drawer-backdrop"
+                aria-hidden="true"
+                onClick={() => setDeskDrawerOpen(false)}
+              />
+              <DeskInspector item={activePreviewItem} isDrawer />
+            </>
+          ) : (
+            <>
+              <PaneResizer
+                className="desk-inspector-resizer"
+                label={t("resizeInspector")}
+                title={t("resizeTitle")}
+                value={Math.round(inspectorRatio * 100)}
+                min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
+                max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
+                step={2}
+                largeStep={8}
+                invertHorizontal
+                valueText={`${Math.round(inspectorRatio * 100)}%`}
+                onChange={(pct) => setDeskInspectorRatio(pct / 100)}
+                onReset={resetDeskInspectorRatio}
+                onPointerDown={startInspectorResize}
+              />
+              <DeskInspector
+                item={activePreviewItem}
+                style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+              />
+            </>
+          )
         ) : null}
       </div>
     </main>

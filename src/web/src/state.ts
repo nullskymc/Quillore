@@ -4,21 +4,33 @@ import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollec
 import type { SortBy, SortDir } from "./library"
 import { libraryPhase } from "./library-data"
 import type { DeepLinkPayload, GoogleDriveStatus, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
+import {
+  COMPANION_WIDTH_DEFAULT,
+  COMPANION_WIDTH_MAX,
+  COMPANION_WIDTH_MIN,
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+  isCompanionDrawerViewport,
+  isDeskDrawerViewport,
+} from "./lib/viewport"
 
-export { includeSubcollections, toggleIncludeSubcollections }
+export {
+  COMPANION_WIDTH_DEFAULT,
+  COMPANION_WIDTH_MAX,
+  COMPANION_WIDTH_MIN,
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+  includeSubcollections,
+  toggleIncludeSubcollections,
+}
 export type { SortBy }
 
 // Window model: one main browse window plus one detached reader window per paper.
 // `standaloneMode` is set from `?standalone=1` before the app renders, so every
 // signal below is scoped to a single window. A reader window shows exactly one
 // paper (`studioItemKey`); the main window never opens a reader in place.
-
-export const SIDEBAR_WIDTH_DEFAULT = 256
-export const SIDEBAR_WIDTH_MIN = 200
-export const SIDEBAR_WIDTH_MAX = 380
-export const COMPANION_WIDTH_DEFAULT = 480
-export const COMPANION_WIDTH_MIN = 340
-export const COMPANION_WIDTH_MAX = 960
 
 function readClampedInt(key: string, min: number, max: number): number | null {
   try {
@@ -84,6 +96,10 @@ export const noteEditorMode = signal<NoteEditorMode>(
   readEnum("quillore.noteEditorMode", ["read", "split", "write"], "read"),
 )
 export const companionOpen = signal<boolean>(readBool("quillore.companionOpen", true))
+export const companionDrawerMode = signal<boolean>(
+  typeof window !== "undefined" ? isCompanionDrawerViewport(window.innerWidth) : false,
+)
+export const companionDrawerOpen = signal<boolean>(false)
 export const outlineSidebarOpen = signal<boolean>(readBool("quillore.outlineSidebarOpen", false))
 export const studioFindOpen = signal(false)
 export const externalDragActive = signal<{
@@ -116,12 +132,30 @@ export const DEFAULT_STUDIO_PDF_STATE: StudioPdfState = {
 
 export const studioPdfState = signal<StudioPdfState>(DEFAULT_STUDIO_PDF_STATE)
 
+export function setCompanionDrawerMode(narrow: boolean): void {
+  if (companionDrawerMode.value === narrow) return
+  companionDrawerMode.value = narrow
+  companionDrawerOpen.value = false
+}
+
+export function isCompanionVisible(): boolean {
+  return companionDrawerMode.value ? companionDrawerOpen.value : companionOpen.value
+}
+
 export function setCompanionOpen(next: boolean): void {
+  if (companionDrawerMode.value) {
+    companionDrawerOpen.value = next
+    return
+  }
   companionOpen.value = next
   writeStorage("quillore.companionOpen", next ? "true" : "false")
 }
 
 export function toggleCompanionPane(): void {
+  if (companionDrawerMode.value) {
+    companionDrawerOpen.value = !companionDrawerOpen.value
+    return
+  }
   setCompanionOpen(!companionOpen.value)
 }
 
@@ -194,6 +228,10 @@ export const deskView = signal<DeskView>(readEnum("quillore.deskView", ["list", 
 export const groupBy = signal<GroupByMode>(readEnum("quillore.groupBy", ["none", "year", "tag"], "none"))
 export const companionTab = signal<CompanionTab>("notes")
 export const deskInspectorOpen = signal<boolean>(readBool("quillore.deskInspectorOpen", true))
+export const deskDrawerMode = signal<boolean>(
+  typeof window !== "undefined" ? isDeskDrawerViewport(window.innerWidth) : false,
+)
+export const deskDrawerOpen = signal<boolean>(false)
 export const deskInspectorRatio = signal<number>(
   readClampedFloat("quillore.deskInspectorRatio", DESK_INSPECTOR_RATIO_MIN, DESK_INSPECTOR_RATIO_MAX) ??
     DESK_INSPECTOR_RATIO_DEFAULT,
@@ -209,12 +247,30 @@ export const deskYearFilter = signal<number | null>(null)
 export const selectedItemKeys = signal<string[]>([])
 const lastClickedItemKey = signal<string | null>(null)
 
+export function setDeskDrawerMode(narrow: boolean): void {
+  if (deskDrawerMode.value === narrow) return
+  deskDrawerMode.value = narrow
+  deskDrawerOpen.value = false
+}
+
+export function setDeskDrawerOpen(next: boolean): void {
+  deskDrawerOpen.value = next
+}
+
+export function isDeskInspectorVisible(): boolean {
+  return deskDrawerMode.value ? deskDrawerOpen.value : deskInspectorOpen.value
+}
+
 function setDeskInspectorOpen(next: boolean): void {
   deskInspectorOpen.value = next
   writeStorage("quillore.deskInspectorOpen", next ? "true" : "false")
 }
 
 export function toggleDeskInspector(): void {
+  if (deskDrawerMode.value) {
+    deskDrawerOpen.value = !deskDrawerOpen.value
+    return
+  }
   setDeskInspectorOpen(!deskInspectorOpen.value)
 }
 
