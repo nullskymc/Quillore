@@ -49,12 +49,58 @@ public static class ProxySettings
             throw new ArgumentException($"Unsupported proxy scheme '{uri.Scheme}'. Use http://, https://, socks5://, or 'direct'.");
         }
 
-        return uri.ToString().TrimEnd('/');
+        return uri.AbsoluteUri.TrimEnd('/');
     }
 
     public static void Configure(string? raw)
     {
         _current = Validate(raw);
+    }
+
+    /// <summary>
+    /// Replaces embedded URI credentials with a redacted placeholder for safe display
+    /// over the bridge/UI, while preserving unauthenticated URLs, "direct", and empty values.
+    /// </summary>
+    public static string MaskCredentials(string? raw)
+    {
+        var trimmed = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return "";
+        }
+        if (string.Equals(trimmed, "direct", StringComparison.OrdinalIgnoreCase))
+        {
+            return "direct";
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            if (string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return trimmed;
+            }
+
+            var masked = new UriBuilder(uri)
+            {
+                UserName = "***",
+                Password = "***",
+            };
+            return masked.Uri.AbsoluteUri.TrimEnd('/');
+        }
+
+        // Fallback for malformed values: avoid leaking anything before '@'.
+        var atIndex = trimmed.IndexOf('@');
+        if (atIndex >= 0)
+        {
+            var schemeIndex = trimmed.IndexOf("://", StringComparison.Ordinal);
+            if (schemeIndex >= 0 && schemeIndex + 3 <= atIndex)
+            {
+                return trimmed[..(schemeIndex + 3)] + "***:***" + trimmed[atIndex..];
+            }
+            return "***:***" + trimmed[atIndex..];
+        }
+
+        return trimmed;
     }
 
     public static HttpClient CreateHttpClient(TimeSpan timeout)
@@ -80,10 +126,32 @@ public static class ProxySettings
         }
         else if (!string.IsNullOrEmpty(normalizedProxy))
         {
+            var proxyUri = new Uri(normalizedProxy);
+            ICredentials? credentials = null;
+            Uri addressUri = proxyUri;
+
+            if (!string.IsNullOrEmpty(proxyUri.UserInfo))
+            {
+                var colonIndex = proxyUri.UserInfo.IndexOf(':');
+                var user = colonIndex >= 0
+                    ? Uri.UnescapeDataString(proxyUri.UserInfo[..colonIndex])
+                    : Uri.UnescapeDataString(proxyUri.UserInfo);
+                var pass = colonIndex >= 0
+                    ? Uri.UnescapeDataString(proxyUri.UserInfo[(colonIndex + 1)..])
+                    : string.Empty;
+                credentials = new NetworkCredential(user, pass);
+                addressUri = new UriBuilder(proxyUri)
+                {
+                    UserName = string.Empty,
+                    Password = string.Empty,
+                }.Uri;
+            }
+
             handler.UseProxy = true;
-            handler.Proxy = new WebProxy(new Uri(normalizedProxy))
+            handler.Proxy = new WebProxy(addressUri)
             {
                 BypassProxyOnLocal = true,
+                Credentials = credentials,
             };
         }
         else
@@ -95,42 +163,112 @@ public static class ProxySettings
         return handler;
     }
 
-    private sealed class DynamicProxyHandler : HttpMessageHandler
+    internal sealed class DynamicProxyHandler : HttpMessageHandler
     {
-        private readonly object _lock = new();
-        private string _activeKey;
-        private HttpMessageInvoker _invoker;
-
-        public DynamicProxyHandler()
+        private sealed class InvokerLease
         {
-            _activeKey = Current;
-            _invoker = new HttpMessageInvoker(CreateHandler(_activeKey), disposeHandler: true);
+            private readonly HttpMessageInvoker _invoker;
+            // Starts at 1 for DynamicProxyHandler ownership.
+            private int _refCount = 1;
+
+            public InvokerLease(HttpMessageHandler handler)
+            {
+                _invoker = new HttpMessageInvoker(handler, disposeHandler: true);
+            }
+
+            public bool TryAddRef()
+            {
+                while (true)
+                {
+                    var current = Volatile.Read(ref _refCount);
+                    if (current <= 0)
+                    {
+                        return false;
+                    }
+                    if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            public void Release()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                {
+                    _invoker.Dispose();
+                }
+            }
+
+            public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+                => _invoker.SendAsync(request, cancellationToken);
         }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        private readonly object _lock = new();
+        private readonly Func<string, HttpMessageHandler> _handlerFactory;
+        private string _activeKey;
+        private InvokerLease? _activeLease;
+        private bool _disposed;
+
+        public DynamicProxyHandler(Func<string, HttpMessageHandler>? handlerFactory = null)
         {
-            HttpMessageInvoker invoker;
+            _handlerFactory = handlerFactory ?? CreateHandler;
+            _activeKey = Current;
+            _activeLease = new InvokerLease(_handlerFactory(_activeKey));
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            InvokerLease lease;
+            InvokerLease? replaced = null;
             var desired = Current;
             lock (_lock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (!string.Equals(_activeKey, desired, StringComparison.Ordinal))
                 {
-                    _invoker = new HttpMessageInvoker(CreateHandler(desired), disposeHandler: true);
+                    var nextLease = new InvokerLease(_handlerFactory(desired));
+                    replaced = _activeLease;
+                    _activeLease = nextLease;
                     _activeKey = desired;
                 }
-                invoker = _invoker;
+
+                lease = _activeLease ?? throw new ObjectDisposedException(nameof(DynamicProxyHandler));
+                if (!lease.TryAddRef())
+                {
+                    throw new ObjectDisposedException(nameof(DynamicProxyHandler));
+                }
             }
-            return invoker.SendAsync(request, cancellationToken);
+
+            // Release replaced lease outside _lock so handler disposal does not block other requests.
+            replaced?.Release();
+
+            try
+            {
+                return await lease.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                lease.Release();
+            }
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                InvokerLease? toRelease = null;
                 lock (_lock)
                 {
-                    _invoker.Dispose();
+                    if (!_disposed)
+                    {
+                        _disposed = true;
+                        toRelease = _activeLease;
+                        _activeLease = null;
+                    }
                 }
+
+                toRelease?.Release();
             }
             base.Dispose(disposing);
         }

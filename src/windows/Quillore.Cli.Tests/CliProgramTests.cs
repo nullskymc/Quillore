@@ -63,6 +63,31 @@ public sealed class CliProgramTests : IDisposable
     }
 
     [Fact]
+    public void SyncDryRun_WithUntrustedVaultPgSyncUrl_FailsWithoutExplicitEndpoint_AndAcceptsExplicitFlag()
+    {
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("pg_sync_url", "http://127.0.0.1:19999");
+        }
+
+        // Without user-level endpoint configured, untrusted vault pg_sync_url must not be used.
+        var (blockedExit, _, _) = RunCliProcess("sync", "--vault", _vaultRoot, "--dry-run", "--json");
+        Assert.NotEqual(0, blockedExit);
+
+        // Explicit --endpoint flag works for --dry-run.
+        var (okExit, stdoutBytes, _) = RunCliProcess(
+            "sync", "--vault", _vaultRoot, "--dry-run", "--endpoint", "https://sync.example.com", "--json");
+        Assert.Equal(0, okExit);
+        using var doc = JsonDocument.Parse(stdoutBytes);
+        Assert.Equal("https://sync.example.com", doc.RootElement.GetProperty("endpoint").GetString());
+
+        // Cleartext non-loopback --endpoint is rejected.
+        var (badExit, _, _) = RunCliProcess(
+            "sync", "--vault", _vaultRoot, "--dry-run", "--endpoint", "http://sync.example.com", "--json");
+        Assert.Equal(2, badExit);
+    }
+
+    [Fact]
     public async Task Doctor_WhenHealthChecksFail_ReturnsNonZeroExitCode()
     {
         using (var db = new VaultDatabase(_vaultRoot)) { }
