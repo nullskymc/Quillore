@@ -11,6 +11,8 @@ namespace Quillore.Windows.Core;
 /// </summary>
 public sealed class PostgresSyncClient
 {
+    public const int DefaultPushBatchSize = 200;
+
     private readonly HttpClient _http;
     private readonly VaultDatabase _db;
 
@@ -307,7 +309,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 
     private async Task<int> PushDirtyAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string deviceId, CancellationToken ct)
     {
-        var muts = new List<object>();
+        var muts = new List<(object Mutation, (string Entity, string Key)? OutboxDeleteKey)>();
         var pushedUpdatedAt = new Dictionary<(string Entity, string Key), long>();
         var pushedOutboxDeletes = new Dictionary<(string Entity, string Key), List<long>>();
 
@@ -323,7 +325,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
                     var key = r.GetString(0);
                     var updatedAt = r.GetInt64(4);
                     pushedUpdatedAt[("collections", key)] = updatedAt;
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "collections",
                         key,
@@ -335,7 +337,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
                             parent_key = r.IsDBNull(1) ? null : r.GetString(1),
                             name = r.GetString(2),
                         },
-                    });
+                    }, null));
                 }
             }
 
@@ -428,7 +430,7 @@ ORDER BY zotero_key";
                 }
 
                 pushedUpdatedAt[("items", it.Key)] = it.UpdatedAt;
-                muts.Add(new
+                muts.Add((new
                 {
                     entity = "items",
                     key = it.Key,
@@ -460,7 +462,7 @@ ORDER BY zotero_key";
                         tags,
                         created_at = it.CreatedAt,
                     },
-                });
+                }, null));
             }
 
             // 3. Attachments
@@ -480,7 +482,7 @@ ORDER BY zotero_key";
                     var key = r.GetString(0);
                     var updatedAt = r.GetInt64(22);
                     pushedUpdatedAt[("attachments", key)] = updatedAt;
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "attachments",
                         key,
@@ -510,7 +512,7 @@ ORDER BY zotero_key";
                             last_read_dest_y = r.IsDBNull(19) ? (double?)null : r.GetDouble(19),
                             auto_crop = r.IsDBNull(20) ? (bool?)null : r.GetInt32(20) != 0,
                         },
-                    });
+                    }, null));
                 }
             }
 
@@ -524,7 +526,7 @@ ORDER BY zotero_key";
                     var key = r.GetString(0);
                     var updatedAt = r.GetInt64(6);
                     pushedUpdatedAt[("notes", key)] = updatedAt;
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "notes",
                         key,
@@ -532,7 +534,7 @@ ORDER BY zotero_key";
                         updatedAt,
                         deletedAt = (long?)null,
                         payload = new { parent_item_key = r.GetString(1), title = r.IsDBNull(2) ? null : r.GetString(2), markdown = r.GetString(3), html_raw = r.IsDBNull(4) ? null : r.GetString(4) },
-                    });
+                    }, null));
                 }
             }
 
@@ -546,7 +548,7 @@ ORDER BY zotero_key";
                     var key = r.GetString(0);
                     var updatedAt = r.GetInt64(11);
                     pushedUpdatedAt[("annotations", key)] = updatedAt;
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "annotations",
                         key,
@@ -565,7 +567,7 @@ ORDER BY zotero_key";
                             position_json = ParseJsonElement(r.IsDBNull(8) ? null : r.GetString(8), null, "{}"),
                             sort_index = r.IsDBNull(9) ? null : r.GetString(9),
                         },
-                    });
+                    }, null));
                 }
             }
 
@@ -611,44 +613,63 @@ ORDER BY zotero_key";
             foreach (var pair in deleteOrder)
             {
                 var t = deleteTimestamps[pair];
-                muts.Add(new { entity = pair.Entity, key = pair.Key, baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } });
+                muts.Add((new { entity = pair.Entity, key = pair.Key, baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } }, pair));
             }
         }
 
         if (muts.Count == 0) return 0;
 
-        var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = muts }, ct);
         int count = 0;
-
-        lock (_db.SyncRoot)
+        for (int offset = 0; offset < muts.Count; offset += DefaultPushBatchSize)
         {
-            using var tx = _db.Connection.BeginTransaction();
-            if (res.TryGetProperty("applied", out var applied) && applied.ValueKind == JsonValueKind.Array)
+            ct.ThrowIfCancellationRequested();
+            var chunkSize = Math.Min(DefaultPushBatchSize, muts.Count - offset);
+            var chunkMuts = new List<object>(chunkSize);
+            HashSet<(string Entity, string Key)>? chunkDeleteKeys = null;
+            for (int i = offset; i < offset + chunkSize; i++)
             {
-                foreach (var a in applied.EnumerateArray())
+                chunkMuts.Add(muts[i].Mutation);
+                if (muts[i].OutboxDeleteKey is { } delKey)
                 {
-                    count++;
-                    var entity = a.GetProperty("entity").GetString();
-                    var key = a.GetProperty("key").GetString();
-                    if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
+                    chunkDeleteKeys ??= new HashSet<(string Entity, string Key)>();
+                    chunkDeleteKeys.Add(delKey);
+                }
+            }
 
-                    if (entity is "collections" or "items" or "attachments" or "notes" or "annotations"
-                        && pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
-                    {
-                        Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k AND updated_at = $ua",
-                            ("$v", a.GetProperty("seq").GetInt64()), ("$k", key), ("$ua", expectedUpdatedAt));
-                    }
+            var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = chunkMuts }, ct);
 
-                    if (pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+            lock (_db.SyncRoot)
+            {
+                using var tx = _db.Connection.BeginTransaction();
+                if (res.TryGetProperty("applied", out var applied) && applied.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var a in applied.EnumerateArray())
                     {
-                        foreach (var id in outboxIds)
+                        count++;
+                        var entity = a.GetProperty("entity").GetString();
+                        var key = a.GetProperty("key").GetString();
+                        if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
+
+                        if (entity is "collections" or "items" or "attachments" or "notes" or "annotations"
+                            && pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
                         {
-                            Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
+                            Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k AND updated_at = $ua",
+                                ("$v", a.GetProperty("seq").GetInt64()), ("$k", key), ("$ua", expectedUpdatedAt));
+                        }
+
+                        if (chunkDeleteKeys is not null
+                            && chunkDeleteKeys.Contains((entity, key))
+                            && pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+                        {
+                            foreach (var id in outboxIds)
+                            {
+                                Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
+                            }
                         }
                     }
                 }
+                tx.Commit();
             }
-            tx.Commit();
         }
         return count;
     }
