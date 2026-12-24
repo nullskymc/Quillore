@@ -12,6 +12,8 @@ namespace Quillore.Windows.Core;
 /// </summary>
 public sealed class PostgresSyncClient
 {
+    public const int DefaultPushBatchSize = 200;
+
     private readonly HttpClient _http;
     private readonly VaultDatabase _db;
 
@@ -493,7 +495,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET
 
     private async Task<int> PushDirtyAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string deviceId, CancellationToken ct)
     {
-        var muts = new List<object>();
+        var muts = new List<(object Mutation, (string Entity, string Key)? OutboxDeleteKey)>();
         var pushedUpdatedAt = new Dictionary<(string Entity, string Key), long>();
         var pushedPayloads = new Dictionary<(string Entity, string Key), string>();
         var pushedOutboxDeletes = new Dictionary<(string Entity, string Key), List<long>>();
@@ -516,7 +518,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET
                     };
                     pushedUpdatedAt[("collections", key)] = updatedAt;
                     pushedPayloads[("collections", key)] = JsonSerializer.Serialize(payload);
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "collections",
                         key,
@@ -524,7 +526,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET
                         updatedAt,
                         deletedAt = (long?)null,
                         payload,
-                    });
+                    }, null));
                 }
             }
 
@@ -643,7 +645,7 @@ ORDER BY zotero_key";
                 };
                 pushedUpdatedAt[("items", it.Key)] = it.UpdatedAt;
                 pushedPayloads[("items", it.Key)] = JsonSerializer.Serialize(payload);
-                muts.Add(new
+                muts.Add((new
                 {
                     entity = "items",
                     key = it.Key,
@@ -651,7 +653,7 @@ ORDER BY zotero_key";
                     updatedAt = it.UpdatedAt,
                     deletedAt = (long?)null,
                     payload,
-                });
+                }, null));
             }
 
             // 3. Attachments
@@ -695,7 +697,7 @@ ORDER BY zotero_key";
                     };
                     pushedUpdatedAt[("attachments", key)] = updatedAt;
                     pushedPayloads[("attachments", key)] = JsonSerializer.Serialize(payload);
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "attachments",
                         key,
@@ -703,7 +705,7 @@ ORDER BY zotero_key";
                         updatedAt,
                         deletedAt = (long?)null,
                         payload,
-                    });
+                    }, null));
                 }
             }
 
@@ -719,7 +721,7 @@ ORDER BY zotero_key";
                     var payload = new { parent_item_key = r.GetString(1), title = r.IsDBNull(2) ? null : r.GetString(2), markdown = r.GetString(3), html_raw = r.IsDBNull(4) ? null : r.GetString(4) };
                     pushedUpdatedAt[("notes", key)] = updatedAt;
                     pushedPayloads[("notes", key)] = JsonSerializer.Serialize(payload);
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "notes",
                         key,
@@ -727,7 +729,7 @@ ORDER BY zotero_key";
                         updatedAt,
                         deletedAt = (long?)null,
                         payload,
-                    });
+                    }, null));
                 }
             }
 
@@ -754,7 +756,7 @@ ORDER BY zotero_key";
                     };
                     pushedUpdatedAt[("annotations", key)] = updatedAt;
                     pushedPayloads[("annotations", key)] = JsonSerializer.Serialize(payload);
-                    muts.Add(new
+                    muts.Add((new
                     {
                         entity = "annotations",
                         key,
@@ -762,7 +764,7 @@ ORDER BY zotero_key";
                         updatedAt,
                         deletedAt = (long?)null,
                         payload,
-                    });
+                    }, null));
                 }
             }
 
@@ -809,118 +811,138 @@ ORDER BY zotero_key";
             foreach (var pair in deleteOrder)
             {
                 var t = Math.Max(deleteTimestamps[pair], now);
-                muts.Add(new { entity = pair.Entity, key = pair.Key, baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } });
+                muts.Add((new { entity = pair.Entity, key = pair.Key, baseSeq = 0L, updatedAt = t, deletedAt = t, payload = new { } }, pair));
             }
         }
 
         if (muts.Count == 0) return 0;
 
-        var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = muts }, ct);
         int count = 0;
-
-        lock (_db.SyncRoot)
+        for (int offset = 0; offset < muts.Count; offset += DefaultPushBatchSize)
         {
-            using var tx = _db.Connection.BeginTransaction();
-            if (res.TryGetProperty("applied", out var applied) && applied.ValueKind == JsonValueKind.Array)
+            ct.ThrowIfCancellationRequested();
+            var chunkSize = Math.Min(DefaultPushBatchSize, muts.Count - offset);
+            var chunkMuts = new List<object>(chunkSize);
+            HashSet<(string Entity, string Key)>? chunkDeleteKeys = null;
+            for (int i = offset; i < offset + chunkSize; i++)
             {
-                foreach (var a in applied.EnumerateArray())
+                chunkMuts.Add(muts[i].Mutation);
+                if (muts[i].OutboxDeleteKey is { } delKey)
                 {
-                    count++;
-                    var entity = a.GetProperty("entity").GetString();
-                    var key = a.GetProperty("key").GetString();
-                    if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
-
-                    if (entity is "collections" or "items" or "attachments" or "notes" or "annotations"
-                        && pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
-                    {
-                        Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k AND updated_at = $ua",
-                            ("$v", a.GetProperty("seq").GetInt64()), ("$k", key), ("$ua", expectedUpdatedAt));
-                    }
-
-                    if (pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
-                    {
-                        foreach (var id in outboxIds)
-                        {
-                            Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
-                        }
-                    }
+                    chunkDeleteKeys ??= new HashSet<(string Entity, string Key)>();
+                    chunkDeleteKeys.Add(delKey);
                 }
             }
 
-            if (res.TryGetProperty("conflicts", out var conflicts) && conflicts.ValueKind == JsonValueKind.Array)
+            var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_push", new { p_device_id = deviceId, p_mutations = chunkMuts }, ct);
+
+            lock (_db.SyncRoot)
             {
-                var now = VaultDatabase.NowMs();
-                foreach (var c in conflicts.EnumerateArray())
+                using var tx = _db.Connection.BeginTransaction();
+                if (res.TryGetProperty("applied", out var applied) && applied.ValueKind == JsonValueKind.Array)
                 {
-                    var entity = Str(c, "entity");
-                    var key = Str(c, "key");
-                    if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
-
-                    var singularType = SingularEntityType(entity);
-                    if (singularType is null) continue;
-
-                    var reason = Str(c, "reason") ?? "stale_update";
-                    var hasServerRow = c.TryGetProperty("serverRow", out var serverRowEl)
-                        && serverRowEl.ValueKind == JsonValueKind.Object;
-                    var conflictPayload = hasServerRow
-                        ? JsonSerializer.Serialize(new { reason, serverRow = serverRowEl })
-                        : JsonSerializer.Serialize(new { reason });
-                    var lastError = "conflict:" + conflictPayload;
-
-                    if (pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+                    foreach (var a in applied.EnumerateArray())
                     {
-                        foreach (var id in outboxIds)
+                        count++;
+                        var entity = a.GetProperty("entity").GetString();
+                        var key = a.GetProperty("key").GetString();
+                        if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
+
+                        if (entity is "collections" or "items" or "attachments" or "notes" or "annotations"
+                            && pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
                         {
-                            Exec(tx, "UPDATE sync_outbox SET attempts = attempts + 1, last_error = $err WHERE id = $id",
-                                ("$err", lastError), ("$id", id));
+                            Exec(tx, $"UPDATE {entity} SET sync_state = 'synced', version = $v WHERE zotero_key = $k AND updated_at = $ua",
+                                ("$v", a.GetProperty("seq").GetInt64()), ("$k", key), ("$ua", expectedUpdatedAt));
                         }
-                        continue;
+
+                        if (chunkDeleteKeys is not null
+                            && chunkDeleteKeys.Contains((entity, key))
+                            && pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+                        {
+                            foreach (var id in outboxIds)
+                            {
+                                Exec(tx, "DELETE FROM sync_outbox WHERE id = $id", ("$id", id));
+                            }
+                        }
                     }
-
-                    var localPayload = pushedPayloads.TryGetValue((entity, key), out var lp) ? lp : "{}";
-
-                    long? existingConflictId = null;
-                    using (var findCmd = tx.Connection!.CreateCommand())
+                }
+                if (res.TryGetProperty("conflicts", out var conflicts) && conflicts.ValueKind == JsonValueKind.Array)
+                {
+                    var now = VaultDatabase.NowMs();
+                    foreach (var c in conflicts.EnumerateArray())
                     {
-                        findCmd.Transaction = tx;
-                        findCmd.CommandText = @"
+                        var entity = Str(c, "entity");
+                        var key = Str(c, "key");
+                        if (string.IsNullOrEmpty(entity) || string.IsNullOrEmpty(key)) continue;
+
+                        var singularType = SingularEntityType(entity);
+                        if (singularType is null) continue;
+
+                        var reason = Str(c, "reason") ?? "stale_update";
+                        var hasServerRow = c.TryGetProperty("serverRow", out var serverRowEl)
+                            && serverRowEl.ValueKind == JsonValueKind.Object;
+                        var conflictPayload = hasServerRow
+                            ? JsonSerializer.Serialize(new { reason, serverRow = serverRowEl })
+                            : JsonSerializer.Serialize(new { reason });
+                        var lastError = "conflict:" + conflictPayload;
+
+                        if (chunkDeleteKeys is not null
+                            && chunkDeleteKeys.Contains((entity, key))
+                            && pushedOutboxDeletes.Remove((entity, key), out var outboxIds))
+                        {
+                            foreach (var id in outboxIds)
+                            {
+                                Exec(tx, "UPDATE sync_outbox SET attempts = attempts + 1, last_error = $err WHERE id = $id",
+                                    ("$err", lastError), ("$id", id));
+                            }
+                            continue;
+                        }
+
+                        var localPayload = pushedPayloads.TryGetValue((entity, key), out var lp) ? lp : "{}";
+
+                        long? existingConflictId = null;
+                        using (var findCmd = tx.Connection!.CreateCommand())
+                        {
+                            findCmd.Transaction = tx;
+                            findCmd.CommandText = @"
 SELECT id FROM sync_outbox
 WHERE entity_type = $et AND entity_key = $ek AND operation = 'upsert' AND last_error LIKE 'conflict:%'
 ORDER BY id ASC LIMIT 1";
-                        findCmd.Parameters.AddWithValue("$et", singularType);
-                        findCmd.Parameters.AddWithValue("$ek", key);
-                        var found = findCmd.ExecuteScalar();
-                        if (found is not null && found != DBNull.Value)
-                        {
-                            existingConflictId = Convert.ToInt64(found);
+                            findCmd.Parameters.AddWithValue("$et", singularType);
+                            findCmd.Parameters.AddWithValue("$ek", key);
+                            var found = findCmd.ExecuteScalar();
+                            if (found is not null && found != DBNull.Value)
+                            {
+                                existingConflictId = Convert.ToInt64(found);
+                            }
                         }
-                    }
 
-                    if (existingConflictId.HasValue)
-                    {
-                        Exec(tx, @"
+                        if (existingConflictId.HasValue)
+                        {
+                            Exec(tx, @"
 UPDATE sync_outbox
 SET payload_json = $p, attempts = attempts + 1, last_error = $err, created_at = $t
 WHERE id = $id",
-                            ("$p", localPayload), ("$err", lastError), ("$t", now), ("$id", existingConflictId.Value));
-                    }
-                    else
-                    {
-                        var writeToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-                        Exec(tx, @"
+                                ("$p", localPayload), ("$err", lastError), ("$t", now), ("$id", existingConflictId.Value));
+                        }
+                        else
+                        {
+                            var writeToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                            Exec(tx, @"
 INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, attempts, last_error, created_at)
 VALUES ($et, $ek, 'upsert', $wt, $p, 1, $err, $t)",
-                            ("$et", singularType), ("$ek", key), ("$wt", writeToken), ("$p", localPayload), ("$err", lastError), ("$t", now));
-                    }
+                                ("$et", singularType), ("$ek", key), ("$wt", writeToken), ("$p", localPayload), ("$err", lastError), ("$t", now));
+                        }
 
-                    if (pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
-                    {
-                        Exec(tx, $"UPDATE {entity} SET sync_state = 'conflict' WHERE zotero_key = $k AND updated_at = $ua",
-                            ("$k", key), ("$ua", expectedUpdatedAt));
+                        if (pushedUpdatedAt.TryGetValue((entity, key), out var expectedUpdatedAt))
+                        {
+                            Exec(tx, $"UPDATE {entity} SET sync_state = 'conflict' WHERE zotero_key = $k AND updated_at = $ua",
+                                ("$k", key), ("$ua", expectedUpdatedAt));
+                        }
                     }
                 }
+                tx.Commit();
             }
-            tx.Commit();
         }
         return count;
     }

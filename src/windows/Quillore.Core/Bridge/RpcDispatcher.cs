@@ -1100,6 +1100,12 @@ public sealed class RpcDispatcher
             return resolved;
         }).ConfigureAwait(false);
 
+        if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+        {
+            var revealed = _host.RevealInFileManager(fullPath);
+            return new { opened = false, revealed, kind = "file" };
+        }
+
         var openedFile = _host.OpenLocalFile(fullPath);
         return new { opened = openedFile, kind = "file" };
     }
