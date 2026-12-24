@@ -28,8 +28,8 @@ import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { invokePdfController } from "./lib/pdfController"
-import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport } from "./lib/viewport"
-import { libraryPhase } from "./library-data"
+import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, useNarrowViewport } from "./lib/viewport"
+import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
@@ -74,6 +74,13 @@ import {
   toggleDeskInspector,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
+
+export function resolveBootGate(phase: LibraryPhase, preview: boolean): "boot" | "onboarding" | "main" {
+  if (preview) return "onboarding"
+  if (phase === "loading") return "boot"
+  if (phase === "unconfigured") return "onboarding"
+  return "main"
+}
 
 function typingIn(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "INPUT")
@@ -196,7 +203,7 @@ function onKeyDown(event: KeyboardEvent): void {
     return
   }
   if (settingsOpen.value || anyEditModalOpen()) return
-  if (event.key === "Escape" && !commandPaletteOpen.value && !conflictsModalOpen.value) {
+  if (event.key === "Escape" && !event.isComposing && !typingIn(event.target) && !commandPaletteOpen.value && !conflictsModalOpen.value) {
     if (standaloneMode.value && companionDrawerMode.value && companionDrawerOpen.value) {
       event.preventDefault()
       setCompanionOpen(false)
@@ -323,6 +330,7 @@ function onboardingPreview(): string | null {
 }
 
 export function App() {
+  const isNarrowViewport = useNarrowViewport()
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown)
     setPdfShortcutListener((payload) => {
@@ -410,17 +418,14 @@ export function App() {
     }
   }, [phase, revision])
 
-  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() => {
-    if (preview) return "onboarding"
-    if (libraryPhase.value === "loading") return "boot"
-    if (libraryPhase.value === "unconfigured") return "onboarding"
-    return "main"
-  })
+  const [gate, setGate] = useState<"boot" | "onboarding" | "main">(() =>
+    resolveBootGate(libraryPhase.value, Boolean(preview)),
+  )
 
   useEffect(() => {
     if (preview || gate !== "boot") return
     if (phase === "loading") return
-    setGate(phase === "unconfigured" ? "onboarding" : "main")
+    setGate(resolveBootGate(phase, false))
   }, [phase, gate, preview])
 
   const appRef = useRef<HTMLDivElement>(null)
@@ -556,7 +561,9 @@ export function App() {
 
     const effectiveSidebarWidth = clampSidebarWidth(sidebarWidth.value, viewportWidth)
     const appStyle: Record<string, string> = {}
-    if (effectiveSidebarWidth !== null) appStyle["--sidebar-w"] = `${effectiveSidebarWidth}px`
+    if (!isNarrowViewport && effectiveSidebarWidth !== null) {
+      appStyle["--sidebar-w"] = `${effectiveSidebarWidth}px`
+    }
 
     const currentSidebarWidth = effectiveSidebarWidth ?? (viewportWidth <= 1100 ? 208 : SIDEBAR_WIDTH_DEFAULT)
     const getSidebarMax = () => getMaxSidebarWidth(window.innerWidth)

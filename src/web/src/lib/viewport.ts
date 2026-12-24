@@ -1,3 +1,7 @@
+import { useEffect, useState } from "preact/hooks"
+
+export const NARROW_VIEWPORT_MEDIA_QUERY = "(max-width: 640px)"
+
 export const DESK_INSPECTOR_DRAWER_BREAKPOINT = 1060
 export const COMPANION_DRAWER_BREAKPOINT = 900
 export const BROWSE_DESK_MIN_WIDTH = 480
@@ -9,6 +13,34 @@ export const SIDEBAR_WIDTH_MAX = 380
 export const COMPANION_WIDTH_DEFAULT = 480
 export const COMPANION_WIDTH_MIN = 340
 export const COMPANION_WIDTH_MAX = 960
+
+function matchesNarrowViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false
+  }
+  return window.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY).matches
+}
+
+export function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState<boolean>(matchesNarrowViewport)
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return
+    }
+    const media = window.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY)
+    const update = () => setNarrow(media.matches)
+    update()
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update)
+      return () => media.removeEventListener("change", update)
+    }
+    media.addListener(update)
+    return () => media.removeListener(update)
+  }, [])
+
+  return narrow
+}
 
 export function isDeskDrawerViewport(width: number): boolean {
   return Number.isFinite(width) && width > 0 && width <= DESK_INSPECTOR_DRAWER_BREAKPOINT

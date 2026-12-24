@@ -1,10 +1,11 @@
 import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
 import { authorFull, primaryExternalEntry } from "../library"
+import { applyLibraryDelta } from "../load-library"
 import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
@@ -49,7 +50,7 @@ export function CompanionPane({
   item: LibraryItem
   attachmentKey: string | null
   currentPage?: number | null
-  width?: number
+  width?: number | null
   open?: boolean
   isDrawer?: boolean
   onClose?: () => void
@@ -73,6 +74,9 @@ export function CompanionPane({
   const [applying, setApplying] = useState(false)
   const [refreshPreview, setRefreshPreview] = useState<RefreshPreview | null>(null)
   const [refreshNote, setRefreshNote] = useState<string | null>(null)
+  const metadataRequestSeq = useRef(0)
+  const activeItemKeyRef = useRef(item.key)
+  activeItemKeyRef.current = item.key
 
   useEffect(() => {
     if (!isOpen || activeTab !== "notes" || NoteEditorMod || noteEditorLoadError) return
@@ -95,8 +99,14 @@ export function CompanionPane({
   }, [isOpen, activeTab, NoteEditorMod, noteEditorLoadError, noteEditorImportAttempt])
 
   useEffect(() => {
+    metadataRequestSeq.current += 1
+    setRefreshing(false)
+    setApplying(false)
     setRefreshPreview(null)
     setRefreshNote(null)
+    return () => {
+      metadataRequestSeq.current += 1
+    }
   }, [item.key])
 
   if (!isOpen) return null
@@ -106,14 +116,18 @@ export function CompanionPane({
       showEditToast(t("runInApp"))
       return
     }
+    const targetKey = item.key
+    const requestSeq = ++metadataRequestSeq.current
+    const isCurrent = () => metadataRequestSeq.current === requestSeq && activeItemKeyRef.current === targetKey
     setRefreshing(true)
     setRefreshNote(null)
     setRefreshPreview(null)
     try {
-      const result = (await callBridge("items.refreshMetadata", { itemKey: item.key, apply: false }, 25000)) as {
+      const result = (await callBridge("items.refreshMetadata", { itemKey: targetKey, apply: false }, 25000)) as {
         changes?: MetadataDiff[]
         source?: string
       }
+      if (!isCurrent()) return
       const changes = Array.isArray(result?.changes) ? result.changes : []
       if (changes.length === 0) {
         setRefreshNote(t("refreshMetaNoChanges"))
@@ -121,24 +135,33 @@ export function CompanionPane({
         setRefreshPreview({ source: result?.source ?? "Crossref / arXiv", changes })
       }
     } catch (error) {
+      if (!isCurrent()) return
       setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
     } finally {
-      setRefreshing(false)
+      if (isCurrent()) setRefreshing(false)
     }
   }
 
   async function applyPublishedMetadata() {
     if (!bridgeAvailable()) return
+    const targetKey = item.key
+    const requestSeq = ++metadataRequestSeq.current
+    const isCurrent = () => metadataRequestSeq.current === requestSeq && activeItemKeyRef.current === targetKey
     setApplying(true)
     try {
-      await callBridge("items.refreshMetadata", { itemKey: item.key, apply: true }, 25000)
+      const applied = (await callBridge("items.refreshMetadata", { itemKey: targetKey, apply: true }, 25000)) as {
+        delta?: unknown
+      }
+      if (applied?.delta) applyLibraryDelta(applied.delta)
+      if (!isCurrent()) return
       setRefreshPreview(null)
       setRefreshNote(t("refreshMetaApplied"))
       showEditToast(t("refreshMetaApplied"))
     } catch (error) {
+      if (!isCurrent()) return
       setRefreshNote(error instanceof Error ? error.message : t("operationFailed"))
     } finally {
-      setApplying(false)
+      if (isCurrent()) setApplying(false)
     }
   }
 
@@ -148,7 +171,7 @@ export function CompanionPane({
   return (
     <aside
       className={isDrawer ? "companion-pane is-drawer" : "companion-pane"}
-      style={{ width: `${width}px` }}
+      style={width != null ? { width: `${width}px` } : undefined}
       role={isDrawer ? "dialog" : undefined}
       aria-modal={isDrawer ? true : undefined}
       aria-label={t("companionToggle")}
@@ -207,7 +230,7 @@ export function CompanionPane({
               item={item}
               attachmentKey={attachmentKey}
               currentPage={currentPage}
-              paneWidth={width}
+              paneWidth={width ?? COMPANION_WIDTH_DEFAULT}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
               onWikiTooltip={setWikiTooltip}

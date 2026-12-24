@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
-import { clampCompanionWidth, isCompanionDrawerViewport } from "../lib/viewport"
+import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
@@ -84,6 +84,7 @@ function EmptyStudio() {
 }
 
 export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
+  const isNarrowViewport = useNarrowViewport()
   const item = studioItem.value
   const pdfState = studioPdfState.value
   const isCompanionDrawer = companionDrawerMode.value
@@ -367,9 +368,15 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
       <header className="studio-topbar">
         <div className="studio-top-left">
           {item ? (
-            <span className="studio-standalone-title" title={item.title}>
-              {shortTitle}
-            </span>
+            standalone && Boolean(activePdf) ? (
+              <h1 className="studio-standalone-title" title={item.title}>
+                {shortTitle}
+              </h1>
+            ) : (
+              <span className="studio-standalone-title" title={item.title}>
+                {shortTitle}
+              </span>
+            )
           ) : null}
 
           {pdfAttachments.length > 1 && activePdf ? (
@@ -650,13 +657,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             key={item.key}
             paneName="CompanionPane"
             className={isCompanionDrawer ? "companion-pane is-drawer" : "companion-pane"}
-            style={{ width: `${effectiveCompanionWidth}px` }}
+            style={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
           >
             <CompanionPane
               item={item}
               attachmentKey={activePdf?.key ?? null}
               currentPage={pdfReady ? pdfState.currentPage : null}
-              width={effectiveCompanionWidth}
+              width={isNarrowViewport ? null : effectiveCompanionWidth}
               open={companion}
               isDrawer={isCompanionDrawer}
               onClose={() => setCompanionOpen(false)}
