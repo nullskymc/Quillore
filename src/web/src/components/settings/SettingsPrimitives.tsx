@@ -195,10 +195,12 @@ export function CopyField({
   value,
   onError,
   ariaLabel,
+  codeLabel,
 }: {
   value: string
   onError?: (message: string) => void
   ariaLabel?: string
+  codeLabel?: string
 }) {
   const [copied, setCopied] = useState(false)
   const timerRef = useRef<number | null>(null)
@@ -223,7 +225,9 @@ export function CopyField({
 
   return (
     <div className="s-copy-field">
-      <code>{value}</code>
+      <code tabIndex={0} role="region" aria-label={codeLabel ?? t("codeSnippet")}>
+        {value}
+      </code>
       <button
         type="button"
         className={copied ? "icon-btn copied" : "icon-btn"}

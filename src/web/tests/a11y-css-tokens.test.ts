@@ -281,6 +281,11 @@ test("global focus ring and all 4 inputs/editors use high-contrast --focus-ring 
   assert.doesNotMatch(cmFocused, /outline:\s*(none|0)/)
   assert.match(cmFocused, /var\(--focus-ring\)/)
 
+  const copyFieldCodeFocus = extractBlock(settingsCss, ".s-copy-field code:focus-visible {")
+  assert.match(copyFieldCodeFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+  assert.match(copyFieldCodeFocus, /outline-offset:\s*2px/)
+  assert.match(copyFieldCodeFocus, /box-shadow:\s*inset 0 0 0 0\.5px var\(--hairline\),\s*0 0 0 2px var\(--reader\)/)
+
   const settingsInputFocus = extractBlock(settingsCss, ".s-input:focus {")
   assert.doesNotMatch(settingsInputFocus, /outline:\s*(none|0)/)
   assert.match(settingsInputFocus, /outline:\s*2px solid var\(--focus-ring\)/)

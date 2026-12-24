@@ -1034,6 +1034,12 @@
   user-select: text;
 }
 
+.s-copy-field code:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: inset 0 0 0 0.5px var(--hairline), 0 0 0 2px var(--reader);
+}
+
 /* ---------- Progress Bar ---------- */
 
 .s-progress-wrap {
