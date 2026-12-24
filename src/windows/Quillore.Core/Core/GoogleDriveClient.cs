@@ -14,7 +14,7 @@ namespace Quillore.Windows.Core;
 /// Google Drive OAuth 2.0 (PKCE loopback) + /auth/google JWT exchange + Drive PDF download client.
 /// Reuses the exact built-in desktop OAuth client and stateless relay as macOS QuilloreCore.
 /// </summary>
-public sealed class GoogleDriveClient
+public sealed class GoogleDriveClient : IDisposable
 {
     public const string Service = "com.nullskymc.quillore.gdrive";
     public const string BuiltInClientId = "337142059975-ci82cnocq9vj7b4knk4lebjnv4368l9v.apps.googleusercontent.com";
@@ -55,11 +55,14 @@ public sealed class GoogleDriveClient
 
     private readonly ICredentialStore _credentials;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
     private readonly Action<string> _openBrowser;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
+    private readonly SemaphoreSlim _folderLock = new(1, 1);
     private readonly object _folderCacheLock = new();
     private readonly Dictionary<string, string> _folderCache = new(StringComparer.Ordinal);
     private CancellationTokenSource? _loginCts;
+    private int _disposed;
 
     private readonly Dictionary<string, (string Jwt, DateTimeOffset Expiry)> _cachedSyncJwts = new(StringComparer.Ordinal);
 
@@ -74,8 +77,20 @@ public sealed class GoogleDriveClient
         Action<string>? openBrowser)
     {
         _credentials = credentials;
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
         _openBrowser = openBrowser ?? (static url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }));
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { CancelLogin(); } catch (ObjectDisposedException) { }
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
+        _tokenLock.Dispose();
     }
 
     public bool HasRefreshToken => !string.IsNullOrEmpty(_credentials.Get(Service, AccRefreshToken));
@@ -1054,60 +1069,79 @@ public sealed class GoogleDriveClient
                 }
             }
 
-            var folderQuery = $"name = '{EscapeDriveQueryLiteral(part)}' and mimeType = 'application/vnd.google-apps.folder' and '{EscapeDriveQueryLiteral(parentId)}' in parents and trashed = false";
-            string? foundId = null;
-            using (var searchResp = await SendWithAuthRetryAsync(
-                token =>
-                {
-                    var req = new HttpRequestMessage(
-                        HttpMethod.Get,
-                        $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(folderQuery)}&fields=files(id)&pageSize=1&spaces=drive");
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                    return req;
-                },
-                HttpCompletionOption.ResponseContentRead,
-                ct).ConfigureAwait(false))
+            string foundId;
+            await _folderLock.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                searchResp.EnsureSuccessStatusCode();
-                using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                if (doc.RootElement.TryGetProperty("files", out var files)
-                    && files.ValueKind == JsonValueKind.Array
-                    && files.GetArrayLength() > 0)
+                lock (_folderCacheLock)
                 {
-                    foundId = NonEmpty(files[0].GetProperty("id").GetString());
+                    if (_folderCache.TryGetValue(relative, out var cached))
+                    {
+                        parentId = cached;
+                        continue;
+                    }
                 }
-            }
 
-            if (foundId is null)
-            {
-                var createBody = JsonSerializer.Serialize(new
-                {
-                    name = part,
-                    mimeType = "application/vnd.google-apps.folder",
-                    parents = new[] { parentId },
-                });
-                using var createResp = await SendWithAuthRetryAsync(
+                var folderQuery = $"name = '{EscapeDriveQueryLiteral(part)}' and mimeType = 'application/vnd.google-apps.folder' and '{EscapeDriveQueryLiteral(parentId)}' in parents and trashed = false";
+                string? searchedId = null;
+                using (var searchResp = await SendWithAuthRetryAsync(
                     token =>
                     {
-                        var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
-                        {
-                            Content = new StringContent(createBody, Encoding.UTF8, "application/json"),
-                        };
+                        var req = new HttpRequestMessage(
+                            HttpMethod.Get,
+                            $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(folderQuery)}&fields=files(id)&pageSize=1&spaces=drive");
                         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                         return req;
                     },
                     HttpCompletionOption.ResponseContentRead,
-                    ct).ConfigureAwait(false);
+                    ct).ConfigureAwait(false))
+                {
+                    searchResp.EnsureSuccessStatusCode();
+                    using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                    if (doc.RootElement.TryGetProperty("files", out var files)
+                        && files.ValueKind == JsonValueKind.Array
+                        && files.GetArrayLength() > 0)
+                    {
+                        searchedId = NonEmpty(files[0].GetProperty("id").GetString());
+                    }
+                }
 
-                createResp.EnsureSuccessStatusCode();
-                using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                foundId = NonEmpty(doc.RootElement.GetProperty("id").GetString())
-                    ?? throw new InvalidOperationException($"Failed to create Google Drive folder '{part}'.");
+                if (searchedId is null)
+                {
+                    var createBody = JsonSerializer.Serialize(new
+                    {
+                        name = part,
+                        mimeType = "application/vnd.google-apps.folder",
+                        parents = new[] { parentId },
+                    });
+                    using var createResp = await SendWithAuthRetryAsync(
+                        token =>
+                        {
+                            var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
+                            {
+                                Content = new StringContent(createBody, Encoding.UTF8, "application/json"),
+                            };
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                            return req;
+                        },
+                        HttpCompletionOption.ResponseContentRead,
+                        ct).ConfigureAwait(false);
+
+                    createResp.EnsureSuccessStatusCode();
+                    using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                    searchedId = NonEmpty(doc.RootElement.GetProperty("id").GetString())
+                        ?? throw new InvalidOperationException($"Failed to create Google Drive folder '{part}'.");
+                }
+
+                foundId = searchedId;
+                lock (_folderCacheLock)
+                {
+                    _folderCache[relative] = foundId;
+                }
             }
-
-            lock (_folderCacheLock)
+            finally
             {
-                _folderCache[relative] = foundId;
+                _folderLock.Release();
             }
             parentId = foundId;
         }

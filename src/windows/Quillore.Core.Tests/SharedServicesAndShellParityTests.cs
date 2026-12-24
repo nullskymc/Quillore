@@ -1,0 +1,393 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Quillore.Windows.Bridge;
+using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
+using Xunit;
+
+namespace Quillore.Core.Tests;
+
+public sealed class SharedServicesAndShellParityTests : IDisposable
+{
+    private readonly string _tempRoot;
+    private readonly string _vaultDir;
+
+    public SharedServicesAndShellParityTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"quillore-parity-test-{Guid.NewGuid():N}");
+        _vaultDir = Path.Combine(_tempRoot, "vault");
+        Directory.CreateDirectory(_vaultDir);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public async Task VaultServices_SharedAcrossPrimaryAndTenReaders_DisposesOnlyWhenContainerDisposes()
+    {
+        var apiHandler = new TrackingHttpHandler();
+        var transferHandler = new TrackingHttpHandler();
+        using var services = new VaultServices(
+            _vaultDir,
+            credentials: new MemoryCredentialStore(),
+            apiHttpClient: null,
+            transferHttpClient: null);
+
+        var primaryHost = new RecordingHostAdapter(_vaultDir);
+        using var primarySub = services.EventHub.Register(primaryHost.EmitEvent);
+        using var primaryRpc = new RpcDispatcher(
+            services.Vault,
+            services.Credentials,
+            services.Blobs,
+            services.Search,
+            services.Google,
+            primaryHost,
+            httpClient: services.ApiHttpClient,
+            eventHub: services.EventHub);
+
+        // Open and close 10 detached reader dispatchers sharing the same VaultServices.
+        for (int i = 0; i < 10; i++)
+        {
+            var readerHost = new RecordingHostAdapter(_vaultDir);
+            using var readerSub = services.EventHub.Register(readerHost.EmitEvent);
+            using var readerRpc = new RpcDispatcher(
+                services.Vault,
+                services.Credentials,
+                services.Blobs,
+                services.Search,
+                services.Google,
+                readerHost,
+                httpClient: services.ApiHttpClient,
+                eventHub: services.EventHub);
+
+            Assert.Equal(2, services.EventHub.SubscriberCount);
+            var ping = await readerRpc.HandleMessageAsync("""{"id":"p","method":"ping"}""");
+            Assert.True(ping.response.ok);
+        }
+
+        // After all 10 reader windows closed, only primary remains and shared services are still operational.
+        Assert.Equal(1, services.EventHub.SubscriberCount);
+        Assert.False(services.IsDisposing);
+
+        var createReply = await primaryRpc.HandleMessageAsync(
+            """{"id":"c1","method":"items.create","params":{"title":"Still Alive After 10 Readers"}}""");
+        Assert.True(createReply.response.ok);
+
+        // Shared HttpClient must still be usable (not disposed by reader RpcDispatcher.Dispose()).
+        Assert.Equal(TimeSpan.FromSeconds(30), services.ApiHttpClient.Timeout);
+        Assert.Equal(TimeSpan.FromMinutes(2), services.TransferHttpClient.Timeout);
+
+        // Disposing VaultServices via BeginDispose() drains and disposes owned HttpClients.
+        await services.BeginDispose();
+        Assert.True(services.IsDisposing);
+        Assert.Null(services.Vault.TryAcquireLease());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => services.ApiHttpClient.GetAsync("https://example.invalid/"));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => services.TransferHttpClient.GetAsync("https://example.invalid/"));
+
+        apiHandler.Dispose();
+        transferHandler.Dispose();
+    }
+
+    [Fact]
+    public void HttpClients_DisposeOnlyWhenOwned()
+    {
+        var sharedHandler = new TrackingHttpHandler();
+        using var sharedHttp = new HttpClient(sharedHandler);
+        var creds = new MemoryCredentialStore();
+        using var db = new VaultDatabase(_vaultDir);
+        using var vault = new VaultSessionCoordinator(_vaultDir, sharedHttp);
+        using var search = new OnnxSearchService();
+        var host = new RecordingHostAdapter(_vaultDir);
+
+        var s3Injected = new S3BlobClient(sharedHttp);
+        var gdriveInjected = new GoogleDriveClient(creds, sharedHttp);
+        var pgInjected = new PostgresSyncClient(db, sharedHttp);
+        var rpcInjected = new RpcDispatcher(vault, creds, s3Injected, search, gdriveInjected, host, sharedHttp);
+
+        // Disposing clients with an injected HttpClient must NOT dispose the shared handler.
+        rpcInjected.Dispose();
+        pgInjected.Dispose();
+        gdriveInjected.Dispose();
+        s3Injected.Dispose();
+
+        // Idempotent second Dispose() calls must not throw.
+        rpcInjected.Dispose();
+        pgInjected.Dispose();
+        gdriveInjected.Dispose();
+        s3Injected.Dispose();
+
+        Assert.False(sharedHandler.IsDisposed);
+
+        // Clients constructed without an injected HttpClient own and dispose their own client cleanly.
+        using (var ownedS3 = new S3BlobClient()) { Assert.NotNull(ownedS3); }
+        using (var ownedGdrive = new GoogleDriveClient(creds)) { Assert.NotNull(ownedGdrive); }
+        using (var ownedPg = new PostgresSyncClient(db)) { Assert.NotNull(ownedPg); }
+        using (var ownedRpc = new RpcDispatcher(vault, creds, s3Injected, search, gdriveInjected, host)) { Assert.NotNull(ownedRpc); }
+    }
+
+    [Fact]
+    public async Task WindowEventHub_BroadcastsVaultChangesAndSyncToAllOpenWindows()
+    {
+        var syncHandler = new SyncStubHttpHandler();
+        using var syncHttp = new HttpClient(syncHandler);
+        var creds = new MemoryCredentialStore();
+        creds.Set(RpcDispatcher.PgService, "jwt", "test-token");
+
+        using var services = new VaultServices(
+            _vaultDir,
+            credentials: creds,
+            apiHttpClient: syncHttp,
+            transferHttpClient: syncHttp);
+
+        var mainHost = new RecordingHostAdapter(_vaultDir);
+        var readerHost = new RecordingHostAdapter(_vaultDir);
+        var brokenWindowEvents = 0;
+
+        using var mainSub = services.EventHub.Register(mainHost.EmitEvent);
+        using var readerSub = services.EventHub.Register(readerHost.EmitEvent);
+        using var brokenSub = services.EventHub.Register((_, _) =>
+        {
+            brokenWindowEvents++;
+            throw new InvalidOperationException("Simulated closing window");
+        });
+
+        using var mainRpc = new RpcDispatcher(
+            services.Vault,
+            services.Credentials,
+            services.Blobs,
+            services.Search,
+            services.Google,
+            mainHost,
+            httpClient: services.ApiHttpClient,
+            eventHub: services.EventHub);
+
+        // 1. Item mutation in primary window broadcasts vaultDidChange to both windows.
+        var createRes = await mainRpc.HandleMessageAsync(
+            """{"id":"1","method":"items.create","params":{"title":"Shared Paper"}}""");
+        Assert.True(createRes.response.ok);
+
+        Assert.Contains(mainHost.Events, e => e.Name == "vaultDidChange");
+        Assert.Contains(readerHost.Events, e => e.Name == "vaultDidChange");
+        Assert.True(brokenWindowEvents >= 1);
+
+        mainHost.Events.Clear();
+        readerHost.Events.Clear();
+
+        // 2. Sync in primary window broadcasts sync.status and vaultDidChange to both windows.
+        var syncRes = await mainRpc.HandleMessageAsync("""{"id":"2","method":"sync.runNow"}""");
+        Assert.True(syncRes.response.ok);
+
+        Assert.Contains(mainHost.Events, e => e.Name == "sync.status");
+        Assert.Contains(readerHost.Events, e => e.Name == "sync.status");
+        Assert.Contains(mainHost.Events, e => e.Name == "vaultDidChange");
+        Assert.Contains(readerHost.Events, e => e.Name == "vaultDidChange");
+
+        // 3. Vault switch notifies VaultSwitched (so child windows close) and broadcasts vaultDidChange.
+        string? switchedTo = null;
+        services.EventHub.VaultSwitched += dir =>
+        {
+            switchedTo = dir;
+            readerSub.Dispose();
+        };
+
+        var secondVault = Path.Combine(_tempRoot, "vault-2");
+        Directory.CreateDirectory(secondVault);
+        mainHost.NextPickedFolder = secondVault;
+        mainHost.Events.Clear();
+        readerHost.Events.Clear();
+
+        var switchRes = await mainRpc.HandleMessageAsync("""{"id":"3","method":"settings.chooseVault"}""");
+        Assert.True(switchRes.response.ok);
+        Assert.Equal(secondVault, switchedTo);
+        Assert.Contains(mainHost.Events, e => e.Name == "vaultDidChange");
+        Assert.DoesNotContain(readerHost.Events, e => e.Name == "vaultDidChange");
+    }
+
+    [Fact]
+    public void ExternalDropRouter_HitTestsTitleBarOffsetAndDpiScaling()
+    {
+        var events = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((name, payload) => events.Add((name, payload)));
+
+        // Attachment list is at CSS/DIP rect (100, 50, width 200, height 100) inside WebView2.
+        router.SetAttachmentDropTarget("ITEM0001", new RpcDropTargetRect(100, 50, 200, 100));
+
+        // At 1.0 scale with 32 DIP titlebar: WebView Y = rootY - 32.
+        // Point inside titlebar (rootY = 20) -> null.
+        Assert.Null(router.HitTestAttachmentItemKey(150, 20, titleBarOffsetDip: 32, dpiScale: 1.0));
+        // Point at rootY = 81 -> webY = 49 (just above rect Y=50) -> null.
+        Assert.Null(router.HitTestAttachmentItemKey(150, 81, titleBarOffsetDip: 32, dpiScale: 1.0));
+        // Point at rootY = 82 -> webY = 50 (top edge of rect) -> hit!
+        Assert.Equal("ITEM0001", router.HitTestAttachmentItemKey(150, 82, titleBarOffsetDip: 32, dpiScale: 1.0));
+        // Point at rootY = 182 -> webY = 150 (bottom edge of rect) -> hit!
+        Assert.Equal("ITEM0001", router.HitTestAttachmentItemKey(150, 182, titleBarOffsetDip: 32, dpiScale: 1.0));
+        // Point at rootY = 183 -> webY = 151 (below rect) -> null.
+        Assert.Null(router.HitTestAttachmentItemKey(150, 183, titleBarOffsetDip: 32, dpiScale: 1.0));
+
+        // At 1.5 DPI scaling (physical pixels): DIP (150, 82) == physical (225, 123).
+        Assert.Equal("ITEM0001", router.HitTestAttachmentItemKey(225, 123, titleBarOffsetDip: 32, dpiScale: 1.5));
+        Assert.Null(router.HitTestAttachmentItemKey(225, 120, titleBarOffsetDip: 32, dpiScale: 1.5));
+
+        // Clearing drop target disables hit-testing.
+        router.SetAttachmentDropTarget(null, null);
+        Assert.Null(router.HitTestAttachmentItemKey(150, 100, titleBarOffsetDip: 32, dpiScale: 1.0));
+    }
+
+    [Fact]
+    public async Task ExternalDropRouter_EmitsDragEventsAndRoutesAttachmentAndLibraryDrops()
+    {
+        var pdfPath = Path.Combine(_tempRoot, "attention_is_all_you_need.pdf");
+        var txtPath = Path.Combine(_tempRoot, "notes.txt");
+        await File.WriteAllBytesAsync(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+        await File.WriteAllTextAsync(txtPath, "supplementary notes");
+
+        using var services = new VaultServices(_vaultDir, credentials: new MemoryCredentialStore());
+        var mainEvents = new List<(string Name, object? Payload)>();
+        var readerEvents = new List<(string Name, object? Payload)>();
+        using var mainSub = services.EventHub.Register((n, p) => mainEvents.Add((n, p)));
+        using var readerSub = services.EventHub.Register((n, p) => readerEvents.Add((n, p)));
+
+        var localEvents = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)));
+
+        // 1. Drag PDF over library (outside attachment target) -> emits library drag active once.
+        var libDrag1 = router.HandleDragOver(new[] { pdfPath }, rootX: 20, rootY: 60);
+        var libDrag2 = router.HandleDragOver(new[] { pdfPath }, rootX: 25, rootY: 65);
+        Assert.True(libDrag1.Accepted);
+        Assert.Null(libDrag1.AttachmentItemKey);
+        Assert.True(libDrag2.Accepted);
+        Assert.Single(localEvents);
+        Assert.Equal("window.externalFileDrag", localEvents[0].Name);
+
+        // Drop PDF onto library -> ingests item and broadcasts vaultDidChange to all windows.
+        var libDrop = router.ResolveDrop(new[] { pdfPath }, rootX: 25, rootY: 65);
+        Assert.True(libDrop.Accepted);
+        Assert.Equal(2, localEvents.Count); // second event is active: false
+
+        var ingested = await router.ExecuteDropAsync(
+            libDrop,
+            services.Vault,
+            services.Search,
+            services.ApiHttpClient,
+            services.EventHub);
+        Assert.True(ingested);
+        Assert.Contains(mainEvents, e => e.Name == "vaultDidChange");
+        Assert.Contains(readerEvents, e => e.Name == "vaultDidChange");
+
+        string itemKey;
+        using (var lease = services.Vault.AcquireLease())
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(lease.Db.GetLibrarySnapshot()));
+            var items = doc.RootElement.GetProperty("items");
+            Assert.Equal(1, items.GetArrayLength());
+            itemKey = items[0].GetProperty("key").GetString()!;
+        }
+
+        // 2. Drag non-PDF file over attachment drop target -> accepted and emits target="attachment".
+        localEvents.Clear();
+        mainEvents.Clear();
+        readerEvents.Clear();
+        router.SetAttachmentDropTarget(itemKey, new RpcDropTargetRect(100, 50, 200, 100));
+
+        var attDrag = router.HandleDragOver(new[] { txtPath }, rootX: 150, rootY: 100);
+        Assert.True(attDrag.Accepted);
+        Assert.Equal(itemKey, attDrag.AttachmentItemKey);
+        Assert.Single(localEvents);
+        var dragJson = JsonSerializer.Serialize(localEvents[0].Payload);
+        Assert.Contains("\"target\":\"attachment\"", dragJson);
+        Assert.Contains($"\"itemKey\":\"{itemKey}\"", dragJson);
+
+        var attDrop = router.ResolveDrop(new[] { txtPath }, rootX: 150, rootY: 100);
+        var attached = await router.ExecuteDropAsync(
+            attDrop,
+            services.Vault,
+            services.Search,
+            services.ApiHttpClient,
+            services.EventHub);
+        Assert.True(attached);
+        Assert.Contains(mainEvents, e => e.Name == "vaultDidChange");
+        Assert.Contains(readerEvents, e => e.Name == "vaultDidChange");
+
+        using (var lease = services.Vault.AcquireLease())
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(lease.Db.GetLibrarySnapshot()));
+            var attachments = doc.RootElement.GetProperty("items")[0].GetProperty("attachments");
+            Assert.Equal(2, attachments.GetArrayLength());
+        }
+    }
+
+    private sealed class TrackingHttpHandler : HttpMessageHandler
+    {
+        public bool IsDisposed { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
+            });
+
+        protected override void Dispose(bool disposing)
+        {
+            IsDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class SyncStubHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            var body = path.EndsWith("sync_push", StringComparison.Ordinal)
+                ? """{"accepted":0,"conflicts":[]}"""
+                : """{"nextSeq":0,"hasMore":false,"changes":{"collections":[],"items":[],"attachments":[],"notes":[],"annotations":[],"tags":[],"item_collections":[]}}""";
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
+    private sealed class MemoryCredentialStore : ICredentialStore
+    {
+        private readonly Dictionary<(string, string), string> _map = new();
+
+        public string? Get(string service, string account) =>
+            _map.TryGetValue((service, account), out var value) ? value : null;
+
+        public void Set(string service, string account, string secret) =>
+            _map[(service, account)] = secret;
+
+        public void Delete(string service, string account) =>
+            _map.Remove((service, account));
+    }
+
+    private sealed class RecordingHostAdapter : IRpcHostAdapter
+    {
+        private readonly string _defaultVaultDir;
+        public string? NextPickedFolder { get; set; }
+        public List<(string Name, object? Payload)> Events { get; } = new();
+
+        public RecordingHostAdapter(string defaultVaultDir) => _defaultVaultDir = defaultVaultDir;
+
+        public Task<string?> PickFolderAsync(CancellationToken ct = default) => Task.FromResult(NextPickedFolder);
+        public Task<string?> PickPdfAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
+        public Task<IReadOnlyList<string>> PickFilesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+        public Task<string?> PickSaveBibFileAsync(string suggestedFileName, CancellationToken ct = default) => Task.FromResult<string?>(null);
+        public Task<string?> ShowContextMenuAsync(double x, double y, IReadOnlyList<RpcContextMenuItem> items, CancellationToken ct = default) => Task.FromResult<string?>(null);
+        public bool OpenExternalUri(Uri uri) => true;
+        public bool OpenLocalFile(string fullPath) => true;
+        public bool RevealInFileManager(string fullPath) => true;
+        public void OpenReaderWindow(string vaultRoot, string query) { }
+        public void SetWindowTitle(string title) { }
+        public void CloseWindow() { }
+        public void SetAttachmentDropTarget(string? itemKey, RpcDropTargetRect? rect) { }
+        public void EmitEvent(string eventName, object? payload) => Events.Add((eventName, payload));
+        public void SaveVaultRootConfig(string vaultDir) { }
+        public string GetDefaultVaultDir() => _defaultVaultDir;
+    }
+}

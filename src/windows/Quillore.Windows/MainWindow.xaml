@@ -6,7 +6,13 @@
     xmlns:controls="using:Microsoft.UI.Xaml.Controls"
     Title="Quillore">
 
-    <Grid Background="Transparent">
+    <Grid
+        x:Name="RootGrid"
+        Background="Transparent"
+        AllowDrop="True"
+        DragOver="OnDragOver"
+        DragLeave="OnDragLeave"
+        Drop="OnDrop">
         <Grid.RowDefinitions>
             <RowDefinition Height="32" />
             <RowDefinition Height="*" />
@@ -14,16 +20,19 @@
 
         <Grid x:Name="TitleBarDragRegion" Grid.Row="0" Background="Transparent">
             <TextBlock
+                x:Name="TitleBarText"
                 Text="Quillore"
                 VerticalAlignment="Center"
                 Margin="14,0,0,0"
                 FontSize="12"
-                Opacity="0.82" />
+                Opacity="0.82"
+                TextTrimming="CharacterEllipsis" />
         </Grid>
 
         <controls:WebView2
             x:Name="WebView"
             Grid.Row="1"
+            AllowDrop="True"
             DefaultBackgroundColor="Transparent" />
 
         <StackPanel
