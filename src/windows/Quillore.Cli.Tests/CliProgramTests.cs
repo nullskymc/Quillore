@@ -326,6 +326,299 @@ public sealed class CliProgramTests : IDisposable
         AssertNoUtf8Bom(File.ReadAllBytes(outPath));
     }
 
+    [Fact]
+    public async Task Init_DoesNotOverwriteGlobalVaultConfig()
+    {
+        var configPath = VaultConfigStore.WindowsConfigPath();
+        var hadOriginal = File.Exists(configPath);
+        var originalBytes = hadOriginal ? File.ReadAllBytes(configPath) : null;
+        var sentinelVault = Path.Combine(_vaultRoot, "sentinel-vault");
+        var tempInitVault = Path.Combine(_vaultRoot, "scratch-init-vault");
+
+        try
+        {
+            VaultConfigStore.SaveVaultRoot(sentinelVault);
+            var exitCode = await Program.RunAsync(new[] { "init", tempInitVault, "--json" });
+
+            Assert.Equal(0, exitCode);
+            Assert.True(File.Exists(Path.Combine(tempInitVault, ".quillore", "library.sqlite")));
+            Assert.Equal(Path.GetFullPath(sentinelVault), VaultConfigStore.ResolveVaultRoot(null));
+        }
+        finally
+        {
+            if (hadOriginal && originalBytes is not null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
+                File.WriteAllBytes(configPath, originalBytes);
+            }
+            else if (File.Exists(configPath))
+            {
+                File.Delete(configPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AttachDelete_DeletesLocalPdf_DrainsRemoteBlob_AndExits4ForUnknownKey()
+    {
+        var blobDir = Path.Combine(_vaultRoot, "local-blobs");
+        Directory.CreateDirectory(blobDir);
+        var samplePdf = Path.Combine(_vaultRoot, "source.pdf");
+        CreateSamplePdf(samplePdf, "Attachment delete test PDF.");
+
+        string attKey;
+        string localPdfPath;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("blob_backend", "local");
+            db.SetSyncState("local_blob_path", blobDir);
+            var item = LibraryCliService.CreateItemFull(
+                db, "Attach Delete Test", "journalArticle", new List<string> { "Author" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>());
+            attKey = db.ImportLocalPdf(item.item_key, samplePdf);
+            var relPath = db.GetAttachmentRelPath(attKey)!;
+            localPdfPath = db.ResolveSafePath(relPath);
+
+            // Sync attachment to local blob store so remote_backend/remote_object_key are populated
+            using var s3 = new S3BlobClient();
+            var localStore = new LocalBlobStoreAdapter(s3, blobDir);
+            var syncReport = await AttachmentFileSync.RunAsync(db, localStore);
+            Assert.Equal(1, syncReport.Uploaded);
+        }
+
+        Assert.True(File.Exists(localPdfPath));
+        Assert.NotEmpty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
+
+        var exitCode = await Program.RunAsync(new[] { "attach", "delete", attKey, "--vault", _vaultRoot, "--json" });
+        Assert.Equal(0, exitCode);
+        Assert.False(File.Exists(localPdfPath));
+        Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
+
+        // Deleting an unknown attachment key returns exit code 4
+        var missingExit = await Program.RunAsync(new[] { "attach", "delete", "NO_SUCH_KEY", "--vault", _vaultRoot, "--json" });
+        Assert.Equal(4, missingExit);
+    }
+
+    [Fact]
+    public async Task NoteCreateRequiresInput_AndCrossItemNoteAndAnnotationMutationsExit4()
+    {
+        var samplePdf = Path.Combine(_vaultRoot, "ownership.pdf");
+        CreateSamplePdf(samplePdf, "Unique highlight phrase on page one.");
+
+        string itemAKey;
+        string itemBKey;
+        string noteAKey;
+        string annAKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemAKey = LibraryCliService.CreateItemFull(
+                db, "Item A", "journalArticle", new List<string> { "Alice" },
+                2025, "Conf", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            itemBKey = LibraryCliService.CreateItemFull(
+                db, "Item B", "journalArticle", new List<string> { "Bob" },
+                2025, "Conf", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            db.ImportLocalPdf(itemAKey, samplePdf);
+
+            var noteRes = LibraryCliService.SaveNoteForCli(db, itemAKey, null, "Note A");
+            noteAKey = JsonDocument.Parse(JsonSerializer.Serialize(noteRes)).RootElement.GetProperty("note_key").GetString()!;
+
+            var annRes = LibraryCliService.AddAnnotation(db, itemAKey, 1, "Unique highlight phrase", "c1", "#ffd400", false);
+            annAKey = JsonDocument.Parse(JsonSerializer.Serialize(annRes)).RootElement.GetProperty("key").GetString()!;
+        }
+
+        // note create without text or with whitespace-only text exits 2
+        Assert.Equal(2, await Program.RunAsync(new[] { "note", itemAKey, "create", "--vault", _vaultRoot, "--json" }));
+        Assert.Equal(2, await Program.RunAsync(new[] { "note", itemAKey, "create", "--text", "   ", "--vault", _vaultRoot, "--json" }));
+        Assert.Equal(0, await Program.RunAsync(new[] { "note", itemAKey, "create", "--text", "Real note", "--vault", _vaultRoot, "--json" }));
+
+        // Cross-item mutations exit 4
+        Assert.Equal(4, await Program.RunAsync(new[] { "note", itemBKey, "set", noteAKey, "--text", "hijack", "--vault", _vaultRoot, "--json" }));
+        Assert.Equal(4, await Program.RunAsync(new[] { "note", itemBKey, "delete", noteAKey, "--vault", _vaultRoot, "--json" }));
+        Assert.Equal(4, await Program.RunAsync(new[] { "annotate", itemBKey, "update", annAKey, "--comment", "hijack", "--vault", _vaultRoot, "--json" }));
+        Assert.Equal(4, await Program.RunAsync(new[] { "annotate", itemBKey, "delete", annAKey, "--vault", _vaultRoot, "--json" }));
+    }
+
+    [Fact]
+    public void AnnotateAdd_OutOfProcess_PopulatesRectsAndRejectsUnmatchedQuote()
+    {
+        var samplePdf = Path.Combine(_vaultRoot, "highlight.pdf");
+        CreateSamplePdf(samplePdf, "Scaling laws for neural language models.");
+
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db, "Scaling Laws", "preprint", new List<string> { "Jared Kaplan" },
+                2020, "arXiv", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            db.ImportLocalPdf(itemKey, samplePdf);
+        }
+
+        var (okExit, stdoutBytes, _) = RunCliProcess(
+            "annotate", itemKey, "add", "--page", "1", "--text", "neural language models", "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, okExit);
+        using var doc = JsonDocument.Parse(stdoutBytes);
+        Assert.True(doc.RootElement.GetProperty("rects").GetArrayLength() >= 1);
+
+        var (missExit, _, _) = RunCliProcess(
+            "annotate", itemKey, "add", "--page", "1", "--text", "quote missing from page", "--vault", _vaultRoot, "--json");
+        Assert.Equal(4, missExit);
+    }
+
+    [Fact]
+    public async Task SyncSubcommands_AndStrictValidation_WorkAsExpected()
+    {
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            LibraryCliService.CreateItemFull(
+                db, "Sync CLI Item", "journalArticle", new List<string> { "Author" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>());
+        }
+
+        var creds = new InMemoryCredentialStore();
+
+        // Unknown subcommand, extra positional, unknown flag, conflicting flags -> exit 2
+        Assert.Equal(2, await Program.RunAsync(new[] { "sync", "bogus", "--vault", _vaultRoot, "--json" }, credentialStore: creds));
+        Assert.Equal(2, await Program.RunAsync(new[] { "sync", "run", "extra-arg", "--vault", _vaultRoot, "--json" }, credentialStore: creds));
+        Assert.Equal(2, await Program.RunAsync(new[] { "sync", "--unknown-flag", "--vault", _vaultRoot, "--json" }, credentialStore: creds));
+        Assert.Equal(2, await Program.RunAsync(new[] { "sync", "--meta-only", "--files", "--vault", _vaultRoot, "--json" }, credentialStore: creds));
+
+        // sync local
+        var localBlobDir = Path.Combine(_vaultRoot, "blobs");
+        Directory.CreateDirectory(localBlobDir);
+        File.WriteAllText(Path.Combine(localBlobDir, "a.pdf"), "x");
+        Assert.Equal(0, await Program.RunAsync(new[] { "sync", "local", localBlobDir, "--json" }, credentialStore: creds));
+        Assert.Equal(4, await Program.RunAsync(new[] { "sync", "local", Path.Combine(_vaultRoot, "missing-dir"), "--json" }, credentialStore: creds));
+        Assert.Equal(2, await Program.RunAsync(new[] { "sync", "local", Path.Combine(localBlobDir, "a.pdf"), "--json" }, credentialStore: creds));
+
+        // sync pg-config
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-config", "--url", "https://sync.example.test", "--token", "jwt-secret", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds));
+        Assert.Equal("https://sync.example.test", PostgresSyncSettings.GetEndpoint(creds));
+        Assert.Equal("jwt-secret", PostgresSyncSettings.GetStaticToken(creds, "https://sync.example.test"));
+
+        // sync pg-status & pg-migrate with mock PostgresSyncClient
+        var rpcCalls = new List<string>();
+        Func<VaultDatabase, PostgresSyncClient> pgFactory = db =>
+            new PostgresSyncClient(db, new HttpClient(new FakeSyncHttpHandler(rpcCalls)));
+
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-status", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: pgFactory));
+        Assert.Contains("rpc/sync_status", rpcCalls);
+
+        rpcCalls.Clear();
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-migrate", "--dry-run", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: pgFactory));
+        Assert.Empty(rpcCalls);
+
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-migrate", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: pgFactory));
+        Assert.Contains("rpc/sync_push", rpcCalls);
+
+        // sync pg-config --clear-token & --clear
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-config", "--clear-token", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds));
+        Assert.Null(PostgresSyncSettings.GetStaticToken(creds, "https://sync.example.test"));
+
+        Assert.Equal(0, await Program.RunAsync(
+            new[] { "sync", "pg-config", "--clear", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds));
+        Assert.Null(PostgresSyncSettings.GetEndpoint(creds));
+    }
+
+    [Fact]
+    public void QuietFlag_OutOfProcess_PreservesPrimaryStdoutAcrossReadCommands()
+    {
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db, "Quiet Output Paper", "journalArticle", new List<string> { "Grace Hopper" },
+                1952, "ACM", null, null, null, null, "Hopper1952", new List<string>(), new List<string>()).item_key;
+            LibraryCliService.SaveNoteForCli(db, itemKey, null, "Quiet note body");
+        }
+
+        var (listExit, listOut, _) = RunCliProcess("list", "--vault", _vaultRoot, "--quiet");
+        Assert.Equal(0, listExit);
+        Assert.Contains("Quiet Output Paper", Encoding.UTF8.GetString(listOut));
+
+        var (showExit, showOut, _) = RunCliProcess("show", itemKey, "--vault", _vaultRoot, "--quiet");
+        Assert.Equal(0, showExit);
+        Assert.Contains("Quiet Output Paper", Encoding.UTF8.GetString(showOut));
+
+        var (statusExit, statusOut, _) = RunCliProcess("status", "--vault", _vaultRoot, "--quiet");
+        Assert.Equal(0, statusExit);
+        Assert.Contains("vault:", Encoding.UTF8.GetString(statusOut));
+
+        var (noteExit, noteOut, _) = RunCliProcess("note", itemKey, "get", "--vault", _vaultRoot, "--quiet");
+        Assert.Equal(0, noteExit);
+        Assert.Contains("Quiet note body", Encoding.UTF8.GetString(noteOut));
+    }
+
+    private static void CreateSamplePdf(string path, string text)
+    {
+        var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(UglyToad.PdfPig.Fonts.Standard14Fonts.Standard14Font.Helvetica);
+        var page = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        page.AddText(text, 12, new UglyToad.PdfPig.Core.PdfPoint(50, 750), font);
+        File.WriteAllBytes(path, builder.Build());
+    }
+
+    private sealed class FakeSyncHttpHandler : HttpMessageHandler
+    {
+        private readonly List<string> _calls;
+        public FakeSyncHttpHandler(List<string> calls) => _calls = calls;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath.TrimStart('/');
+            _calls.Add(path);
+
+            if (path.EndsWith("rpc/sync_status", StringComparison.Ordinal))
+            {
+                const string json = """{"userId":"user-1","schemaVersion":1,"latestSeq":42,"serverTimeMs":1700000000000}""";
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (path.EndsWith("rpc/sync_push", StringComparison.Ordinal))
+            {
+                var body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "{}";
+                using var doc = JsonDocument.Parse(body);
+                var applied = new List<object>();
+                long seq = 42;
+                if (doc.RootElement.TryGetProperty("p_mutations", out var muts) && muts.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var m in muts.EnumerateArray())
+                    {
+                        applied.Add(new
+                        {
+                            entity = m.GetProperty("entity").GetString(),
+                            key = m.GetProperty("key").GetString(),
+                            seq = ++seq,
+                        });
+                    }
+                }
+                var resp = JsonSerializer.Serialize(new { applied, conflicts = Array.Empty<object>(), serverSeq = seq });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(resp, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _secrets = new();

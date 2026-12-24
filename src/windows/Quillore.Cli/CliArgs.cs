@@ -11,6 +11,7 @@ public sealed class CliArgs
         "json", "quiet", "tree", "unfiled", "stdin", "to-note", "stdout",
         "dry-run", "offline", "rebuild", "skip-verify", "outline",
         "notes", "annotations", "help", "version",
+        "meta-only", "files", "reindex", "clear", "clear-token",
     };
 
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
@@ -19,7 +20,7 @@ public sealed class CliArgs
         "pages", "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
         "note-key", "page", "text", "comment", "color", "title", "type",
         "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
-        "parent", "tab", "note", "annotation",
+        "parent", "tab", "note", "annotation", "token", "token-file",
     };
 
     private static readonly Dictionary<string, string> ShortAliases = new(StringComparer.Ordinal)
@@ -120,6 +121,32 @@ public sealed class CliArgs
     }
 
     public bool HasFlag(string name) => _flags.Contains(name);
+
+    public IReadOnlyCollection<string> FlagNames => _flags;
+
+    public IReadOnlyCollection<string> OptionNames => _options.Keys;
+
+    public void ValidateAllowedArgs(IEnumerable<string> allowedFlags, IEnumerable<string> allowedOptions)
+    {
+        var flags = new HashSet<string>(allowedFlags, StringComparer.OrdinalIgnoreCase);
+        var options = new HashSet<string>(allowedOptions, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var flag in _flags)
+        {
+            if (!flags.Contains(flag))
+            {
+                throw new ArgumentException($"Unknown flag: --{flag}");
+            }
+        }
+
+        foreach (var option in _options.Keys)
+        {
+            if (!options.Contains(option))
+            {
+                throw new ArgumentException($"Unknown option: --{option}");
+            }
+        }
+    }
 
     public string? GetOption(string name) =>
         _options.TryGetValue(name, out var list) && list.Count > 0 ? list[^1] : null;

@@ -97,9 +97,6 @@ public sealed class CliArgsTests
     [InlineData("no-sync")]
     [InlineData("no-index")]
     [InlineData("local-only")]
-    [InlineData("meta-only")]
-    [InlineData("files")]
-    [InlineData("reindex")]
     [InlineData("new-window")]
     public void Parse_RemovedNoOpFlags_AreNotTreatedAsKnownFlags(string flag)
     {
@@ -108,5 +105,47 @@ public sealed class CliArgsTests
         Assert.False(args.HasFlag(flag));
         Assert.Equal("value", args.GetOption(flag));
         Assert.Equal(new[] { "list" }, args.Positionals);
+    }
+
+    [Theory]
+    [InlineData("meta-only")]
+    [InlineData("files")]
+    [InlineData("reindex")]
+    [InlineData("clear")]
+    [InlineData("clear-token")]
+    public void Parse_SyncFlags_AreTreatedAsKnownFlags(string flag)
+    {
+        var args = CliArgs.Parse(new[] { "sync", $"--{flag}", "extra-positional" });
+
+        Assert.True(args.HasFlag(flag));
+        Assert.Null(args.GetOption(flag));
+        Assert.Equal(new[] { "sync", "extra-positional" }, args.Positionals);
+    }
+
+    [Fact]
+    public void Parse_PgConfigOptionsAndValidateAllowedArgs_WorkStrictly()
+    {
+        var args = CliArgs.Parse(new[]
+        {
+            "sync", "pg-config",
+            "--url", "https://sync.example.com",
+            "--token", "jwt-token",
+            "--token-file", "/tmp/tok",
+            "--json",
+        });
+
+        Assert.Equal(new[] { "sync", "pg-config" }, args.Positionals);
+        Assert.Equal("https://sync.example.com", args.GetOption("url"));
+        Assert.Equal("jwt-token", args.GetOption("token"));
+        Assert.Equal("/tmp/tok", args.GetOption("token-file"));
+        Assert.True(args.HasFlag("json"));
+
+        args.ValidateAllowedArgs(
+            new[] { "json", "quiet", "clear", "clear-token" },
+            new[] { "vault", "url", "token", "token-file" });
+
+        var unknownFlagArgs = CliArgs.Parse(new[] { "sync", "--bogus-flag" });
+        Assert.Throws<ArgumentException>(() =>
+            unknownFlagArgs.ValidateAllowedArgs(new[] { "json" }, new[] { "vault" }));
     }
 }

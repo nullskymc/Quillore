@@ -45,10 +45,16 @@ public sealed class PostgresSyncClient : IDisposable
         return PullAllAsync(endpoint, tokenProvider, allowRetryOn401, ct);
     }
 
-    public Task<int> PushAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, CancellationToken ct = default)
+    public Task<int> PushAsync(
+        string endpoint,
+        Func<bool, Task<string>> tokenProvider,
+        bool allowRetryOn401,
+        CancellationToken ct = default,
+        bool forceAll = false,
+        bool dryRun = false)
     {
         var deviceId = EnsureDeviceId();
-        return PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct);
+        return PushDirtyAsync(endpoint, tokenProvider, allowRetryOn401, deviceId, ct, forceAll, dryRun);
     }
 
     public long ReadLastSeq()
@@ -542,19 +548,27 @@ ON CONFLICT(zotero_key) DO UPDATE SET
         return cmd.ExecuteScalar() is not null;
     }
 
-    private async Task<int> PushDirtyAsync(string endpoint, Func<bool, Task<string>> tokenProvider, bool allowRetryOn401, string deviceId, CancellationToken ct)
+    private async Task<int> PushDirtyAsync(
+        string endpoint,
+        Func<bool, Task<string>> tokenProvider,
+        bool allowRetryOn401,
+        string deviceId,
+        CancellationToken ct,
+        bool forceAll = false,
+        bool dryRun = false)
     {
         var muts = new List<(object Mutation, (string Entity, string Key)? OutboxDeleteKey)>();
         var pushedUpdatedAt = new Dictionary<(string Entity, string Key), long>();
         var pushedPayloads = new Dictionary<(string Entity, string Key), string>();
         var pushedOutboxDeletes = new Dictionary<(string Entity, string Key), List<long>>();
+        var dirtyFilter = forceAll ? "" : "WHERE sync_state IN ('dirty', 'local') ";
 
         lock (_db.SyncRoot)
         {
             // 1. Collections
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = "SELECT zotero_key, parent_key, name, version, updated_at FROM collections WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
+                cmd.CommandText = $"SELECT zotero_key, parent_key, name, version, updated_at FROM collections {dirtyFilter}ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -607,13 +621,12 @@ ON CONFLICT(zotero_key) DO UPDATE SET
 
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = @"
+                cmd.CommandText = $@"
 SELECT zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key,
        folder_rel_path, extra, raw_zotero_json, starred, read_status, trashed_at, cover_annotation_key,
        primary_attachment_key, version, created_at, updated_at
 FROM items
-WHERE sync_state IN ('dirty', 'local')
-ORDER BY zotero_key";
+{dirtyFilter}ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -745,14 +758,13 @@ ORDER BY zotero_key";
             // 3. Attachments
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = @"
+                cmd.CommandText = $@"
 SELECT zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count,
        remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url,
        linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop,
        version, updated_at
 FROM attachments
-WHERE sync_state IN ('dirty', 'local')
-ORDER BY zotero_key";
+{dirtyFilter}ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -798,7 +810,7 @@ ORDER BY zotero_key";
             // 4. Notes
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = "SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, updated_at FROM notes WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
+                cmd.CommandText = $"SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, updated_at FROM notes {dirtyFilter}ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -822,7 +834,7 @@ ORDER BY zotero_key";
             // 5. Annotations
             using (var cmd = _db.Connection.CreateCommand())
             {
-                cmd.CommandText = "SELECT zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, updated_at FROM annotations WHERE sync_state IN ('dirty', 'local') ORDER BY zotero_key";
+                cmd.CommandText = $"SELECT zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index, text, comment, position_json, sort_index, version, updated_at FROM annotations {dirtyFilter}ORDER BY zotero_key";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -902,6 +914,7 @@ ORDER BY zotero_key";
         }
 
         if (muts.Count == 0) return 0;
+        if (dryRun) return muts.Count;
 
         int count = 0;
         for (int offset = 0; offset < muts.Count; offset += DefaultPushBatchSize)
