@@ -52,15 +52,15 @@ public sealed class RpcDispatcher : IDisposable
         _search = search;
         _google = google;
         _host = host;
-        _ownsHttpClient = httpClient is null;
-        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
-        _appHost = appHost;
-        _eventHub = eventHub;
         var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
         if (!string.IsNullOrWhiteSpace(savedProxy))
         {
             try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
         }
+        _ownsHttpClient = httpClient is null;
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
+        _appHost = appHost;
+        _eventHub = eventHub;
     }
 
     public void Dispose()
@@ -1153,6 +1153,12 @@ public sealed class RpcDispatcher : IDisposable
             return resolved;
         }).ConfigureAwait(false);
 
+        if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+        {
+            var revealed = _host.RevealInFileManager(fullPath);
+            return new { opened = false, revealed, kind = "file" };
+        }
+
         var openedFile = _host.OpenLocalFile(fullPath);
         return new { opened = openedFile, kind = "file" };
     }
@@ -1247,7 +1253,7 @@ public sealed class RpcDispatcher : IDisposable
             postgresSyncURL = NullIfEmpty(db.GetSyncState("pg_sync_url")),
             postgresTokenConfigured = tokenSet,
             postgresAuthMode = authMode,
-            proxyURL = _credentials.Get(ProxySettings.Service, ProxySettings.Account) ?? "",
+            proxyURL = ProxySettings.MaskCredentials(_credentials.Get(ProxySettings.Service, ProxySettings.Account)),
         };
     }
 
