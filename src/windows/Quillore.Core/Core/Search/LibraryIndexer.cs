@@ -308,6 +308,16 @@ WHERE i.trashed_at IS NULL
                 cancelled = true;
                 break;
             }
+            catch (EmbedderFaultException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (embedder.IsPoisoned)
+            {
+                throw new EmbedderFaultException(
+                    $"Embedder entered a faulted state during indexing: {ex.Message}",
+                    ex);
+            }
             catch (Exception ex)
             {
                 failed++;
