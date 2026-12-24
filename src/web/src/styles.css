@@ -1210,7 +1210,9 @@ button.tag {
 }
 
 .palette-row-wrapper .palette-passages {
-  padding: 9px 10px 8px 0;
+  padding: 6px 10px 6px 0;
+  justify-content: flex-end;
+  max-width: 45%;
 }
 
 .palette-row {
@@ -1352,7 +1354,12 @@ button.tag {
   flex-shrink: 0;
 }
 .palette-page-pill {
-  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  padding: 2px 8px;
   border-radius: var(--radius-1);
   background: var(--accent-soft);
   color: var(--accent-text);
