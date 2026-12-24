@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
 import { applyLibraryDelta } from "../load-library"
 import {
@@ -261,7 +262,7 @@ export function DeskInspector({
             variant="ghost"
             color="gray"
             aria-pressed={isDrawer ? undefined : true}
-            title={isDrawer ? `${t("close")} (Esc)` : `${t("toggleInspector")} (⌘I)`}
+            title={isDrawer ? `${t("close")} (Esc)` : `${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
             aria-label={isDrawer ? t("close") : t("toggleInspector")}
             onClick={toggleDeskInspector}
           >

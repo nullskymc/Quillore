@@ -52,3 +52,53 @@ export function initPlatformAttributes(
   }
   return (root.dataset.platform as PlatformName) ?? platform
 }
+
+export type ShortcutToken = "mod" | "shift" | "alt" | "enter" | (string & {})
+
+export function resolveCurrentPlatform(platform?: PlatformName): PlatformName {
+  if (platform) return platform
+  if (typeof document !== "undefined") {
+    const attr = document.documentElement.dataset.platform
+    if (attr === "macos" || attr === "windows" || attr === "linux") {
+      return attr
+    }
+  }
+  return detectPlatform()
+}
+
+export function formatShortcutKeys(
+  tokens: readonly ShortcutToken[],
+  platform?: PlatformName,
+): string[] {
+  const host = resolveCurrentPlatform(platform)
+  const isMac = host === "macos"
+  return tokens.map((token) => {
+    switch (token.toLowerCase()) {
+      case "mod":
+      case "cmd":
+      case "meta":
+      case "primary":
+        return isMac ? "⌘" : "Ctrl"
+      case "alt":
+      case "opt":
+      case "option":
+        return isMac ? "⌥" : "Alt"
+      case "shift":
+        return isMac ? "⇧" : "Shift"
+      case "enter":
+      case "return":
+        return isMac ? "↩" : "Enter"
+      default:
+        return token
+    }
+  })
+}
+
+export function formatShortcut(
+  tokens: readonly ShortcutToken[],
+  platform?: PlatformName,
+): string {
+  const host = resolveCurrentPlatform(platform)
+  const keys = formatShortcutKeys(tokens, host)
+  return host === "macos" ? keys.join("") : keys.join("+")
+}

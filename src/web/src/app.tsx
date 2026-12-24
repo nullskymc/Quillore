@@ -27,7 +27,7 @@ import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
-import { invokePdfController } from "./lib/pdfController"
+import { getPdfController, invokePdfController } from "./lib/pdfController"
 import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, useNarrowViewport } from "./lib/viewport"
 import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
@@ -301,6 +301,7 @@ function onKeyDown(event: KeyboardEvent): void {
   if (standaloneMode.value && mod && !event.altKey) {
     const k = event.key.toLowerCase()
     if (event.shiftKey && k === "a") {
+      if (!getPdfController()?.capabilities.areaSelect) return
       event.preventDefault()
       void invokePdfController("setViewOptions", (ctrl) =>
         ctrl.setViewOptions({ areaSelectMode: !studioPdfState.value.areaSelectMode }),

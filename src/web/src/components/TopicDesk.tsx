@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
 import { collectionsSignal, itemsSignal } from "../library-data"
@@ -556,7 +557,7 @@ export function TopicDesk(): JSX.Element {
                   color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
                   aria-pressed={inspectorVisible}
                   aria-expanded={inspectorVisible}
-                  title={`${t("toggleInspector")} (⌘I)`}
+                  title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >

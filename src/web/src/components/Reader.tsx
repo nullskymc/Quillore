@@ -2,7 +2,7 @@ import { Button, IconButton, TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
-import { invokePdfController } from "../lib/pdfController"
+import { getPdfController, invokePdfController } from "../lib/pdfController"
 import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
@@ -145,6 +145,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   }, [item, pdfAttachments, focusedChildKey.value])
 
   const pdfReady = Boolean(activePdf) && pdfState.phase === "ready"
+  const pdfCapabilities = getPdfController()?.capabilities ?? { autoCrop: false, areaSelect: false }
   const shortTitle = item ? splitPaperTitle(item.title).shortName || item.title : "Quillore"
 
   function beginPageEdit() {
@@ -215,16 +216,20 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           onSelect: () =>
             void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ displayMode: "twoUp" })),
         },
-        { type: "separator" },
-        {
-          type: "item",
-          label: t("autoCropMargins"),
-          checked: pdfState.autoCrop === true,
-          onSelect: () =>
-            void invokePdfController("setViewOptions", (ctrl) =>
-              ctrl.setViewOptions({ autoCrop: !(pdfState.autoCrop === true) }),
-            ),
-        },
+        ...(pdfCapabilities.autoCrop
+          ? [
+              { type: "separator" as const },
+              {
+                type: "item" as const,
+                label: t("autoCropMargins"),
+                checked: pdfState.autoCrop === true,
+                onSelect: () =>
+                  void invokePdfController("setViewOptions", (ctrl) =>
+                    ctrl.setViewOptions({ autoCrop: !(pdfState.autoCrop === true) }),
+                  ),
+              },
+            ]
+          : []),
         { type: "separator" },
         {
           type: "item",
@@ -506,23 +511,25 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           >
             <SearchIcon size={14} />
           </IconButton>
-          <IconButton
-            type="button"
-            size="1"
-            variant={pdfState.areaSelectMode ? "soft" : "ghost"}
-            color={pdfState.areaSelectMode ? "indigo" : "gray"}
-            aria-pressed={pdfState.areaSelectMode === true}
-            title={t("areaSelectTool")}
-            aria-label={t("areaSelectTool")}
-            disabled={!pdfReady}
-            onClick={() =>
-              void invokePdfController("setViewOptions", (ctrl) =>
-                ctrl.setViewOptions({ areaSelectMode: !pdfState.areaSelectMode }),
-              )
-            }
-          >
-            <CropIcon size={14} />
-          </IconButton>
+          {pdfCapabilities.areaSelect ? (
+            <IconButton
+              type="button"
+              size="1"
+              variant={pdfState.areaSelectMode ? "soft" : "ghost"}
+              color={pdfState.areaSelectMode ? "indigo" : "gray"}
+              aria-pressed={pdfState.areaSelectMode === true}
+              title={t("areaSelectTool")}
+              aria-label={t("areaSelectTool")}
+              disabled={!pdfReady}
+              onClick={() =>
+                void invokePdfController("setViewOptions", (ctrl) =>
+                  ctrl.setViewOptions({ areaSelectMode: !pdfState.areaSelectMode }),
+                )
+              }
+            >
+              <CropIcon size={14} />
+            </IconButton>
+          ) : null}
 
           {item ? (
             <>
