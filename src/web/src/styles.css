@@ -479,7 +479,6 @@ button.disclosure:hover { color: var(--text); }
 }
 .tag-filter-count {
   font-size: 10px;
-  opacity: 0.72;
   font-variant-numeric: tabular-nums;
 }
 .tag-empty {
@@ -1903,7 +1902,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   height: 16px;
   margin-top: 2px;
   border-radius: var(--radius-1);
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--control-border);
   background: var(--well);
   display: inline-grid;
   place-items: center;

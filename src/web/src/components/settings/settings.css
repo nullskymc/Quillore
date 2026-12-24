@@ -532,7 +532,7 @@
   height: 20px;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: var(--hairline-strong);
+  background: var(--control-border);
   transition: background 0.16s ease;
 }
 
@@ -549,7 +549,7 @@
   width: 16px;
   height: 16px;
   border-radius: var(--radius-pill);
-  background: var(--paper-surface);
+  background: var(--on-accent);
   box-shadow: var(--shadow-control);
   transform: translateX(0);
   transition: transform 0.16s ease;
@@ -770,11 +770,10 @@
 }
 
 .s-input:focus {
-  outline: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
   background: var(--raised);
-  box-shadow:
-    0 0 0 3px var(--accent-soft),
-    inset 0 0 0 1px var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--raised);
 }
 
 .s-input:disabled {

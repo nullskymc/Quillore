@@ -20,6 +20,7 @@
   --text-3: #5c5c61;
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
+  --control-border: #76767c;
   --hover: rgba(0, 0, 0, 0.045);
 
   /* Accent & selection */
@@ -36,8 +37,8 @@
   --ok: #1e7a49;
   --status-bound: #16a34a;
   --warn: #9e560e;
-  --star: #d99b1e;
-  --star-hover: #eab308;
+  --star: #a16b08;
+  --star-hover: #8c5a00;
   --danger: #c9362b;
   --danger-text: color-mix(in srgb, var(--danger) 84%, var(--text));
   --danger-text-strong: color-mix(in srgb, var(--danger) 92%, var(--text));
@@ -47,8 +48,8 @@
   --on-danger: #ffffff;
 
   /* Tags */
-  --tag-l: 42%;
-  --tag-bg-l: 94%;
+  --tag-l: 29%;
+  --tag-bg-l: 95%;
   --tag-s: 52%;
 
   /* Scrims */
@@ -143,6 +144,7 @@
     --text-3: rgba(237, 237, 240, 0.65);
     --hairline: rgba(255, 255, 255, 0.08);
     --hairline-strong: rgba(255, 255, 255, 0.14);
+    --control-border: #8c8c96;
     --hover: rgba(255, 255, 255, 0.06);
 
     --accent: #7d9bff;
@@ -156,7 +158,9 @@
 
     --ok: #5cc28a;
     --warn: #e69a4c;
-    --danger: #d94338;
+    --star: #e5a928;
+    --star-hover: #eab308;
+    --danger: #c9362b;
     --danger-text: #ff7a70;
     --danger-text-strong: #ff8e85;
     --danger-soft: rgba(255, 105, 97, 0.16);
