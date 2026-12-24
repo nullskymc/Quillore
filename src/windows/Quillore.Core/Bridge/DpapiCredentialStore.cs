@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -80,12 +81,26 @@ public sealed class DpapiCredentialStore : ICredentialStore
         return WithLock(() =>
         {
             var map = Load();
-            if (!map.TryGetValue(service, out var accounts) || !accounts.TryGetValue(account, out var b64))
+            if (!map.TryGetValue(service, out var accounts) || accounts is null || !accounts.TryGetValue(account, out var b64))
             {
                 return null;
             }
 
-            var cipher = Convert.FromBase64String(b64);
+            byte[] cipher;
+            try
+            {
+                if (string.IsNullOrEmpty(b64))
+                {
+                    throw new FormatException("Empty base64 credential entry.");
+                }
+                cipher = Convert.FromBase64String(b64);
+            }
+            catch (FormatException ex)
+            {
+                RemoveUnreadableEntry(map, accounts, service, account, ex);
+                return null;
+            }
+
             byte[]? plain = null;
             var migratedLegacy = false;
             try
@@ -109,6 +124,11 @@ public sealed class DpapiCredentialStore : ICredentialStore
                 }
 
                 return Encoding.UTF8.GetString(plain);
+            }
+            catch (CryptographicException ex)
+            {
+                RemoveUnreadableEntry(map, accounts, service, account, ex);
+                return null;
             }
             finally
             {
@@ -176,7 +196,64 @@ public sealed class DpapiCredentialStore : ICredentialStore
     private Dictionary<string, Dictionary<string, string>> Load()
     {
         if (!File.Exists(_storePath)) return new();
-        return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(_storePath)) ?? new();
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(_storePath)) ?? new();
+        }
+        catch (JsonException ex)
+        {
+            BackupCorruptStore(ex);
+            return new();
+        }
+    }
+
+    private void BackupCorruptStore(JsonException ex)
+    {
+        var timestamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff");
+        var backupPath = $"{_storePath}.corrupt-{timestamp}.bak";
+        if (File.Exists(backupPath))
+        {
+            backupPath = $"{_storePath}.corrupt-{timestamp}-{Guid.NewGuid():N}.bak";
+        }
+
+        try
+        {
+            if (File.Exists(_storePath))
+            {
+                File.Move(_storePath, backupPath);
+            }
+            Trace.TraceWarning(
+                "DpapiCredentialStore: corrupt credential store JSON ({0} at line {1}, byte {2}); moved backup to '{3}' and reset store.",
+                ex.GetType().Name,
+                ex.LineNumber,
+                ex.BytePositionInLine,
+                backupPath);
+        }
+        catch (Exception ioEx) when (ioEx is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning(
+                "DpapiCredentialStore: corrupt credential store JSON ({0}) and failed to move backup ({1}); returning empty store.",
+                ex.GetType().Name,
+                ioEx.GetType().Name);
+        }
+    }
+
+    private void RemoveUnreadableEntry(
+        Dictionary<string, Dictionary<string, string>> map,
+        Dictionary<string, string> accounts,
+        string service,
+        string account,
+        Exception ex)
+    {
+        if (accounts.Remove(account))
+        {
+            Save(map);
+        }
+        Trace.TraceWarning(
+            "DpapiCredentialStore: unreadable credential entry for service '{0}', account '{1}' ({2}); removed entry.",
+            service,
+            account,
+            ex.GetType().Name);
     }
 
     private void Save(Dictionary<string, Dictionary<string, string>> map)
