@@ -1,6 +1,6 @@
 import { Badge, Button, IconButton, TextField } from "@radix-ui/themes"
 import type { JSX } from "preact"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useId, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import {
   addLinkAttachmentToItem,
@@ -8,6 +8,7 @@ import {
   deleteAttachmentItem,
   openAttachmentItem,
   renameAttachmentItem,
+  requestConfirm,
   revealAttachmentItem,
   setPrimaryAttachmentItem,
 } from "../edit-state"
@@ -70,9 +71,11 @@ export function AttachmentList({
   const [addingLink, setAddingLink] = useState(false)
   const [linkUrl, setLinkUrl] = useState("")
   const [linkTitle, setLinkTitle] = useState("")
+  const [linkError, setLinkError] = useState("")
   const [submittingLink, setSubmittingLink] = useState(false)
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
+  const linkErrorId = useId()
 
   const mainPdf = primaryPdf(item)
   const drag = externalDragActive.value
@@ -82,6 +85,7 @@ export function AttachmentList({
     setAddingLink(false)
     setLinkUrl("")
     setLinkTitle("")
+    setLinkError("")
     setRenamingKey(null)
   }, [item.key])
 
@@ -113,13 +117,22 @@ export function AttachmentList({
   async function submitLink(event: Event): Promise<void> {
     event.preventDefault()
     if (submittingLink) return
+    const trimmedUrl = linkUrl.trim()
+    if (!trimmedUrl) {
+      setLinkError(t("attachLinkInvalidUrl"))
+      return
+    }
+    setLinkError("")
     setSubmittingLink(true)
     try {
-      const ok = await addLinkAttachmentToItem(item.key, linkUrl, linkTitle)
+      const ok = await addLinkAttachmentToItem(item.key, trimmedUrl, linkTitle)
       if (ok) {
         setLinkUrl("")
         setLinkTitle("")
+        setLinkError("")
         setAddingLink(false)
+      } else {
+        setLinkError(!bridgeAvailable() ? t("runInApp") : t("attachLinkInvalidUrl"))
       }
     } finally {
       setSubmittingLink(false)
@@ -192,13 +205,23 @@ export function AttachmentList({
       label: t("attachDelete"),
       danger: true,
       onSelect: () => {
-        if (window.confirm(t("attachDeleteConfirm", label))) {
-          void deleteAttachmentItem(att.key)
-        }
+        void confirmDeleteAttachment(att.key, label)
       },
     })
 
     openContextMenuAt(event.clientX, event.clientY, items)
+  }
+
+  async function confirmDeleteAttachment(attachmentKey: string, label: string): Promise<void> {
+    const confirmed = await requestConfirm({
+      title: t("attachDelete"),
+      message: t("attachDeleteConfirm", label),
+      confirmLabel: t("attachDelete"),
+      danger: true,
+    })
+    if (confirmed) {
+      await deleteAttachmentItem(attachmentKey)
+    }
   }
 
   return (
@@ -234,7 +257,10 @@ export function AttachmentList({
             color={addingLink ? "indigo" : "gray"}
             aria-expanded={addingLink}
             aria-controls={`att-link-form-${item.key}`}
-            onClick={() => setAddingLink((prev) => !prev)}
+            onClick={() => {
+              setLinkError("")
+              setAddingLink((prev) => !prev)
+            }}
           >
             <GlobeIcon size={11} />
             <span>{t("attachLink")}</span>
@@ -248,9 +274,14 @@ export function AttachmentList({
             size="1"
             type="url"
             aria-label={t("attachLinkUrlLabel")}
+            aria-invalid={linkError ? "true" : undefined}
+            aria-describedby={linkError ? linkErrorId : undefined}
             placeholder={t("attachLinkUrlPlaceholder")}
             value={linkUrl}
-            onInput={(e) => setLinkUrl((e.currentTarget as HTMLInputElement).value)}
+            onInput={(e) => {
+              setLinkError("")
+              setLinkUrl((e.currentTarget as HTMLInputElement).value)
+            }}
             required
             autoFocus
           />
@@ -262,8 +293,22 @@ export function AttachmentList({
             value={linkTitle}
             onInput={(e) => setLinkTitle((e.currentTarget as HTMLInputElement).value)}
           />
+          {linkError ? (
+            <p id={linkErrorId} className="att-inline-error" role="alert">
+              {linkError}
+            </p>
+          ) : null}
           <div className="att-inline-form-actions">
-            <Button type="button" size="1" variant="ghost" color="gray" onClick={() => setAddingLink(false)}>
+            <Button
+              type="button"
+              size="1"
+              variant="ghost"
+              color="gray"
+              onClick={() => {
+                setLinkError("")
+                setAddingLink(false)
+              }}
+            >
               {t("cancel")}
             </Button>
             <Button type="submit" size="1" variant="solid" disabled={submittingLink || !linkUrl.trim()}>
@@ -341,9 +386,7 @@ export function AttachmentList({
                   title={t("attachDelete")}
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (window.confirm(t("attachDeleteConfirm", displayTitle))) {
-                      void deleteAttachmentItem(att.key)
-                    }
+                    void confirmDeleteAttachment(att.key, displayTitle)
                   }}
                 >
                   <TrashIcon size={12} />

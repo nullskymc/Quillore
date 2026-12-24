@@ -311,7 +311,7 @@ type PaperRowProps = {
   hasDivider?: boolean
   top: number
   entryIndex: number
-  onMeasure?: (entryIndex: number, el: HTMLElement | null) => void
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
 }
 
 const PaperRow = memo(function PaperRow({
@@ -355,12 +355,13 @@ const PaperRow = memo(function PaperRow({
   const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
   const pages = hitPages(hit)
 
-  const rowRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      onMeasure?.(entryIndex, el)
-    },
-    [onMeasure, entryIndex],
-  )
+  const rowRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
 
   return (
     <div
@@ -543,14 +544,15 @@ const VirtualGroupHeader = memo(function VirtualGroupHeader({
   top: number
   entryIndex: number
   onToggle: (groupId: string) => void
-  onMeasure?: (entryIndex: number, el: HTMLElement | null) => void
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
 }): JSX.Element {
-  const headerRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      onMeasure?.(entryIndex, el)
-    },
-    [onMeasure, entryIndex],
-  )
+  const headerRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = headerRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
   return (
     <div
       ref={headerRef}
@@ -766,21 +768,34 @@ export function PaperRowList({
   }, [])
 
   const onMeasure = useCallback(
-    (entryIndex: number, el: HTMLElement | null) => {
-      const prevEl = indexToElRef.current.get(entryIndex)
-      if (prevEl && prevEl !== el) {
-        measureRoRef.current?.unobserve(prevEl)
-        elToIndexRef.current.delete(prevEl)
-        indexToElRef.current.delete(entryIndex)
-      }
-      if (el) {
-        indexToElRef.current.set(entryIndex, el)
-        elToIndexRef.current.set(el, entryIndex)
-        measureRoRef.current?.observe(el)
-        const rectHeight = el.getBoundingClientRect().height
-        if (rectHeight > 0) {
-          applyMeasuredHeight(entryIndex, rectHeight)
+    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
+      if (el === null) {
+        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
+        if (!targetEl) return
+        if (indexToElRef.current.get(entryIndex) === targetEl) {
+          indexToElRef.current.delete(entryIndex)
         }
+        if (elToIndexRef.current.get(targetEl) === entryIndex) {
+          elToIndexRef.current.delete(targetEl)
+          measureRoRef.current?.unobserve(targetEl)
+        }
+        return
+      }
+      const prevIdxForEl = elToIndexRef.current.get(el)
+      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
+        indexToElRef.current.delete(prevIdxForEl)
+      }
+      const prevElForIdx = indexToElRef.current.get(entryIndex)
+      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
+        measureRoRef.current?.unobserve(prevElForIdx)
+        elToIndexRef.current.delete(prevElForIdx)
+      }
+      indexToElRef.current.set(entryIndex, el)
+      elToIndexRef.current.set(el, entryIndex)
+      measureRoRef.current?.observe(el)
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) {
+        applyMeasuredHeight(entryIndex, rectHeight)
       }
     },
     [applyMeasuredHeight],
@@ -1165,14 +1180,15 @@ const VirtualGridCardRow = memo(function VirtualGridCardRow({
   activeKeyOverride?: string | null
   hitByKey?: Map<string, SearchHit>
   searchQuery?: string
-  onMeasure?: (entryIndex: number, el: HTMLElement | null) => void
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
 }): JSX.Element {
-  const rowRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      onMeasure?.(entryIndex, el)
-    },
-    [onMeasure, entryIndex],
-  )
+  const rowRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
   return (
     <div
       ref={rowRef}
@@ -1431,21 +1447,34 @@ export function MinimalPaperGrid({
   }, [])
 
   const onMeasure = useCallback(
-    (entryIndex: number, el: HTMLElement | null) => {
-      const prevEl = indexToElRef.current.get(entryIndex)
-      if (prevEl && prevEl !== el) {
-        measureRoRef.current?.unobserve(prevEl)
-        elToIndexRef.current.delete(prevEl)
-        indexToElRef.current.delete(entryIndex)
-      }
-      if (el) {
-        indexToElRef.current.set(entryIndex, el)
-        elToIndexRef.current.set(el, entryIndex)
-        measureRoRef.current?.observe(el)
-        const rectHeight = el.getBoundingClientRect().height
-        if (rectHeight > 0) {
-          applyMeasuredHeight(entryIndex, rectHeight)
+    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
+      if (el === null) {
+        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
+        if (!targetEl) return
+        if (indexToElRef.current.get(entryIndex) === targetEl) {
+          indexToElRef.current.delete(entryIndex)
         }
+        if (elToIndexRef.current.get(targetEl) === entryIndex) {
+          elToIndexRef.current.delete(targetEl)
+          measureRoRef.current?.unobserve(targetEl)
+        }
+        return
+      }
+      const prevIdxForEl = elToIndexRef.current.get(el)
+      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
+        indexToElRef.current.delete(prevIdxForEl)
+      }
+      const prevElForIdx = indexToElRef.current.get(entryIndex)
+      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
+        measureRoRef.current?.unobserve(prevElForIdx)
+        elToIndexRef.current.delete(prevElForIdx)
+      }
+      indexToElRef.current.set(entryIndex, el)
+      elToIndexRef.current.set(el, entryIndex)
+      measureRoRef.current?.observe(el)
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) {
+        applyMeasuredHeight(entryIndex, rectHeight)
       }
     },
     [applyMeasuredHeight],

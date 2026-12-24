@@ -1,4 +1,10 @@
-import { RangeSetBuilder, StateField, type EditorState } from "@codemirror/state"
+import {
+  RangeSetBuilder,
+  StateField,
+  type EditorState,
+  type Range,
+  type Transaction,
+} from "@codemirror/state"
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view"
 import {
   CheckboxWidget,
@@ -28,6 +34,31 @@ export type LiveMarkdownEditorHandle = {
 }
 
 type PendingDeco = { from: number; to: number; deco: Decoration; order: number }
+type LineInterval = { startLine: number; endLine: number }
+type FenceInterval = { startLine: number; endLine: number; fenceChar: string; closed: boolean }
+type LineHunk = {
+  oldStartLine: number
+  oldEndLine: number
+  newStartLine: number
+  newEndLine: number
+  delta: number
+}
+type PreviewMeta = {
+  fences: FenceInterval[]
+  mathBlocks: LineInterval[]
+  unclosedMathLine: number | null
+  tables: LineInterval[]
+}
+type ScanResult = {
+  pending: PendingDeco[]
+  fences: FenceInterval[]
+  mathBlocks: LineInterval[]
+  unclosedMathLine: number | null
+  tables: LineInterval[]
+}
+
+const FENCE_RE = /^\s*(```+|~~~+)/
+const DISPLAY_MATH_DELIM_RE = /^\s*\$\$\s*$/
 
 function selectionOverlaps(state: EditorState, from: number, to: number): boolean {
   for (const range of state.selection.ranges) {
@@ -51,29 +82,646 @@ function isTableRow(line: string): boolean {
   return line.includes("|") && line.trim().length > 1
 }
 
+function isTableLikeLine(line: string): boolean {
+  return isTableRow(line) || isTableSeparator(line)
+}
+
+function findIntervalContaining<T extends LineInterval>(
+  line: number,
+  intervals: readonly T[],
+): T | null {
+  let lo = 0
+  let hi = intervals.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const iv = intervals[mid]
+    if (line < iv.startLine) {
+      hi = mid - 1
+    } else if (line > iv.endLine) {
+      lo = mid + 1
+    } else {
+      return iv
+    }
+  }
+  return null
+}
+
+function findOverlappingInterval<T extends LineInterval>(
+  startLine: number,
+  endLine: number,
+  intervals: readonly T[],
+): T | null {
+  let lo = 0
+  let hi = intervals.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const iv = intervals[mid]
+    if (endLine < iv.startLine) {
+      hi = mid - 1
+    } else if (startLine > iv.endLine) {
+      lo = mid + 1
+    } else {
+      return iv
+    }
+  }
+  return null
+}
+
+function mergeLineIntervals(ranges: LineInterval[]): LineInterval[] {
+  if (ranges.length <= 1) return ranges
+  ranges.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine)
+  const merged: LineInterval[] = [ranges[0]]
+  for (let i = 1; i < ranges.length; i += 1) {
+    const curr = ranges[i]
+    const prev = merged[merged.length - 1]
+    if (curr.startLine <= prev.endLine + 1) {
+      if (curr.endLine > prev.endLine) prev.endLine = curr.endLine
+    } else {
+      merged.push(curr)
+    }
+  }
+  return merged
+}
+
+function collectLineHunks(tr: Transaction): LineHunk[] {
+  const oldDoc = tr.startState.doc
+  const newDoc = tr.state.doc
+  const raw: LineHunk[] = []
+  tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+    const oldStartLine = oldDoc.lineAt(fromA).number
+    const oldEndLine = oldDoc.lineAt(toA).number
+    const newStartLine = newDoc.lineAt(fromB).number
+    const newEndLine = newDoc.lineAt(toB).number
+    const delta = newEndLine - newStartLine - (oldEndLine - oldStartLine)
+    raw.push({ oldStartLine, oldEndLine, newStartLine, newEndLine, delta })
+  })
+  if (raw.length <= 1) return raw
+  const merged: LineHunk[] = [raw[0]]
+  for (let i = 1; i < raw.length; i += 1) {
+    const curr = raw[i]
+    const prev = merged[merged.length - 1]
+    if (curr.oldStartLine <= prev.oldEndLine) {
+      prev.oldEndLine = Math.max(prev.oldEndLine, curr.oldEndLine)
+      prev.newEndLine = Math.max(prev.newEndLine, curr.newEndLine)
+      prev.delta = prev.newEndLine - prev.newStartLine - (prev.oldEndLine - prev.oldStartLine)
+    } else {
+      merged.push(curr)
+    }
+  }
+  return merged
+}
+
+function mapOldStartLine(line: number, hunks: readonly LineHunk[], newLineCount: number): number {
+  let offset = 0
+  for (const h of hunks) {
+    if (line < h.oldStartLine) {
+      return Math.max(1, Math.min(newLineCount, line + offset))
+    }
+    if (line <= h.oldEndLine) {
+      return Math.max(1, Math.min(newLineCount, h.newStartLine))
+    }
+    offset += h.delta
+  }
+  return Math.max(1, Math.min(newLineCount, line + offset))
+}
+
+function mapOldEndLine(line: number, hunks: readonly LineHunk[], newLineCount: number): number {
+  let offset = 0
+  for (const h of hunks) {
+    if (line < h.oldStartLine) {
+      return Math.max(1, Math.min(newLineCount, line + offset))
+    }
+    if (line <= h.oldEndLine) {
+      return Math.max(1, Math.min(newLineCount, h.newEndLine))
+    }
+    offset += h.delta
+  }
+  return Math.max(1, Math.min(newLineCount, line + offset))
+}
+
+function shiftFences(
+  fences: readonly FenceInterval[],
+  hunks: readonly LineHunk[],
+  newLineCount: number,
+): FenceInterval[] {
+  return fences.map((f) => ({
+    startLine: mapOldStartLine(f.startLine, hunks, newLineCount),
+    endLine: f.closed ? mapOldEndLine(f.endLine, hunks, newLineCount) : newLineCount,
+    fenceChar: f.fenceChar,
+    closed: f.closed,
+  }))
+}
+
+function shiftIntervals(
+  intervals: readonly LineInterval[],
+  hunks: readonly LineHunk[],
+  newLineCount: number,
+): LineInterval[] {
+  return intervals.map((iv) => ({
+    startLine: mapOldStartLine(iv.startLine, hunks, newLineCount),
+    endLine: mapOldEndLine(iv.endLine, hunks, newLineCount),
+  }))
+}
+
+function buildSafeRanges(pending: PendingDeco[]): Range<Decoration>[] {
+  if (pending.length === 0) return []
+  pending.sort((a, b) => a.from - b.from || a.order - b.order || a.to - b.to)
+  const builder = new RangeSetBuilder<Decoration>()
+  const ranges: Range<Decoration>[] = []
+  for (const item of pending) {
+    try {
+      builder.add(item.from, item.to, item.deco)
+      ranges.push(item.deco.range(item.from, item.to))
+    } catch {
+      // Ignore rare overlapping replace conflict defensively
+    }
+  }
+  return ranges
+}
+
+function buildDecorationSet(pending: PendingDeco[]): DecorationSet {
+  pending.sort((a, b) => a.from - b.from || a.order - b.order || a.to - b.to)
+  const builder = new RangeSetBuilder<Decoration>()
+  for (const item of pending) {
+    try {
+      builder.add(item.from, item.to, item.deco)
+    } catch {
+      // Ignore rare overlapping replace conflict defensively
+    }
+  }
+  return builder.finish()
+}
+
+function replaceTablesInRange(
+  existing: readonly LineInterval[],
+  dirtyRanges: readonly LineInterval[],
+  replacementTables: readonly LineInterval[],
+): LineInterval[] {
+  const kept: LineInterval[] = []
+  for (const t of existing) {
+    if (!findOverlappingInterval(t.startLine, t.endLine, dirtyRanges)) {
+      kept.push(t)
+    }
+  }
+  for (const t of replacementTables) {
+    kept.push(t)
+  }
+  kept.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine)
+  return kept
+}
+
 export class LivePreviewEngine {
-  constructor(
-    private readonly getOnOpen: () => LinkHandler,
-    private readonly getOnHover: () => WikiHoverHandler,
-  ) {}
+  private readonly getOnOpen: () => LinkHandler
+  private readonly getOnHover: () => WikiHoverHandler
+  private readonly metaByDeco = new WeakMap<DecorationSet, PreviewMeta>()
+
+  constructor(getOnOpen: () => LinkHandler, getOnHover: () => WikiHoverHandler) {
+    this.getOnOpen = getOnOpen
+    this.getOnHover = getOnHover
+  }
 
   createStateField(): StateField<DecorationSet> {
     return StateField.define<DecorationSet>({
-      create: (state) => this.buildDecorations(state),
-      update: (deco, tr) => {
-        if (tr.docChanged || tr.selection) {
-          return this.buildDecorations(tr.state)
-        }
-        return deco
-      },
+      create: (state) => this.buildDecorationsWithMeta(state),
+      update: (deco, tr) => this.updateDecorations(deco, tr),
       provide: (f) => EditorView.decorations.from(f),
     })
   }
 
   buildDecorations(state: EditorState): DecorationSet {
+    const res = this.scanLines(state, 1, state.doc.lines, null)
+    return buildDecorationSet(res.pending)
+  }
+
+  private buildDecorationsWithMeta(state: EditorState): DecorationSet {
+    const res = this.scanLines(state, 1, state.doc.lines, null)
+    const deco = buildDecorationSet(res.pending)
+    this.metaByDeco.set(deco, {
+      fences: res.fences,
+      mathBlocks: res.mathBlocks,
+      unclosedMathLine: res.unclosedMathLine,
+      tables: res.tables,
+    })
+    return deco
+  }
+
+  private updateDecorations(prevDeco: DecorationSet, tr: Transaction): DecorationSet {
+    if (!tr.docChanged && !tr.selection) {
+      return prevDeco
+    }
+
+    const prevMeta = this.metaByDeco.get(prevDeco)
+    if (!prevMeta) {
+      return this.buildDecorationsWithMeta(tr.state)
+    }
+
+    if (!tr.docChanged) {
+      return this.updateSelectionOnly(prevDeco, prevMeta, tr)
+    }
+
+    return this.updateDocChanged(prevDeco, prevMeta, tr)
+  }
+
+  private updateSelectionOnly(
+    prevDeco: DecorationSet,
+    meta: PreviewMeta,
+    tr: Transaction,
+  ): DecorationSet {
+    const doc = tr.state.doc
+    const dirty: LineInterval[] = []
+    for (const r of tr.startState.selection.ranges) {
+      dirty.push({
+        startLine: doc.lineAt(r.from).number,
+        endLine: doc.lineAt(r.to).number,
+      })
+    }
+    for (const r of tr.state.selection.ranges) {
+      dirty.push({
+        startLine: doc.lineAt(r.from).number,
+        endLine: doc.lineAt(r.to).number,
+      })
+    }
+
+    const expanded = this.expandSelectionDirtyRanges(dirty, meta)
+    let deco = prevDeco
+    for (const range of expanded) {
+      // Fence-only lines never change appearance on selection moves
+      const fence = findIntervalContaining(range.startLine, meta.fences)
+      if (fence && fence.endLine >= range.endLine) {
+        continue
+      }
+      const res = this.scanLines(tr.state, range.startLine, range.endLine, meta.fences)
+      const add = buildSafeRanges(res.pending)
+      const filterFrom = doc.line(range.startLine).from
+      const filterTo = doc.line(range.endLine).to
+      deco = deco.update({
+        filter: () => false,
+        filterFrom,
+        filterTo,
+        add,
+        sort: true,
+      })
+    }
+    this.metaByDeco.set(deco, meta)
+    return deco
+  }
+
+  private expandSelectionDirtyRanges(
+    raw: LineInterval[],
+    meta: PreviewMeta,
+  ): LineInterval[] {
+    const expanded: LineInterval[] = []
+    for (const range of raw) {
+      let startLine = range.startLine
+      let endLine = range.endLine
+      for (const m of meta.mathBlocks) {
+        if (m.endLine >= startLine && m.startLine <= endLine) {
+          startLine = Math.min(startLine, m.startLine)
+          endLine = Math.max(endLine, m.endLine)
+        }
+      }
+      for (const t of meta.tables) {
+        if (t.endLine >= startLine && t.startLine <= endLine) {
+          startLine = Math.min(startLine, t.startLine)
+          endLine = Math.max(endLine, t.endLine)
+        }
+      }
+      expanded.push({ startLine, endLine })
+    }
+    return mergeLineIntervals(expanded)
+  }
+
+  private updateDocChanged(
+    prevDeco: DecorationSet,
+    prevMeta: PreviewMeta,
+    tr: Transaction,
+  ): DecorationSet {
+    const oldDoc = tr.startState.doc
+    const newDoc = tr.state.doc
+    const hunks = collectLineHunks(tr)
+    if (hunks.length === 0) {
+      return tr.selection ? this.updateSelectionOnly(prevDeco, prevMeta, tr) : prevDeco
+    }
+
+    let rescanFromLine = Infinity
+    for (const hunk of hunks) {
+      let fenceTouched = false
+      for (let l = hunk.oldStartLine; l <= hunk.oldEndLine; l += 1) {
+        if (FENCE_RE.test(oldDoc.line(l).text)) {
+          fenceTouched = true
+          break
+        }
+      }
+      if (!fenceTouched) {
+        for (let l = hunk.newStartLine; l <= hunk.newEndLine; l += 1) {
+          if (FENCE_RE.test(newDoc.line(l).text)) {
+            fenceTouched = true
+            break
+          }
+        }
+      }
+      if (fenceTouched) {
+        const prevFence = findOverlappingInterval(
+          hunk.oldStartLine,
+          hunk.oldEndLine,
+          prevMeta.fences,
+        )
+        const mappedFenceStart = prevFence
+          ? mapOldStartLine(prevFence.startLine, hunks, newDoc.lines)
+          : hunk.newStartLine
+        rescanFromLine = Math.min(rescanFromLine, mappedFenceStart, hunk.newStartLine)
+        continue
+      }
+
+      // Check if this hunk is strictly inside an existing unchanged fence
+      const enclosingFence = findIntervalContaining(hunk.oldStartLine, prevMeta.fences)
+      const strictlyInsideFence =
+        enclosingFence !== null &&
+        hunk.oldStartLine > enclosingFence.startLine &&
+        (enclosingFence.closed ? hunk.oldEndLine < enclosingFence.endLine : true)
+      if (strictlyInsideFence) {
+        continue
+      }
+
+      let mathDelimTouched = false
+      for (let l = hunk.oldStartLine; l <= hunk.oldEndLine; l += 1) {
+        if (DISPLAY_MATH_DELIM_RE.test(oldDoc.line(l).text)) {
+          mathDelimTouched = true
+          break
+        }
+      }
+      if (!mathDelimTouched) {
+        for (let l = hunk.newStartLine; l <= hunk.newEndLine; l += 1) {
+          if (DISPLAY_MATH_DELIM_RE.test(newDoc.line(l).text)) {
+            mathDelimTouched = true
+            break
+          }
+        }
+      }
+      if (mathDelimTouched) {
+        let candidate = hunk.newStartLine
+        const prevMath = findOverlappingInterval(
+          hunk.oldStartLine,
+          hunk.oldEndLine,
+          prevMeta.mathBlocks,
+        )
+        if (prevMath) {
+          candidate = Math.min(candidate, mapOldStartLine(prevMath.startLine, hunks, newDoc.lines))
+        }
+        if (prevMeta.unclosedMathLine !== null && prevMeta.unclosedMathLine <= hunk.oldEndLine) {
+          candidate = Math.min(
+            candidate,
+            mapOldStartLine(prevMeta.unclosedMathLine, hunks, newDoc.lines),
+          )
+        }
+        rescanFromLine = Math.min(rescanFromLine, candidate)
+      }
+    }
+
+    if (rescanFromLine <= newDoc.lines) {
+      return this.updateWithForwardRescan(prevDeco, prevMeta, tr, hunks, rescanFromLine)
+    }
+
+    return this.updateLocalized(prevDeco, prevMeta, tr, hunks)
+  }
+
+  private updateWithForwardRescan(
+    prevDeco: DecorationSet,
+    prevMeta: PreviewMeta,
+    tr: Transaction,
+    hunks: readonly LineHunk[],
+    initialRescanFrom: number,
+  ): DecorationSet {
+    const newDoc = tr.state.doc
+    const shiftedFences = shiftFences(prevMeta.fences, hunks, newDoc.lines)
+    const shiftedMath = shiftIntervals(prevMeta.mathBlocks, hunks, newDoc.lines)
+    const shiftedTables = shiftIntervals(prevMeta.tables, hunks, newDoc.lines)
+
+    // Back up rescanFromLine to a clean top-level boundary (outside any fence, math, or table)
+    let rescanFrom = Math.max(1, Math.min(newDoc.lines, initialRescanFrom))
+    let changed = true
+    while (changed && rescanFrom > 1) {
+      changed = false
+      const f = findIntervalContaining(rescanFrom, shiftedFences)
+      if (f && f.startLine < rescanFrom) {
+        rescanFrom = f.startLine
+        changed = true
+      }
+      const m = findIntervalContaining(rescanFrom, shiftedMath)
+      if (m && m.startLine < rescanFrom) {
+        rescanFrom = m.startLine
+        changed = true
+      }
+      const t = findIntervalContaining(rescanFrom, shiftedTables)
+      if (t && t.startLine < rescanFrom) {
+        rescanFrom = t.startLine
+        changed = true
+      }
+    }
+
+    if (rescanFrom <= 1) {
+      return this.buildDecorationsWithMeta(tr.state)
+    }
+
+    let deco = prevDeco.map(tr.changes)
+    const prefixEnd = rescanFrom - 1
+    const prefixFences = shiftedFences.filter((f) => f.endLine <= prefixEnd)
+    const prefixMath = shiftedMath.filter((m) => m.endLine <= prefixEnd)
+    let prefixTables = shiftedTables.filter((t) => t.endLine <= prefixEnd)
+
+    // Rebuild any dirty lines strictly before rescanFrom (e.g. old/new selection or earlier hunk)
+    const preDirty = this.collectDirtyRanges(tr, hunks, prefixFences, prefixMath, prefixTables, prefixEnd)
+    if (preDirty.length > 0) {
+      const rebuiltTables: LineInterval[] = []
+      for (const range of preDirty) {
+        const res = this.scanLines(tr.state, range.startLine, range.endLine, prefixFences)
+        const add = buildSafeRanges(res.pending)
+        deco = deco.update({
+          filter: () => false,
+          filterFrom: newDoc.line(range.startLine).from,
+          filterTo: newDoc.line(range.endLine).to,
+          add,
+          sort: true,
+        })
+        rebuiltTables.push(...res.tables)
+      }
+      prefixTables = replaceTablesInRange(prefixTables, preDirty, rebuiltTables)
+    }
+
+    // Forward rescan from rescanFrom to EOF
+    const tailRes = this.scanLines(tr.state, rescanFrom, newDoc.lines, null)
+    const tailAdd = buildSafeRanges(tailRes.pending)
+    deco = deco.update({
+      filter: () => false,
+      filterFrom: newDoc.line(rescanFrom).from,
+      filterTo: newDoc.length,
+      add: tailAdd,
+      sort: true,
+    })
+
+    const nextUnclosed =
+      prevMeta.unclosedMathLine !== null &&
+      mapOldStartLine(prevMeta.unclosedMathLine, hunks, newDoc.lines) <= prefixEnd
+        ? mapOldStartLine(prevMeta.unclosedMathLine, hunks, newDoc.lines)
+        : tailRes.unclosedMathLine
+
+    this.metaByDeco.set(deco, {
+      fences: [...prefixFences, ...tailRes.fences],
+      mathBlocks: [...prefixMath, ...tailRes.mathBlocks],
+      unclosedMathLine: nextUnclosed,
+      tables: [...prefixTables, ...tailRes.tables],
+    })
+    return deco
+  }
+
+  private updateLocalized(
+    prevDeco: DecorationSet,
+    prevMeta: PreviewMeta,
+    tr: Transaction,
+    hunks: readonly LineHunk[],
+  ): DecorationSet {
+    const newDoc = tr.state.doc
+    const nextFences = shiftFences(prevMeta.fences, hunks, newDoc.lines)
+    const nextMathBlocks = shiftIntervals(prevMeta.mathBlocks, hunks, newDoc.lines)
+    const mappedTables = shiftIntervals(prevMeta.tables, hunks, newDoc.lines)
+    const nextUnclosedMathLine =
+      prevMeta.unclosedMathLine !== null
+        ? mapOldStartLine(prevMeta.unclosedMathLine, hunks, newDoc.lines)
+        : null
+
+    const dirtyRanges = this.collectDirtyRanges(
+      tr,
+      hunks,
+      nextFences,
+      nextMathBlocks,
+      mappedTables,
+      newDoc.lines,
+    )
+
+    let totalDirtyLines = 0
+    for (const r of dirtyRanges) {
+      totalDirtyLines += r.endLine - r.startLine + 1
+    }
+    if (totalDirtyLines > Math.max(64, newDoc.lines * 0.5)) {
+      return this.buildDecorationsWithMeta(tr.state)
+    }
+
+    let deco = prevDeco.map(tr.changes)
+    const rebuiltTables: LineInterval[] = []
+    for (const range of dirtyRanges) {
+      const res = this.scanLines(tr.state, range.startLine, range.endLine, nextFences)
+      const add = buildSafeRanges(res.pending)
+      deco = deco.update({
+        filter: () => false,
+        filterFrom: newDoc.line(range.startLine).from,
+        filterTo: newDoc.line(range.endLine).to,
+        add,
+        sort: true,
+      })
+      rebuiltTables.push(...res.tables)
+    }
+
+    const nextTables = replaceTablesInRange(mappedTables, dirtyRanges, rebuiltTables)
+    this.metaByDeco.set(deco, {
+      fences: nextFences,
+      mathBlocks: nextMathBlocks,
+      unclosedMathLine: nextUnclosedMathLine,
+      tables: nextTables,
+    })
+    return deco
+  }
+
+  private collectDirtyRanges(
+    tr: Transaction,
+    hunks: readonly LineHunk[],
+    fences: readonly FenceInterval[],
+    mathBlocks: readonly LineInterval[],
+    tables: readonly LineInterval[],
+    maxLine: number,
+  ): LineInterval[] {
+    const newDoc = tr.state.doc
+    const raw: LineInterval[] = []
+
+    const pushClamped = (startLine: number, endLine: number) => {
+      if (startLine > maxLine || endLine < 1) return
+      raw.push({
+        startLine: Math.max(1, startLine),
+        endLine: Math.min(maxLine, endLine),
+      })
+    }
+
+    for (const h of hunks) {
+      pushClamped(h.newStartLine, h.newEndLine)
+    }
+    for (const r of tr.startState.selection.ranges) {
+      const fromB = tr.changes.mapPos(r.from, -1)
+      const toB = tr.changes.mapPos(r.to, 1)
+      pushClamped(newDoc.lineAt(fromB).number, newDoc.lineAt(toB).number)
+    }
+    for (const r of tr.state.selection.ranges) {
+      pushClamped(newDoc.lineAt(r.from).number, newDoc.lineAt(r.to).number)
+    }
+
+    const expanded: LineInterval[] = []
+    for (const range of raw) {
+      let startLine = range.startLine
+      let endLine = range.endLine
+
+      // Expand to enclosing display math blocks
+      for (const m of mathBlocks) {
+        if (m.endLine >= startLine && m.startLine <= endLine) {
+          startLine = Math.min(startLine, m.startLine)
+          endLine = Math.max(endLine, m.endLine)
+        }
+      }
+
+      // Expand to overlapping or adjacent previously-known tables
+      for (const t of tables) {
+        if (t.endLine >= startLine - 1 && t.startLine <= endLine + 1) {
+          startLine = Math.min(startLine, t.startLine)
+          endLine = Math.max(endLine, t.endLine)
+        }
+      }
+
+      // Walk across contiguous pipe-table lines outside fences/mathBlocks
+      while (
+        startLine > 1 &&
+        !findIntervalContaining(startLine - 1, fences) &&
+        !findIntervalContaining(startLine - 1, mathBlocks) &&
+        isTableLikeLine(newDoc.line(startLine - 1).text)
+      ) {
+        startLine -= 1
+      }
+      while (
+        endLine < maxLine &&
+        !findIntervalContaining(endLine + 1, fences) &&
+        !findIntervalContaining(endLine + 1, mathBlocks) &&
+        isTableLikeLine(newDoc.line(endLine + 1).text)
+      ) {
+        endLine += 1
+      }
+
+      expanded.push({
+        startLine: Math.max(1, startLine),
+        endLine: Math.min(maxLine, endLine),
+      })
+    }
+
+    return mergeLineIntervals(expanded)
+  }
+
+  private scanLines(
+    state: EditorState,
+    startLine: number,
+    endLine: number,
+    knownFences: readonly FenceInterval[] | null,
+  ): ScanResult {
     const doc = state.doc
-    const lineCount = doc.lines
     const pending: PendingDeco[] = []
+    const fences: FenceInterval[] = []
+    const mathBlocks: LineInterval[] = []
+    const tables: LineInterval[] = []
+    let unclosedMathLine: number | null = null
 
     const addRange = (from: number, to: number, deco: Decoration, order = 0) => {
       if (from > to || from < 0 || to > doc.length) return
@@ -85,44 +733,68 @@ export class LivePreviewEngine {
 
     let inFence = false
     let fenceChar = ""
-    let i = 1
+    let fenceStartLine = 0
+    let i = startLine
 
-    while (i <= lineCount) {
+    while (i <= endLine) {
       const line = doc.line(i)
       const text = line.text
 
-      // Fenced code blocks
-      const fenceMatch = text.match(/^\s*(```+|~~~+)/)
-      if (fenceMatch) {
-        const ch = fenceMatch[1][0]
-        if (!inFence) {
-          inFence = true
-          fenceChar = ch
+      if (knownFences !== null) {
+        if (findIntervalContaining(i, knownFences)) {
           addLine(line.from, "cm-md-codeblock")
           i += 1
           continue
         }
-        if (ch === fenceChar) {
-          inFence = false
-          fenceChar = ""
+      } else {
+        // Fenced code blocks
+        const fenceMatch = text.match(FENCE_RE)
+        if (fenceMatch) {
+          const ch = fenceMatch[1][0]
+          if (!inFence) {
+            inFence = true
+            fenceChar = ch
+            fenceStartLine = i
+            addLine(line.from, "cm-md-codeblock")
+            i += 1
+            continue
+          }
+          if (ch === fenceChar) {
+            fences.push({ startLine: fenceStartLine, endLine: i, fenceChar, closed: true })
+            inFence = false
+            fenceChar = ""
+            fenceStartLine = 0
+            addLine(line.from, "cm-md-codeblock")
+            i += 1
+            continue
+          }
+        }
+        if (inFence) {
           addLine(line.from, "cm-md-codeblock")
           i += 1
           continue
         }
-      }
-      if (inFence) {
-        addLine(line.from, "cm-md-codeblock")
-        i += 1
-        continue
       }
 
-      const mathNext = this.decorateDisplayMath(state, i, lineCount, addRange, addLine)
+      const mathNext = this.decorateDisplayMath(
+        state,
+        i,
+        endLine,
+        addRange,
+        addLine,
+        mathBlocks,
+        knownFences === null
+          ? () => {
+              if (unclosedMathLine === null) unclosedMathLine = i
+            }
+          : undefined,
+      )
       if (mathNext !== null) {
         i = mathNext
         continue
       }
 
-      const tableNext = this.decorateTable(state, i, lineCount, addRange)
+      const tableNext = this.decorateTable(state, i, endLine, addRange, tables)
       if (tableNext !== null) {
         i = tableNext
         continue
@@ -138,17 +810,11 @@ export class LivePreviewEngine {
       i += 1
     }
 
-    pending.sort((a, b) => a.from - b.from || a.order - b.order || a.to - b.to)
-
-    const builder = new RangeSetBuilder<Decoration>()
-    for (const item of pending) {
-      try {
-        builder.add(item.from, item.to, item.deco)
-      } catch {
-        // Ignore rare overlapping replace conflict defensively
-      }
+    if (knownFences === null && inFence) {
+      fences.push({ startLine: fenceStartLine, endLine, fenceChar, closed: false })
     }
-    return builder.finish()
+
+    return { pending, fences, mathBlocks, unclosedMathLine, tables }
   }
 
   private decorateDisplayMath(
@@ -157,21 +823,24 @@ export class LivePreviewEngine {
     lineCount: number,
     addRange: (from: number, to: number, deco: Decoration, order?: number) => void,
     addLine: (pos: number, className: string) => void,
+    mathBlocks: LineInterval[],
+    onUnclosed?: () => void,
   ): number | null {
     const doc = state.doc
     const line = doc.line(i)
     const text = line.text
 
     // Multi-line display math: $$ ... $$
-    if (/^\s*\$\$\s*$/.test(text)) {
+    if (DISPLAY_MATH_DELIM_RE.test(text)) {
       let endIdx = -1
       for (let j = i + 1; j <= lineCount; j += 1) {
-        if (/^\s*\$\$\s*$/.test(doc.line(j).text)) {
+        if (DISPLAY_MATH_DELIM_RE.test(doc.line(j).text)) {
           endIdx = j
           break
         }
       }
       if (endIdx !== -1) {
+        mathBlocks.push({ startLine: i, endLine: endIdx })
         const endLine = doc.line(endIdx)
         const blockFrom = line.from
         const blockTo = endLine.to
@@ -188,18 +857,19 @@ export class LivePreviewEngine {
             blockTo,
             blockTo,
             Decoration.widget({
-              widget: new MathWidget(tex, true, blockFrom, true),
+              widget: new MathWidget(tex, true, 0, true),
               side: 1,
               block: true,
             }),
             5,
           )
         } else {
+          const cursorOffset = Math.min(line.to + 1, endLine.from) - blockFrom
           addRange(
             blockFrom,
             blockTo,
             Decoration.replace({
-              widget: new MathWidget(tex, true, Math.min(line.to + 1, endLine.from)),
+              widget: new MathWidget(tex, true, cursorOffset),
               block: true,
             }),
             1,
@@ -207,6 +877,7 @@ export class LivePreviewEngine {
         }
         return endIdx + 1
       }
+      onUnclosed?.()
     }
 
     // Single-line display math: $$ ... $$
@@ -219,7 +890,7 @@ export class LivePreviewEngine {
           line.to,
           line.to,
           Decoration.widget({
-            widget: new MathWidget(tex, true, line.from, true),
+            widget: new MathWidget(tex, true, 0, true),
             side: 1,
             block: true,
           }),
@@ -230,7 +901,7 @@ export class LivePreviewEngine {
           line.from,
           line.to,
           Decoration.replace({
-            widget: new MathWidget(tex, true, line.from + singleDisplayMath[1].length + 2),
+            widget: new MathWidget(tex, true, singleDisplayMath[1].length + 2),
             block: true,
           }),
           1,
@@ -247,6 +918,7 @@ export class LivePreviewEngine {
     i: number,
     lineCount: number,
     addRange: (from: number, to: number, deco: Decoration, order?: number) => void,
+    tables: LineInterval[],
   ): number | null {
     const doc = state.doc
     const line = doc.line(i)
@@ -257,6 +929,12 @@ export class LivePreviewEngine {
     let endIdx = i + 1
     while (endIdx + 1 <= lineCount && isTableRow(doc.line(endIdx + 1).text)) {
       endIdx += 1
+    }
+    const lastTable = tables[tables.length - 1]
+    if (!lastTable || i > lastTable.endLine) {
+      tables.push({ startLine: i, endLine: endIdx })
+    } else if (endIdx > lastTable.endLine) {
+      lastTable.endLine = endIdx
     }
     const tableFrom = line.from
     const tableTo = doc.line(endIdx).to
@@ -269,7 +947,7 @@ export class LivePreviewEngine {
         tableFrom,
         tableTo,
         Decoration.replace({
-          widget: new TableWidget(rows, tableFrom, this.getOnOpen, this.getOnHover),
+          widget: new TableWidget(rows, this.getOnOpen, this.getOnHover),
           block: true,
         }),
         1,
@@ -294,7 +972,7 @@ export class LivePreviewEngine {
       addRange(
         lineFrom,
         lineTo,
-        Decoration.replace({ widget: new HrWidget(lineFrom), block: true }),
+        Decoration.replace({ widget: new HrWidget(), block: true }),
         1,
       )
       return true
@@ -308,7 +986,7 @@ export class LivePreviewEngine {
       const trailing = imgMatch[3]
       const imgStart = lineFrom + text.indexOf("![")
       const imgEnd = imgStart + `![${alt}](${src})`.length
-      addRange(imgStart, imgEnd, Decoration.replace({ widget: new ImageWidget(src, alt, imgStart) }), 1)
+      addRange(imgStart, imgEnd, Decoration.replace({ widget: new ImageWidget(src, alt) }), 1)
       if (!trailing.trim()) {
         return true
       }
@@ -342,13 +1020,14 @@ export class LivePreviewEngine {
     if (taskMatch) {
       const checked = taskMatch[3].toLowerCase() === "[x]"
       const replaceFrom = lineFrom + taskMatch[1].length
-      const bracketFrom = replaceFrom + taskMatch[2].length
-      const replaceTo = bracketFrom + 3
+      const bracketOffset = taskMatch[2].length
+      const replaceTo = replaceFrom + bracketOffset + 3
+      const taskLabel = text.slice(taskMatch[0].length).trim()
       if (!selectionOverlaps(state, replaceFrom, replaceTo)) {
         addRange(
           replaceFrom,
           replaceTo,
-          Decoration.replace({ widget: new CheckboxWidget(checked, bracketFrom) }),
+          Decoration.replace({ widget: new CheckboxWidget(checked, bracketOffset, taskLabel) }),
           1,
         )
       }
@@ -392,7 +1071,7 @@ export class LivePreviewEngine {
       if (selectionOverlaps(state, f, t)) {
         addRange(f, t, Decoration.mark({ class: "cm-md-code-inline" }), 2)
       } else {
-        addRange(f, t, Decoration.replace({ widget: new MathWidget(m[1], false, f + 1) }), 1)
+        addRange(f, t, Decoration.replace({ widget: new MathWidget(m[1], false, 1) }), 1)
       }
     }
 
@@ -413,7 +1092,6 @@ export class LivePreviewEngine {
               key,
               `quillore://cite/${encodeURIComponent(key)}`,
               key,
-              f + 2,
               this.getOnOpen,
               this.getOnHover,
             ),
@@ -435,7 +1113,7 @@ export class LivePreviewEngine {
           f,
           t,
           Decoration.replace({
-            widget: new LinkWidget(m[1], m[2], null, f + 1, this.getOnOpen, this.getOnHover),
+            widget: new LinkWidget(m[1], m[2], null, this.getOnOpen, this.getOnHover),
           }),
           1,
         )
@@ -526,8 +1204,11 @@ export class LivePreviewEngine {
 
 export class LiveEditorController implements LiveMarkdownEditorHandle {
   private suppressEmit = false
+  private readonly view: EditorView
 
-  constructor(private readonly view: EditorView) {}
+  constructor(view: EditorView) {
+    this.view = view
+  }
 
   get isEmittingSuppressed(): boolean {
     return this.suppressEmit

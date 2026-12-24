@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
 import { applyLibraryDelta } from "../load-library"
 import {
@@ -18,7 +19,7 @@ import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
 import { compactNoteLabel } from "./note-label"
 import { openContextMenuAt } from "./ContextMenu"
-import { ChevronIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
+import { ChevronIcon, CloseIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 
@@ -46,9 +47,11 @@ type RefreshPreview = {
 export function DeskInspector({
   item,
   style,
+  isDrawer = false,
 }: {
   item: LibraryItem | null
   style?: Record<string, string>
+  isDrawer?: boolean
 }): JSX.Element | null {
   if (!item) return null
 
@@ -196,7 +199,14 @@ export function DeskInspector({
 
 
   return (
-    <aside className="desk-inspector" style={style} aria-label={item.title}>
+    <aside
+      className={isDrawer ? "desk-inspector is-drawer" : "desk-inspector"}
+      style={style}
+      role={isDrawer ? "dialog" : undefined}
+      aria-modal={isDrawer ? true : undefined}
+      aria-label={item.title}
+      tabIndex={isDrawer ? -1 : undefined}
+    >
       <header className="desk-insp-topbar">
         {isTrashed ? (
           <Button
@@ -251,12 +261,12 @@ export function DeskInspector({
             size="1"
             variant="ghost"
             color="gray"
-            aria-pressed={true}
-            title={`${t("toggleInspector")} (⌘I)`}
-            aria-label={t("toggleInspector")}
+            aria-pressed={isDrawer ? undefined : true}
+            title={isDrawer ? `${t("close")} (Esc)` : `${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
+            aria-label={isDrawer ? t("close") : t("toggleInspector")}
             onClick={toggleDeskInspector}
           >
-            <PanelRightIcon size={15} />
+            {isDrawer ? <CloseIcon size={14} /> : <PanelRightIcon size={15} />}
           </IconButton>
         </div>
       </header>

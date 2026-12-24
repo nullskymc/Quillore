@@ -4,10 +4,12 @@ import type { JSX, RefObject } from "preact"
 import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
-import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
+import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
-import { collectionsSignal, itemsSignal } from "../library-data"
+import { useNarrowViewport } from "../lib/viewport"
+import { collectionsSignal, itemsSignal, libraryPhase } from "../library-data"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -15,6 +17,8 @@ import {
   DESK_INSPECTOR_RATIO_MAX,
   DESK_INSPECTOR_RATIO_MIN,
   deskActiveKey,
+  deskDrawerMode,
+  deskDrawerOpen,
   deskFilterText,
   deskInspectorOpen,
   deskInspectorRatio,
@@ -24,10 +28,12 @@ import {
   focusMode,
   groupBy,
   hasDeskSelection,
+  pruneDeskSelection,
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
   selectedTags,
+  setDeskDrawerOpen,
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
@@ -37,17 +43,18 @@ import {
   toggleDeskInspector,
   toggleSortDir,
   toggleTagFilter,
+  visibleSelectedItemKeys,
   type GroupByMode,
   type SortBy,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { FilterChip } from "./AriaPrimitives"
 import { BatchActionBar } from "./BatchActionBar"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
-  CloseIcon,
   GridIcon,
   ListCompactIcon,
   PanelRightIcon,
@@ -146,11 +153,15 @@ function DeskInspectorPane({
   workspaceRef,
   itemByKey,
   fallbackItem,
+  isDrawer = false,
+  isNarrowViewport = false,
   onStartResize,
 }: {
   workspaceRef: RefObject<HTMLDivElement>
   itemByKey: Map<string, LibraryItem>
   fallbackItem: LibraryItem | null
+  isDrawer?: boolean
+  isNarrowViewport?: boolean
   onStartResize: (event: PointerEvent) => void
 }): JSX.Element {
   const activeKey = deskActiveKey.value
@@ -158,11 +169,25 @@ function DeskInspectorPane({
   const inspectorRatio = deskInspectorRatio.value
 
   useLayoutEffect(() => {
+    if (isDrawer || isNarrowViewport) return
     workspaceRef.current?.style.setProperty(
       "--desk-inspector-w",
       `${Math.round(inspectorRatio * 1000) / 10}%`,
     )
-  }, [inspectorRatio, workspaceRef])
+  }, [inspectorRatio, workspaceRef, isDrawer, isNarrowViewport])
+
+  if (isDrawer) {
+    return (
+      <>
+        <div
+          className="drawer-backdrop desk-drawer-backdrop"
+          aria-hidden="true"
+          onClick={() => setDeskDrawerOpen(false)}
+        />
+        <DeskInspector item={activePreviewItem} isDrawer />
+      </>
+    )
+  }
 
   return (
     <>
@@ -181,12 +206,16 @@ function DeskInspectorPane({
         onReset={resetDeskInspectorRatio}
         onPointerDown={onStartResize}
       />
-      <DeskInspector item={activePreviewItem} />
+      <DeskInspector
+        item={activePreviewItem}
+        style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+      />
     </>
   )
 }
 
 export const TopicDesk = memo(function TopicDesk(): JSX.Element {
+  const isNarrowViewport = useNarrowViewport()
   const collectionKey = selectedCollectionKey.value
   const activeTags = selectedTags.value
   const activeTagsKey = activeTags.join("\u0000")
@@ -199,6 +228,9 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
   const inspectorOpen = deskInspectorOpen.value
+  const isDrawerMode = deskDrawerMode.value
+  const drawerOpen = deskDrawerOpen.value
+  const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -339,10 +371,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   }, [filteredItems])
   const firstItem = filteredItems[0] ?? null
   const firstItemKey = firstItem?.key ?? null
+  const phase = libraryPhase.value
+  const hasMountedOrderedKeysRef = useRef(false)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     deskOrderedKeys.value = orderedKeys
-  }, [orderedKeys])
+    if (phase === "loading") return
+    if (!hasMountedOrderedKeysRef.current) {
+      hasMountedOrderedKeysRef.current = true
+      return
+    }
+    pruneDeskSelection(orderedKeys)
+  }, [orderedKeys, phase])
 
   useEffect(() => {
     return effect(() => {
@@ -530,6 +570,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   }
 
   const sidebarCollapsed = focusMode.value
+  const hasBatchBar = visibleSelectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
       ? t("deskFilterAllPlaceholder")
@@ -619,14 +660,15 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 <PlusIcon size={14} />
               </IconButton>
 
-              {!inspectorOpen || filteredItems.length === 0 ? (
+              {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
                 <IconButton
                   type="button"
                   size="1"
-                  variant="ghost"
-                  color="gray"
-                  aria-pressed={false}
-                  title={`${t("toggleInspector")} (⌘I)`}
+                  variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
+                  color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
+                  aria-pressed={inspectorVisible}
+                  aria-expanded={inspectorVisible}
+                  title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >
@@ -691,22 +733,29 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
           {activeTags.length > 0 || yearFilter !== null ? (
             <div className="desk-active-tags">
               {yearFilter !== null ? (
-                <button
-                  type="button"
+                <FilterChip
                   className="desk-tag-chip"
+                  removeLabel={t("removeYearFilterAria", yearFilter)}
+                  title={t("removeYearFilterAria", yearFilter)}
+                  iconSize={10}
                   onClick={() => {
                     deskYearFilter.value = null
                   }}
                 >
                   <span>{yearFilter}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ) : null}
               {activeTags.map((tag) => (
-                <button key={tag} type="button" className="desk-tag-chip" onClick={() => toggleTagFilter(tag)}>
+                <FilterChip
+                  key={tag}
+                  className="desk-tag-chip"
+                  removeLabel={t("removeTagFilterAria", tag)}
+                  title={t("removeTagFilterAria", tag)}
+                  iconSize={10}
+                  onClick={() => toggleTagFilter(tag)}
+                >
                   <span>#{tag}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ))}
               <button
                 type="button"
@@ -737,12 +786,17 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   type="button"
                   className="desk-pill-btn danger"
                   onClick={() => {
-                    if (window.confirm(t("confirmEmptyTrash", filteredItems.length))) {
-                      void purgeItems(
-                        filteredItems.map((i) => i.key),
-                        true,
-                      )
-                    }
+                    const keysToPurge = filteredItems.map((i) => i.key)
+                    void requestConfirm({
+                      title: t("emptyTrash"),
+                      message: t("confirmEmptyTrash", keysToPurge.length),
+                      confirmLabel: t("emptyTrash"),
+                      danger: true,
+                    }).then((confirmed) => {
+                      if (confirmed) {
+                        void purgeItems(keysToPurge, true)
+                      }
+                    })
                   }}
                 >
                   <TrashIcon size={13} />
@@ -754,7 +808,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
 
           <div
             ref={scrollRef}
-            className="desk-body scroll"
+            className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
             onScroll={(event) => {
               browseScrollTop.value = event.currentTarget.scrollTop
             }}
@@ -796,11 +850,13 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
           <BatchActionBar />
         </div>
 
-        {inspectorOpen && filteredItems.length > 0 ? (
+        {inspectorVisible && filteredItems.length > 0 ? (
           <DeskInspectorPane
             workspaceRef={workspaceRef}
             itemByKey={itemByKey}
             fallbackItem={firstItem}
+            isDrawer={isDrawerMode}
+            isNarrowViewport={isNarrowViewport}
             onStartResize={startInspectorResize}
           />
         ) : null}

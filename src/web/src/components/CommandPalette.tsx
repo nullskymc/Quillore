@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openAddItemModal, showEditToast } from "../edit-state"
 import { t, type MessageKey } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { authorShort, escapeRegExp, findItem, isVirtualCollection, itemsFor, primaryPdf } from "../library"
 import { queryLibrarySearch } from "../search"
 import {
@@ -167,7 +168,7 @@ export function CommandPalette() {
       actions.push({
         id: "new-item",
         label: t("commandPaletteActionNewItem"),
-        shortcut: "⌘N",
+        shortcut: formatShortcut(["mod", "N"]),
         icon: "plus",
         run: () => openAddItemModal(realCol),
       })
@@ -188,7 +189,7 @@ export function CommandPalette() {
       actions.push({
         id: "toggle-focus",
         label: t("commandPaletteActionFocus"),
-        shortcut: "⌘\\",
+        shortcut: formatShortcut(["mod", "\\"]),
         icon: "focus",
         run: () => {
           focusMode.value = !focusMode.value
@@ -197,7 +198,7 @@ export function CommandPalette() {
       actions.push({
         id: "open-settings",
         label: t("commandPaletteActionSettings"),
-        shortcut: "⌘,",
+        shortcut: formatShortcut(["mod", ","]),
         icon: "settings",
         run: () => openSettings(),
       })

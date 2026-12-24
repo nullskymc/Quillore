@@ -34,6 +34,7 @@ const {
   addItemTag,
   appendExcerptToNote,
   batchOrganizeItems,
+  confirmDialogState,
   createCollection,
   createItem,
   deleteAttachmentItem,
@@ -44,6 +45,7 @@ const {
   renameAttachmentItem,
   renameCollection,
   renameTagGlobal,
+  resolveConfirm,
   restoreItems,
   setPrimaryAttachmentItem,
   trashItems,
@@ -458,6 +460,9 @@ test("all edit-state mutations apply deltas directly with zero library.snapshot 
     }
   })
 
+  const disposeAutoConfirm = confirmDialogState.subscribe((state) => {
+    if (state) resolveConfirm(true)
+  })
   try {
     collectionsSignal.value = [{ key: "COL00001", name: "Reading", parentKey: null }]
     itemsSignal.value = [makeItem()]
@@ -516,6 +521,7 @@ test("all edit-state mutations apply deltas directly with zero library.snapshot 
     const snapshotCalls = mock.calls.filter((c) => c.method === "library.snapshot")
     assert.equal(snapshotCalls.length, 0, "Mutations must never trigger library.snapshot")
   } finally {
+    disposeAutoConfirm()
     mock.cleanup()
   }
 })
