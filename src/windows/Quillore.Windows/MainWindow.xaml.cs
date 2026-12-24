@@ -567,6 +567,12 @@ public sealed partial class MainWindow : Window
 
         public bool OpenLocalFile(string fullPath)
         {
+            if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+            {
+                RevealInFileManager(fullPath);
+                return false;
+            }
+
             try
             {
                 Process.Start(new ProcessStartInfo(fullPath) { UseShellExecute = true });

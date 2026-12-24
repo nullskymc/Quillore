@@ -626,4 +626,173 @@ VALUES ('COL_WIN', NULL, 'From Windows', 0, 'dirty', 3000)");
         Assert.Equal(0L, observedSinceSeq);
         Assert.Equal(0L, result.GetType().GetProperty("seq")!.GetValue(result));
     }
+
+    [Fact]
+    public async Task SyncAsync_Chunks550MutationsIntoBatchesOf200AndCommitsEachChunk()
+    {
+        using var db = CreateDb("chunked-push-550");
+
+        // 540 dirty collections + 10 pending outbox deletes = 550 mutations -> 3 chunks (200, 200, 150)
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            for (int i = 0; i < 540; i++)
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ($k, NULL, $n, 0, 'dirty', $t)";
+                cmd.Parameters.AddWithValue("$k", $"COL_{i:D4}");
+                cmd.Parameters.AddWithValue("$n", $"Collection {i}");
+                cmd.Parameters.AddWithValue("$t", 1000L + i);
+                cmd.ExecuteNonQuery();
+            }
+            for (int i = 0; i < 10; i++)
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('note', $k, 'delete', $tok, $t)";
+                cmd.Parameters.AddWithValue("$k", $"DEL_NOTE_{i:D2}");
+                cmd.Parameters.AddWithValue("$tok", $"tok_{i}");
+                cmd.Parameters.AddWithValue("$t", 2000L + i);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
+        var batchSizes = new List<int>();
+        var syncedCountBeforeChunk = new List<long>();
+        long nextSeq = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+            {
+                // Observe SQLite state BEFORE this chunk is processed to verify previous chunk already committed
+                syncedCountBeforeChunk.Add(QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'synced'"));
+
+                using var doc = JsonDocument.Parse(body);
+                var muts = doc.RootElement.GetProperty("p_mutations").EnumerateArray().ToList();
+                batchSizes.Add(muts.Count);
+
+                var applied = muts.Select(m => new
+                {
+                    entity = m.GetProperty("entity").GetString()!,
+                    key = m.GetProperty("key").GetString()!,
+                    seq = ++nextSeq,
+                }).ToArray();
+
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    serverSeq = nextSeq,
+                    applied,
+                    conflicts = Array.Empty<object>(),
+                });
+            }
+
+            return JsonResponse(EmptyPullResponse(0, nextSeq));
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        var result = await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(new[] { 200, 200, 150 }, batchSizes);
+        Assert.Equal(new[] { 0L, 200L, 400L }, syncedCountBeforeChunk);
+        Assert.Equal(550, result.GetType().GetProperty("pushed")!.GetValue(result));
+        Assert.Equal(540L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'synced'"));
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state IN ('dirty', 'local')"));
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM sync_outbox"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_InterruptedChunkedPushRetainsCommittedChunksAndResumesRemaining()
+    {
+        using var db = CreateDb("chunked-push-interrupted");
+
+        // 440 dirty collections + 10 pending outbox deletes = 450 mutations -> 3 chunks (200, 200, 50)
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            for (int i = 0; i < 440; i++)
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ($k, NULL, $n, 0, 'dirty', $t)";
+                cmd.Parameters.AddWithValue("$k", $"COL_{i:D4}");
+                cmd.Parameters.AddWithValue("$n", $"Collection {i}");
+                cmd.Parameters.AddWithValue("$t", 1000L + i);
+                cmd.ExecuteNonQuery();
+            }
+            for (int i = 0; i < 10; i++)
+            {
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('note', $k, 'delete', $tok, $t)";
+                cmd.Parameters.AddWithValue("$k", $"DEL_NOTE_{i:D2}");
+                cmd.Parameters.AddWithValue("$tok", $"tok_{i}");
+                cmd.Parameters.AddWithValue("$t", 2000L + i);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
+        var pushCallCount = 0;
+        var secondRunBatchSizes = new List<int>();
+        long nextSeq = 0;
+        bool failSecondPush = true;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+            {
+                pushCallCount++;
+                if (failSecondPush && pushCallCount == 2)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    {
+                        Content = new StringContent("simulated network drop", Encoding.UTF8, "text/plain"),
+                    };
+                }
+
+                using var doc = JsonDocument.Parse(body);
+                var muts = doc.RootElement.GetProperty("p_mutations").EnumerateArray().ToList();
+                if (!failSecondPush) secondRunBatchSizes.Add(muts.Count);
+
+                var applied = muts.Select(m => new
+                {
+                    entity = m.GetProperty("entity").GetString()!,
+                    key = m.GetProperty("key").GetString()!,
+                    seq = ++nextSeq,
+                }).ToArray();
+
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    serverSeq = nextSeq,
+                    applied,
+                    conflicts = Array.Empty<object>(),
+                });
+            }
+
+            return JsonResponse(EmptyPullResponse(0, nextSeq));
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false));
+
+        // Chunk 1 (200 rows) must remain committed as synced; remaining 240 collections + 10 outbox deletes stay pending
+        Assert.Equal(200L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'synced'"));
+        Assert.Equal(240L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'dirty'"));
+        Assert.Equal(10L, QueryScalar<long>(db, "SELECT COUNT(*) FROM sync_outbox"));
+
+        // Retry sync: only the remaining 250 mutations are pushed in 2 chunks (200, 50)
+        failSecondPush = false;
+        var result = await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(new[] { 200, 50 }, secondRunBatchSizes);
+        Assert.Equal(250, result.GetType().GetProperty("pushed")!.GetValue(result));
+        Assert.Equal(440L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections WHERE sync_state = 'synced'"));
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM sync_outbox"));
+    }
 }
