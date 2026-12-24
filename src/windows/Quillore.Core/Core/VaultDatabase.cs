@@ -1166,7 +1166,7 @@ FROM attachments {whereAtt}ORDER BY parent_item_key, filename, zotero_key";
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             var whereNote = inClause is null ? "" : $"WHERE parent_item_key IN ({inClause}) ";
-            cmd.CommandText = $"SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes {whereNote}ORDER BY parent_item_key, updated_at, zotero_key";
+            cmd.CommandText = $"SELECT parent_item_key, zotero_key, title, substr(markdown, 1, 1024), updated_at FROM notes {whereNote}ORDER BY parent_item_key, updated_at, zotero_key";
             BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -1214,7 +1214,6 @@ FROM items
                     kind = r.GetString(1),
                     doi = r.IsDBNull(6) ? null : r.GetString(6),
                     arxiv = r.IsDBNull(7) ? null : r.GetString(7),
-                    abstractText = r.IsDBNull(8) ? "" : r.GetString(8),
                     @abstract = r.IsDBNull(8) ? "" : r.GetString(8),
                     url = r.IsDBNull(9) ? null : r.GetString(9),
                     dateRaw = r.IsDBNull(10) ? null : r.GetString(10),

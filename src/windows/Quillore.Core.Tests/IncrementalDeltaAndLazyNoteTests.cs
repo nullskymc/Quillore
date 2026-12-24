@@ -28,7 +28,15 @@ public sealed class IncrementalDeltaAndLazyNoteTests : IDisposable
     {
         using var db = new VaultDatabase(_tempRoot);
 
-        using var itemDoc = JsonDocument.Parse("""{"title":"Lazy Note Paper","kind":"journalArticle","year":2025,"venue":"ICML"}""");
+        const string expectedAbstract = "A concise academic abstract verifying single-field serialization without duplicate abstractText payloads.";
+        using var itemDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            title = "Lazy Note Paper",
+            kind = "journalArticle",
+            year = 2025,
+            venue = "ICML",
+            @abstract = expectedAbstract,
+        }));
         var created = db.CreateItem(itemDoc.RootElement);
         var createdJson = JsonSerializer.SerializeToElement(created);
         var itemKey = createdJson.GetProperty("itemKey").GetString()!;
@@ -50,20 +58,25 @@ public sealed class IncrementalDeltaAndLazyNoteTests : IDisposable
         Assert.True(savedJson.TryGetProperty("delta", out var saveDelta));
         Assert.Equal(1, saveDelta.GetProperty("upsertItems").GetArrayLength());
 
-        // Snapshot should omit markdown and include plain-text preview.
+        // Snapshot should omit abstractText, keep abstract, omit full markdown, and include 200-char preview.
         var snapshotJson = JsonSerializer.SerializeToElement(db.GetLibrarySnapshot());
         var snapItem = snapshotJson.GetProperty("items")[0];
+        Assert.False(snapItem.TryGetProperty("abstractText", out _), "Snapshot items must omit duplicate abstractText");
+        Assert.Equal(expectedAbstract, snapItem.GetProperty("abstract").GetString());
         var snapNote = snapItem.GetProperty("notes")[0];
         Assert.Equal(noteKey, snapNote.GetProperty("key").GetString());
         Assert.False(snapNote.TryGetProperty("markdown", out _), "Snapshot notes must omit full markdown body");
         var preview = snapNote.GetProperty("preview").GetString()!;
         Assert.False(string.IsNullOrWhiteSpace(preview));
-        Assert.True(preview.Length <= 205);
+        Assert.True(preview.Length <= 201);
+        Assert.EndsWith("…", preview);
         Assert.Contains("Literature Review", preview);
         Assert.DoesNotContain("**", preview);
 
-        // Single-item delta should match snapshot item shape and also omit markdown.
+        // Single-item delta should match snapshot item shape and also omit abstractText and markdown.
         var deltaItem = JsonSerializer.SerializeToElement(db.GetLibraryItem(itemKey)!);
+        Assert.False(deltaItem.TryGetProperty("abstractText", out _), "Delta items must omit duplicate abstractText");
+        Assert.Equal(expectedAbstract, deltaItem.GetProperty("abstract").GetString());
         var deltaNote = deltaItem.GetProperty("notes")[0];
         Assert.False(deltaNote.TryGetProperty("markdown", out _));
         Assert.Equal(preview, deltaNote.GetProperty("preview").GetString());
@@ -87,6 +100,7 @@ public sealed class IncrementalDeltaAndLazyNoteTests : IDisposable
         // Bulk-insert 2,000 items with attachments, annotations, tags, and ~4 KB notes each (~8 MB raw markdown).
         var noteBody = "# Deep Reading Notes\n\n" + string.Join("\n\n", Enumerable.Range(0, 35)
             .Select(i => $"Paragraph {i}: Evaluating incremental delta synchronization and lazy note loading across large academic libraries with multi-kilobyte markdown bodies."));
+        var abstractText = "We study incremental library synchronization and bounded SQLite note prefix reads for large academic reference vaults, demonstrating substantial reductions in snapshot JSON payload size, overflow-page I/O, and serialization latency without sacrificing lossless lazy note editing or search accuracy.";
         var now = VaultDatabase.NowMs();
         var itemKeys = new List<string>(itemCount);
 
@@ -96,13 +110,15 @@ public sealed class IncrementalDeltaAndLazyNoteTests : IDisposable
             using var itemCmd = db.Connection.CreateCommand();
             itemCmd.Transaction = tx;
             itemCmd.CommandText = @"
-INSERT INTO items (zotero_key, item_type, title, creators_json, year, venue, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
-VALUES ($k, 'conferencePaper', $ti, '[{""firstName"":""Ada"",""lastName"":""Lovelace""}]', $yr, 'NeurIPS', $fp, '{}', 0, 'synced', $t, $t)";
+INSERT INTO items (zotero_key, item_type, title, creators_json, year, venue, abstract, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, 'conferencePaper', $ti, '[{""firstName"":""Ada"",""lastName"":""Lovelace""}]', $yr, 'NeurIPS', $ab, $fp, '{}', 0, 'synced', $t, $t)";
             var pItemKey = itemCmd.Parameters.Add("$k", Microsoft.Data.Sqlite.SqliteType.Text);
             var pTitle = itemCmd.Parameters.Add("$ti", Microsoft.Data.Sqlite.SqliteType.Text);
             var pYear = itemCmd.Parameters.Add("$yr", Microsoft.Data.Sqlite.SqliteType.Integer);
+            var pAbstract = itemCmd.Parameters.Add("$ab", Microsoft.Data.Sqlite.SqliteType.Text);
             var pFolder = itemCmd.Parameters.Add("$fp", Microsoft.Data.Sqlite.SqliteType.Text);
             var pTime = itemCmd.Parameters.Add("$t", Microsoft.Data.Sqlite.SqliteType.Integer);
+            pAbstract.Value = abstractText;
             pTime.Value = now;
 
             using var noteCmd = db.Connection.CreateCommand();
