@@ -158,17 +158,17 @@ struct SearchServiceTests {
         #expect(third.results.map(\.itemKey) == ["ITEM0001", "ITEM0002"])
         #expect(await matrixLoads.count == 2)
 
-        // Filtered query reuses cached matrix without reloading
+        // Filtered query after items.year write reuses cached matrix under chunkGeneration invalidation
         try externalStore.database.write { db in
             try db.execute(sql: "UPDATE items SET year = 2025 WHERE zotero_key = 'ITEM0002'")
             try db.execute(sql: "UPDATE items SET year = 2020 WHERE zotero_key = 'ITEM0001'")
         }
         let filteredAfterYearWrite = try await service.query(vaultRoot: root, query: "both", mode: .semantic, top: 5, year: 2025)
         #expect(filteredAfterYearWrite.results.map(\.itemKey) == ["ITEM0002"])
-        #expect(await matrixLoads.count == 3)
+        #expect(await matrixLoads.count == 2)
         let filteredCacheHit = try await service.query(vaultRoot: root, query: "both again", mode: .semantic, top: 5, year: 2020)
         #expect(filteredCacheHit.results.map(\.itemKey) == ["ITEM0001"])
-        #expect(await matrixLoads.count == 3)
+        #expect(await matrixLoads.count == 2)
 
         // Explicit invalidateEmbedder() clears cached matrix
         await service.invalidateEmbedder()
@@ -176,7 +176,7 @@ struct SearchServiceTests {
 
         // Reloads after invalidate
         _ = try await service.query(vaultRoot: root, query: "after invalidate", mode: .semantic, top: 5)
-        #expect(await matrixLoads.count == 4)
+        #expect(await matrixLoads.count == 3)
         #expect(await embedderLoads.count == 2)
         #expect(await service.hasCachedMatrix == true)
 
