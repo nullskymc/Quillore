@@ -18,7 +18,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.36);
+  background: var(--scrim-modal);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
   animation: settings-backdrop-in var(--dur-basic, 160ms) ease both;
@@ -33,9 +33,7 @@
   overflow: hidden;
   background: var(--reader);
   color: var(--text);
-  box-shadow:
-    0 24px 72px rgba(0, 0, 0, 0.34),
-    0 0 0 0.5px var(--hairline-strong);
+  box-shadow: var(--shadow-modal);
   animation: settings-window-in var(--dur-moderate, 220ms) var(--ease-enter-snappy, cubic-bezier(0.23, 1, 0.32, 1)) both;
 }
 
@@ -344,7 +342,7 @@
 .s-card {
   border-radius: var(--radius-4);
   background: var(--raised);
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -552,7 +550,7 @@
   height: 16px;
   border-radius: var(--radius-pill);
   background: var(--on-accent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--shadow-control);
   transform: translateX(0);
   transition: transform 0.16s ease;
 }
@@ -830,7 +828,7 @@
 .s-disclosure {
   border-radius: var(--radius-4);
   background: var(--raised);
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -971,7 +969,7 @@
 .settings-window .s-disclosure .tool-btn,
 .settings-window .s-banner .tool-btn {
   background: var(--raised);
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 1px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-control);
   color: var(--text);
 }
 
@@ -1194,20 +1192,12 @@
 /* ---------- Dark Mode & Responsive Adjustments ---------- */
 
 @media (prefers-color-scheme: dark) {
-  .settings-backdrop {
-    background: rgba(0, 0, 0, 0.54);
-  }
-  .s-card,
-  .s-disclosure {
-    box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 3px rgba(0, 0, 0, 0.28);
-  }
   .settings-window .s-card .tool-btn,
   .settings-window .s-savebar .tool-btn,
   .settings-window .s-group-actions .tool-btn,
   .settings-window .s-disclosure .tool-btn,
   .settings-window .s-banner .tool-btn {
     background: color-mix(in srgb, var(--well) 70%, var(--raised));
-    box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.22);
   }
 }
 

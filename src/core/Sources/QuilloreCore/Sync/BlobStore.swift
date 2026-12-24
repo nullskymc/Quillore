@@ -171,12 +171,20 @@ public protocol BlobStore: Sendable {
     func delete(objectKey: String, providerId: String?) async throws
 
     func list(prefix: String) async throws -> [BlobDescriptor]
+
+    /// Lists `library/**/notes.md` blobs. Backends such as Google Drive can override this
+    /// with targeted server-side name filtering instead of scanning the entire `library/` tree.
+    func listNotes() async throws -> [BlobDescriptor]
 }
 
 extension BlobStore {
     /// Alias for `stat`. The storage doc names this operation `stat`; callers that say head use this.
     public func head(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
         try await stat(objectKey: objectKey, providerId: providerId)
+    }
+
+    public func listNotes() async throws -> [BlobDescriptor] {
+        try await list(prefix: "library/").filter { $0.objectKey.hasSuffix("/notes.md") }
     }
 }
 

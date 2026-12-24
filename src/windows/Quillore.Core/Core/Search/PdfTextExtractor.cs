@@ -28,8 +28,12 @@ public static class PdfTextExtractor
         "摘要", "引言", "相关工作", "方法", "实验", "结果", "讨论", "结论", "参考文献", "附录",
     };
 
-    public static List<string> ExtractPages(string pdfPath)
+    internal const int MaxBookmarkDepth = 64;
+    internal const int MaxBookmarkEntries = 4096;
+
+    public static List<string> ExtractPages(string pdfPath, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         if (!File.Exists(pdfPath))
         {
             throw new FileNotFoundException($"PDF file not found: {pdfPath}", pdfPath);
@@ -39,15 +43,24 @@ public static class PdfTextExtractor
         using var document = PdfDocument.Open(pdfPath);
         foreach (var page in document.GetPages())
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 pages.Add(ContentOrderTextExtractor.GetText(page) ?? "");
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch
             {
                 try
                 {
                     pages.Add(page.Text ?? "");
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch
                 {
@@ -60,8 +73,10 @@ public static class PdfTextExtractor
 
     public static (List<OutlineEntry> Entries, string Source) ExtractOutline(
         string pdfPath,
-        IReadOnlyList<string>? pages = null)
+        IReadOnlyList<string>? pages = null,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         if (!File.Exists(pdfPath))
         {
             throw new FileNotFoundException($"PDF file not found: {pdfPath}", pdfPath);
@@ -73,57 +88,105 @@ public static class PdfTextExtractor
             using var document = PdfDocument.Open(pdfPath);
             if (document.TryGetBookmarks(out var bookmarks) && bookmarks?.Roots is { Count: > 0 })
             {
-                WalkBookmarks(bookmarks.Roots, entries);
+                WalkBookmarks(bookmarks.Roots, entries, ct);
                 if (entries.Count > 0)
                 {
                     return (entries, "pdf");
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch { }
 
-        var sourcePages = pages ?? ExtractPages(pdfPath);
-        var inferred = InferOutlineFromPages(sourcePages);
+        var sourcePages = pages ?? ExtractPages(pdfPath, ct);
+        var inferred = InferOutlineFromPages(sourcePages, ct);
         return inferred.Count > 0
             ? (inferred, "inferred")
             : (entries, "none");
     }
 
-    private static void WalkBookmarks(IReadOnlyList<BookmarkNode> nodes, List<OutlineEntry> output)
+    internal static void WalkBookmarks(
+        IReadOnlyList<BookmarkNode> nodes,
+        List<OutlineEntry> output,
+        CancellationToken ct = default)
     {
-        foreach (var node in nodes)
+        if (nodes.Count == 0 || output.Count >= MaxBookmarkEntries) return;
+
+        var visited = new HashSet<BookmarkNode>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<(BookmarkNode Node, int Depth)>();
+
+        for (int i = nodes.Count - 1; i >= 0; i--)
         {
+            var root = nodes[i];
+            if (root is not null)
+            {
+                stack.Push((root, 0));
+            }
+        }
+
+        while (stack.Count > 0 && output.Count < MaxBookmarkEntries)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var (node, depth) = stack.Pop();
+            if (depth > MaxBookmarkDepth)
+            {
+                continue;
+            }
+            if (!visited.Add(node))
+            {
+                continue;
+            }
+
             var title = (node.Title ?? "").Trim();
             if (title.Length > 0)
             {
                 int? page = node is DocumentBookmarkNode docNode ? docNode.PageNumber : null;
                 output.Add(new OutlineEntry(title, page, node.Level));
+                if (output.Count >= MaxBookmarkEntries)
+                {
+                    break;
+                }
             }
-            if (node.Children is { Count: > 0 })
+
+            if (depth < MaxBookmarkDepth && node.Children is { Count: > 0 } children)
             {
-                WalkBookmarks(node.Children, output);
+                for (int i = children.Count - 1; i >= 0; i--)
+                {
+                    var child = children[i];
+                    if (child is not null && !visited.Contains(child))
+                    {
+                        stack.Push((child, depth + 1));
+                    }
+                }
             }
         }
     }
 
-    private static List<OutlineEntry> InferOutlineFromPages(IReadOnlyList<string> pages)
+    private static List<OutlineEntry> InferOutlineFromPages(IReadOnlyList<string> pages, CancellationToken ct)
     {
         var results = new List<OutlineEntry>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < pages.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var text = pages[i];
             if (string.IsNullOrWhiteSpace(text)) continue;
             var lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
             foreach (var raw in lines)
             {
                 var line = raw.Trim();
-                if (line.Length is < 3 or > 80) continue;
+                if (line.Length is < 2 or > 80) continue;
                 if (line.EndsWith('.') && !char.IsDigit(line[0])) continue;
 
                 bool isMajor = MajorHeadingNames.Contains(line.TrimEnd(':'));
-                bool isNumbered = NumberedHeadingRegex.IsMatch(line) && !line.Contains("http", StringComparison.OrdinalIgnoreCase);
+                bool isNumbered = line.Length >= 3
+                    && NumberedHeadingRegex.IsMatch(line)
+                    && !line.Contains("http", StringComparison.OrdinalIgnoreCase);
                 if (!isMajor && !isNumbered) continue;
                 if (!seen.Add(line)) continue;
 

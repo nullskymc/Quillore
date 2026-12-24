@@ -23,13 +23,15 @@ struct LibraryView: View {
         case .unread:
             result = result.filter { ($0.readStatus ?? "unread") == "unread" }
         }
-        if let hitKeys = model.searchItemKeys(query: query) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, let hitKeys = model.searchHitKeys {
             result = result.filter { hitKeys.contains($0.key) }
         }
         return result
     }
 
     var body: some View {
+        let displayedItems = filteredItems
         NavigationStack {
             List {
                 Section {
@@ -81,7 +83,7 @@ struct LibraryView: View {
                 }
 
                 Section {
-                    ForEach(filteredItems, id: \.key) { item in
+                    ForEach(displayedItems, id: \.key) { item in
                         NavigationLink {
                             PaperDetailView(model: model, item: item)
                         } label: {
@@ -122,12 +124,22 @@ struct LibraryView: View {
                         }
                     }
                 } header: {
-                    Text("\(filteredItems.count) Papers · \(model.syncStatusText)")
+                    Text("\(displayedItems.count) Papers · \(model.syncStatusText)")
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Quillore")
             .searchable(text: $query, prompt: "Search papers (FTS5)")
+            .task(id: query) {
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    model.clearSearch()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                await model.updateSearch(query: trimmed)
+            }
             .refreshable {
                 await model.syncNow()
             }
