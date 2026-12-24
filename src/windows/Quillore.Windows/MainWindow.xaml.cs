@@ -35,6 +35,7 @@ public sealed partial class MainWindow : Window
     private readonly IDisposable _hubSubscription;
     private readonly WebViewBridgeCoordinator _bridge;
     private readonly string? _startQuery;
+    private readonly bool _nativeVibrancySupported;
 
     private CoreWebView2? _coreWebView;
     private bool _webViewEventsAttached;
@@ -47,7 +48,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
         TrySetAppIcon();
-        TrySetMicaBackdrop();
+        _nativeVibrancySupported = TrySetMicaBackdrop();
 
         _app = app;
         _services = services;
@@ -143,10 +144,15 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(iconPath);
     }
 
-    private void TrySetMicaBackdrop()
+    private bool TrySetMicaBackdrop()
     {
-        if (MicaController.IsSupported())
-            SystemBackdrop = new MicaBackdrop();
+        if (!MicaController.IsSupported())
+        {
+            return false;
+        }
+
+        SystemBackdrop = new MicaBackdrop();
+        return true;
     }
 
     private const string MissingWebDistErrorHtml = """
@@ -216,9 +222,7 @@ public sealed partial class MainWindow : Window
                 core.SetVirtualHostNameToFolderMapping(AppHost, webDist, CoreWebView2HostResourceAccessKind.Allow);
 
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
-                    $"window.__QUILLORE_ASSET_BASE__ = 'https://{AssetHost}';" +
-                    "document.documentElement.dataset.platform = 'windows';" +
-                    "document.documentElement.dataset.nativeVibrancy = 'true';");
+                    WebViewStartupScript.BuildStartupScript(AssetHost, _nativeVibrancySupported));
                 if (_bridge.IsClosing || _isClosing)
                 {
                     return false;
