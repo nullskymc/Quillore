@@ -119,22 +119,29 @@ public sealed class VaultDatabase : IDisposable
             || relPath.StartsWith("//", StringComparison.Ordinal)
             || (relPath.Length >= 2 && relPath[1] == ':' && char.IsAsciiLetter(relPath[0])))
         {
-            throw new UnauthorizedAccessException($"Absolute path escapes vault root: {relPath}");
+            throw new UnauthorizedAccessException($"Absolute path escapes library root: {relPath}");
         }
 
         var normalized = relPath
             .Replace('\\', Path.DirectorySeparatorChar)
             .Replace('/', Path.DirectorySeparatorChar)
             .TrimStart(Path.DirectorySeparatorChar);
-        var full = Path.GetFullPath(Path.Combine(VaultRoot, normalized));
-        var rootWithSep = Path.EndsInDirectorySeparator(VaultRoot)
-            ? VaultRoot
-            : VaultRoot + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+
+        var rawLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, "library"));
+        var rawLibraryRootWithSep = WebViewAssetPolicy.EnsureTrailingSeparator(rawLibraryRoot);
+        var lexicalFull = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, normalized));
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!lexicalFull.StartsWith(rawLibraryRootWithSep, pathComparison))
         {
-            throw new UnauthorizedAccessException($"Path escapes vault root: {relPath}");
+            throw new UnauthorizedAccessException($"Path escapes library root: {relPath}");
         }
-        return full;
+
+        var relativeUnderLibrary = Path.GetRelativePath(rawLibraryRoot, lexicalFull);
+        var canonicalLibraryRoot = WebViewAssetPolicy.ResolveCanonicalPath(rawLibraryRoot);
+        return WebViewAssetPolicy.ResolveConfinedSubpath(canonicalLibraryRoot, relativeUnderLibrary, relPath);
     }
 
     public string ResolveSafeFigurePath(string? annKey) =>
