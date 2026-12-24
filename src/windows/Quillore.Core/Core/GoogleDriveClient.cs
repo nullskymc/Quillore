@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Quillore.Windows.Bridge;
 
 namespace Quillore.Windows.Core;
@@ -32,6 +33,14 @@ public sealed class GoogleDriveClient
     private const string AccClientSecret = "clientSecret";
     private const string AccEmail = "accountEmail";
     private const string AccName = "accountName";
+    internal const string AccSyncJwt = "syncJwt";
+
+    private static readonly TimeSpan SyncJwtExpiryLeeway = TimeSpan.FromSeconds(120);
+
+    private sealed record PersistedSyncJwt(
+        [property: JsonPropertyName("endpoint")] string Endpoint,
+        [property: JsonPropertyName("token")] string Token,
+        [property: JsonPropertyName("expiresAt")] double ExpiresAt);
 
     public const string UnauthorizedClientMessage =
         "SyncServer rejected this Google OAuth client (client_id_not_allowed). To sync, switch to Quillore's built-in Google sign-in, add your custom client ID to ALLOWED_GOOGLE_CLIENT_IDS on a self-hosted SyncServer, or configure a static sync token.";
@@ -102,6 +111,7 @@ public sealed class GoogleDriveClient
         _credentials.Set(Service, AccClientId, cid);
         if (!string.IsNullOrEmpty(secret)) _credentials.Set(Service, AccClientSecret, secret);
         if (relogin) ClearSessionOnly();
+        else if (prev != cid) ClearSyncJwtCache();
 
         return WithRelogin(relogin);
     }
@@ -114,6 +124,7 @@ public sealed class GoogleDriveClient
         _credentials.Delete(Service, AccClientId);
         _credentials.Delete(Service, AccClientSecret);
         if (relogin) ClearSessionOnly();
+        else if (isCustom) ClearSyncJwtCache();
         return WithRelogin(relogin);
     }
 
@@ -158,7 +169,20 @@ public sealed class GoogleDriveClient
         _tokenLock.Wait();
         try
         {
-            _cachedSyncJwts.Clear();
+            ClearSyncJwtCacheLocked();
+        }
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    private void ClearSyncJwtCache()
+    {
+        _tokenLock.Wait();
+        try
+        {
+            ClearSyncJwtCacheLocked();
         }
         finally
         {
@@ -314,7 +338,7 @@ public sealed class GoogleDriveClient
             await _tokenLock.WaitAsync(cts.Token);
             try
             {
-                _cachedSyncJwts.Clear();
+                ClearSyncJwtCacheLocked();
             }
             finally
             {
@@ -412,11 +436,20 @@ public sealed class GoogleDriveClient
         await _tokenLock.WaitAsync(ct);
         try
         {
-            if (!forceRefresh
-                && _cachedSyncJwts.TryGetValue(origin, out var cachedEntry)
-                && cachedEntry.Expiry > DateTimeOffset.UtcNow.AddSeconds(120))
+            if (!forceRefresh)
             {
-                return cachedEntry.Jwt;
+                if (_cachedSyncJwts.TryGetValue(origin, out var cachedEntry)
+                    && cachedEntry.Expiry > DateTimeOffset.UtcNow + SyncJwtExpiryLeeway)
+                {
+                    return cachedEntry.Jwt;
+                }
+
+                if (TryLoadPersistedSyncJwtLocked(origin, out var persistedJwt))
+                    return persistedJwt;
+            }
+            else
+            {
+                ClearSyncJwtCacheLocked();
             }
 
             var googleToken = await GetValidAccessTokenCoreAsync(forceRefresh, ct);
@@ -436,13 +469,91 @@ public sealed class GoogleDriveClient
             using var doc = JsonDocument.Parse(body);
             var jwt = doc.RootElement.GetProperty("token").GetString() ?? "";
             var ttl = doc.RootElement.TryGetProperty("expiresIn", out var ex) ? Math.Max(60, ex.GetInt32()) : 3600;
-            _cachedSyncJwts[origin] = (jwt, DateTimeOffset.UtcNow.AddSeconds(ttl));
+            var expiry = DateTimeOffset.UtcNow.AddSeconds(ttl);
+            _cachedSyncJwts[origin] = (jwt, expiry);
+            if (!string.IsNullOrEmpty(jwt))
+                TryPersistSyncJwtLocked(origin, jwt, expiry);
             return jwt;
         }
         finally
         {
             _tokenLock.Release();
         }
+    }
+
+    private bool TryLoadPersistedSyncJwtLocked(string origin, out string jwt)
+    {
+        jwt = "";
+        try
+        {
+            var raw = _credentials.Get(Service, AccSyncJwt);
+            if (string.IsNullOrWhiteSpace(raw))
+                return false;
+
+            var record = JsonSerializer.Deserialize<PersistedSyncJwt>(raw);
+            if (record is null
+                || string.IsNullOrWhiteSpace(record.Endpoint)
+                || !string.Equals(PostgresSyncSettings.NormalizeOrigin(record.Endpoint), origin, StringComparison.Ordinal)
+                || string.IsNullOrWhiteSpace(record.Token)
+                || !TryParseUnixSeconds(record.ExpiresAt, out var expiry)
+                || expiry <= DateTimeOffset.UtcNow + SyncJwtExpiryLeeway)
+            {
+                return false;
+            }
+
+            _cachedSyncJwts[origin] = (record.Token, expiry);
+            jwt = record.Token;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void TryPersistSyncJwtLocked(string origin, string jwt, DateTimeOffset expiry)
+    {
+        try
+        {
+            var record = new PersistedSyncJwt(origin, jwt, expiry.ToUnixTimeSeconds());
+            var json = JsonSerializer.Serialize(record);
+            _credentials.Set(Service, AccSyncJwt, json);
+        }
+        catch
+        {
+        }
+    }
+
+    private void ClearSyncJwtCacheLocked()
+    {
+        _cachedSyncJwts.Clear();
+        try
+        {
+            _credentials.Delete(Service, AccSyncJwt);
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool TryParseUnixSeconds(double unixSeconds, out DateTimeOffset result)
+    {
+        if (double.IsNaN(unixSeconds) || double.IsInfinity(unixSeconds))
+        {
+            result = default;
+            return false;
+        }
+
+        var msDouble = unixSeconds * 1000.0;
+        if (msDouble < DateTimeOffset.MinValue.ToUnixTimeMilliseconds()
+            || msDouble > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
+        {
+            result = default;
+            return false;
+        }
+
+        result = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Floor(msDouble));
+        return true;
     }
 
     public static string ValidateSyncEndpoint(string syncEndpoint)
