@@ -320,6 +320,100 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ExternalDropRouter_ExecuteDropAsync_CancelsInFlightIngestOnVaultSwitch()
+    {
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var blockingHttp = new HttpClient(new BlockingCancelHttpHandler(requestStarted, observedCancel));
+        var vaultA = Path.Combine(_tempRoot, "drop-cancel-a");
+        var vaultB = Path.Combine(_tempRoot, "drop-cancel-b");
+        Directory.CreateDirectory(vaultA);
+        Directory.CreateDirectory(vaultB);
+
+        await using var vault = new VaultSessionCoordinator(vaultA);
+        using var search = new OnnxSearchService();
+        var eventHub = new WindowEventHub();
+        var localEvents = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)));
+
+        var decision = new ExternalDragDecision(Accepted: true, AttachmentItemKey: null, FilePaths: new[] { "2301.00001" });
+        var dropTask = router.ExecuteDropAsync(decision, vault, search, blockingHttp, eventHub, CancellationToken.None);
+
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var switchTask = vault.SwitchVaultAsync(vaultB);
+
+        await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await switchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var ok = await dropTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(ok);
+        Assert.DoesNotContain(localEvents, e => e.Name == "window.externalDropError");
+    }
+
+    [Fact]
+    public async Task ExternalDropRouter_ExecuteDropAsync_CancelsAttachmentImportLoopWhenTokenCancelled()
+    {
+        var file1 = Path.Combine(_tempRoot, "att1.txt");
+        await File.WriteAllTextAsync(file1, "content 1");
+
+        await using var services = new VaultServices(_vaultDir, credentials: new MemoryCredentialStore());
+        string itemKey;
+        using (var lease = services.Vault.AcquireLease())
+        {
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Drop Target", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            itemKey = created.item_key;
+        }
+
+        var localEvents = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)));
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var decision = new ExternalDragDecision(Accepted: true, AttachmentItemKey: itemKey, FilePaths: new[] { file1 });
+        var ok = await router.ExecuteDropAsync(
+            decision,
+            services.Vault,
+            services.Search,
+            services.ApiHttpClient,
+            services.EventHub,
+            cts.Token);
+
+        Assert.False(ok);
+        Assert.DoesNotContain(localEvents, e => e.Name == "window.externalDropError");
+    }
+
+    private sealed class BlockingCancelHttpHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _started;
+        private readonly TaskCompletionSource _cancelled;
+
+        public BlockingCancelHttpHandler(TaskCompletionSource started, TaskCompletionSource cancelled)
+        {
+            _started = started;
+            _cancelled = cancelled;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _started.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _cancelled.TrySetResult();
+                throw;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
     private sealed class TrackingHttpHandler : HttpMessageHandler
     {
         public bool IsDisposed { get; private set; }

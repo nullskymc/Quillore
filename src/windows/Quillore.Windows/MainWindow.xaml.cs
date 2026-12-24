@@ -361,7 +361,8 @@ public sealed partial class MainWindow : Window
                 _services.Vault,
                 _services.Search,
                 _services.ApiHttpClient,
-                _services.EventHub);
+                _services.EventHub,
+                _bridge.ClosingToken);
         }
     }
 
@@ -432,7 +433,7 @@ public sealed partial class MainWindow : Window
             await _bridge.HandleWebMessageAsync(
                 args.Source,
                 () => args.WebMessageAsJson,
-                rawJson => _rpc.HandleMessageAsync(rawJson));
+                rawJson => _rpc.HandleMessageAsync(rawJson, _bridge.ClosingToken));
         }
         catch (Exception ex)
         {
