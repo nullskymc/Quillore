@@ -370,6 +370,7 @@ const zh = {
 
   // Conflicts
   syncConflicts: "同步冲突",
+  syncConflictsList: "同步冲突列表",
   keepLocal: "保留本地",
 
   // Settings
@@ -1169,6 +1170,7 @@ const en: Record<MessageKey, MessageValue> = {
 
   // Conflicts
   syncConflicts: "Sync Conflicts",
+  syncConflictsList: "Sync conflicts list",
   keepLocal: "Keep Local",
 
   // Settings

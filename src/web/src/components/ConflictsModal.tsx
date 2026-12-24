@@ -123,12 +123,13 @@ export function ConflictsModal() {
             <p className="conflicts-empty">{t("syncedJustNow")}</p>
           ) : (
             <div className="conflicts-split">
-              <aside className="conflicts-list">
+              <aside className="conflicts-list" aria-label={t("syncConflictsList")}>
                 {conflicts.map((entry) => (
                   <button
                     key={entry.id}
                     type="button"
                     className={active?.id === entry.id ? "conflict-item active" : "conflict-item"}
+                    aria-current={active?.id === entry.id ? "true" : undefined}
                     onClick={() => setSelectedId(entry.id)}
                   >
                     <span className="conflict-item-title">{entry.title || entry.entityKey}</span>
