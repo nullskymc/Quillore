@@ -21,8 +21,12 @@ if (typeof globalThis.window === "undefined") {
   })
 }
 
+const { Compartment, EditorState } = await import("@codemirror/state")
+const { EditorView: EditorViewRuntime } = await import("@codemirror/view")
 const { languagePref, t } = await import("../src/i18n.ts")
-const { buildEditorContentAttributes } = await import("../src/components/LiveMarkdownEditor.tsx")
+const { buildEditorContentAttributes, buildEditorContentExtensions } = await import(
+  "../src/components/LiveMarkdownEditor.tsx"
+)
 const { CheckboxWidget, LinkWidget, resolveCheckboxAriaLabel } = await import(
   "../src/markdown/live-preview-widgets.ts"
 )
@@ -177,6 +181,71 @@ test("buildEditorContentAttributes sets combobox ARIA attributes when expanded a
       "aria-activedescendant": "notion-slash-option-h1",
     },
   )
+})
+
+test("buildEditorContentExtensions omits cmPlaceholder when combobox is expanded and restores it when closed", () => {
+  const collectContentAttrs = (state: InstanceType<typeof EditorState>): Record<string, string> => {
+    const merged: Record<string, string> = {}
+    for (const entry of state.facet(EditorViewRuntime.contentAttributes)) {
+      if (entry && typeof entry === "object") {
+        Object.assign(merged, entry)
+      }
+    }
+    return merged
+  }
+
+  const compartment = new Compartment()
+  const placeholderEn = "Write notes… Type / for blocks"
+  const placeholderZh = "输入正文，键入 / 插入标题"
+
+  let state = EditorState.create({
+    extensions: [
+      compartment.of(buildEditorContentExtensions("Markdown note editor", { expanded: false }, placeholderEn)),
+    ],
+  })
+  assert.deepEqual(collectContentAttrs(state), {
+    "aria-label": "Markdown note editor",
+    "aria-placeholder": placeholderEn,
+  })
+
+  // Opening the slash/wiki combobox removes aria-placeholder while role="combobox" is active
+  state = state.update({
+    effects: compartment.reconfigure(
+      buildEditorContentExtensions(
+        "Markdown note editor",
+        {
+          expanded: true,
+          controlsId: "notion-slash-listbox",
+          activeDescendantId: "notion-slash-option-h1",
+          autocomplete: "list",
+        },
+        placeholderEn,
+      ),
+    ),
+  }).state
+  const expandedAttrs = collectContentAttrs(state)
+  assert.equal(expandedAttrs.role, "combobox")
+  assert.equal(expandedAttrs["aria-expanded"], "true")
+  assert.equal("aria-placeholder" in expandedAttrs, false)
+
+  // Closing the combobox restores aria-placeholder and updates when placeholderText changes
+  state = state.update({
+    effects: compartment.reconfigure(
+      buildEditorContentExtensions("Markdown note editor", { expanded: false }, placeholderZh),
+    ),
+  }).state
+  assert.deepEqual(collectContentAttrs(state), {
+    "aria-label": "Markdown note editor",
+    "aria-placeholder": placeholderZh,
+  })
+
+  // Empty or omitted placeholderText does not register aria-placeholder
+  state = state.update({
+    effects: compartment.reconfigure(buildEditorContentExtensions("Markdown note editor", { expanded: false }, "")),
+  }).state
+  assert.deepEqual(collectContentAttrs(state), {
+    "aria-label": "Markdown note editor",
+  })
 })
 
 test("CheckboxWidget derives task aria-label, supports Space/Enter/change/mousedown toggle, and keeps ignoreEvent selective", () => {

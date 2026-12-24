@@ -80,10 +80,6 @@ html[data-window-focused="false"] .row.selected {
   background: var(--hover);
 }
 
-html[data-fullscreen="true"] .sidebar-bar {
-  padding-left: 14px;
-}
-
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation-duration: var(--dur-basic);
@@ -236,7 +232,7 @@ kbd {
   border-right: 0.5px solid var(--hairline-strong);
 }
 /* Leaves the traffic-light lane free. */
-.sidebar-bar { justify-content: flex-end; padding-left: 84px; padding-right: 10px; }
+.sidebar-bar { justify-content: flex-end; padding-left: var(--titlebar-inset-start); padding-right: 10px; }
 .sidebar-scroll {
   padding: 8px 8px 16px 10px;
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 14px), transparent 100%);
@@ -1355,15 +1351,13 @@ button.tag {
   justify-content: space-between;
   gap: 8px 10px;
   padding: 8px 14px;
+  padding-right: max(14px, var(--titlebar-inset-end));
   border-bottom: 0.5px solid var(--hairline);
   background: var(--list);
   overflow: visible;
 }
 .desk-header.traffic-pad {
-  padding-left: 84px;
-}
-html[data-fullscreen="true"] .desk-header.traffic-pad {
-  padding-left: 14px;
+  padding-left: var(--titlebar-inset-start);
 }
 
 .desk-header-left {
@@ -2577,16 +2571,13 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-  padding: 0 12px 0 84px;
+  padding: 0 var(--titlebar-inset-end) 0 var(--titlebar-inset-start);
   border-bottom: 0.5px solid var(--hairline);
   background: var(--chrome);
   -webkit-backdrop-filter: blur(20px) saturate(1.4);
   backdrop-filter: blur(20px) saturate(1.4);
   user-select: none;
   z-index: var(--z-sticky);
-}
-:root[data-fullscreen="true"] .studio-topbar {
-  padding-left: 14px;
 }
 .studio-top-left {
   display: flex;
@@ -2621,29 +2612,6 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-}
-@media (max-width: 720px) {
-  .studio-topbar,
-  :root[data-fullscreen="true"] .studio-topbar {
-    display: flex;
-    flex-wrap: wrap;
-    height: auto;
-    min-height: 44px;
-    padding: 6px 8px;
-    gap: 4px 6px;
-    justify-content: space-between;
-  }
-  .studio-top-left {
-    flex: 1 1 100%;
-  }
-  .studio-top-left:empty {
-    display: none;
-  }
-  .studio-top-center,
-  .studio-top-right {
-    flex-wrap: wrap;
-    justify-content: flex-start;
-  }
 }
 .studio-page-form {
   display: inline-flex;
@@ -2829,10 +2797,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
     justify-content: space-between;
     row-gap: 6px;
     column-gap: 8px;
-    padding: 6px 12px 6px 84px;
-  }
-  :root[data-fullscreen="true"] .studio-topbar {
-    padding-left: 14px;
+    padding: 6px var(--titlebar-inset-end) 6px var(--titlebar-inset-start);
   }
   .studio-top-left {
     flex: 1 1 140px;
@@ -2854,6 +2819,28 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   .companion-pane {
     min-width: min(320px, 100%);
     max-width: 68%;
+  }
+}
+@media (max-width: 720px) {
+  .studio-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 44px;
+    padding: 6px 8px;
+    gap: 4px 6px;
+    justify-content: space-between;
+  }
+  .studio-top-left {
+    flex: 1 1 100%;
+  }
+  .studio-top-left:empty {
+    display: none;
+  }
+  .studio-top-center,
+  .studio-top-right {
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 }
 .companion-count {
@@ -3445,30 +3432,27 @@ a.wiki-link:hover {
 }
 
 /*
- * Platform hooks. macOS keeps its existing hardcoded insets; these variables are
- * only consumed by the windows/linux rules below, so macOS pixels are unchanged.
+ * Platform titlebar inset hooks. Header rules consume --titlebar-inset-start
+ * and --titlebar-inset-end directly so macOS windowed/fullscreen pixels stay
+ * unchanged while Windows and Linux align cleanly across viewports.
  */
 :root {
   --titlebar-inset-start: 84px;
-  --titlebar-inset-end: 10px;
+  --titlebar-inset-end: 12px;
+}
+
+html[data-fullscreen="true"] {
+  --titlebar-inset-start: 14px;
 }
 
 html[data-platform="windows"],
 html[data-platform="linux"] {
   --titlebar-inset-start: 12px;
+  --titlebar-inset-end: 12px;
+}
+
+html[data-titlebar-overlay="true"] {
   --titlebar-inset-end: 140px;
-}
-
-html[data-platform="windows"] .sidebar-bar,
-html[data-platform="linux"] .sidebar-bar,
-html[data-platform="windows"] .desk-header.traffic-pad,
-html[data-platform="linux"] .desk-header.traffic-pad {
-  padding-left: var(--titlebar-inset-start);
-}
-
-html[data-platform="windows"] .sidebar-bar,
-html[data-platform="linux"] .sidebar-bar {
-  padding-right: var(--titlebar-inset-end);
 }
 
 /* ---------- Pane Error Boundaries ---------- */
