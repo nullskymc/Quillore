@@ -94,7 +94,8 @@ public static class AttachmentFileSync
             .Where(r => IsSyncableFile(r)
                 && !Blank(r.RemoteObjectKey)
                 && !string.Equals(r.RemoteObjectKey, r.RelPath, StringComparison.Ordinal)
-                && !Blank(r.RemoteBackend))
+                && (MatchesActiveBackend(r.RemoteBackend, blobStore.BackendKind)
+                    || (!Blank(r.RemoteBackend) && !IsLocallyPresentState(r.LocalState))))
             .ToList();
         var moveResults = await RunBoundedAsync(moveRows, async (index, row) =>
         {
@@ -112,12 +113,11 @@ public static class AttachmentFileSync
             rows = db.FetchAttachmentsForSync();
         }
 
-        // 3. Discover unlinked remote blobs for missing local files
+        // 3. Discover unlinked or other-backend remote blobs for missing local files
         var discoverRows = rows
             .Where(r => IsSyncableFile(r)
                 && string.Equals(r.LocalState, "missing", StringComparison.Ordinal)
-                && Blank(r.RemoteBackend)
-                && Blank(r.RemoteObjectKey))
+                && (!MatchesActiveBackend(r.RemoteBackend, blobStore.BackendKind) || Blank(r.RemoteObjectKey)))
             .ToList();
         var discoverResults = await RunBoundedAsync(discoverRows, async (index, row) =>
         {
@@ -162,7 +162,7 @@ public static class AttachmentFileSync
         {
             try
             {
-                EvictIfNeeded(db, maxCacheGb, dryRun, nowMs, report);
+                EvictIfNeeded(db, blobStore.BackendKind, maxCacheGb, dryRun, nowMs, report);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -189,7 +189,7 @@ public static class AttachmentFileSync
     {
         var pending = db.ListPendingBlobDeletes()
             .Where(p => string.IsNullOrEmpty(p.RemoteBackend)
-                || string.Equals(p.RemoteBackend, blobStore.BackendKind, StringComparison.OrdinalIgnoreCase))
+                || MatchesActiveBackend(p.RemoteBackend, blobStore.BackendKind))
             .ToList();
         if (pending.Count == 0)
             return 0;
@@ -250,7 +250,8 @@ public static class AttachmentFileSync
             return new TransferItemResult(order);
 
         var (sizeBytes, mtimeMs) = BlobFileHelper.GetFileMetadata(localPath);
-        var backendMissing = Blank(row.RemoteBackend);
+        var backendMatches = MatchesActiveBackend(row.RemoteBackend, blobStore.BackendKind);
+        var backendMissing = !backendMatches;
         var isDirtyState = string.Equals(row.LocalState, "dirty", StringComparison.Ordinal);
 
         if (!isDirtyState
@@ -289,7 +290,8 @@ public static class AttachmentFileSync
         db.MarkAttachmentUploaded(row.Key, blobStore.BackendKind, descriptor, digest, persistedSize, actualMtime, nowMs);
 
         var failures = new List<AttachmentFileFailure>();
-        if (!Blank(previousKey)
+        if (backendMatches
+            && !Blank(previousKey)
             && !string.Equals(previousKey, row.RelPath, StringComparison.Ordinal)
             && !db.HasAttachmentReferencingRemoteKey(previousKey!))
         {
@@ -336,24 +338,26 @@ public static class AttachmentFileSync
         BlobObjectKey.Validate(remoteKey);
         BlobObjectKey.Validate(row.RelPath);
 
-        var existing = await blobStore.StatAsync(remoteKey, row.RemoteProviderId, ct).ConfigureAwait(false);
-        if (dryRun)
-        {
-            return existing is null
-                ? new TransferItemResult(order) { Uploaded = 1 }
-                : new TransferItemResult(order) { Moved = 1 };
-        }
+        var backendMatches = MatchesActiveBackend(row.RemoteBackend, blobStore.BackendKind);
+        var providerId = backendMatches ? row.RemoteProviderId : null;
 
+        var existing = await blobStore.StatAsync(remoteKey, providerId, ct).ConfigureAwait(false);
         if (existing is not null)
         {
-            var descriptor = await blobStore.MoveAsync(remoteKey, row.RemoteProviderId, row.RelPath, ct).ConfigureAwait(false);
-            db.MarkAttachmentMoved(row.Key, descriptor, nowMs);
+            if (dryRun)
+                return new TransferItemResult(order) { Moved = 1 };
+
+            var descriptor = await blobStore.MoveAsync(remoteKey, providerId, row.RelPath, ct).ConfigureAwait(false);
+            db.MarkAttachmentMoved(row.Key, blobStore.BackendKind, descriptor, nowMs);
             return new TransferItemResult(order) { Moved = 1, Mutated = true };
         }
 
         var localPath = db.ResolveSafePath(row.RelPath);
         if (!File.Exists(localPath))
             return new TransferItemResult(order);
+
+        if (dryRun)
+            return new TransferItemResult(order) { Uploaded = 1 };
 
         var (digest, actualSize, actualMtime) = BlobFileHelper.ComputeFileDigestAndMetadata(localPath);
         var uploaded = await blobStore.PutAsync(localPath, row.RelPath, DefaultContentType(row), digest, ct).ConfigureAwait(false);
@@ -419,8 +423,7 @@ public static class AttachmentFileSync
     {
         if (!IsSyncableFile(row)
             || !string.Equals(row.LocalState, "missing", StringComparison.Ordinal)
-            || !Blank(row.RemoteBackend)
-            || !Blank(row.RemoteObjectKey))
+            || (MatchesActiveBackend(row.RemoteBackend, blobStore.BackendKind) && !Blank(row.RemoteObjectKey)))
         {
             return new TransferItemResult(order);
         }
@@ -460,9 +463,12 @@ public static class AttachmentFileSync
             return new TransferItemResult(order) { Downloaded = 1 };
 
         var localPath = db.ResolveSafePath(row.RelPath);
+        var providerId = MatchesActiveBackend(row.RemoteBackend, blobStore.BackendKind)
+            ? row.RemoteProviderId
+            : null;
         var descriptor = await blobStore.GetToFileAsync(
             objectKey,
-            row.RemoteProviderId,
+            providerId,
             localPath,
             expectedSha256: row.Sha256,
             ct: ct).ConfigureAwait(false);
@@ -483,6 +489,7 @@ public static class AttachmentFileSync
 
     private static bool EvictIfNeeded(
         VaultDatabase db,
+        string activeBackend,
         double maxCacheGb,
         bool dryRun,
         long nowMs,
@@ -495,7 +502,7 @@ public static class AttachmentFileSync
             return false;
 
         var victims = rows
-            .Where(r => IsEvictionCandidate(r, db))
+            .Where(r => IsEvictionCandidate(r, db, activeBackend))
             .OrderBy(r => r.LastAccessedAt.HasValue ? 1 : 0)
             .ThenBy(r => r.LastAccessedAt ?? long.MinValue)
             .ThenBy(r => r.Key, StringComparer.Ordinal)
@@ -547,11 +554,14 @@ public static class AttachmentFileSync
         return total;
     }
 
-    private static bool IsEvictionCandidate(VaultDatabase.AttachmentSyncRecord row, VaultDatabase db)
+    private static bool IsEvictionCandidate(
+        VaultDatabase.AttachmentSyncRecord row,
+        VaultDatabase db,
+        string activeBackend)
     {
         if (!IsSyncableFile(row)) return false;
         if (!string.Equals(row.LocalState, "present", StringComparison.Ordinal)) return false;
-        if (Blank(row.RemoteBackend) || Blank(row.RemoteObjectKey)) return false;
+        if (!MatchesActiveBackend(row.RemoteBackend, activeBackend) || Blank(row.RemoteObjectKey)) return false;
         if (Blank(row.Sha256)) return false;
         try
         {
@@ -642,6 +652,11 @@ public static class AttachmentFileSync
         localState is "present" or "dirty" or "local";
 
     private static bool Blank(string? value) => string.IsNullOrWhiteSpace(value);
+
+    private static bool MatchesActiveBackend(string? remoteBackend, string activeBackend) =>
+        !Blank(remoteBackend)
+        && !Blank(activeBackend)
+        && string.Equals(remoteBackend!.Trim(), activeBackend.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private static bool SameHash(string? lhs, string? rhs) =>
         !Blank(lhs) && !Blank(rhs) && string.Equals(lhs!.Trim(), rhs!.Trim(), StringComparison.OrdinalIgnoreCase);

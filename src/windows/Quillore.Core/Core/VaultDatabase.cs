@@ -2606,19 +2606,34 @@ WHERE zotero_key = $k";
         }
     }
 
-    public void MarkAttachmentMoved(string attachmentKey, BlobDescriptor descriptor, long nowMs)
+    public void MarkAttachmentMoved(string attachmentKey, BlobDescriptor descriptor, long nowMs) =>
+        MarkAttachmentMoved(attachmentKey, null, descriptor, nowMs);
+
+    public void MarkAttachmentMoved(string attachmentKey, string? backend, BlobDescriptor descriptor, long nowMs)
     {
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+            cmd.CommandText = backend is null
+                ? @"
 UPDATE attachments SET
     remote_object_key = $rk,
     remote_provider_id = COALESCE($rp, remote_provider_id),
     remote_etag = COALESCE($re, remote_etag),
     sync_state = 'dirty',
     updated_at = $t
+WHERE zotero_key = $k"
+                : @"
+UPDATE attachments SET
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = CASE WHEN LOWER(COALESCE(remote_backend, '')) = LOWER($rb) THEN COALESCE($rp, remote_provider_id) ELSE $rp END,
+    remote_etag = COALESCE($re, remote_etag),
+    sync_state = 'dirty',
+    updated_at = $t
 WHERE zotero_key = $k";
+            if (backend is not null)
+                cmd.Parameters.AddWithValue("$rb", backend);
             cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
             cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
@@ -2675,9 +2690,9 @@ WHERE zotero_key = $k";
             cmd.CommandText = @"
 UPDATE attachments SET
     local_state = 'present',
-    remote_backend = COALESCE(remote_backend, $rb),
-    remote_object_key = COALESCE(remote_object_key, $rk),
-    remote_provider_id = COALESCE(remote_provider_id, $rp),
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = $rp,
     remote_etag = COALESCE($re, remote_etag),
     sha256 = $sh,
     size_bytes = $sz,
