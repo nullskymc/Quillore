@@ -75,7 +75,7 @@ public enum VaultDoctor {
             checks.append(unknownDirectories(queue, vaultRoot: vaultRoot))
             if fix {
                 do {
-                    let store = try LibraryStore(vaultRoot: vaultRoot)
+                    let store = try LibraryStore.shared(vaultRoot: vaultRoot)
                     _ = try VaultProjector(vaultRoot: vaultRoot).project(store: store)
                 } catch {
                     checks.append(VaultDoctorCheck(name: "symlinks", status: .error, message: "投影失败：\(error)"))

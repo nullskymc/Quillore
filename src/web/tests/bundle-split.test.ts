@@ -4,6 +4,11 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
+import {
+  ALLOWED_RADIX_COMPONENTS,
+  extractRadixValueImports,
+  findUnallowlistedRadixImports,
+} from "../radix-css-prune.ts"
 import { MarkdownNoteDocument } from "../src/markdown/note-document.ts"
 
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -84,6 +89,15 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, an
     ["KaTeX styles", /KaTeX_Main|\.katex-display/],
     ["note editor styles", /\.lm-editor-host|\.notion-note/],
     ["Radix utility padding/margin classes", /\.rt-r-p-1\b|\.rt-r-m-1\b/],
+    ["unused Radix Select styles", /\.rt-SelectTrigger\b/],
+    ["unused Radix Switch styles", /\.rt-SwitchRoot\b/],
+    ["unused Radix DataList styles", /\.rt-DataListRoot\b/],
+    ["unused Radix Slider styles", /\.rt-SliderRoot\b/],
+    ["unused Radix TextArea styles", /\.rt-TextAreaRoot\b/],
+    ["unused Radix Progress styles", /\.rt-ProgressRoot\b/],
+    ["unused Radix Card styles", /\.rt-Card\b/],
+    ["unused Radix CheckboxCards styles", /\.rt-CheckboxCardsRoot\b/],
+    ["unused Radix Table styles", /\.rt-TableRoot\b/],
   ]
 
   for (const [label, pattern] of forbiddenCssPatterns) {
@@ -93,6 +107,69 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, an
       `Eager entry CSS in dist/index.html must exclude ${label}`,
     )
   }
+
+  const requiredRadixSelectors: Array<[string, RegExp]> = [
+    ["Radix Theme root", /\.radix-themes\b/],
+    ["Radix reset", /\.rt-reset\b/],
+    ["Radix Badge", /\.rt-Badge\b/],
+    ["Radix BaseButton", /\.rt-BaseButton\b/],
+    ["Radix Button", /\.rt-Button\b/],
+    ["Radix IconButton", /\.rt-IconButton\b/],
+    ["Radix SegmentedControl", /\.rt-SegmentedControlRoot\b/],
+    ["Radix Separator", /\.rt-Separator\b/],
+    ["Radix TextField", /\.rt-TextFieldRoot\b/],
+  ]
+
+  for (const [label, pattern] of requiredRadixSelectors) {
+    assert.equal(
+      pattern.test(eagerCss),
+      true,
+      `Eager entry CSS in dist/index.html must retain ${label}`,
+    )
+  }
+
+  const eagerJsBytes = scripts.reduce(
+    (sum, href) => sum + readFileSync(path.join(distDir, href.replace(/^\.\//, ""))).byteLength,
+    0,
+  )
+  const eagerCssBytes = stylesheets.reduce(
+    (sum, href) => sum + readFileSync(path.join(distDir, href.replace(/^\.\//, ""))).byteLength,
+    0,
+  )
+  const eagerTotalBytes = eagerJsBytes + eagerCssBytes
+
+  assert.ok(
+    eagerCssBytes <= 250 * 1024,
+    `Eager entry CSS (${(eagerCssBytes / 1024).toFixed(1)} KB) exceeded 250.0 KB budget`,
+  )
+  assert.ok(
+    eagerTotalBytes < 800 * 1024,
+    `Eager entry bundle (${(eagerTotalBytes / 1024).toFixed(1)} KB) exceeded 800.0 KB budget`,
+  )
+})
+
+test("all @radix-ui/themes imports across src/ and tests/ are allowlisted for CSS pruning", () => {
+  const violations = findUnallowlistedRadixImports(
+    [path.join(webRoot, "src"), path.join(webRoot, "tests")],
+    ALLOWED_RADIX_COMPONENTS,
+  )
+  assert.deepEqual(
+    violations,
+    [],
+    `Found @radix-ui/themes imports missing from RADIX_COMPONENT_CSS_PREFIXES in radix-css-prune.ts: ${violations
+      .map((v) => `${path.relative(webRoot, v.file)} (${v.component})`)
+      .join(", ")}`,
+  )
+})
+
+test("Radix import-sync check flags unallowlisted component imports and ignores type-only imports", () => {
+  const sample = `
+    import type { SelectProps } from "@radix-ui/themes"
+    import { Button, Select, Dialog as RadixDialog, type IconButtonProps } from "@radix-ui/themes"
+  `
+  const imported = extractRadixValueImports(sample, "sample.tsx")
+  const unallowlisted = imported.filter((name) => !ALLOWED_RADIX_COMPONENTS.has(name))
+  assert.deepEqual(unallowlisted, ["Select", "Dialog"])
 })
 
 test("build emits split Reader and NotionNoteEditor chunks with woff2-only KaTeX fonts", () => {

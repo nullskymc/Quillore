@@ -343,9 +343,15 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
       <header className="studio-topbar">
         <div className="studio-top-left">
           {item ? (
-            <span className="studio-standalone-title" title={item.title}>
-              {shortTitle}
-            </span>
+            standalone && Boolean(activePdf) ? (
+              <h1 className="studio-standalone-title" title={item.title}>
+                {shortTitle}
+              </h1>
+            ) : (
+              <span className="studio-standalone-title" title={item.title}>
+                {shortTitle}
+              </span>
+            )
           ) : null}
 
           {pdfAttachments.length > 1 && activePdf ? (
