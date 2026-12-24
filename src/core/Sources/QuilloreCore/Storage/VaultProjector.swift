@@ -65,21 +65,24 @@ public struct VaultProjector: Sendable {
         store: LibraryStore,
         itemKeys: Set<String>? = nil,
         trash: [VaultTrashRequest] = [],
-        noteConflicts: [VaultNoteConflictFile] = []
+        noteConflicts: [VaultNoteConflictFile] = [],
+        reconcileSymlinks: Bool = true
     ) throws -> VaultProjectionReport {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
         var report = VaultProjectionReport()
         try ensureDirectory(layout.libraryDirectoryURL)
-        try ensureDirectory(layout.collectionsDirectoryURL)
+        if reconcileSymlinks {
+            try ensureDirectory(layout.collectionsDirectoryURL)
+        }
         for request in trash {
             if let moved = try moveToTrash(request) {
                 report.trashed.append(moved)
             }
         }
         let keys = try itemKeys ?? allItemKeys(store)
-        var itemDirectories = keys.isEmpty ? [:] : try indexItemDirectories()
+        var itemDirectories: [String: URL]? = nil
         for key in keys.sorted() {
             try projectItem(
                 key,
@@ -89,9 +92,11 @@ public struct VaultProjector: Sendable {
                 report: &report
             )
         }
-        let links = try reconcileSymlinks(store)
-        report.symlinksAdded = links.added
-        report.symlinksRemoved = links.removed
+        if reconcileSymlinks {
+            let links = try reconcileCollectionSymlinks(store)
+            report.symlinksAdded = links.added
+            report.symlinksRemoved = links.removed
+        }
         return report
     }
 
@@ -106,53 +111,60 @@ public struct VaultProjector: Sendable {
     private func projectItem(
         _ key: String,
         store: LibraryStore,
-        itemDirectories: inout [String: URL],
+        itemDirectories: inout [String: URL]?,
         noteConflicts: [VaultNoteConflictFile],
         report: inout VaultProjectionReport
     ) throws {
-        guard let item = try loadItem(key, store: store) else { return }
+        guard let snapshot = try loadItemSnapshot(key, store: store) else { return }
+        let item = snapshot.head
         let desiredRelative = VaultPath.libraryFolderRelativePath(
             year: item.year,
             firstAuthorLastName: item.author,
             title: item.title,
             zoteroKey: key
         )
-        let desiredName = (desiredRelative as NSString).lastPathComponent
-        let disk = itemDirectories[key]
         let desiredURL = try layout.url(relativePath: desiredRelative)
+        let disk = try resolveItemDirectory(
+            key: key,
+            recordedRelativePath: item.folderRelativePath,
+            desiredURL: desiredURL,
+            itemDirectories: &itemDirectories
+        )
+        var pathsUpdated = false
         if let disk, disk.standardizedFileURL.storagePath != desiredURL.standardizedFileURL.storagePath {
             try ensureDirectory(desiredURL.deletingLastPathComponent())
             if !fileManager.fileExists(atPath: desiredURL.storagePath) {
                 try fileManager.moveItem(at: disk, to: desiredURL)
-                itemDirectories[key] = desiredURL
+                itemDirectories?[key] = desiredURL
                 let from = "library/" + disk.lastPathComponent
                 try updateFolderPaths(store: store, itemKey: key, from: from, to: desiredRelative)
+                pathsUpdated = true
                 report.renamed.append("\(from) -> \(desiredRelative)")
             }
         } else if disk == nil {
             try ensureDirectory(desiredURL)
-            itemDirectories[key] = desiredURL
+            itemDirectories?[key] = desiredURL
         }
         if item.folderRelativePath != desiredRelative {
             try updateFolderPaths(store: store, itemKey: key, from: item.folderRelativePath, to: desiredRelative)
+            pathsUpdated = true
         }
 
-        let meta = try store.database.read { db in
-            try StableJSON.data(from: LibraryStore.metaObject(db, itemKey: key), pretty: true)
+        let meta: Data
+        if pathsUpdated {
+            meta = try store.database.read { db in
+                try StableJSON.data(from: LibraryStore.metaObject(db, itemKey: key), pretty: true)
+            }
+        } else {
+            meta = snapshot.meta
         }
         if try writeIfChanged(meta, to: desiredURL.appendingPathComponent("meta.json")) {
             report.filesWritten.append(desiredRelative + "/meta.json")
         }
-        let notes = try store.database.read { db -> Data in
-            let stored = try LibraryStore.storedNotes(db, itemKey: key)
-            let text = NoteText.notesFile(notes: stored.map { ($0.key, $0.markdown) })
-            return Data(text.utf8)
-        }
-        if try writeIfChanged(notes, to: desiredURL.appendingPathComponent("notes.md")) {
+        if try writeIfChanged(snapshot.notes, to: desiredURL.appendingPathComponent("notes.md")) {
             report.filesWritten.append(desiredRelative + "/notes.md")
         }
-        let annotations = try annotationData(store: store, itemKey: key)
-        if try writeIfChanged(annotations, to: desiredURL.appendingPathComponent("annotations.json")) {
+        if try writeIfChanged(snapshot.annotations, to: desiredURL.appendingPathComponent("annotations.json")) {
             report.filesWritten.append(desiredRelative + "/annotations.json")
         }
         for conflict in noteConflicts {
@@ -163,14 +175,21 @@ public struct VaultProjector: Sendable {
         }
     }
 
-    private struct ItemHead {
+    private struct ItemHead: Sendable {
         var title: String
         var year: Int?
         var author: String?
         var folderRelativePath: String
     }
 
-    private func loadItem(_ key: String, store: LibraryStore) throws -> ItemHead? {
+    private struct ProjectedItemSnapshot: Sendable {
+        var head: ItemHead
+        var meta: Data
+        var notes: Data
+        var annotations: Data
+    }
+
+    private func loadItemSnapshot(_ key: String, store: LibraryStore) throws -> ProjectedItemSnapshot? {
         try store.database.read { db in
             guard let row = try Row.fetchOne(
                 db,
@@ -182,13 +201,50 @@ public struct VaultProjector: Sendable {
             let creators = LibraryCreator.parse(row["creators_json"])
             let author = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
             let year: Int? = row["year"]
-            return ItemHead(
+            let head = ItemHead(
                 title: row["title"],
                 year: year,
                 author: author,
                 folderRelativePath: row["folder_rel_path"]
             )
+            let meta = try StableJSON.data(from: LibraryStore.metaObject(db, itemKey: key), pretty: true)
+            let stored = try LibraryStore.storedNotes(db, itemKey: key)
+            let notesText = NoteText.notesFile(notes: stored.map { ($0.key, $0.markdown) })
+            let notes = Data(notesText.utf8)
+            let annotations = try Self.annotationData(db, itemKey: key)
+            return ProjectedItemSnapshot(
+                head: head,
+                meta: meta,
+                notes: notes,
+                annotations: annotations
+            )
         }
+    }
+
+    private func resolveItemDirectory(
+        key: String,
+        recordedRelativePath: String,
+        desiredURL: URL,
+        itemDirectories: inout [String: URL]?
+    ) throws -> URL? {
+        if recordedRelativePath.hasPrefix("library/"),
+           let recordedURL = try? layout.url(relativePath: recordedRelativePath),
+           recordedURL.deletingLastPathComponent().standardizedFileURL.storagePath == layout.libraryDirectoryURL.standardizedFileURL.storagePath,
+           isExistingDirectory(recordedURL) {
+            return recordedURL
+        }
+        if isExistingDirectory(desiredURL) {
+            return desiredURL
+        }
+        if itemDirectories == nil {
+            itemDirectories = try indexItemDirectories()
+        }
+        return itemDirectories?[key]
+    }
+
+    private func isExistingDirectory(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: url.storagePath, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
     private func indexItemDirectories() throws -> [String: URL] {
@@ -242,43 +298,41 @@ public struct VaultProjector: Sendable {
         }
     }
 
-    private func annotationData(store: LibraryStore, itemKey: String) throws -> Data {
-        let objects: [[String: Any]] = try store.database.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index
-                FROM annotations WHERE parent_item_key = ? ORDER BY zotero_key
-                """,
-                arguments: [itemKey]
-            )
-            return rows.map { row in
-                let positionText: String = row["position_json"]
-                var position: Any = (try? StableJSON.object(from: positionText)) ?? positionText
-                var pageLabel: String?
-                if var object = position as? [String: Any], let label = object.removeValue(forKey: "pageLabel") as? String {
-                    pageLabel = label
-                    position = object
-                }
-                let text: String? = row["text"]
-                let comment: String? = row["comment"]
-                let sort: String? = row["sort_index"]
-                let page: Int = row["page_index"]
-                var record: [String: Any] = [
-                    "color": row["color"] as String,
-                    "comment": StableJSON.value(comment),
-                    "key": row["zotero_key"] as String,
-                    "pageIndex": page,
-                    "position": position,
-                    "sortIndex": StableJSON.value(sort),
-                    "text": StableJSON.value(text),
-                    "type": row["annotation_type"] as String,
-                ]
-                if let pageLabel, !pageLabel.isEmpty {
-                    record["pageLabel"] = pageLabel
-                }
-                return record
+    private static func annotationData(_ db: Database, itemKey: String) throws -> Data {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index
+            FROM annotations WHERE parent_item_key = ? ORDER BY zotero_key
+            """,
+            arguments: [itemKey]
+        )
+        let objects: [[String: Any]] = rows.map { row in
+            let positionText: String = row["position_json"]
+            var position: Any = (try? StableJSON.object(from: positionText)) ?? positionText
+            var pageLabel: String?
+            if var object = position as? [String: Any], let label = object.removeValue(forKey: "pageLabel") as? String {
+                pageLabel = label
+                position = object
             }
+            let text: String? = row["text"]
+            let comment: String? = row["comment"]
+            let sort: String? = row["sort_index"]
+            let page: Int = row["page_index"]
+            var record: [String: Any] = [
+                "color": row["color"] as String,
+                "comment": StableJSON.value(comment),
+                "key": row["zotero_key"] as String,
+                "pageIndex": page,
+                "position": position,
+                "sortIndex": StableJSON.value(sort),
+                "text": StableJSON.value(text),
+                "type": row["annotation_type"] as String,
+            ]
+            if let pageLabel, !pageLabel.isEmpty {
+                record["pageLabel"] = pageLabel
+            }
+            return record
         }
         return try StableJSON.data(from: objects, pretty: true)
     }
@@ -300,33 +354,9 @@ public struct VaultProjector: Sendable {
         return ".quillore/trash/" + destination.lastPathComponent
     }
 
-    private struct LinkDelta {
-        var added: Int
-        var removed: Int
-    }
-
-    private func reconcileSymlinks(_ store: LibraryStore) throws -> LinkDelta {
+    private func reconcileCollectionSymlinks(_ store: LibraryStore) throws -> VaultLayout.SymlinkDiffResult {
         let desired = try desiredSymlinks(store)
-        var existing: [String: String] = [:]
-        try collectSymlinks(at: layout.collectionsDirectoryURL, relative: "collections", into: &existing)
-        var added = 0
-        var removed = 0
-        for (path, target) in existing where desired[path] != target {
-            let url = try layout.url(relativePath: path)
-            try fileManager.removeItem(at: url)
-            removed += 1
-        }
-        for (path, target) in desired where existing[path] != target {
-            let url = try layout.url(relativePath: path)
-            try ensureDirectory(url.deletingLastPathComponent())
-            if (try? fileManager.destinationOfSymbolicLink(atPath: url.storagePath)) != nil {
-                try fileManager.removeItem(at: url)
-            }
-            try fileManager.createSymbolicLink(atPath: url.storagePath, withDestinationPath: target)
-            added += 1
-        }
-        try removeEmptyCollectionDirectories()
-        return LinkDelta(added: added, removed: removed)
+        return try layout.reconcileCollectionSymlinks(desired: desired)
     }
 
     /// Vault-relative link path → relative symlink target.
@@ -433,48 +463,6 @@ public struct VaultProjector: Sendable {
                 return candidate
             }
             n += 1
-        }
-    }
-
-    private func collectSymlinks(at url: URL, relative: String, into result: inout [String: String]) throws {
-        guard fileManager.fileExists(atPath: url.storagePath) else { return }
-        let children = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        for child in children {
-            let rel = relative.isEmpty ? child.lastPathComponent : relative + "/" + child.lastPathComponent
-            if let target = try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath) {
-                result[rel] = target
-                continue
-            }
-            var isDirectory: ObjCBool = false
-            if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
-                try collectSymlinks(at: child, relative: rel, into: &result)
-            }
-        }
-    }
-
-    private func removeEmptyCollectionDirectories() throws {
-        let root = layout.collectionsDirectoryURL
-        guard fileManager.fileExists(atPath: root.storagePath) else { return }
-        try removeEmpty(root, preserving: root)
-    }
-
-    private func removeEmpty(_ url: URL, preserving root: URL) throws {
-        let children = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        for child in children {
-            if (try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath)) != nil {
-                continue
-            }
-            var isDirectory: ObjCBool = false
-            if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
-                try removeEmpty(child, preserving: root)
-            }
-        }
-        if url.standardizedFileURL.storagePath == root.standardizedFileURL.storagePath {
-            return
-        }
-        let remaining = try fileManager.contentsOfDirectory(atPath: url.storagePath)
-        if remaining.isEmpty {
-            try fileManager.removeItem(at: url)
         }
     }
 

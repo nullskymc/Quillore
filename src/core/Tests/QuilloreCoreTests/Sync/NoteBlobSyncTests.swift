@@ -154,6 +154,95 @@ struct NoteBlobSyncTests {
         #expect(try storeB.storedNotes(itemKey: "ITEM0002").isEmpty)
     }
 
+    @Test func batchedSQLiteReadUsesConstantTransactionsRegardlessOfItemCount() async throws {
+        let blobDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-note-batch-\(UUID().uuidString)", isDirectory: true)
+        let vault = try makeVault()
+        defer {
+            try? FileManager.default.removeItem(at: blobDir)
+            try? FileManager.default.removeItem(at: vault)
+        }
+        let blobStore = try LocalBlobStore(directory: blobDir)
+        let store = try LibraryStore(vaultRoot: vault)
+
+        let itemCount = 25
+        for i in 1...itemCount {
+            let key = String(format: "ITEM%04d", i)
+            try insertItem(store, key: key, title: "Paper \(i)")
+            if i % 2 == 0 {
+                try insertNote(store, itemKey: key, noteKey: String(format: "NOTE%04d", i), markdown: "Note \(i)", updatedAt: Int64(i))
+            }
+        }
+        _ = try await NoteBlobSync.run(vaultRoot: vault, store: blobStore, dryRun: false)
+
+        final class ReadCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+        }
+
+        let counter = ReadCounter()
+        let targetPath = store.database.path.standardizedFileURL
+        DatabaseStore.setReadObserver { url in
+            if url.standardizedFileURL == targetPath {
+                counter.increment()
+            }
+        }
+        defer { DatabaseStore.setReadObserver(nil) }
+
+        let idle = try await NoteBlobSync.run(vaultRoot: vault, store: blobStore, dryRun: false)
+        #expect(!idle.didMutate)
+        // Only loadItems + loadSyncRows + allStoredNotesByItemKey = 3 reads (not 2 + 25 = 27).
+        #expect(counter.value == 3)
+    }
+
+    @Test func boundedConcurrencyDeterministicOrderingAndFailureIsolation() async throws {
+        let blobDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-note-conc-\(UUID().uuidString)", isDirectory: true)
+        let vaultA = try makeVault()
+        let vaultB = try makeVault()
+        defer {
+            try? FileManager.default.removeItem(at: blobDir)
+            try? FileManager.default.removeItem(at: vaultA)
+            try? FileManager.default.removeItem(at: vaultB)
+        }
+        let baseStore = try LocalBlobStore(directory: blobDir)
+        let storeA = try LibraryStore(vaultRoot: vaultA)
+        let storeB = try LibraryStore(vaultRoot: vaultB)
+
+        let keys = (1...10).map { String(format: "ITEM%04d", $0) }
+        for (idx, key) in keys.enumerated() {
+            try insertItem(storeA, key: key, title: "Paper \(idx)")
+            try insertItem(storeB, key: key, title: "Paper \(idx)")
+            try insertNote(storeA, itemKey: key, noteKey: String(format: "NOTE%04d", idx + 1), markdown: "# Note \(key)", updatedAt: Int64(idx + 1))
+        }
+
+        // Upload all 10 notes from A
+        let uploadReport = try await NoteBlobSync.run(vaultRoot: vaultA, store: baseStore, dryRun: false)
+        #expect(uploadReport.uploaded == 10)
+
+        // Download on B through a concurrency-tracking store that injects a failure on ITEM0005.
+        let tracked = ConcurrencyTrackingNoteBlobStore(base: baseStore, delayNanoseconds: 35_000_000, failItemKey: "ITEM0005")
+        let downReport = try await NoteBlobSync.run(vaultRoot: vaultB, store: tracked, dryRun: false)
+
+        #expect(downReport.downloaded == 9)
+        #expect(downReport.failed.count == 1)
+        #expect(downReport.failed[0].itemKey == "ITEM0005")
+        let expectedChanged = keys.filter { $0 != "ITEM0005" }
+        #expect(downReport.changedItemKeys == expectedChanged)
+        #expect(tracked.peakConcurrency > 1)
+        #expect(tracked.peakConcurrency <= NoteBlobSync.maxConcurrentTransfers)
+    }
+
     private func makeVault() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("quillore-note-sync-\(UUID().uuidString)", isDirectory: true)
@@ -199,5 +288,70 @@ struct NoteBlobSyncTests {
         try store.database.write { db in
             try db.execute(sql: "UPDATE items SET folder_rel_path = ? WHERE zotero_key = ?", arguments: [to, itemKey])
         }
+    }
+}
+
+private final class ConcurrencyTrackingNoteBlobStore: BlobStore, @unchecked Sendable {
+    let base: LocalBlobStore
+    let delayNanoseconds: UInt64
+    let failItemKey: String?
+    private let lock = NSLock()
+    private var inFlight = 0
+    private var maxInFlight = 0
+
+    init(base: LocalBlobStore, delayNanoseconds: UInt64, failItemKey: String? = nil) {
+        self.base = base
+        self.delayNanoseconds = delayNanoseconds
+        self.failItemKey = failItemKey
+    }
+
+    var backendKind: String { base.backendKind }
+    func healthCheck() async throws { try await base.healthCheck() }
+    func stat(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
+        try await base.stat(objectKey: objectKey, providerId: providerId)
+    }
+    func put(localURL: URL, objectKey: String, contentType: String, sha256: String, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        try await base.put(localURL: localURL, objectKey: objectKey, contentType: contentType, sha256: sha256, onProgress: onProgress)
+    }
+    func get(objectKey: String, providerId: String?, to localURL: URL, onProgress: (@Sendable (BlobTransferProgress) -> Void)?) async throws -> BlobDescriptor {
+        enter()
+        defer { leave() }
+        if delayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayNanoseconds)
+        }
+        if let failItemKey, objectKey.contains("[\(failItemKey)]") {
+            throw BlobStoreError.io("injected failure for \(failItemKey)")
+        }
+        return try await base.get(objectKey: objectKey, providerId: providerId, to: localURL, onProgress: onProgress)
+    }
+    func move(from oldKey: String, providerId: String?, to newKey: String) async throws -> BlobDescriptor {
+        try await base.move(from: oldKey, providerId: providerId, to: newKey)
+    }
+    func delete(objectKey: String, providerId: String?) async throws {
+        try await base.delete(objectKey: objectKey, providerId: providerId)
+    }
+    func list(prefix: String) async throws -> [BlobDescriptor] {
+        try await base.list(prefix: prefix)
+    }
+
+    var peakConcurrency: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxInFlight
+    }
+
+    private func enter() {
+        lock.lock()
+        inFlight += 1
+        if inFlight > maxInFlight {
+            maxInFlight = inFlight
+        }
+        lock.unlock()
+    }
+
+    private func leave() {
+        lock.lock()
+        inFlight -= 1
+        lock.unlock()
     }
 }

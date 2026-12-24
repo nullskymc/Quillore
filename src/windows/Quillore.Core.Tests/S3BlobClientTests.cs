@@ -133,4 +133,129 @@ public sealed class S3BlobClientTests : IDisposable
         Assert.NotNull(requestedUri);
         Assert.Contains("/my-bucket/", requestedUri!.AbsolutePath);
     }
+
+    [Fact]
+    public async Task S3Operations_PrependKeyPrefix_AndSetSha256Header()
+    {
+        var requests = new List<(string Method, string Path, string? MetaSha, string? CopySource)>();
+        var localFile = Path.Combine(_tempDir, "doc.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.4\ns3 payload\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            var metaSha = req.Headers.TryGetValues("x-amz-meta-sha256", out var ms) ? ms.FirstOrDefault() : null;
+            var copySrc = req.Headers.TryGetValues("x-amz-copy-source", out var cs) ? cs.FirstOrDefault() : null;
+            requests.Add((req.Method.Method, req.RequestUri!.AbsolutePath, metaSha, copySrc));
+
+            if (req.Method == HttpMethod.Head)
+            {
+                var headResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                headResp.Content.Headers.ContentLength = payload.Length;
+                headResp.Headers.TryAddWithoutValidation("ETag", "\"etag-1\"");
+                headResp.Headers.TryAddWithoutValidation("x-amz-meta-sha256", sha);
+                return Task.FromResult(headResp);
+            }
+
+            if (req.Method == HttpMethod.Get)
+            {
+                var getResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                };
+                getResp.Headers.TryAddWithoutValidation("ETag", "\"etag-1\"");
+                getResp.Headers.TryAddWithoutValidation("x-amz-meta-sha256", sha);
+                return Task.FromResult(getResp);
+            }
+
+            if (req.Method == HttpMethod.Put)
+            {
+                var putResp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<CopyObjectResult><ETag>\"etag-2\"</ETag></CopyObjectResult>", Encoding.UTF8, "application/xml"),
+                };
+                putResp.Headers.TryAddWithoutValidation("ETag", "\"etag-1\"");
+                return Task.FromResult(putResp);
+            }
+
+            if (req.Method == HttpMethod.Delete)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new S3BlobClient(http);
+        const string prefix = "vault-prod/";
+
+        var putDesc = await client.PutObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/A/doc.pdf",
+            localFile, "application/pdf", sha, "ak", "sk", prefix);
+        Assert.Equal("etag-1", putDesc.Etag);
+        Assert.Equal(sha, putDesc.Sha256);
+
+        var headDesc = await client.HeadObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/A/doc.pdf",
+            "ak", "sk", prefix);
+        Assert.NotNull(headDesc);
+        Assert.Equal(payload.Length, headDesc!.SizeBytes);
+
+        var destPath = Path.Combine(_tempDir, "downloaded.pdf");
+        var getDesc = await client.GetObjectToFileAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/A/doc.pdf",
+            "ak", "sk", destPath, prefix, expectedSha256: sha);
+        Assert.Equal(sha, getDesc.Sha256);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(destPath));
+
+        var movedDesc = await client.MoveObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/A/doc.pdf", "library/B/doc2.pdf",
+            "ak", "sk", prefix);
+        Assert.Equal("library/B/doc2.pdf", movedDesc.ObjectKey);
+
+        await client.DeleteObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/B/doc2.pdf",
+            "ak", "sk", prefix);
+
+        Assert.Contains(requests, r => r.Method == "PUT" && r.Path == "/my-bucket/vault-prod/library/A/doc.pdf" && r.MetaSha == sha);
+        Assert.Contains(requests, r => r.Method == "HEAD" && r.Path == "/my-bucket/vault-prod/library/A/doc.pdf");
+        Assert.Contains(requests, r => r.Method == "GET" && r.Path == "/my-bucket/vault-prod/library/A/doc.pdf");
+        Assert.Contains(requests, r => r.Method == "PUT" && r.Path == "/my-bucket/vault-prod/library/B/doc2.pdf" && r.CopySource == "/my-bucket/vault-prod/library/A/doc.pdf");
+        Assert.Contains(requests, r => r.Method == "DELETE" && r.Path == "/my-bucket/vault-prod/library/A/doc.pdf");
+        Assert.Contains(requests, r => r.Method == "DELETE" && r.Path == "/my-bucket/vault-prod/library/B/doc2.pdf");
+    }
+
+    [Fact]
+    public async Task LocalBlobBackend_SupportsPutStatGetMoveAndDelete()
+    {
+        var blobRoot = Path.Combine(_tempDir, "local-blobs");
+        var srcFile = Path.Combine(_tempDir, "src.pdf");
+        var payload = Encoding.UTF8.GetBytes("local-blob-payload");
+        await File.WriteAllBytesAsync(srcFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var client = new S3BlobClient();
+
+        var putDesc = await client.PutToLocalAsync(blobRoot, "library/ITEM1/src.pdf", srcFile, sha);
+        Assert.Equal(sha, putDesc.Sha256);
+
+        var statDesc = await client.StatLocalAsync(blobRoot, "library/ITEM1/src.pdf");
+        Assert.NotNull(statDesc);
+        Assert.Equal(payload.Length, statDesc!.SizeBytes);
+
+        var movedDesc = await client.MoveLocalAsync(blobRoot, "library/ITEM1/src.pdf", "library/ITEM1/renamed.pdf");
+        Assert.Equal("library/ITEM1/renamed.pdf", movedDesc.ObjectKey);
+        Assert.Null(await client.StatLocalAsync(blobRoot, "library/ITEM1/src.pdf"));
+
+        var downloadedPath = Path.Combine(_tempDir, "dl.pdf");
+        await client.GetFromLocalToFileAsync(blobRoot, "library/ITEM1/renamed.pdf", downloadedPath, expectedSha256: sha);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(downloadedPath));
+
+        await client.DeleteFromLocalAsync(blobRoot, "library/ITEM1/renamed.pdf");
+        Assert.Null(await client.StatLocalAsync(blobRoot, "library/ITEM1/renamed.pdf"));
+    }
 }

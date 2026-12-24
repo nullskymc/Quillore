@@ -55,7 +55,7 @@
   padding: 8px;
   border-radius: var(--radius-4);
   background: var(--raised);
-  box-shadow: var(--shadow-raised), 0 12px 28px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--shadow-popover);
 }
 .edit-field {
   width: 100%;
@@ -111,7 +111,7 @@
   padding: 8px 8px 8px 14px;
   border-radius: var(--radius-4);
   background: var(--raised);
-  box-shadow: var(--shadow-raised), 0 10px 28px rgba(0, 0, 0, 0.14);
+  box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 13px;
 }
@@ -130,8 +130,3 @@
   color: var(--text-3);
 }
 .edit-toast-close:hover { color: var(--text); }
-
-@media (prefers-color-scheme: dark) {
-  .edit-pop { box-shadow: var(--shadow-raised), 0 12px 28px rgba(0, 0, 0, 0.45); }
-  .edit-toast { box-shadow: var(--shadow-raised), 0 10px 28px rgba(0, 0, 0, 0.45); }
-}
