@@ -3304,19 +3304,45 @@ a.wiki-link:hover {
   align-items: flex-end;
   gap: 8px;
 }
+.ingest-pill-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 2px;
+  border-radius: var(--radius-pill);
+  background: var(--raised-strong);
+  box-shadow: var(--shadow-popover);
+  max-width: min(320px, calc(100vw - 36px));
+}
 .ingest-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 12px;
+  height: 28px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: var(--raised-strong);
+  background: transparent;
   color: var(--text);
   font-size: 12px;
   font-weight: 550;
-  box-shadow: var(--shadow-popover);
+  min-width: 0;
   max-width: 280px;
+}
+.ingest-pill:hover {
+  background: var(--hover);
+}
+.ingest-pill-dismiss {
+  flex: none;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+}
+.ingest-pill-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 .ingest-pill-text {
   overflow: hidden;

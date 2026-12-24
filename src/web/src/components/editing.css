@@ -120,6 +120,22 @@
   white-space: nowrap;
 }
 .edit-toast .text-btn { flex: none; white-space: nowrap; }
+.edit-toast-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.edit-toast-kbd {
+  flex-shrink: 0;
+  font-family: var(--sans);
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-3);
+  padding: 1px 5px;
+  border-radius: var(--radius-1);
+  border: 1px solid var(--hairline);
+  background: var(--well);
+}
 .edit-toast-close {
   flex: none;
   min-width: var(--target-min, 24px);
