@@ -188,7 +188,7 @@ namespace Quillore.Cli.Launcher
                 },
             };
 
-            uint length = (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            uint length = (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
             if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ref info, length))
             {
                 CloseHandle(handle);
