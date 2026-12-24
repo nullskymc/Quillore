@@ -119,11 +119,13 @@ public static class PdfTextExtractor
             foreach (var raw in lines)
             {
                 var line = raw.Trim();
-                if (line.Length is < 3 or > 80) continue;
+                if (line.Length is < 2 or > 80) continue;
                 if (line.EndsWith('.') && !char.IsDigit(line[0])) continue;
 
                 bool isMajor = MajorHeadingNames.Contains(line.TrimEnd(':'));
-                bool isNumbered = NumberedHeadingRegex.IsMatch(line) && !line.Contains("http", StringComparison.OrdinalIgnoreCase);
+                bool isNumbered = line.Length >= 3
+                    && NumberedHeadingRegex.IsMatch(line)
+                    && !line.Contains("http", StringComparison.OrdinalIgnoreCase);
                 if (!isMajor && !isNumbered) continue;
                 if (!seen.Add(line)) continue;
 

@@ -3,7 +3,7 @@ import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
-import { CloudIcon, SyncIcon } from "../Icons"
+import { CloudIcon, EyeIcon, EyeSlashIcon, SyncIcon } from "../Icons"
 import {
   Disclosure,
   FactRow,
@@ -46,7 +46,7 @@ export function AccountSection({
   onError: (message: string) => void
   error: string
 }) {
-  const [busy, setBusy] = useState<"login" | "logout" | "sync" | "savePg" | "testPg" | "saveClient" | "clearClient" | null>(null)
+  const [busy, setBusy] = useState<"login" | "logout" | "sync" | "savePg" | "testPg" | "saveClient" | "clearClient" | "adoptLegacy" | "ignoreLegacy" | null>(null)
   const [waiting, setWaiting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
@@ -55,6 +55,8 @@ export function AccountSection({
   const [pgToken, setPgToken] = useState("")
   const [clearPgToken, setClearPgToken] = useState(false)
   const [proxyURL, setProxyURL] = useState(blob.proxyURL ?? "")
+  const [proxyDirty, setProxyDirty] = useState(false)
+  const [revealProxy, setRevealProxy] = useState(false)
   const [pgTestMsg, setPgTestMsg] = useState("")
 
   // Advanced custom OAuth client fields
@@ -69,12 +71,14 @@ export function AccountSection({
 
   useEffect(() => {
     setProxyURL(blob.proxyURL ?? "")
+    setProxyDirty(false)
   }, [blob.proxyURL])
 
   const signedIn = drive.state === "signedIn"
   const customClient = drive.clientMode === "custom"
   const syncing = syncStatus.value.state === "syncing"
-  const activeSyncEndpoint = blob.postgresSyncURL?.trim() || DEFAULT_PG_SYNC_URL
+  const activeSyncEndpoint = blob.postgresSyncURL?.trim() || ""
+  const pendingLegacyEndpoint = blob.pendingLegacyPostgresSyncURL?.trim() || ""
   const displayName = drive.displayName?.trim() || drive.email?.trim() || t("accountConnectedFallback")
   const subtitle = drive.displayName?.trim() && drive.email?.trim() ? drive.email.trim() : t("accountSignedInDesc")
 
@@ -170,10 +174,12 @@ export function AccountSection({
         postgresSyncURL: pgURL.trim() || null,
         postgresSyncToken: pgToken.trim() || null,
         clearPostgresToken: clearPgToken,
-        ...(blob.proxyURL !== undefined ? { proxyURL: proxyURL.trim() } : {}),
+        ...(blob.proxyURL !== undefined && proxyDirty ? { proxyURL: proxyURL.trim() } : {}),
       })) as BlobSettings
       setPgToken("")
       setClearPgToken(false)
+      setProxyDirty(false)
+      setRevealProxy(false)
       onBlobReload(next)
       setPgTestMsg(t("configSynced"))
     } catch (reason) {
@@ -200,6 +206,48 @@ export function AccountSection({
       setPgTestMsg(`OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`)
     } catch (reason) {
       setErrorSource("pg")
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function adoptLegacyEndpoint() {
+    if (locked || busy || !pendingLegacyEndpoint) return
+    setBusy("adoptLegacy")
+    setPgTestMsg("")
+    onError("")
+    try {
+      const next = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: blob.activeBlobBackend || "none",
+        cachePolicy: blob.cachePolicy || "on_demand",
+        maxCacheGB: blob.maxCacheGB ?? null,
+        localBlobPath: blob.localBlobPath ?? "",
+        postgresSyncURL: pendingLegacyEndpoint,
+      })) as BlobSettings
+      onBlobReload(next)
+      setPgTestMsg(t("configSynced"))
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function ignoreLegacyEndpoint() {
+    if (locked || busy || !pendingLegacyEndpoint) return
+    setBusy("ignoreLegacy")
+    onError("")
+    try {
+      const next = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: blob.activeBlobBackend || "none",
+        cachePolicy: blob.cachePolicy || "on_demand",
+        maxCacheGB: blob.maxCacheGB ?? null,
+        localBlobPath: blob.localBlobPath ?? "",
+        dismissLegacyPostgresSyncURL: true,
+      })) as BlobSettings
+      onBlobReload(next)
+    } catch (reason) {
       onError(presentError(reason))
     } finally {
       setBusy(null)
@@ -298,16 +346,54 @@ export function AccountSection({
 
       {waiting ? <InlineBanner tone="info">{t("driveAuthorizeInBrowser")}</InlineBanner> : null}
       {drive.reloginRequired ? <InlineBanner tone="warn">{t("driveReloginRequired")}</InlineBanner> : null}
+      {pendingLegacyEndpoint ? (
+        <InlineBanner tone="warn">
+          <div>
+            <strong>{t("pgSyncLegacyPromptTitle")}</strong>: <code className="mono">{pendingLegacyEndpoint}</code>
+            <p className="s-row-desc s-mt-xs s-mb-sm">{t("pgSyncLegacyPromptDesc")}</p>
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void adoptLegacyEndpoint()}
+              >
+                {t("pgSyncLegacyAdoptBtn")}
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void ignoreLegacyEndpoint()}
+              >
+                {t("pgSyncLegacyIgnoreBtn")}
+              </button>
+            </div>
+          </div>
+        </InlineBanner>
+      ) : null}
       {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
 
       <SettingsGroup title={t("accountSyncOverviewTitle")}>
         <div className="s-card">
           <SettingRow
             title={t("pgSyncTitle")}
-            description={signedIn ? activeSyncEndpoint : t("accountMetaSyncSignedOut")}
+            description={
+              activeSyncEndpoint
+                ? activeSyncEndpoint
+                : signedIn
+                  ? t("pgSyncNotConfigured")
+                  : t("accountMetaSyncSignedOut")
+            }
           >
-            <StatusPill tone={signedIn || blob.postgresTokenConfigured ? "ok" : "neutral"} dot>
-              {signedIn ? t("pgSyncUsingGoogleShort") : blob.postgresTokenConfigured ? "Token" : t("inactive")}
+            <StatusPill tone={activeSyncEndpoint && (signedIn || blob.postgresTokenConfigured) ? "ok" : "neutral"} dot>
+              {!activeSyncEndpoint
+                ? t("inactive")
+                : signedIn
+                  ? t("pgSyncUsingGoogleShort")
+                  : blob.postgresTokenConfigured
+                    ? "Token"
+                    : t("inactive")}
             </StatusPill>
           </SettingRow>
           <SettingRow
@@ -408,18 +494,33 @@ export function AccountSection({
             describedBy={error && errorSource !== "client" ? errorId : undefined}
           >
             {(controlProps) => (
-              <input
-                {...controlProps}
-                className="s-input mono"
-                value={proxyURL}
-                placeholder={t("proxyUrlPlaceholder")}
-                disabled={locked || busy !== null}
-                spellcheck={false}
-                onInput={(event) => {
-                  setPgTestMsg("")
-                  setProxyURL((event.currentTarget as HTMLInputElement).value)
-                }}
-              />
+              <div className="s-input-row">
+                <input
+                  {...controlProps}
+                  type={revealProxy ? "text" : "password"}
+                  className="s-input mono"
+                  value={proxyURL}
+                  autoComplete="off"
+                  placeholder={t("proxyUrlPlaceholder")}
+                  disabled={locked || busy !== null}
+                  spellcheck={false}
+                  onInput={(event) => {
+                    setPgTestMsg("")
+                    setProxyDirty(true)
+                    setProxyURL((event.currentTarget as HTMLInputElement).value)
+                  }}
+                />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={revealProxy ? t("hide") : t("show")}
+                  title={revealProxy ? t("hide") : t("show")}
+                  disabled={locked || busy !== null}
+                  onClick={() => setRevealProxy((prev) => !prev)}
+                >
+                  {revealProxy ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
+                </button>
+              </div>
             )}
           </FormField>
         ) : null}
