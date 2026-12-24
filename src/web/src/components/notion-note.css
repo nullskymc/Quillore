@@ -46,7 +46,7 @@
   flex-direction: column;
   border-radius: var(--radius-4);
   background: var(--raised-strong);
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-popover);
   overflow: hidden;
 }
 
@@ -228,7 +228,7 @@
   flex-direction: column;
   border-radius: var(--radius-4);
   background: var(--raised-strong);
-  box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--shadow-popover);
   overflow: hidden;
 }
 .notion-workspace .notion-popover-head {
@@ -405,8 +405,11 @@
 .notion-workspace .notion-copy-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 20px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  height: var(--target-min);
   padding: 0 6px;
   border-radius: var(--radius-1);
   font-size: 11px;
@@ -460,3 +463,24 @@
   gap: 6px;
   padding: 2px 6px 4px;
 }
+
+@media (max-width: 640px) {
+  .notion-workspace .notion-header {
+    flex-wrap: wrap;
+    overflow: visible;
+    padding: 6px 10px;
+  }
+  .notion-workspace .notion-header-controls {
+    flex-wrap: wrap;
+  }
+  .notion-workspace .notion-toolbar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding: 5px 10px;
+    row-gap: 4px;
+  }
+  .notion-workspace .notion-outline-popover {
+    width: min(248px, calc(100vw - 24px));
+  }
+}
+

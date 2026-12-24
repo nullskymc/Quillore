@@ -216,11 +216,12 @@ extension LibraryStore {
         if addCollections.isEmpty && removeCollections.isEmpty && addTags.isEmpty && removeTags.isEmpty {
             throw LibraryError.invalidArgument("organize requires --add-col, --rm-col, --add-tag, or --rm-tag")
         }
-        let result = try database.write { db -> (OrganizeResult, String) in
+        let result = try database.write { db -> (OrganizeResult, String, Bool) in
             guard let itemKey = try Self.resolveItemKey(id, db: db) else {
                 throw LibraryError.itemNotFound(id)
             }
             var changed = false
+            var collectionsChanged = false
             for spec in addCollections {
                 let collectionKey = try Self.resolveCollectionKey(spec, db: db)
                 let count = try Int.fetchOne(
@@ -234,6 +235,7 @@ extension LibraryStore {
                         arguments: [collectionKey, itemKey]
                     )
                     changed = true
+                    collectionsChanged = true
                 }
             }
             for spec in removeCollections {
@@ -242,7 +244,10 @@ extension LibraryStore {
                     sql: "DELETE FROM collection_items WHERE collection_key = ? AND item_key = ?",
                     arguments: [collectionKey, itemKey]
                 )
-                if db.changesCount > 0 { changed = true }
+                if db.changesCount > 0 {
+                    changed = true
+                    collectionsChanged = true
+                }
             }
             for name in addTags {
                 let tag = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -296,10 +301,12 @@ extension LibraryStore {
                 tags: try Self.tagNames(db, itemKey: itemKey),
                 changed: changed
             )
-            return (organized, itemKey)
+            return (organized, itemKey, collectionsChanged)
         }
         try writeMeta(itemKey: result.1)
-        try reproject()
+        if result.2 {
+            try reproject()
+        }
         return result.0
     }
 

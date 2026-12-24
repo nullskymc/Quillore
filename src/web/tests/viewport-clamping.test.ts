@@ -1,0 +1,144 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import {
+  BROWSE_DESK_MIN_WIDTH,
+  COMPANION_DRAWER_BREAKPOINT,
+  COMPANION_MAX_CONTAINER_RATIO,
+  COMPANION_WIDTH_MAX,
+  COMPANION_WIDTH_MIN,
+  DESK_INSPECTOR_DRAWER_BREAKPOINT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+  clampCompanionWidth,
+  clampSidebarWidth,
+  isCompanionDrawerViewport,
+  isDeskDrawerViewport,
+} from "../src/lib/viewport.ts"
+
+test("viewport drawer breakpoints match 1060px (desk) and 900px (companion)", () => {
+  assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT), true)
+  assert.equal(isDeskDrawerViewport(800), true)
+  assert.equal(isDeskDrawerViewport(640), true)
+  assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT + 1), false)
+  assert.equal(isDeskDrawerViewport(1400), false)
+
+  assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT), true)
+  assert.equal(isCompanionDrawerViewport(720), true)
+  assert.equal(isCompanionDrawerViewport(640), true)
+  assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT + 1), false)
+  assert.equal(isCompanionDrawerViewport(1280), false)
+})
+
+test("clampSidebarWidth preserves 480px browse desk on narrow viewports and restores wide preference", () => {
+  // 380px saved preference at 1400px -> stays 380px
+  assert.equal(clampSidebarWidth(SIDEBAR_WIDTH_MAX, 1400), 380)
+
+  // Shrinking to 800px clamps sidebar so desk keeps >= 480px
+  const at800 = clampSidebarWidth(SIDEBAR_WIDTH_MAX, 800)
+  assert.equal(at800, 320)
+  assert.ok(800 - (at800 ?? 0) >= BROWSE_DESK_MIN_WIDTH)
+
+  // Shrinking to 640px clamps down to SIDEBAR_WIDTH_MIN (200px)
+  assert.equal(clampSidebarWidth(SIDEBAR_WIDTH_MAX, 640), SIDEBAR_WIDTH_MIN)
+
+  // Expanding back to 1400px restores 380px
+  assert.equal(clampSidebarWidth(SIDEBAR_WIDTH_MAX, 1400), 380)
+
+  // No explicit preference returns null when CSS default fits
+  assert.equal(clampSidebarWidth(null, 1400), null)
+  assert.equal(clampSidebarWidth(null, 800), null)
+  // At 640px, 208px CSS default exceeds 200px max -> clamps to 200px
+  assert.equal(clampSidebarWidth(null, 640), SIDEBAR_WIDTH_MIN)
+})
+
+test("clampCompanionWidth keeps companion within 68% of container and restores wide preference", () => {
+  assert.equal(clampCompanionWidth(COMPANION_WIDTH_MAX, 1500), 960)
+  assert.equal(clampCompanionWidth(COMPANION_WIDTH_MAX, 1000), 680)
+
+  const at900 = clampCompanionWidth(COMPANION_WIDTH_MAX, 900)
+  assert.ok(at900 <= Math.floor(900 * COMPANION_MAX_CONTAINER_RATIO))
+  assert.equal(at900, 612)
+
+  const at720 = clampCompanionWidth(COMPANION_WIDTH_MAX, 720)
+  assert.ok(at720 <= Math.floor(720 * COMPANION_MAX_CONTAINER_RATIO))
+  assert.equal(at720, 489)
+
+  assert.equal(clampCompanionWidth(480, 720), 480)
+  assert.equal(clampCompanionWidth(COMPANION_WIDTH_MIN, 1200), COMPANION_WIDTH_MIN)
+  assert.equal(clampCompanionWidth(COMPANION_WIDTH_MAX, 1500), 960)
+})
+
+test("narrow drawer toggles and transitions do not overwrite persisted localStorage widths or desktop open state", async () => {
+  const storage = new Map<string, string>([
+    ["quillore.sidebarWidth", "380"],
+    ["quillore.companionWidth", "960"],
+    ["quillore.deskInspectorOpen", "true"],
+    ["quillore.companionOpen", "true"],
+  ])
+
+  const localStorageMock = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, val: string) => {
+      storage.set(key, val)
+    },
+    removeItem: (key: string) => {
+      storage.delete(key)
+    },
+  }
+
+  ;(globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ = false
+  ;(globalThis as Record<string, unknown>).localStorage = localStorageMock
+  ;(globalThis as Record<string, unknown>).window = {
+    innerWidth: 1400,
+    localStorage: localStorageMock,
+    setTimeout,
+    clearTimeout,
+    confirm: () => true,
+  }
+
+  const state = await import("../src/state.ts")
+
+  assert.equal(state.sidebarWidth.value, 380)
+  assert.equal(state.companionWidth.value, 960)
+  assert.equal(state.deskInspectorOpen.value, true)
+  assert.equal(state.companionOpen.value, true)
+
+  // Enter narrow desk drawer mode -> drawer starts closed, persisted state unchanged
+  state.setDeskDrawerMode(true)
+  assert.equal(state.deskDrawerMode.value, true)
+  assert.equal(state.deskDrawerOpen.value, false)
+  assert.equal(state.isDeskInspectorVisible(), false)
+  assert.equal(storage.get("quillore.deskInspectorOpen"), "true")
+
+  // Toggle drawer open and closed in narrow mode
+  state.toggleDeskInspector()
+  assert.equal(state.deskDrawerOpen.value, true)
+  assert.equal(state.isDeskInspectorVisible(), true)
+  state.setDeskDrawerOpen(false)
+  assert.equal(state.deskDrawerOpen.value, false)
+  assert.equal(storage.get("quillore.deskInspectorOpen"), "true")
+
+  // Return to wide desktop -> persisted open state and sidebar width unchanged
+  state.setDeskDrawerMode(false)
+  assert.equal(state.isDeskInspectorVisible(), true)
+  assert.equal(state.sidebarWidth.value, 380)
+  assert.equal(storage.get("quillore.sidebarWidth"), "380")
+
+  // Enter narrow companion drawer mode -> starts closed, toggle opens/closes without clobbering localStorage
+  state.setCompanionDrawerMode(true)
+  assert.equal(state.companionDrawerMode.value, true)
+  assert.equal(state.companionDrawerOpen.value, false)
+  assert.equal(state.isCompanionVisible(), false)
+  state.toggleCompanionPane()
+  assert.equal(state.companionDrawerOpen.value, true)
+  assert.equal(state.isCompanionVisible(), true)
+  state.setCompanionOpen(false)
+  assert.equal(state.companionDrawerOpen.value, false)
+  assert.equal(storage.get("quillore.companionOpen"), "true")
+  assert.equal(storage.get("quillore.companionWidth"), "960")
+
+  // Return to wide reader -> persisted companion open and width restored
+  state.setCompanionDrawerMode(false)
+  assert.equal(state.isCompanionVisible(), true)
+  assert.equal(state.companionWidth.value, 960)
+})

@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
 const WEB_SRC = resolve(import.meta.dirname, "../src")
+const mainTsx = readFileSync(resolve(WEB_SRC, "main.tsx"), "utf8")
+const radixThemeCss = readFileSync(resolve(WEB_SRC, "ui/radix-theme.css"), "utf8")
 const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
+const markdownCss = readFileSync(resolve(WEB_SRC, "markdown/markdown.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
+const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 const liveMarkdownCss = readFileSync(resolve(WEB_SRC, "components/live-markdown.css"), "utf8")
 const editingCss = readFileSync(resolve(WEB_SRC, "components/editing.css"), "utf8")
 const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
@@ -42,12 +46,34 @@ function relativeLuminance([r, g, b]: Rgb): number {
   return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
 
-function contrastRatio(fgRaw: string, bgHex: string): number {
-  const bg = parseColor(bgHex, [0, 0, 0])
-  const fg = parseColor(fgRaw, bg)
+function hslToRgb(h: number, sPct: number, lPct: number): Rgb {
+  const s = sPct / 100
+  const l = lPct / 100
+  const c = (1 - Math.abs(2 * l - 1)) * s
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
+  const m = l - c / 2
+  let r = 0
+  let g = 0
+  let b = 0
+  if (h < 60) [r, g, b] = [c, x, 0]
+  else if (h < 120) [r, g, b] = [x, c, 0]
+  else if (h < 180) [r, g, b] = [0, c, x]
+  else if (h < 240) [r, g, b] = [0, x, c]
+  else if (h < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)]
+}
+
+function contrastRatioRgb(fg: Rgb, bg: Rgb): number {
   const l1 = relativeLuminance(fg)
   const l2 = relativeLuminance(bg)
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+function contrastRatio(fgRaw: string, bgHex: string): number {
+  const bg = parseColor(bgHex, [0, 0, 0])
+  const fg = parseColor(fgRaw, bg)
+  return contrastRatioRgb(fg, bg)
 }
 
 function extractBlock(css: string, startMarker: string): string {
@@ -72,6 +98,19 @@ function getVar(block: string, name: string): string {
   return match[1].trim()
 }
 
+function getVarOrFallback(primaryBlock: string, fallbackBlock: string, name: string): string {
+  const re = new RegExp(`${name}\\s*:\\s*([^;]+);`)
+  const primary = primaryBlock.match(re)
+  if (primary) return primary[1].trim()
+  return getVar(fallbackBlock, name)
+}
+
+function parsePct(raw: string): number {
+  const match = raw.trim().match(/^([\d.]+)%$/)
+  assert.ok(match, `Expected percentage value, got ${raw}`)
+  return Number(match[1])
+}
+
 test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
   const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
   const lightRoot = extractBlock(tokensCss, ":root {")
@@ -82,6 +121,7 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     getVar(lightRoot, "--reader"),
     getVar(lightRoot, "--list"),
     getVar(lightRoot, "--window"),
+    getVar(lightRoot, "--raised"),
     getVar(lightRoot, "--raised-strong"),
   ]
   for (const token of ["--text-2", "--text-3", "--ok", "--warn"]) {
@@ -95,12 +135,32 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     }
   }
 
-  const lightFocus = getVar(lightRoot, "--focus-ring")
-  for (const surface of lightSurfaces) {
-    const ratio = contrastRatio(lightFocus, surface)
+  const lightOnDanger = getVar(lightRoot, "--on-danger")
+  const lightDanger = getVar(lightRoot, "--danger")
+  const lightDangerRatio = contrastRatio(lightOnDanger, lightDanger)
+  assert.ok(
+    lightDangerRatio >= 4.5,
+    `Light --on-danger (${lightOnDanger}) on --danger (${lightDanger}) should be >= 4.5:1, got ${lightDangerRatio.toFixed(2)}:1`,
+  )
+
+  for (const token of ["--focus-ring", "--star", "--control-border"]) {
+    const val = getVar(lightRoot, token)
+    for (const surface of lightSurfaces) {
+      const ratio = contrastRatio(val, surface)
+      assert.ok(
+        ratio >= 3.0,
+        `Light ${token} (${val}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+  }
+
+  const lightOnAccent = getVar(lightRoot, "--on-accent")
+  for (const trackToken of ["--control-border", "--accent"]) {
+    const track = getVar(lightRoot, trackToken)
+    const ratio = contrastRatio(lightOnAccent, track)
     assert.ok(
-      ratio >= 3.0,
-      `Light --focus-ring (${lightFocus}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      ratio >= 4.5,
+      `Light --on-accent (${lightOnAccent}) on ${trackToken} (${track}) should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
     )
   }
 
@@ -108,6 +168,7 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     getVar(darkRoot, "--reader"),
     getVar(darkRoot, "--list"),
     getVar(darkRoot, "--window"),
+    getVar(darkRoot, "--raised"),
     getVar(darkRoot, "--raised-strong"),
   ]
   for (const token of ["--text-2", "--text-3", "--ok", "--warn"]) {
@@ -121,14 +182,76 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     }
   }
 
-  const darkFocus = getVar(darkRoot, "--focus-ring")
-  for (const surface of darkSurfaces) {
-    const ratio = contrastRatio(darkFocus, surface)
+  const darkOnDanger = getVarOrFallback(darkRoot, lightRoot, "--on-danger")
+  const darkDanger = getVar(darkRoot, "--danger")
+  const darkDangerRatio = contrastRatio(darkOnDanger, darkDanger)
+  assert.ok(
+    darkDangerRatio >= 4.5,
+    `Dark --on-danger (${darkOnDanger}) on --danger (${darkDanger}) should be >= 4.5:1, got ${darkDangerRatio.toFixed(2)}:1`,
+  )
+
+  for (const token of ["--focus-ring", "--star", "--control-border"]) {
+    const val = getVar(darkRoot, token)
+    for (const surface of darkSurfaces) {
+      const ratio = contrastRatio(val, surface)
+      assert.ok(
+        ratio >= 3.0,
+        `Dark ${token} (${val}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+  }
+
+  const darkOnAccent = getVar(darkRoot, "--on-accent")
+  for (const trackToken of ["--control-border", "--accent"]) {
+    const track = getVar(darkRoot, trackToken)
+    const ratio = contrastRatio(darkOnAccent, track)
     assert.ok(
-      ratio >= 3.0,
-      `Dark --focus-ring (${darkFocus}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      ratio >= 4.5,
+      `Dark --on-accent (${darkOnAccent}) on ${trackToken} (${track}) should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
     )
   }
+})
+
+test("all 360 dynamic --tag-hue values meet 4.5:1 contrast in light and dark themes", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  const darkMedia = extractBlock(tokensCss, "@media (prefers-color-scheme: dark)")
+  const darkRoot = extractBlock(darkMedia, ":root {")
+
+  const themes = [
+    { name: "Light", block: lightRoot },
+    { name: "Dark", block: darkRoot },
+  ]
+  for (const theme of themes) {
+    const s = parsePct(getVar(theme.block, "--tag-s"))
+    const l = parsePct(getVar(theme.block, "--tag-l"))
+    const bgL = parsePct(getVar(theme.block, "--tag-bg-l"))
+    for (let hue = 0; hue < 360; hue++) {
+      const fg = hslToRgb(hue, s, l)
+      const bg = hslToRgb(hue, s, bgL)
+      const ratio = contrastRatioRgb(fg, bg)
+      assert.ok(
+        ratio >= 4.5,
+        `${theme.name} tag hue ${hue} (hsl(${hue} ${s}% ${l}%) on ${bgL}%) should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+  }
+
+  const tagFilterCount = extractBlock(stylesCss, ".tag-filter-count {")
+  assert.doesNotMatch(tagFilterCount, /\bopacity\s*:/, ".tag-filter-count must not fade text with opacity")
+})
+
+test("unchecked switches and selection checkboxes use --control-border and high-contrast knob", () => {
+  const switchTrack = extractBlock(settingsCss, ".s-switch {")
+  assert.match(switchTrack, /background:\s*var\(--control-border\)/)
+  assert.doesNotMatch(switchTrack, /var\(--hairline-strong\)/)
+
+  const switchKnob = extractBlock(settingsCss, ".s-switch-knob {")
+  assert.match(switchKnob, /background:\s*var\(--on-accent\)/)
+
+  const selectBox = extractBlock(stylesCss, ".digest-select-box::before {")
+  assert.match(selectBox, /border:\s*1px solid var\(--control-border\)/)
+  assert.doesNotMatch(selectBox, /var\(--hairline-strong\)/)
 })
 
 test("global focus ring and all 4 inputs/editors use high-contrast --focus-ring without suppressing outlines", () => {
@@ -156,6 +279,17 @@ test("global focus ring and all 4 inputs/editors use high-contrast --focus-ring 
   const cmFocused = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-editor.cm-focused,")
   assert.doesNotMatch(cmFocused, /outline:\s*(none|0)/)
   assert.match(cmFocused, /var\(--focus-ring\)/)
+
+  const copyFieldCodeFocus = extractBlock(settingsCss, ".s-copy-field code:focus-visible {")
+  assert.match(copyFieldCodeFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+  assert.match(copyFieldCodeFocus, /outline-offset:\s*2px/)
+  assert.match(copyFieldCodeFocus, /box-shadow:\s*inset 0 0 0 0\.5px var\(--hairline\),\s*0 0 0 2px var\(--reader\)/)
+
+  const settingsInputFocus = extractBlock(settingsCss, ".s-input:focus {")
+  assert.doesNotMatch(settingsInputFocus, /outline:\s*(none|0)/)
+  assert.match(settingsInputFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+  assert.match(settingsInputFocus, /outline-offset:\s*2px/)
+  assert.match(settingsInputFocus, /box-shadow:\s*0 0 0 2px var\(--raised\)/)
 })
 
 test("compact interactive controls enforce 24x24 CSS px minimum pointer targets", () => {
@@ -189,4 +323,44 @@ test("compact interactive controls enforce 24x24 CSS px minimum pointer targets"
   const pdfOutlineToggle = extractBlock(readerInspectorCss, ".pdf-outline-toggle {")
   assert.match(pdfOutlineToggle, /min-width:\s*var\(--target-min,\s*24px\)/)
   assert.match(pdfOutlineToggle, /min-height:\s*var\(--target-min,\s*24px\)/)
+})
+
+test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce --target-min", () => {
+  assert.match(mainTsx, /<Theme[\s\S]*scaling="100%"/, "AppTheme must configure <Theme scaling=\"100%\">")
+
+  const ghostIconBtn = extractBlock(radixThemeCss, ".radix-themes .rt-IconButton.rt-variant-ghost {")
+  assert.match(ghostIconBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(ghostIconBtn, /min-height:\s*var\(--target-min\)/)
+
+  const ghostBtn = extractBlock(radixThemeCss, ".radix-themes .rt-Button.rt-variant-ghost {")
+  assert.match(ghostBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(ghostBtn, /min-height:\s*var\(--target-min\)/)
+
+  const codeCopy = extractBlock(markdownCss, ".md .code-copy {")
+  assert.match(codeCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(codeCopy, /min-height:\s*var\(--target-min\)/)
+
+  const mathCopy = extractBlock(markdownCss, ".md .math-copy {")
+  assert.match(mathCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(mathCopy, /min-height:\s*var\(--target-min\)/)
+
+  const notionCopy = extractBlock(notionNoteCss, ".notion-workspace .notion-copy-btn {")
+  assert.match(notionCopy, /min-width:\s*var\(--target-min\)/)
+  assert.match(notionCopy, /min-height:\s*var\(--target-min\)/)
+
+  const switchBtn = extractBlock(settingsCss, ".s-switch {")
+  assert.match(switchBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(switchBtn, /min-height:\s*var\(--target-min\)/)
+
+  const paneResizer = extractBlock(stylesCss, "\n.pane-resizer {")
+  assert.match(paneResizer, /min-width:\s*var\(--target-min\)/)
+  assert.match(paneResizer, /min-height:\s*var\(--target-min\)/)
+
+  const digestSelectBox = extractBlock(stylesCss, ".digest-select-box {")
+  assert.match(digestSelectBox, /min-width:\s*var\(--target-min\)/)
+  assert.match(digestSelectBox, /min-height:\s*var\(--target-min\)/)
+
+  const tagBtn = extractBlock(stylesCss, "button.tag {")
+  assert.match(tagBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(tagBtn, /min-height:\s*var\(--target-min\)/)
 })

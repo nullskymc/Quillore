@@ -104,7 +104,7 @@ export function LibrarySection({
 
           {vault.path ? (
             <div className="s-card-body s-pb-md">
-              <CopyField value={vault.path} />
+              <CopyField value={vault.path} codeLabel={t("vaultLocationTitle")} />
             </div>
           ) : null}
 

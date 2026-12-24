@@ -202,6 +202,7 @@
 /* PDF.js fallback stage (Windows, Linux, mobile, headless). The native macOS
    .pdf-native-stage above is untouched. */
 .pdf-js-stage {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -213,28 +214,23 @@
   background: var(--list);
 }
 
-.pdf-js-toolbar {
-  position: sticky;
-  top: 0;
+.pdf-js-highlight-bar {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: var(--z-sticky);
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--list);
-  border-bottom: 1px solid var(--hairline-strong);
-  font-size: 12px;
-  color: var(--text-2);
-  user-select: none;
-}
-
-.pdf-js-toolbar-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  background: var(--reader, var(--list));
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  color: var(--text);
+  user-select: none;
 }
 
 .pdf-js-btn {
@@ -244,7 +240,7 @@
   padding: 3px 9px;
   font: inherit;
   color: inherit;
-  background: var(--raised, rgba(127, 127, 127, 0.12));
+  background: var(--raised);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -261,43 +257,6 @@
 .pdf-js-btn:disabled {
   opacity: 0.45;
   cursor: default;
-}
-
-.pdf-js-page-jump {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-page-input {
-  width: 42px;
-  padding: 2px 5px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius-1);
-  background: var(--reader);
-  color: var(--text);
-  font: inherit;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-page-total,
-.pdf-js-zoom-readout,
-.pdf-js-find-count {
-  min-width: 38px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.pdf-js-find-input {
-  width: 150px;
-  padding: 3px 8px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius-2);
-  background: var(--reader);
-  color: var(--text);
-  font: inherit;
 }
 
 .pdf-js-swatch-group {
@@ -326,7 +285,7 @@
   width: 14px;
   height: 14px;
   border-radius: var(--radius-pill);
-  border: 1.5px solid rgba(0, 0, 0, 0.22);
+  border: 1.5px solid var(--pdf-swatch-border);
   background-color: var(--swatch-color, transparent);
 }
 
@@ -395,11 +354,11 @@
 }
 
 .pdf-js-outline-btn:hover:not(:disabled) {
-  background: var(--raised, rgba(127, 127, 127, 0.14));
+  background: var(--raised);
 }
 
 .pdf-js-outline-btn.is-active {
-  background: var(--raised, rgba(127, 127, 127, 0.2));
+  background: var(--raised);
   font-weight: 600;
 }
 
@@ -436,7 +395,7 @@
   position: relative;
   flex: none;
   background: var(--paper-surface);
-  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-page);
 }
 
 .pdf-js-page-placeholder {
@@ -445,7 +404,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(127, 127, 127, 0.45);
+  color: var(--pdf-page-placeholder);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
@@ -494,17 +453,17 @@
 }
 
 .pdf-js-text-layer ::selection {
-  background: rgba(37, 99, 235, 0.28);
+  background: var(--pdf-selection);
 }
 
 .pdf-js-text-layer .pdf-js-find-match {
-  background: rgba(255, 212, 0, 0.42);
+  background: var(--pdf-find-match);
   border-radius: var(--radius-1);
 }
 
 .pdf-js-text-layer .pdf-js-find-match-active {
-  background: rgba(255, 138, 0, 0.65);
-  outline: 1.5px solid rgba(217, 92, 0, 0.9);
+  background: var(--pdf-find-match-active);
+  outline: 1.5px solid var(--pdf-find-match-active-outline);
 }
 
 .pdf-js-stage[data-display-mode="twoUp"] .pdf-js-viewport {
