@@ -72,4 +72,41 @@ public sealed class CliArgsTests
         var badInt = CliArgs.Parse(new[] { "search", "q", "--top", "abc" });
         Assert.Throws<ArgumentException>(() => badInt.GetInt("top"));
     }
+
+    [Fact]
+    public void Parse_KnownOptions_ConsumeValuesStartingWithDoubleDash()
+    {
+        var args = CliArgs.Parse(new[]
+        {
+            "note", "ITEM1234", "set",
+            "--text", "-- markdown heading",
+            "--title", "--flag-like-title",
+            "--comment", "--",
+            "--json",
+        });
+
+        Assert.Equal(new[] { "note", "ITEM1234", "set" }, args.Positionals);
+        Assert.Equal("-- markdown heading", args.GetOption("text"));
+        Assert.Equal("--flag-like-title", args.GetOption("title"));
+        Assert.Equal("--", args.GetOption("comment"));
+        Assert.True(args.HasFlag("json"));
+    }
+
+    [Theory]
+    [InlineData("fix")]
+    [InlineData("no-sync")]
+    [InlineData("no-index")]
+    [InlineData("local-only")]
+    [InlineData("meta-only")]
+    [InlineData("files")]
+    [InlineData("reindex")]
+    [InlineData("new-window")]
+    public void Parse_RemovedNoOpFlags_AreNotTreatedAsKnownFlags(string flag)
+    {
+        var args = CliArgs.Parse(new[] { "list", $"--{flag}", "value" });
+
+        Assert.False(args.HasFlag(flag));
+        Assert.Equal("value", args.GetOption(flag));
+        Assert.Equal(new[] { "list" }, args.Positionals);
+    }
 }
