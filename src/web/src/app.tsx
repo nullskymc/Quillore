@@ -28,6 +28,7 @@ import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { invokePdfController } from "./lib/pdfController"
+import { useNarrowViewport } from "./lib/viewport"
 import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -312,6 +313,7 @@ function onboardingPreview(): string | null {
 }
 
 export function App() {
+  const isNarrowViewport = useNarrowViewport()
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown)
     setPdfShortcutListener((payload) => {
@@ -519,7 +521,9 @@ export function App() {
       .join(" ")
 
     const appStyle: Record<string, string> = {}
-    if (sidebarWidth.value !== null) appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
+    if (!isNarrowViewport && sidebarWidth.value !== null) {
+      appStyle["--sidebar-w"] = `${sidebarWidth.value}px`
+    }
 
     const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
     const getSidebarMax = () => Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, window.innerWidth - 480))

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
+import { useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
@@ -80,6 +81,7 @@ function EmptyStudio() {
 }
 
 export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
+  const isNarrowViewport = useNarrowViewport()
   const item = studioItem.value
   const pdfState = studioPdfState.value
   const companion = companionOpen.value
@@ -622,13 +624,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             key={item.key}
             paneName="CompanionPane"
             className="companion-pane"
-            style={{ width: `${currentCompanionWidth}px` }}
+            style={isNarrowViewport ? undefined : { width: `${currentCompanionWidth}px` }}
           >
             <CompanionPane
               item={item}
               attachmentKey={activePdf?.key ?? null}
               currentPage={pdfReady ? pdfState.currentPage : null}
-              width={currentCompanionWidth}
+              width={isNarrowViewport ? null : currentCompanionWidth}
               onJumpPage={jumpPage}
               onFocusAnnotation={focusAnnotation}
             />
