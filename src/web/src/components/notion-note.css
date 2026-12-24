@@ -405,8 +405,11 @@
 .notion-workspace .notion-copy-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 20px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  height: var(--target-min);
   padding: 0 6px;
   border-radius: var(--radius-1);
   font-size: 11px;
