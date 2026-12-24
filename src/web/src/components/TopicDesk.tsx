@@ -1,6 +1,7 @@
 import { effect } from "@preact/signals"
-import { IconButton, SegmentedControl } from "@radix-ui/themes"
+import { SegmentedControl } from "@radix-ui/themes"
 import type { JSX, RefObject } from "preact"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
@@ -590,17 +591,16 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
           <header className={sidebarCollapsed ? "desk-header traffic-pad" : "desk-header"}>
             <div className="desk-header-left">
               {sidebarCollapsed ? (
-                <IconButton
-                  type="button"
+                <AccessibleIconButton
                   size="1"
                   variant="ghost"
                   color="gray"
                   title={t("showSidebarShortcut")}
-                  aria-label={t("showSidebar")}
+                  label={t("showSidebar")}
                   onClick={() => (focusMode.value = false)}
                 >
                   <SidebarIcon size={15} />
-                </IconButton>
+                </AccessibleIconButton>
               ) : null}
               <h1 className="desk-title">{collectionName(collectionKey)}</h1>
               <span className="desk-count">{formatItemCount(filteredItems.length)}</span>
@@ -630,18 +630,16 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 />
               </label>
 
-              <IconButton
-                type="button"
+              <AccessibleIconButton
                 size="1"
                 variant={hasActiveDeskFilter ? "soft" : "ghost"}
                 color={hasActiveDeskFilter ? "indigo" : "gray"}
-                title={filterTooltip}
-                aria-label={filterTooltip}
+                label={filterTooltip}
                 aria-haspopup="menu"
                 onClick={openFilterMenu}
               >
                 <SlidersIcon size={14} />
-              </IconButton>
+              </AccessibleIconButton>
 
               <SegmentedControl.Root
                 size="1"
@@ -656,31 +654,28 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 </SegmentedControl.Item>
               </SegmentedControl.Root>
 
-              <IconButton
-                type="button"
+              <AccessibleIconButton
                 size="1"
                 variant="solid"
-                title={t("addItemShortcut")}
-                aria-label={t("addItemShortcut")}
+                label={t("addItemShortcut")}
                 onClick={() => openAddItemModal(isVirtualCollection(collectionKey) ? null : collectionKey)}
               >
                 <PlusIcon size={14} />
-              </IconButton>
+              </AccessibleIconButton>
 
               {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
-                <IconButton
-                  type="button"
+                <AccessibleIconButton
                   size="1"
                   variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
                   color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
                   aria-pressed={inspectorVisible}
                   aria-expanded={inspectorVisible}
                   title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
-                  aria-label={t("toggleInspector")}
+                  label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >
                   <PanelRightIcon size={15} />
-                </IconButton>
+                </AccessibleIconButton>
               ) : null}
             </div>
           </header>

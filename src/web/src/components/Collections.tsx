@@ -1,6 +1,6 @@
 import { signal } from "@preact/signals"
-import { IconButton } from "@radix-ui/themes"
 import type { TargetedEvent } from "preact"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
@@ -605,17 +605,16 @@ export function Collections() {
   return (
     <nav className="pane sidebar" aria-label={t("collections")}>
       <header className="pane-bar sidebar-bar">
-        <IconButton
-          type="button"
+        <AccessibleIconButton
           size="1"
           variant="ghost"
           color="gray"
           title={t("hideSidebarShortcut")}
-          aria-label={t("hideSidebar")}
+          label={t("hideSidebar")}
           onClick={() => (focusMode.value = true)}
         >
           <SidebarIcon size={15} />
-        </IconButton>
+        </AccessibleIconButton>
       </header>
       <div
         className="scroll sidebar-scroll"

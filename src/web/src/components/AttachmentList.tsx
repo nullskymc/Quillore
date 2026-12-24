@@ -1,4 +1,4 @@
-import { Badge, Button, IconButton, TextField } from "@radix-ui/themes"
+import { Badge, Button, TextField } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useId, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -16,6 +16,7 @@ import { t } from "../i18n"
 import { attachmentKind, primaryPdf } from "../library"
 import { enterStudio, externalDragActive, focusChild } from "../state"
 import type { Attachment, LibraryItem } from "../types"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { openContextMenuAt, type ContextMenuItem } from "./ContextMenu"
 import { DocIcon, ExternalIcon, GlobeIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
 import "./attachment-list.css"
@@ -376,21 +377,19 @@ export function AttachmentList({
                     {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
                   </button>
                 )}
-                <IconButton
-                  type="button"
+                <AccessibleIconButton
                   size="1"
                   variant="ghost"
                   color="red"
                   className="att-row-del"
-                  aria-label={t("attachDelete")}
-                  title={t("attachDelete")}
+                  label={t("attachDelete")}
                   onClick={(e) => {
                     e.stopPropagation()
                     void confirmDeleteAttachment(att.key, displayTitle)
                   }}
                 >
                   <TrashIcon size={12} />
-                </IconButton>
+                </AccessibleIconButton>
               </li>
             )
           })}

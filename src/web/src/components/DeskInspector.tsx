@@ -1,4 +1,4 @@
-import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
+import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -16,6 +16,7 @@ import {
 } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { CopyableHeading } from "./a11y/CopyableHeading"
 import { compactNoteLabel } from "./note-label"
 import { openContextMenuAt } from "./ContextMenu"
@@ -243,31 +244,28 @@ export function DeskInspector({
             <ChevronIcon open={false} size={10} />
           </Button>
           {!isTrashed ? (
-            <IconButton
-              type="button"
+            <AccessibleIconButton
               size="1"
               variant={starred ? "soft" : "ghost"}
               color={starred ? "amber" : "gray"}
               aria-pressed={starred}
-              title={starred ? t("unstarPaper") : t("starPaper")}
-              aria-label={starred ? t("unstarPaper") : t("starPaper")}
+              label={starred ? t("unstarPaper") : t("starPaper")}
               onClick={() => void updateItemState(item.key, { starred: !starred })}
             >
               <StarIcon filled={starred} size={14} />
-            </IconButton>
+            </AccessibleIconButton>
           ) : null}
-          <IconButton
-            type="button"
+          <AccessibleIconButton
             size="1"
             variant="ghost"
             color="gray"
             aria-pressed={isDrawer ? undefined : true}
             title={isDrawer ? `${t("close")} (Esc)` : `${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
-            aria-label={isDrawer ? t("close") : t("toggleInspector")}
+            label={isDrawer ? t("close") : t("toggleInspector")}
             onClick={toggleDeskInspector}
           >
             {isDrawer ? <CloseIcon size={14} /> : <PanelRightIcon size={15} />}
-          </IconButton>
+          </AccessibleIconButton>
         </div>
       </header>
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
+import { join, relative, resolve } from "node:path"
 import test from "node:test"
 import { h, render, type VNode } from "preact"
 import { resolveCopyableHeadingAttrs } from "../src/components/a11y/copyable-heading.ts"
@@ -500,6 +501,122 @@ test("All new accessibility i18n keys resolve to non-empty localized strings in 
     for (const key of keys) {
       const value = t(key)
       assert.ok(value.trim().length > 0, `Expected non-empty zh label for ${key}`)
+    }
+  } finally {
+    languagePref.value = prevLang
+  }
+})
+
+function collectSourceFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      collectSourceFiles(fullPath, out)
+    } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+      out.push(fullPath)
+    }
+  }
+  return out
+}
+
+test("NotionNoteEditor uses AnchoredPopover for #notion-outline-menu without local window mousedown listener", () => {
+  const source = readFileSync(new URL("../src/components/NotionNoteEditor.tsx", import.meta.url), "utf8")
+
+  assert.match(source, /import\s+\{\s*AnchoredPopover\s*\}\s+from\s+"\.\/AnchoredPopover"/)
+  const popoverMatch = source.match(/<AnchoredPopover[\s\S]*?id="notion-outline-menu"[\s\S]*?>/)
+  assert.ok(popoverMatch, "Expected #notion-outline-menu to render via <AnchoredPopover>")
+  assert.match(popoverMatch[0], /\banchorRef=\{outlineTriggerRef\}/)
+  assert.match(popoverMatch[0], /\bside="bottom"/)
+  assert.match(popoverMatch[0], /\balign="end"/)
+  assert.match(popoverMatch[0], /\boffset=\{6\}/)
+  assert.match(popoverMatch[0], /\brole="menu"/)
+  assert.match(popoverMatch[0], /\bariaLabel=\{t\("noteOutline"\)\}/)
+  assert.doesNotMatch(
+    source,
+    /window\.addEventListener\(\s*["']mousedown["']/,
+    "NotionNoteEditor should rely on AnchoredPopover instead of a local window mousedown listener",
+  )
+})
+
+test("No raw Radix IconButton usage exists outside AccessibleIconButton.tsx", () => {
+  const srcRoot = resolve(import.meta.dirname, "../src")
+  const allowedRelPath = "components/a11y/AccessibleIconButton.tsx"
+  const violations: string[] = []
+
+  for (const filePath of collectSourceFiles(srcRoot)) {
+    const relPath = relative(srcRoot, filePath).replaceAll("\\", "/")
+    if (relPath === allowedRelPath) continue
+    const content = readFileSync(filePath, "utf8")
+    if (/<IconButton\b/.test(content)) {
+      violations.push(`${relPath}: contains raw <IconButton> JSX tag`)
+    }
+    if (/import\s*\{[^}]*\bIconButton\b[^}]*\}\s*from\s*["']@radix-ui\/themes["']/.test(content)) {
+      violations.push(`${relPath}: imports raw IconButton from @radix-ui/themes`)
+    }
+  }
+
+  assert.deepEqual(violations, [], `Found raw IconButton usage outside ${allowedRelPath}:\n${violations.join("\n")}`)
+})
+
+test("NotionNoteEditor contains no inline isZh UI string ternaries and all note i18n keys resolve in en and zh", () => {
+  const source = readFileSync(new URL("../src/components/NotionNoteEditor.tsx", import.meta.url), "utf8")
+  const ternaries = [...source.matchAll(/\bisZh\s*\?([^\n;]+)/g)]
+  const disallowed = ternaries
+    .map((match) => match[0].trim())
+    .filter((expr) => !/^isZh\s*\?\s*\d+\s*:\s*\d+/.test(expr))
+
+  assert.deepEqual(
+    disallowed,
+    [],
+    `Found inline isZh UI string ternaries in NotionNoteEditor.tsx:\n${disallowed.join("\n")}`,
+  )
+
+  const prevLang = languagePref.value
+  const noteKeys = [
+    "noteOutline",
+    "noteTableOfContents",
+    "noteUntitledPlaceholder",
+    "noteBodyPlaceholder",
+    "notePlaceholderBold",
+    "notePlaceholderItalic",
+    "notePlaceholderStrikethrough",
+    "notePlaceholderStrikeShort",
+    "noteQuotedToast",
+    "noteQuoteToNote",
+    "noteSlashHeader",
+    "noteSlashListboxAria",
+    "noteWikiHeader",
+    "noteWikiListboxAria",
+    "noteWikiEmpty",
+    "noteToolbarCode",
+    "noteToolbarTable",
+    "noteToolbarTableSnippet",
+    "noteSlashTableSnippet",
+    "noteReadingTemplate",
+    "noteEmptyTitle",
+    "noteEmptyDesc",
+    "noteEmptyStartWriting",
+    "noteEmptyInsertTemplate",
+    "noteAnnotationsCount",
+    "noteAnnotationsCountFiltered",
+    "noteAnnotationsFooterHint",
+    "noteStatsWords",
+    "noteStatsWordsMinutes",
+    "noteEditorFooterHint",
+    "noteSlashH1Title",
+    "noteSlashH1Desc",
+    "noteSlashPageTitle",
+    "noteSlashPageDesc",
+  ] as const
+
+  try {
+    languagePref.value = "en"
+    for (const key of noteKeys) {
+      assert.ok(t(key, 1, 2).trim().length > 0, `Expected non-empty en string for ${key}`)
+    }
+    languagePref.value = "zh-Hans"
+    for (const key of noteKeys) {
+      assert.ok(t(key, 1, 2).trim().length > 0, `Expected non-empty zh string for ${key}`)
     }
   } finally {
     languagePref.value = prevLang

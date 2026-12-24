@@ -3802,4 +3802,45 @@ html[data-platform="linux"] .sidebar-bar {
   }
 }
 
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .tag-popover,
+  .ctx-menu,
+  .ingest-drawer,
+  .wiki-hover-card,
+  .modal,
+  .palette {
+    border: 1px solid CanvasText;
+  }
+
+  .studio-topbar,
+  .desk-header,
+  .desk-insp-topbar,
+  .companion-tabs,
+  .pane-bar {
+    border-bottom: 1px solid CanvasText;
+  }
+
+  button[aria-pressed="true"],
+  button[aria-expanded="true"],
+  .rt-IconButton[aria-pressed="true"],
+  .rt-Button[aria-pressed="true"],
+  .desk-scope-btn.active,
+  .nav-line.active,
+  .row.selected {
+    border: 1px solid Highlight;
+  }
+
+  .rt-IconButton,
+  .rt-Button,
+  .desk-scope-btn {
+    border: 1px solid ButtonText;
+  }
+}
+
 
