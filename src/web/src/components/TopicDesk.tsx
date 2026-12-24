@@ -2,7 +2,7 @@ import { IconButton, SegmentedControl } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
-import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
+import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
@@ -684,12 +684,17 @@ export function TopicDesk(): JSX.Element {
                   type="button"
                   className="desk-pill-btn danger"
                   onClick={() => {
-                    if (window.confirm(t("confirmEmptyTrash", filteredItems.length))) {
-                      void purgeItems(
-                        filteredItems.map((i) => i.key),
-                        true,
-                      )
-                    }
+                    const keysToPurge = filteredItems.map((i) => i.key)
+                    void requestConfirm({
+                      title: t("emptyTrash"),
+                      message: t("confirmEmptyTrash", keysToPurge.length),
+                      confirmLabel: t("emptyTrash"),
+                      danger: true,
+                    }).then((confirmed) => {
+                      if (confirmed) {
+                        void purgeItems(keysToPurge, true)
+                      }
+                    })
                   }}
                 >
                   <TrashIcon size={13} />

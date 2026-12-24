@@ -1,7 +1,14 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
 import { buildCollectionMenuItems, openContextMenuAt } from "./ContextMenu"
-import { batchOrganizeItems, purgeItems, restoreItems, showEditToast, trashItems } from "../edit-state"
+import {
+  batchOrganizeItems,
+  openBatchTagModal,
+  purgeItems,
+  restoreItems,
+  showEditToast,
+  trashItems,
+} from "../edit-state"
 import { t } from "../i18n"
 import { bibtex, citeKey } from "../library"
 import { collectionsSignal, itemsSignal } from "../library-data"
@@ -31,7 +38,7 @@ export function BatchActionBar(): JSX.Element | null {
     )
     const removeMenu = buildCollectionMenuItems(
       null,
-      (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("collectionFallback")),
+      (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("removedFromCollection", col.name)),
       (col) => t("removeDirectlyFromCollection", col.name),
     )
     openContextMenuAt(rect.left, rect.top - 8, [
@@ -55,13 +62,7 @@ export function BatchActionBar(): JSX.Element | null {
       {
         type: "item",
         label: t("batchAddTag"),
-        onSelect: () => {
-          const input = window.prompt(t("batchEnterTagPrompt"))
-          const tag = input?.trim()
-          if (tag) {
-            void batchOrganizeItems(keys, { addTags: [tag] }, t("tagRenamed"))
-          }
-        },
+        onSelect: () => openBatchTagModal(keys),
       },
       ...(presentTags.length > 0
         ? [
@@ -71,7 +72,7 @@ export function BatchActionBar(): JSX.Element | null {
               children: presentTags.map((tag) => ({
                 type: "item" as const,
                 label: tag,
-                onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("tagDeleted")),
+                onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("batchTagRemoved", tag)),
               })),
             },
           ]
