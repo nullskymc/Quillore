@@ -308,7 +308,8 @@ VALUES ('TRAV0001', $pk, 'outside.pdf', 'application/pdf', $rp, 'present', 'impo
                 includeNotes: false,
                 includeAnnotations: false,
                 maxChars: 4000));
-            Assert.Equal(4, ex.ExitCode);
+            // Fail-closed policy (#39): traversal attachment paths throw exit code 1 instead of being silently ignored.
+            Assert.Equal(1, ex.ExitCode);
         }
         finally
         {

@@ -134,7 +134,8 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
         var syncHandler = new SyncStubHttpHandler();
         using var syncHttp = new HttpClient(syncHandler);
         var creds = new MemoryCredentialStore();
-        creds.Set(RpcDispatcher.PgService, "jwt", "test-token");
+        PostgresSyncSettings.SetEndpoint(creds, PostgresSyncSettings.DefaultEndpoint);
+        PostgresSyncSettings.SetStaticToken(creds, PostgresSyncSettings.DefaultEndpoint, "test-token");
 
         using var services = new VaultServices(
             _vaultDir,

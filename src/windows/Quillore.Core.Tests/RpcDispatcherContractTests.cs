@@ -737,7 +737,8 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
 
         using var vault = new VaultSessionCoordinator(vaultDir, http);
         var creds = new InMemoryCredentialStore();
-        creds.Set(RpcDispatcher.PgService, "jwt", "test-jwt");
+        PostgresSyncSettings.SetEndpoint(creds, PostgresSyncSettings.DefaultEndpoint);
+        PostgresSyncSettings.SetStaticToken(creds, PostgresSyncSettings.DefaultEndpoint, "test-jwt");
         using var search = new OnnxSearchService();
         var google = new GoogleDriveClient(creds);
         var host = new FakeRpcHostAdapter(vaultDir);
