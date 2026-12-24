@@ -471,16 +471,62 @@ test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce 
   assert.match(tagBtn, /min-height:\s*var\(--target-min\)/)
 })
 
+test("portaled .notion-outline-popover styles are unscoped from .notion-workspace and free of absolute positioning", () => {
+  const notionHeader = extractBlock(notionNoteCss, ".notion-workspace .notion-header {")
+  assert.match(notionHeader, /overflow:\s*hidden/, ".notion-header must preserve overflow: hidden for pill scrolling")
+
+  const outlinePopover = extractBlock(notionNoteCss, "\n.notion-outline-popover {")
+  assert.doesNotMatch(outlinePopover, /position:\s*absolute/)
+  assert.doesNotMatch(outlinePopover, /(^|\n)\s*top\s*:/)
+  assert.doesNotMatch(outlinePopover, /(^|\n)\s*right\s*:/)
+
+  for (const forbidden of [
+    ".notion-workspace .notion-outline-popover",
+    ".notion-workspace .notion-outline-list",
+    ".notion-workspace .notion-outline-item",
+    ".notion-workspace .notion-popover-head",
+    ".notion-workspace .notion-popover-kbd",
+  ]) {
+    assert.equal(
+      notionNoteCss.includes(forbidden),
+      false,
+      `Expected ${forbidden} to be unscoped so portaled outline popovers render properly`,
+    )
+  }
+})
+
+test("tokens.css, styles.css, and notion-note.css define @media (forced-colors: active) rules with system colors", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+
+  const tokensForced = extractBlock(tokensCss, "@media (forced-colors: active)")
+  assert.match(tokensForced, /--focus-ring:\s*Highlight/)
+  assert.match(tokensForced, /--control-border:\s*ButtonText/)
+  assert.match(tokensForced, /CanvasText/)
+
+  const stylesForced = extractBlock(stylesCss, "@media (forced-colors: active)")
+  assert.match(stylesForced, /:focus-visible/)
+  assert.match(stylesForced, /Highlight/)
+  assert.match(stylesForced, /CanvasText/)
+  assert.match(stylesForced, /ButtonText/)
+  assert.match(stylesForced, /\.tag-popover/)
+
+  const notionForced = extractBlock(notionNoteCss, "@media (forced-colors: active)")
+  assert.match(notionForced, /\.notion-outline-popover/)
+  assert.match(notionForced, /Highlight/)
+  assert.match(notionForced, /CanvasText/)
+  assert.match(notionForced, /ButtonText/)
+})
+
 test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light and dark themes", () => {
   const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
   const lightRoot = extractBlock(tokensCss, ":root {")
   const darkMedia = extractBlock(tokensCss, "@media (prefers-color-scheme: dark)")
   const darkRoot = extractBlock(darkMedia, ":root {")
 
-  const popoverKbd = extractBlock(notionNoteCss, ".notion-workspace .notion-popover-kbd {")
+  const popoverKbd = extractBlock(notionNoteCss, "\n.notion-popover-kbd {")
   assert.doesNotMatch(popoverKbd, /\bopacity\s*:/, ".notion-popover-kbd must not reduce opacity over --text-3")
 
-  const popoverHead = extractBlock(notionNoteCss, ".notion-workspace .notion-popover-head {")
+  const popoverHead = extractBlock(notionNoteCss, "\n.notion-popover-head {")
   assert.match(popoverHead, /color:\s*var\(--text-3\)/)
 
   const activeBadge = extractBlock(

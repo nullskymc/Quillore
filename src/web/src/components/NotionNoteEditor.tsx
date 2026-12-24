@@ -1,4 +1,4 @@
-import { Button, IconButton } from "@radix-ui/themes"
+import { Button } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
@@ -16,6 +16,7 @@ import {
 } from "../state"
 import type { LibraryItem } from "../types"
 import type { AnchorRectLike } from "./anchored-position"
+import { AnchoredPopover } from "./AnchoredPopover"
 import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
@@ -25,6 +26,7 @@ import {
   type LiveEditorComboboxProps,
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
 import { compactNoteLabel } from "./note-label"
 import "../markdown/markdown.css"
@@ -33,10 +35,8 @@ import "./notion-note.css"
 type SlashCommand = {
   id: string
   badge: string
-  titleZh: string
-  titleEn: string
-  descZh: string
-  descEn: string
+  title: string
+  desc: string
   keywords: string
   snippet: string
   cursorOffset: number
@@ -93,8 +93,8 @@ export function NotionNoteEditor({
 
   const liveEditorRef = useRef<LiveMarkdownEditorHandle>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
-  const outlineWrapRef = useRef<HTMLDivElement>(null)
   const outlineTriggerRef = useRef<HTMLButtonElement>(null)
+  const firstOutlineItemRef = useRef<HTMLButtonElement>(null)
   const outlineItemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const noteTabRefs = useRef<Array<HTMLButtonElement | null>>([])
 
@@ -131,18 +131,9 @@ export function NotionNoteEditor({
   const outline = useMemo(() => noteDoc.outline(), [noteDoc])
   const stats = useMemo(() => noteDoc.stats(), [noteDoc])
 
-  // Close outline popover on outside click and focus first item on open
+  // Reset roving focus index whenever the outline popover opens
   useEffect(() => {
-    if (!outlineOpen) return
-    setOutlineFocusIdx(0)
-    outlineItemRefs.current[0]?.focus()
-    const onDown = (event: MouseEvent) => {
-      if (outlineWrapRef.current && !outlineWrapRef.current.contains(event.target as Node)) {
-        setOutlineOpen(false)
-      }
-    }
-    window.addEventListener("mousedown", onDown)
-    return () => window.removeEventListener("mousedown", onDown)
+    if (outlineOpen) setOutlineFocusIdx(0)
   }, [outlineOpen])
 
   // Drain root-buffered PDF excerpts in FIFO order once the session is ready
@@ -214,10 +205,8 @@ export function NotionNoteEditor({
       {
         id: "h1",
         badge: "H1",
-        titleZh: "一级标题",
-        titleEn: "Heading 1",
-        descZh: "大号章节标题",
-        descEn: "Large section heading",
+        title: t("noteSlashH1Title"),
+        desc: t("noteSlashH1Desc"),
         keywords: "h1 heading title 标题 一级",
         snippet: "# ",
         cursorOffset: 2,
@@ -225,10 +214,8 @@ export function NotionNoteEditor({
       {
         id: "h2",
         badge: "H2",
-        titleZh: "二级标题",
-        titleEn: "Heading 2",
-        descZh: "中号小节标题",
-        descEn: "Medium section heading",
+        title: t("noteSlashH2Title"),
+        desc: t("noteSlashH2Desc"),
         keywords: "h2 heading 标题 二级",
         snippet: "## ",
         cursorOffset: 3,
@@ -236,10 +223,8 @@ export function NotionNoteEditor({
       {
         id: "h3",
         badge: "H3",
-        titleZh: "三级标题",
-        titleEn: "Heading 3",
-        descZh: "小节子标题",
-        descEn: "Small subsection heading",
+        title: t("noteSlashH3Title"),
+        desc: t("noteSlashH3Desc"),
         keywords: "h3 heading 标题 三级",
         snippet: "### ",
         cursorOffset: 4,
@@ -247,10 +232,8 @@ export function NotionNoteEditor({
       {
         id: "todo",
         badge: "☑",
-        titleZh: "待办清单",
-        titleEn: "To-do list",
-        descZh: "可点击勾选的复选框",
-        descEn: "Interactive checkbox item",
+        title: t("noteSlashTodoTitle"),
+        desc: t("noteSlashTodoDesc"),
         keywords: "todo task check checkbox 待办 清单",
         snippet: "- [ ] ",
         cursorOffset: 6,
@@ -258,10 +241,8 @@ export function NotionNoteEditor({
       {
         id: "bullet",
         badge: "•",
-        titleZh: "无序列表",
-        titleEn: "Bulleted list",
-        descZh: "要点列表项",
-        descEn: "Simple bullet point",
+        title: t("noteSlashBulletTitle"),
+        desc: t("noteSlashBulletDesc"),
         keywords: "bullet ul list 列表 无序",
         snippet: "- ",
         cursorOffset: 2,
@@ -269,10 +250,8 @@ export function NotionNoteEditor({
       {
         id: "numbered",
         badge: "1.",
-        titleZh: "有序列表",
-        titleEn: "Numbered list",
-        descZh: "自动编号列表",
-        descEn: "Auto-numbered list",
+        title: t("noteSlashNumberedTitle"),
+        desc: t("noteSlashNumberedDesc"),
         keywords: "number ol ordered list 编号 有序",
         snippet: "1. ",
         cursorOffset: 3,
@@ -280,10 +259,8 @@ export function NotionNoteEditor({
       {
         id: "quote",
         badge: "❝",
-        titleZh: "引用块",
-        titleEn: "Quote",
-        descZh: "摘录原文或观点",
-        descEn: "Capture a quote",
+        title: t("noteSlashQuoteTitle"),
+        desc: t("noteSlashQuoteDesc"),
         keywords: "quote blockquote 引用 摘录",
         snippet: "> ",
         cursorOffset: 2,
@@ -291,10 +268,8 @@ export function NotionNoteEditor({
       {
         id: "callout",
         badge: "💡",
-        titleZh: "核心洞察卡片",
-        titleEn: "Callout",
-        descZh: "突出记录关键结论",
-        descEn: "Highlight key takeaway",
+        title: t("noteSlashCalloutTitle"),
+        desc: t("noteSlashCalloutDesc"),
         keywords: "callout tip note insight 提示 洞察",
         snippet: "> **💡 核心洞察**：",
         cursorOffset: 11,
@@ -302,10 +277,8 @@ export function NotionNoteEditor({
       {
         id: "math",
         badge: "Σ",
-        titleZh: "LaTeX 公式块",
-        titleEn: "Math Equation",
-        descZh: "独立行间数学公式",
-        descEn: "Display KaTeX block",
+        title: t("noteSlashMathTitle"),
+        desc: t("noteSlashMathDesc"),
         keywords: "math latex formula equation 公式 数学",
         snippet: "$$\n\n$$",
         cursorOffset: 3,
@@ -313,10 +286,8 @@ export function NotionNoteEditor({
       {
         id: "code",
         badge: "</>",
-        titleZh: "代码块",
-        titleEn: "Code Block",
-        descZh: "支持语法高亮的代码段",
-        descEn: "Syntax-highlighted code",
+        title: t("noteSlashCodeTitle"),
+        desc: t("noteSlashCodeDesc"),
         keywords: "code snippet fence 代码",
         snippet: "```python\n\n```",
         cursorOffset: 10,
@@ -324,23 +295,17 @@ export function NotionNoteEditor({
       {
         id: "table",
         badge: "⊞",
-        titleZh: "对比表格",
-        titleEn: "Table",
-        descZh: "插入 Markdown 表格",
-        descEn: "Insert Markdown table",
+        title: t("noteSlashTableTitle"),
+        desc: t("noteSlashTableDesc"),
         keywords: "table grid 表格 对比",
-        snippet: isZh
-          ? "| 维度 | 本文方法 | 基线对比 |\n| --- | --- | --- |\n| 核心思路 |  |  |\n| 优缺点 |  |  |"
-          : "| Aspect | Proposed | Baseline |\n| --- | --- | --- |\n| Method |  |  |\n| Trade-off |  |  |",
+        snippet: t("noteSlashTableSnippet"),
         cursorOffset: isZh ? 2 : 2,
       },
       {
         id: "divider",
         badge: "—",
-        titleZh: "分割线",
-        titleEn: "Divider",
-        descZh: "分隔不同阅读主题",
-        descEn: "Visual section break",
+        title: t("noteSlashDividerTitle"),
+        desc: t("noteSlashDividerDesc"),
         keywords: "divider hr line 分割线",
         snippet: "---\n\n",
         cursorOffset: 5,
@@ -348,10 +313,8 @@ export function NotionNoteEditor({
       {
         id: "cite",
         badge: "[[ ]]",
-        titleZh: "引用库内文献",
-        titleEn: "Cite Paper",
-        descZh: "插入 [[CiteKey]] 双向链接",
-        descEn: "Insert [[CiteKey]] wiki-link",
+        title: t("noteSlashCiteTitle"),
+        desc: t("noteSlashCiteDesc"),
         keywords: "cite wiki paper ref link 引用 文献",
         snippet: "[[",
         cursorOffset: 2,
@@ -362,10 +325,8 @@ export function NotionNoteEditor({
       base.unshift({
         id: "page",
         badge: `p.${currentPage}`,
-        titleZh: `链接到当前页 (p.${currentPage})`,
-        titleEn: `Link current PDF page (p.${currentPage})`,
-        descZh: "点击可一键跳回当前阅读页",
-        descEn: "Jump directly back to this PDF page",
+        title: t("noteSlashPageTitle", currentPage),
+        desc: t("noteSlashPageDesc"),
         keywords: "page pdf link 页码 当前页",
         snippet: pageSnippet,
         cursorOffset: pageSnippet.length,
@@ -380,8 +341,7 @@ export function NotionNoteEditor({
     if (!q) return slashCommands
     return slashCommands.filter(
       (cmd) =>
-        cmd.titleZh.toLowerCase().includes(q) ||
-        cmd.titleEn.toLowerCase().includes(q) ||
+        cmd.title.toLowerCase().includes(q) ||
         cmd.keywords.toLowerCase().includes(q) ||
         cmd.id.includes(q),
     )
@@ -464,11 +424,11 @@ export function NotionNoteEditor({
     if (event.metaKey || event.ctrlKey) {
       const key = event.key.toLowerCase()
       if (key === "b" && !event.shiftKey && !event.altKey) {
-        wrapSelection("**", "**", isZh ? "加粗文本" : "bold")
+        wrapSelection("**", "**", t("notePlaceholderBold"))
         return true
       }
       if (key === "i" && !event.shiftKey && !event.altKey) {
-        wrapSelection("*", "*", isZh ? "斜体文本" : "italic")
+        wrapSelection("*", "*", t("notePlaceholderItalic"))
         return true
       }
       if (key === "e" && !event.shiftKey && !event.altKey) {
@@ -476,7 +436,7 @@ export function NotionNoteEditor({
         return true
       }
       if (key === "x" && event.shiftKey && !event.altKey) {
-        wrapSelection("~~", "~~", isZh ? "删除线" : "strikethrough")
+        wrapSelection("~~", "~~", t("notePlaceholderStrikethrough"))
         return true
       }
       if (key === "s" && !event.shiftKey && !event.altKey) {
@@ -490,13 +450,15 @@ export function NotionNoteEditor({
 
   function jumpToHeading(heading: OutlineHeading) {
     setOutlineOpen(false)
-    if (heading.line === 0 && !hasFrontMatter && docTitle) {
-      titleInputRef.current?.focus()
-      return
-    }
-    const headerOffset = !hasFrontMatter && docTitle ? 2 : 0
-    const bodyLineOneBased = Math.max(1, heading.line - headerOffset + 1)
-    liveEditorRef.current?.scrollToLine(bodyLineOneBased)
+    requestAnimationFrame(() => {
+      if (heading.line === 0 && !hasFrontMatter && docTitle) {
+        titleInputRef.current?.focus()
+        return
+      }
+      const headerOffset = !hasFrontMatter && docTitle ? 2 : 0
+      const bodyLineOneBased = Math.max(1, heading.line - headerOffset + 1)
+      liveEditorRef.current?.scrollToLine(bodyLineOneBased)
+    })
   }
 
   function selectAnnotationsPill() {
@@ -511,7 +473,7 @@ export function NotionNoteEditor({
     const snippet = MarkdownNoteDocument.formatAnnotation(entry, item.key)
     void applyExcerptToActiveNote(snippet).then((saved) => {
       if (saved) {
-        showEditToast(isZh ? "已引用到笔记" : "Quoted into note")
+        showEditToast(t("noteQuotedToast"))
       }
     })
   }
@@ -527,9 +489,7 @@ export function NotionNoteEditor({
     const pageRef = currentPage
       ? ` ([p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}))`
       : ""
-    const template = isZh
-      ? `# ${shortName} 精读笔记\n\n## 核心问题与动机\n- 本文解决什么痛点？${pageRef}\n\n## 方法与关键公式\n\n$$\n\\mathcal{L} = \n$$\n\n## 实验结论\n| 维度 | 本文方法 | 基线对比 |\n| --- | --- | --- |\n| 效果 |  |  |\n| 开销 |  |  |\n\n## 启发与待办\n- [ ] 复核核心实验设置与消融结论\n- [ ] 关联对比库内相关论文\n`
-      : `# ${shortName} Reading Notes\n\n## Problem & Motivation\n- What bottleneck does this paper address?${pageRef}\n\n## Method & Key Equations\n\n$$\n\\mathcal{L} = \n$$\n\n## Key Findings\n| Aspect | Proposed | Baseline |\n| --- | --- | --- |\n| Performance |  |  |\n| Cost |  |  |\n\n## Follow-ups\n- [ ] Check ablations and experimental setup\n- [ ] Link related papers via [[CiteKey]]\n`
+    const template = t("noteReadingTemplate", shortName, pageRef)
     scheduleSave(template)
     requestAnimationFrame(() => liveEditorRef.current?.focus(0))
   }
@@ -696,7 +656,7 @@ export function NotionNoteEditor({
           type="text"
           className="notion-title-input"
           aria-label={t("noteTitleLabel")}
-          placeholder={isZh ? "无标题笔记" : "Untitled Note"}
+          placeholder={t("noteUntitledPlaceholder")}
           value={docTitle}
           onInput={(e) => handleTitleInput(e.currentTarget.value)}
           onBlur={flushNoteNow}
@@ -715,11 +675,7 @@ export function NotionNoteEditor({
           value={docBody}
           ariaLabel={t("markdownNoteEditorLabel")}
           comboboxProps={editorComboboxProps}
-          placeholderText={
-            isZh
-              ? "输入正文，键入 / 插入标题、公式、表格或代码块，键入 [[ 引用库内文献…"
-              : "Write notes… Type / for blocks (headings, math, tables, code), or [[ to cite a paper…"
-          }
+          placeholderText={t("noteBodyPlaceholder")}
           onChange={handleBodyInput}
           onTrigger={handleLiveTrigger}
           onKeyDown={handleBodyKeyDown}
@@ -734,14 +690,14 @@ export function NotionNoteEditor({
         {slashOpen ? (
           <div className="notion-popover">
             <div className="notion-popover-head">
-              <span>{isZh ? "插入内容块" : "Insert block"}</span>
+              <span>{t("noteSlashHeader")}</span>
               <span className="notion-popover-kbd">↑↓ · Enter · Esc</span>
             </div>
             <div
               id="notion-slash-listbox"
               className="notion-popover-list"
               role="listbox"
-              aria-label={isZh ? "插入块" : "Insert block"}
+              aria-label={t("noteSlashListboxAria")}
             >
               {filteredSlash.map((cmd, idx) => (
                 <button
@@ -759,8 +715,8 @@ export function NotionNoteEditor({
                 >
                   <span className="notion-popover-badge">{cmd.badge}</span>
                   <span className="notion-popover-copy">
-                    <span className="notion-popover-title">{isZh ? cmd.titleZh : cmd.titleEn}</span>
-                    <span className="notion-popover-desc">{isZh ? cmd.descZh : cmd.descEn}</span>
+                    <span className="notion-popover-title">{cmd.title}</span>
+                    <span className="notion-popover-desc">{cmd.desc}</span>
                   </span>
                 </button>
               ))}
@@ -771,18 +727,18 @@ export function NotionNoteEditor({
         {wikiOpen ? (
           <div className="notion-popover">
             <div className="notion-popover-head">
-              <span>{isZh ? "引用库内文献 [[CiteKey]]" : "Cite library paper"}</span>
+              <span>{t("noteWikiHeader")}</span>
               <span className="notion-popover-kbd">↑↓ · Enter</span>
             </div>
             <div
               id="notion-wiki-listbox"
               className="notion-popover-list"
               role="listbox"
-              aria-label={isZh ? "引用文献" : "Cite paper"}
+              aria-label={t("noteWikiListboxAria")}
             >
               {filteredWikiItems.length === 0 ? (
                 <div className="notion-popover-empty" role="presentation">
-                  {isZh ? "未找到匹配文献" : "No matching papers"}
+                  {t("noteWikiEmpty")}
                 </div>
               ) : (
                 filteredWikiItems.map((candidate, idx) => {
@@ -867,7 +823,7 @@ export function NotionNoteEditor({
                       className="ann-pin-btn"
                       onClick={() => quoteAnnotationToNote(entry)}
                     >
-                      {isZh ? "引用到笔记" : "Quote to note"}
+                      {t("noteQuoteToNote")}
                     </button>
                     {isImage ? (
                       <button
@@ -976,15 +932,13 @@ export function NotionNoteEditor({
             ) : null
           ) : (
             <>
-              <div ref={outlineWrapRef} className="notion-outline-wrap">
-                <IconButton
+              <div className="notion-outline-wrap">
+                <AccessibleIconButton
                   ref={outlineTriggerRef}
-                  type="button"
                   size="1"
                   variant={outlineMenuOpen ? "soft" : "ghost"}
                   color={outlineMenuOpen ? "indigo" : "gray"}
-                  title={isZh ? "笔记目录" : "Note Outline"}
-                  aria-label={isZh ? "笔记目录" : "Note Outline"}
+                  label={t("noteOutline")}
                   aria-haspopup="menu"
                   aria-expanded={outlineMenuOpen}
                   aria-controls={outlineMenuOpen ? "notion-outline-menu" : undefined}
@@ -992,22 +946,29 @@ export function NotionNoteEditor({
                   onClick={() => setOutlineOpen((v) => !v)}
                 >
                   <OutlineIcon size={13} />
-                </IconButton>
-                {outlineMenuOpen ? (
+                </AccessibleIconButton>
+                <AnchoredPopover
+                  open={outlineMenuOpen}
+                  onClose={() => setOutlineOpen(false)}
+                  anchorRef={outlineTriggerRef}
+                  triggerRef={outlineTriggerRef}
+                  initialFocusRef={firstOutlineItemRef}
+                  side="bottom"
+                  align="end"
+                  offset={6}
+                  id="notion-outline-menu"
+                  className="notion-outline-popover"
+                  role="menu"
+                  ariaLabel={t("noteOutline")}
+                >
+                  <div className="notion-popover-head">
+                    <span>{t("noteTableOfContents")}</span>
+                    <span className="notion-popover-kbd">{outline.length}</span>
+                  </div>
                   <div
-                    id="notion-outline-menu"
-                    className="notion-outline-popover"
-                    role="menu"
-                    aria-label={isZh ? "笔记目录" : "Note Outline"}
+                    className="notion-outline-list"
                     onKeyDown={(event: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
                       if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
-                      if (event.key === "Escape") {
-                        event.preventDefault()
-                        event.stopPropagation()
-                        setOutlineOpen(false)
-                        outlineTriggerRef.current?.focus()
-                        return
-                      }
                       const safeIdx = Math.min(outlineFocusIdx, Math.max(0, outline.length - 1))
                       const nextIdx = computeRovingIndex(safeIdx, outline.length, event.key, {
                         orientation: "vertical",
@@ -1019,47 +980,40 @@ export function NotionNoteEditor({
                       outlineItemRefs.current[nextIdx]?.focus()
                     }}
                   >
-                    <div className="notion-popover-head">
-                      <span>{isZh ? "笔记目录" : "Table of Contents"}</span>
-                      <span className="notion-popover-kbd">{outline.length}</span>
-                    </div>
-                    <div className="notion-outline-list">
-                      {outline.map((h, idx) => {
-                        const safeFocusIdx = Math.min(outlineFocusIdx, Math.max(0, outline.length - 1))
-                        return (
-                          <button
-                            key={`${h.line}-${h.index}`}
-                            ref={(el) => {
-                              outlineItemRefs.current[idx] = el
-                            }}
-                            type="button"
-                            role="menuitem"
-                            tabIndex={idx === safeFocusIdx ? 0 : -1}
-                            className={`notion-outline-item level-${h.level}`}
-                            onFocus={() => setOutlineFocusIdx(idx)}
-                            onClick={() => jumpToHeading(h)}
-                          >
-                            {h.text}
-                          </button>
-                        )
-                      })}
-                    </div>
+                    {outline.map((h, idx) => {
+                      const safeFocusIdx = Math.min(outlineFocusIdx, Math.max(0, outline.length - 1))
+                      return (
+                        <button
+                          key={`${h.line}-${h.index}`}
+                          ref={(el) => {
+                            outlineItemRefs.current[idx] = el
+                            if (idx === 0) firstOutlineItemRef.current = el
+                          }}
+                          type="button"
+                          role="menuitem"
+                          tabIndex={idx === safeFocusIdx ? 0 : -1}
+                          className={`notion-outline-item level-${h.level}`}
+                          onFocus={() => setOutlineFocusIdx(idx)}
+                          onClick={() => jumpToHeading(h)}
+                        >
+                          {h.text}
+                        </button>
+                      )
+                    })}
                   </div>
-                ) : null}
+                </AnchoredPopover>
               </div>
 
               {activeNote ? (
-                <IconButton
-                  type="button"
+                <AccessibleIconButton
                   size="1"
                   variant="ghost"
                   color="red"
-                  title={t("delete")}
-                  aria-label={t("delete")}
+                  label={t("delete")}
                   onClick={() => void removeActiveNote()}
                 >
                   <TrashIcon size={12} />
-                </IconButton>
+                </AccessibleIconButton>
               ) : null}
             </>
           )}
@@ -1082,7 +1036,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-bold"
             label={t("fmtBold")}
             title={t("fmtBoldTitle")}
-            onClick={() => wrapSelection("**", "**", isZh ? "加粗文本" : "bold")}
+            onClick={() => wrapSelection("**", "**", t("notePlaceholderBold"))}
           >
             B
           </ToolbarActionButton>
@@ -1090,7 +1044,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-italic"
             label={t("fmtItalic")}
             title={t("fmtItalicTitle")}
-            onClick={() => wrapSelection("*", "*", isZh ? "斜体文本" : "italic")}
+            onClick={() => wrapSelection("*", "*", t("notePlaceholderItalic"))}
           >
             I
           </ToolbarActionButton>
@@ -1098,7 +1052,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-strike"
             label={t("fmtStrikethrough")}
             title={t("fmtStrikethroughTitle")}
-            onClick={() => wrapSelection("~~", "~~", isZh ? "删除线" : "text")}
+            onClick={() => wrapSelection("~~", "~~", t("notePlaceholderStrikeShort"))}
           >
             S
           </ToolbarActionButton>
@@ -1152,21 +1106,14 @@ export function NotionNoteEditor({
             label={t("fmtCodeBlock")}
             onClick={() => insertBlockSnippet("```python\n\n```", 10)}
           >
-            {isZh ? "代码" : "Code"}
+            {t("noteToolbarCode")}
           </ToolbarActionButton>
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtTable")}
-            onClick={() =>
-              insertBlockSnippet(
-                isZh
-                  ? "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |"
-                  : "| Col 1 | Col 2 |\n| --- | --- |\n|  |  |",
-                2,
-              )
-            }
+            onClick={() => insertBlockSnippet(t("noteToolbarTableSnippet"), 2)}
           >
-            {isZh ? "表格" : "Table"}
+            {t("noteToolbarTable")}
           </ToolbarActionButton>
           <ToolbarActionButton
             className="nt-btn mono"
@@ -1201,41 +1148,37 @@ export function NotionNoteEditor({
           <div className="notion-empty-state notion-loading-state" role="status" aria-live="polite">
             <div className="notion-empty-title">{t("loadingStatus")}</div>
             <p className="notion-empty-desc">
-              {isZh ? "正在从文献库读取笔记内容…" : "Loading note content from the vault…"}
+              {t("noteLoadingDesc")}
             </p>
           </div>
         ) : noteLoadState === "error" ? (
           <div className="notion-empty-state notion-error-state" role="alert">
-            <div className="notion-empty-title">{isZh ? "无法读取这条笔记" : "Couldn't load this note"}</div>
+            <div className="notion-empty-title">{t("noteLoadErrorTitle")}</div>
             <p className="notion-empty-desc">{noteLoadError || t("operationFailed")}</p>
             <p className="notion-empty-desc">
-              {isZh
-                ? "为避免覆盖磁盘上的原有内容，编辑已暂时锁定。"
-                : "Editing is locked to avoid overwriting the existing note on disk."}
+              {t("noteLoadErrorLockedDesc")}
             </p>
             <div className="notion-empty-actions">
               <Button type="button" size="1" variant="solid" onClick={retryLoad}>
                 {t("retry")}
               </Button>
               <Button type="button" size="1" variant="soft" color="gray" onClick={startNewNote}>
-                {isZh ? "新建笔记" : "Start new note"}
+                {t("noteLoadErrorStartNew")}
               </Button>
             </div>
           </div>
         ) : !noteDraft.trim() && !creatingNew ? (
           <div className="notion-empty-state">
-            <div className="notion-empty-title">{isZh ? "为这篇论文建立精读笔记" : "Start reading notes"}</div>
+            <div className="notion-empty-title">{t("noteEmptyTitle")}</div>
             <p className="notion-empty-desc">
-              {isZh
-                ? "实时所见即所得：标题、KaTeX 公式、表格、待办清单、[[文献引用]] 与 PDF 公式/页码锚点。"
-                : "Live preview editing: headings, KaTeX math, tables, checklists, [[citations]], and PDF formula/page links."}
+              {t("noteEmptyDesc")}
             </p>
             <div className="notion-empty-actions">
               <Button type="button" size="1" variant="solid" onClick={startNewNote}>
-                {isZh ? "开始写作" : "Start writing"}
+                {t("noteEmptyStartWriting")}
               </Button>
               <Button type="button" size="1" variant="soft" color="gray" onClick={insertReadingTemplate}>
-                {isZh ? "插入精读模板" : "Insert reading template"}
+                {t("noteEmptyInsertTemplate")}
               </Button>
             </div>
           </div>
@@ -1249,26 +1192,22 @@ export function NotionNoteEditor({
           {viewingAnnotations ? (
             <>
               <span className="notion-stat">
-                {isZh
-                  ? annColorFilter
-                    ? `${filteredAnnotations.length}/${allAnnotations.length} 条批注`
-                    : `${allAnnotations.length} 条批注`
-                  : annColorFilter
-                    ? `${filteredAnnotations.length}/${allAnnotations.length} annotations`
-                    : `${allAnnotations.length} annotations`}
+                {annColorFilter
+                  ? t("noteAnnotationsCountFiltered", filteredAnnotations.length, allAnnotations.length)
+                  : t("noteAnnotationsCount", allAnnotations.length)}
               </span>
               <span className="notion-hint">
-                {isZh ? "实时同步自 PDF · 点击定位" : "Live sync from PDF · Click to locate"}
+                {t("noteAnnotationsFooterHint")}
               </span>
             </>
           ) : (
             <>
               <span className="notion-stat">
-                {isZh
-                  ? `${stats.words} 字${stats.minutes > 0 ? ` · 约 ${stats.minutes} 分钟` : ""}`
-                  : `${stats.words} words${stats.minutes > 0 ? ` · ~${stats.minutes} min` : ""}`}
+                {stats.minutes > 0
+                  ? t("noteStatsWordsMinutes", stats.words, stats.minutes)
+                  : t("noteStatsWords", stats.words)}
               </span>
-              <span className="notion-hint">{isZh ? "实时预览 · / 插入块 · [[ 引用文献 · 光标点入编辑源码" : "Live preview · / blocks · [[ cite"}</span>
+              <span className="notion-hint">{t("noteEditorFooterHint")}</span>
             </>
           )}
         </div>

@@ -1,5 +1,6 @@
-import { IconButton, TextField } from "@radix-ui/themes"
+import { TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import {
   highlightColor,
   highlightMode,
@@ -765,41 +766,35 @@ export function PdfView({
                 : t("findNoMatches")
               : ""}
           </span>
-          <IconButton
-            type="button"
+          <AccessibleIconButton
             size="1"
             variant="ghost"
             color="gray"
-            aria-label={t("findPrev")}
-            title={t("findPrev")}
+            label={t("findPrev")}
             disabled={findResult.total === 0}
             onClick={() => stepFind("prev")}
           >
             <ChevronLeftIcon size={13} />
-          </IconButton>
-          <IconButton
-            type="button"
+          </AccessibleIconButton>
+          <AccessibleIconButton
             size="1"
             variant="ghost"
             color="gray"
-            aria-label={t("findNext")}
-            title={t("findNext")}
+            label={t("findNext")}
             disabled={findResult.total === 0}
             onClick={() => stepFind("next")}
           >
             <ChevronRightIcon size={13} />
-          </IconButton>
-          <IconButton
-            type="button"
+          </AccessibleIconButton>
+          <AccessibleIconButton
             size="1"
             variant="ghost"
             color="gray"
-            aria-label={t("findClose")}
-            title={t("findClose")}
+            label={t("findClose")}
             onClick={closeFind}
           >
             <CloseIcon size={12} />
-          </IconButton>
+          </AccessibleIconButton>
         </div>
       ) : null}
       <div className="pdf-body">

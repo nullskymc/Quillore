@@ -132,23 +132,6 @@ a { color: inherit; text-decoration: none; }
 .control-button:disabled {
   opacity: 0.55;
 }
-@media (forced-colors: active) {
-  .control-field,
-  .control-search,
-  .control-button,
-  .modal-input,
-  .modal-select,
-  .modal-textarea,
-  .modal-example-chip,
-  .modal-btn.secondary,
-  .s-input,
-  .tag-search,
-  .desk-search,
-  .desk-pill-btn,
-  .edit-field {
-    border-color: ButtonBorder;
-  }
-}
 
 kbd {
   display: inline-grid;
@@ -3974,6 +3957,63 @@ html[data-titlebar-overlay="true"] {
   .companion-tabs {
     flex-wrap: wrap;
     padding: 6px 10px;
+  }
+}
+
+@media (forced-colors: active) {
+  .control-field,
+  .control-search,
+  .control-button,
+  .modal-input,
+  .modal-select,
+  .modal-textarea,
+  .modal-example-chip,
+  .modal-btn.secondary,
+  .s-input,
+  .tag-search,
+  .desk-search,
+  .desk-pill-btn,
+  .edit-field {
+    border-color: ButtonBorder;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .tag-popover,
+  .ctx-menu,
+  .ingest-drawer,
+  .wiki-hover-card,
+  .modal,
+  .palette {
+    border: 1px solid CanvasText;
+  }
+
+  .studio-topbar,
+  .desk-header,
+  .desk-insp-topbar,
+  .companion-tabs,
+  .pane-bar {
+    border-bottom: 1px solid CanvasText;
+  }
+
+  button[aria-pressed="true"],
+  button[aria-expanded="true"],
+  .rt-IconButton[aria-pressed="true"],
+  .rt-Button[aria-pressed="true"],
+  .desk-scope-btn.active,
+  .nav-line.active,
+  .row.selected {
+    border: 1px solid Highlight;
+  }
+
+  .rt-IconButton,
+  .rt-Button,
+  .desk-scope-btn {
+    border: 1px solid ButtonText;
   }
 }
 

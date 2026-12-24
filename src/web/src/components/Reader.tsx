@@ -1,5 +1,6 @@
-import { Button, IconButton, TextField } from "@radix-ui/themes"
+import { Button, TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { getPdfController, invokePdfController } from "../lib/pdfController"
@@ -435,30 +436,26 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
         <div className="studio-top-center">
           <div className="studio-history-group">
-            <IconButton
-              type="button"
+            <AccessibleIconButton
               size="1"
               variant="ghost"
               color="gray"
-              title={t("jumpBack")}
-              aria-label={t("jumpBack")}
+              label={t("jumpBack")}
               disabled={!pdfReady || !pdfState.canGoBack}
               onClick={() => void invokePdfController("goBack", (ctrl) => ctrl.goBack())}
             >
               <ChevronLeftIcon size={13} />
-            </IconButton>
-            <IconButton
-              type="button"
+            </AccessibleIconButton>
+            <AccessibleIconButton
               size="1"
               variant="ghost"
               color="gray"
-              title={t("jumpForward")}
-              aria-label={t("jumpForward")}
+              label={t("jumpForward")}
               disabled={!pdfReady || !pdfState.canGoForward}
               onClick={() => void invokePdfController("goForward", (ctrl) => ctrl.goForward())}
             >
               <ChevronRightIcon size={13} />
-            </IconButton>
+            </AccessibleIconButton>
           </div>
 
           {editingPage ? (
@@ -521,27 +518,24 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         </div>
 
         <div className="studio-top-right">
-          <IconButton
-            type="button"
+          <AccessibleIconButton
             size="1"
             variant={outlineOpen ? "soft" : "ghost"}
             color={outlineOpen ? "indigo" : "gray"}
             aria-pressed={outlineOpen}
             title={outlineOpen ? t("hideOutline") : t("showOutline")}
-            aria-label={t("outline")}
+            label={t("outline")}
             disabled={!pdfReady}
             onClick={() => setOutlineSidebarOpen(!outlineOpen)}
           >
             <OutlineIcon size={14} />
-          </IconButton>
-          <IconButton
-            type="button"
+          </AccessibleIconButton>
+          <AccessibleIconButton
             size="1"
             variant={findOpen ? "soft" : "ghost"}
             color={findOpen ? "indigo" : "gray"}
             aria-pressed={findOpen}
-            title={t("findInPdf")}
-            aria-label={t("findInPdf")}
+            label={t("findInPdf")}
             disabled={!pdfReady}
             onClick={() => {
               if (findOpen) {
@@ -552,16 +546,14 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             }}
           >
             <SearchIcon size={14} />
-          </IconButton>
+          </AccessibleIconButton>
           {pdfCapabilities.areaSelect ? (
-            <IconButton
-              type="button"
+            <AccessibleIconButton
               size="1"
               variant={pdfState.areaSelectMode ? "soft" : "ghost"}
               color={pdfState.areaSelectMode ? "indigo" : "gray"}
               aria-pressed={pdfState.areaSelectMode === true}
-              title={t("areaSelectTool")}
-              aria-label={t("areaSelectTool")}
+              label={t("areaSelectTool")}
               disabled={!pdfReady}
               onClick={() =>
                 void invokePdfController("setViewOptions", (ctrl) =>
@@ -570,7 +562,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               }
             >
               <CropIcon size={14} />
-            </IconButton>
+            </AccessibleIconButton>
           ) : null}
 
           {item ? (
@@ -589,14 +581,12 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 <span>{t("quickCite")}</span>
                 <ChevronIcon open={false} size={10} />
               </MenuTriggerButton>
-              <IconButton
-                type="button"
+              <AccessibleIconButton
                 size="1"
                 variant={companion && activeCompTab === "overview" ? "soft" : "ghost"}
                 color={companion && activeCompTab === "overview" ? "indigo" : "gray"}
                 aria-pressed={companion && activeCompTab === "overview"}
-                title={t("companionTabOverview")}
-                aria-label={t("companionTabOverview")}
+                label={t("companionTabOverview")}
                 onClick={() => {
                   if (companion && activeCompTab === "overview") {
                     setCompanionOpen(false)
@@ -606,7 +596,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 }}
               >
                 <InfoIcon size={14} />
-              </IconButton>
+              </AccessibleIconButton>
             </>
           ) : null}
 

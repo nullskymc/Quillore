@@ -206,3 +206,15 @@
   --radix-gray-a4: rgba(255, 255, 255, 0.09);
   --radix-gray-a5: rgba(255, 255, 255, 0.14);
 }
+
+@media (forced-colors: active) {
+  :root {
+    --focus-ring: Highlight;
+    --control-border: ButtonText;
+    --hairline: CanvasText;
+    --hairline-strong: CanvasText;
+    --accent: Highlight;
+    --accent-text: Highlight;
+    --accent-ring: Highlight;
+  }
+}

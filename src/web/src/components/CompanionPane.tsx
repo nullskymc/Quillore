@@ -1,4 +1,4 @@
-import { Button, IconButton, SegmentedControl, Separator } from "@radix-ui/themes"
+import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -267,18 +267,17 @@ export function CompanionPane({
           </SegmentedControl.Item>
         </SegmentedControl.Root>
         {isDrawer && onClose ? (
-          <IconButton
-            type="button"
+          <AccessibleIconButton
             size="1"
             variant="ghost"
             color="gray"
             className="companion-drawer-close"
             title={`${t("close")} (Esc)`}
-            aria-label={t("close")}
+            label={t("close")}
             onClick={onClose}
           >
             <CloseIcon size={14} />
-          </IconButton>
+          </AccessibleIconButton>
         ) : null}
       </div>
 
