@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
-import { appendExcerptToNote, deleteNote, showEditToast } from "../edit-state"
+import { appendExcerptToNote, deleteNote, requestConfirm, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { loadNoteBody } from "../load-library"
 import { focusedChildKey } from "../state"
@@ -70,6 +70,10 @@ export function useNoteSession({
   draftRef.current = noteDraft
   const noteLoadingRef = useRef(noteLoading)
   noteLoadingRef.current = noteLoading
+  function setLoadingSync(next: boolean): void {
+    noteLoadingRef.current = next
+    setNoteLoading(next)
+  }
   const noteLoadSeqRef = useRef(0)
   const saveTimerRef = useRef<number>(0)
   const mountedRef = useRef(true)
@@ -165,12 +169,12 @@ export function useNoteSession({
       lastCommittedRef.current = note.markdown
       draftRef.current = note.markdown
       setNoteDraft(note.markdown)
-      setNoteLoading(false)
+      setLoadingSync(false)
     } else {
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setNoteLoading(bridgeAvailable())
+      setLoadingSync(bridgeAvailable())
     }
     setAutoSaveState("idle")
     onResetTransientUi?.()
@@ -212,7 +216,7 @@ export function useNoteSession({
       lastCommittedRef.current = savedMarkdown
       draftRef.current = savedMarkdown
       setNoteDraft(savedMarkdown)
-      setNoteLoading(false)
+      setLoadingSync(false)
       setAutoSaveState("saved")
     }
     return saved
@@ -220,7 +224,13 @@ export function useNoteSession({
 
   async function removeActiveNote(): Promise<void> {
     if (!activeNote) return
-    if (!window.confirm(t("confirmDeleteNotePrompt"))) return
+    const confirmed = await requestConfirm({
+      title: t("deleteNoteTitle"),
+      message: t("confirmDeleteNotePrompt"),
+      confirmLabel: t("deleteNoteTitle"),
+      danger: true,
+    })
+    if (!confirmed) return
     window.clearTimeout(saveTimerRef.current)
     const deletedKey = activeNote.key
     await deleteNote(item.key, deletedKey)
@@ -238,12 +248,12 @@ export function useNoteSession({
       lastCommittedRef.current = next.markdown
       draftRef.current = next.markdown
       setNoteDraft(next.markdown)
-      setNoteLoading(false)
+      setLoadingSync(false)
     } else {
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setNoteLoading(Boolean(next && bridgeAvailable()))
+      setLoadingSync(Boolean(next && bridgeAvailable()))
     }
     setAutoSaveState("idle")
     onResetTransientUi?.()
@@ -269,7 +279,7 @@ export function useNoteSession({
     lastCommittedRef.current = initialBody
     draftRef.current = initialBody
     setNoteDraft(initialBody)
-    setNoteLoading(Boolean(bridgeAvailable() && nextNote && nextNote.markdown === undefined))
+    setLoadingSync(Boolean(bridgeAvailable() && nextNote && nextNote.markdown === undefined))
     setAutoSaveState("idle")
     onResetTransientUi?.()
   }, [item.key])
@@ -297,12 +307,12 @@ export function useNoteSession({
   // Sync when switching notes or external sync updates markdown; lazy-load body via notes.get when omitted
   useEffect(() => {
     if (creatingNew) {
-      setNoteLoading(false)
+      setLoadingSync(false)
       return
     }
     const resolvedKey = activeNote?.key ?? null
     if (!resolvedKey) {
-      setNoteLoading(false)
+      setLoadingSync(false)
       return
     }
     const hasLoadedMarkdown = typeof activeNote?.markdown === "string"
@@ -312,7 +322,7 @@ export function useNoteSession({
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setNoteLoading(true)
+      setLoadingSync(true)
       setAutoSaveState("idle")
       onResetTransientUi?.()
       void loadNoteBody(item.key, resolvedKey)
@@ -323,18 +333,18 @@ export function useNoteSession({
           lastCommittedRef.current = fullBody
           draftRef.current = fullBody
           setNoteDraft(fullBody)
-          setNoteLoading(false)
+          setLoadingSync(false)
         })
         .catch((error) => {
           if (!mountedRef.current || noteLoadSeqRef.current !== seq) return
-          setNoteLoading(false)
+          setLoadingSync(false)
           showEditToast(error instanceof Error ? error.message : t("operationFailed"), undefined, 3200)
         })
       return
     }
 
     const incoming = activeNote?.markdown ?? ""
-    setNoteLoading(false)
+    setLoadingSync(false)
     if (activeTargetRef.current.itemKey === item.key && activeTargetRef.current.noteKey !== resolvedKey) {
       if (queue.resolveNoteKey(item.key, activeTargetRef.current.logicalId) === resolvedKey) {
         activeTargetRef.current = {
@@ -363,9 +373,9 @@ export function useNoteSession({
   useEffect(() => {
     mountedRef.current = true
     return () => {
+      mountedRef.current = false
       flushCurrentTarget()
       window.clearTimeout(saveTimerRef.current)
-      mountedRef.current = false
     }
   }, [])
 

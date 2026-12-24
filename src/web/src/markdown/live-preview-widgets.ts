@@ -5,14 +5,33 @@ import { renderInlineMarkdown } from "./render"
 export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
 export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
 
+function clampDocPos(view: EditorView, pos: number): number {
+  return Math.max(0, Math.min(view.state.doc.length, pos))
+}
+
+function resolveWidgetPos(view: EditorView, dom: HTMLElement): number | null {
+  if (dom.isConnected === false) return null
+  try {
+    const pos = view.posAtDOM(dom)
+    if (typeof pos !== "number" || !Number.isFinite(pos)) return null
+    return clampDocPos(view, pos)
+  } catch {
+    return null
+  }
+}
+
 export class MathWidget extends WidgetType {
-  constructor(
-    readonly tex: string,
-    readonly displayMode: boolean,
-    readonly pos: number,
-    readonly livePreview = false,
-  ) {
+  readonly tex: string
+  readonly displayMode: boolean
+  readonly cursorOffset: number
+  readonly livePreview: boolean
+
+  constructor(tex: string, displayMode: boolean, cursorOffset = 0, livePreview = false) {
     super()
+    this.tex = tex
+    this.displayMode = displayMode
+    this.cursorOffset = cursorOffset
+    this.livePreview = livePreview
   }
 
   eq(other: MathWidget): boolean {
@@ -20,7 +39,7 @@ export class MathWidget extends WidgetType {
       other.tex === this.tex &&
       other.displayMode === this.displayMode &&
       other.livePreview === this.livePreview &&
-      other.pos === this.pos
+      other.cursorOffset === this.cursorOffset
     )
   }
 
@@ -43,8 +62,11 @@ export class MathWidget extends WidgetType {
     if (!this.livePreview) {
       el.addEventListener("mousedown", (e) => {
         e.preventDefault()
+        const basePos = resolveWidgetPos(view, el)
+        if (basePos === null) return
+        const target = clampDocPos(view, basePos + this.cursorOffset)
         view.focus()
-        view.dispatch({ selection: { anchor: this.pos } })
+        view.dispatch({ selection: { anchor: target } })
       })
     }
     return el
@@ -55,16 +77,34 @@ export class MathWidget extends WidgetType {
   }
 }
 
+export function resolveCheckboxAriaLabel(taskLabel: string): string {
+  const cleaned = taskLabel
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, key: string, alias?: string) => alias ?? key)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_~`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  return cleaned || "Toggle task"
+}
+
 export class CheckboxWidget extends WidgetType {
-  constructor(
-    readonly checked: boolean,
-    readonly bracketFrom: number,
-  ) {
+  readonly checked: boolean
+  readonly bracketOffset: number
+  readonly taskLabel: string
+
+  constructor(checked: boolean, bracketOffset: number, taskLabel = "") {
     super()
+    this.checked = checked
+    this.bracketOffset = bracketOffset
+    this.taskLabel = taskLabel
   }
 
   eq(other: CheckboxWidget): boolean {
-    return other.checked === this.checked && other.bracketFrom === this.bracketFrom
+    return (
+      other.checked === this.checked &&
+      other.bracketOffset === this.bracketOffset &&
+      other.taskLabel === this.taskLabel
+    )
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -72,28 +112,81 @@ export class CheckboxWidget extends WidgetType {
     input.type = "checkbox"
     input.className = "cm-md-checkbox"
     input.checked = this.checked
+    input.tabIndex = 0
+    input.setAttribute("aria-label", resolveCheckboxAriaLabel(this.taskLabel))
+    input.setAttribute("data-bracket-offset", String(this.bracketOffset))
+
+    let toggled = false
+    const toggle = (restoreFocus: boolean) => {
+      if (toggled) return
+      const basePos = resolveWidgetPos(view, input)
+      if (basePos === null) return
+      const from = basePos + this.bracketOffset
+      const to = from + 3
+      if (from < 0 || to > view.state.doc.length) return
+      toggled = true
+      const next = this.checked ? "[ ]" : "[x]"
+      const targetPos = from
+      view.dispatch({
+        changes: { from, to, insert: next },
+      })
+      if (restoreFocus && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          const candidates = view.dom?.querySelectorAll<HTMLInputElement>("input.cm-md-checkbox")
+          if (!candidates) return
+          for (const el of candidates) {
+            const p = resolveWidgetPos(view, el)
+            if (p !== null && p + Number(el.getAttribute("data-bracket-offset") ?? "0") === targetPos) {
+              el.focus()
+              return
+            }
+          }
+        })
+      }
+    }
+
     input.addEventListener("mousedown", (e) => {
       e.preventDefault()
-      const next = this.checked ? "[ ]" : "[x]"
-      view.dispatch({
-        changes: { from: this.bracketFrom, to: this.bracketFrom + 3, insert: next },
-      })
+      toggle(false)
+    })
+    input.addEventListener("change", () => {
+      const hasFocus = typeof document !== "undefined" && document.activeElement === input
+      toggle(hasFocus)
+    })
+    input.addEventListener("keydown", (e) => {
+      if (e.key === " " || e.key === "Enter") {
+        e.preventDefault()
+        e.stopPropagation()
+        toggle(true)
+      }
     })
     return input
   }
 
-  ignoreEvent(): boolean {
-    return true
+  ignoreEvent(event?: Event): boolean {
+    if (!event) return true
+    if (event.type === "keydown") {
+      const key = (event as KeyboardEvent).key
+      return key === " " || key === "Enter" || key === "Tab"
+    }
+    return (
+      event.type === "mousedown" ||
+      event.type === "pointerdown" ||
+      event.type === "click" ||
+      event.type === "change" ||
+      event.type === "focus" ||
+      event.type === "blur"
+    )
   }
 }
 
 export class HrWidget extends WidgetType {
-  constructor(readonly pos: number) {
+  constructor() {
     super()
   }
 
-  eq(other: HrWidget): boolean {
-    return other.pos === this.pos
+  eq(_other: HrWidget): boolean {
+    return true
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -101,8 +194,10 @@ export class HrWidget extends WidgetType {
     el.className = "cm-md-hr"
     el.addEventListener("mousedown", (e) => {
       e.preventDefault()
+      const pos = resolveWidgetPos(view, el)
+      if (pos === null) return
       view.focus()
-      view.dispatch({ selection: { anchor: this.pos } })
+      view.dispatch({ selection: { anchor: pos } })
     })
     return el
   }
@@ -113,16 +208,17 @@ export class HrWidget extends WidgetType {
 }
 
 export class ImageWidget extends WidgetType {
-  constructor(
-    readonly src: string,
-    readonly alt: string,
-    readonly pos: number,
-  ) {
+  readonly src: string
+  readonly alt: string
+
+  constructor(src: string, alt: string) {
     super()
+    this.src = src
+    this.alt = alt
   }
 
   eq(other: ImageWidget): boolean {
-    return other.src === this.src && other.alt === this.alt && other.pos === this.pos
+    return other.src === this.src && other.alt === this.alt
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -136,8 +232,10 @@ export class ImageWidget extends WidgetType {
     wrap.appendChild(img)
     wrap.addEventListener("mousedown", (e) => {
       e.preventDefault()
+      const pos = resolveWidgetPos(view, wrap)
+      if (pos === null) return
       view.focus()
-      view.dispatch({ selection: { anchor: this.pos } })
+      view.dispatch({ selection: { anchor: pos } })
     })
     return wrap
   }
@@ -148,23 +246,32 @@ export class ImageWidget extends WidgetType {
 }
 
 export class LinkWidget extends WidgetType {
+  readonly label: string
+  readonly href: string
+  readonly wikiKey: string | null
+  readonly onOpen: () => LinkHandler
+  readonly onHover: () => WikiHoverHandler
+
   constructor(
-    readonly label: string,
-    readonly href: string,
-    readonly wikiKey: string | null,
-    readonly pos: number,
-    readonly onOpen: () => LinkHandler,
-    readonly onHover: () => WikiHoverHandler,
+    label: string,
+    href: string,
+    wikiKey: string | null,
+    onOpen: () => LinkHandler,
+    onHover: () => WikiHoverHandler,
   ) {
     super()
+    this.label = label
+    this.href = href
+    this.wikiKey = wikiKey
+    this.onOpen = onOpen
+    this.onHover = onHover
   }
 
   eq(other: LinkWidget): boolean {
     return (
       other.label === this.label &&
       other.href === this.href &&
-      other.wikiKey === this.wikiKey &&
-      other.pos === this.pos
+      other.wikiKey === this.wikiKey
     )
   }
 
@@ -179,6 +286,12 @@ export class LinkWidget extends WidgetType {
         this.onHover()(this.wikiKey, a)
       })
       a.addEventListener("mouseleave", () => {
+        this.onHover()(null, a)
+      })
+      a.addEventListener("focus", () => {
+        this.onHover()(this.wikiKey, a)
+      })
+      a.addEventListener("blur", () => {
         this.onHover()(null, a)
       })
     }
@@ -196,17 +309,32 @@ export class LinkWidget extends WidgetType {
 }
 
 export class TableWidget extends WidgetType {
+  readonly rows: string[][]
+  readonly onOpen: () => LinkHandler
+  readonly onHover: () => WikiHoverHandler
+
   constructor(
-    readonly rows: string[][],
-    readonly pos: number,
-    readonly onOpen: () => LinkHandler = () => () => {},
-    readonly onHover: () => WikiHoverHandler = () => () => {},
+    rows: string[][],
+    onOpen: () => LinkHandler = () => () => {},
+    onHover: () => WikiHoverHandler = () => () => {},
   ) {
     super()
+    this.rows = rows
+    this.onOpen = onOpen
+    this.onHover = onHover
   }
 
   eq(other: TableWidget): boolean {
-    return other.pos === this.pos && JSON.stringify(other.rows) === JSON.stringify(this.rows)
+    if (other.rows.length !== this.rows.length) return false
+    for (let r = 0; r < this.rows.length; r += 1) {
+      const a = this.rows[r]
+      const b = other.rows[r]
+      if (a.length !== b.length) return false
+      for (let c = 0; c < a.length; c += 1) {
+        if (a[c] !== b[c]) return false
+      }
+    }
+    return true
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -235,6 +363,12 @@ export class TableWidget extends WidgetType {
             linkEl.addEventListener("mouseleave", () => {
               this.onHover()(null, linkEl)
             })
+            linkEl.addEventListener("focus", () => {
+              this.onHover()(wikiKey, linkEl)
+            })
+            linkEl.addEventListener("blur", () => {
+              this.onHover()(null, linkEl)
+            })
           }
           linkEl.addEventListener("mousedown", (e) => {
             e.stopPropagation()
@@ -260,8 +394,10 @@ export class TableWidget extends WidgetType {
     wrap.addEventListener("mousedown", (e) => {
       if ((e.target as Element | null)?.closest("a, area, [xlink\\:href]")) return
       e.preventDefault()
+      const pos = resolveWidgetPos(view, wrap)
+      if (pos === null) return
       view.focus()
-      view.dispatch({ selection: { anchor: this.pos } })
+      view.dispatch({ selection: { anchor: pos } })
     })
     return wrap
   }
