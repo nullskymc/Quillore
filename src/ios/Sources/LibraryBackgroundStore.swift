@@ -4,6 +4,8 @@ import QuilloreCore
 
 struct LibraryConfigSnapshot: Sendable {
     let config: VaultBlobConfig
+    let postgresSyncURL: String?
+    let pendingLegacyPostgresSyncURL: String?
     let postgresTokenConfigured: Bool
     let localCacheBytes: Int64
 }
@@ -49,6 +51,7 @@ struct S3SettingsValues: Sendable {
 actor LibraryBackgroundStore {
     let vaultRoot: URL
     private let keychain: any KeychainStore
+    private let userConfigStore: QuilloreUserConfigStore
     private var cachedStore: LibraryStore?
 
     private struct PendingReadingProgress: Sendable {
@@ -61,9 +64,14 @@ actor LibraryBackgroundStore {
     private var readingProgressFlushTasks: [String: Task<Void, Never>] = [:]
     private static let readingProgressDebounceNanoseconds: UInt64 = 350_000_000
 
-    init(vaultRoot: URL, keychain: any KeychainStore) {
+    init(
+        vaultRoot: URL,
+        keychain: any KeychainStore,
+        userConfigStore: QuilloreUserConfigStore = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+    ) {
         self.vaultRoot = vaultRoot
         self.keychain = keychain
+        self.userConfigStore = userConfigStore
     }
 
     private func openStore() throws -> LibraryStore {
@@ -71,41 +79,39 @@ actor LibraryBackgroundStore {
             return cachedStore
         }
         try FileManager.default.createDirectory(at: vaultRoot, withIntermediateDirectories: true)
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         cachedStore = store
         return store
     }
 
     func bootstrap() throws -> LibraryBootstrapResult {
         let store = try openStore()
-        let cacheBytes = computeCacheBytes()
-        let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
-        let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let configSnapshot = loadConfig()
         let snap = try store.appSnapshot()
         let activeItems = snap.items.filter { $0.trashedAt == nil }
         let lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? 0
 
         return LibraryBootstrapResult(
-            config: LibraryConfigSnapshot(
-                config: config,
-                postgresTokenConfigured: tokenConfigured,
-                localCacheBytes: cacheBytes
-            ),
+            config: configSnapshot,
             snapshot: LibraryDataSnapshot(
                 collections: snap.collections,
                 items: activeItems,
                 lastSeq: lastSeq,
-                localCacheBytes: cacheBytes
+                localCacheBytes: configSnapshot.localCacheBytes
             )
         )
     }
 
     func loadConfig() -> LibraryConfigSnapshot {
         let config = (try? VaultBlobConfig.load(vaultRoot: vaultRoot)) ?? VaultBlobConfig()
-        let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let pgURL = try? userConfigStore.resolvePostgresSyncURL(vaultRoot: vaultRoot)
+        let pendingLegacy = try? userConfigStore.pendingLegacyPostgresSyncURL(vaultRoot: vaultRoot)
+        let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: pgURL)) != nil
         let cacheBytes = computeCacheBytes()
         return LibraryConfigSnapshot(
             config: config,
+            postgresSyncURL: pgURL,
+            pendingLegacyPostgresSyncURL: pendingLegacy,
             postgresTokenConfigured: tokenConfigured,
             localCacheBytes: cacheBytes
         )
@@ -125,8 +131,8 @@ actor LibraryBackgroundStore {
         )
     }
 
-    func loadPostgresToken() -> String? {
-        try? PostgresSyncCredentials.loadToken(from: keychain)
+    func loadPostgresToken(forEndpoint endpoint: String?) -> String? {
+        try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: endpoint)
     }
 
     func loadS3Settings() -> S3SettingsValues {
@@ -284,15 +290,22 @@ actor LibraryBackgroundStore {
     }
 
     func savePostgresConfig(endpoint: String, token: String, clearToken: Bool) throws -> LibraryConfigSnapshot {
-        if clearToken {
-            try PostgresSyncCredentials.deleteToken(from: keychain)
-        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try PostgresSyncCredentials.saveToken(token, to: keychain)
-        }
-        var updated = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.postgresSyncURL = cleaned.isEmpty ? nil : cleaned
-        try updated.save(vaultRoot: vaultRoot)
+        let previousEndpoint = try? userConfigStore.postgresSyncURL()
+        let savedEndpoint = try userConfigStore.setPostgresSyncURL(cleaned.isEmpty ? nil : cleaned)
+        if clearToken {
+            try PostgresSyncCredentials.deleteToken(forEndpoint: savedEndpoint ?? previousEndpoint, from: keychain)
+        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let targetEndpoint = savedEndpoint, !targetEndpoint.isEmpty else {
+                throw PostgresSyncError.invalidEndpoint(endpoint)
+            }
+            try PostgresSyncCredentials.saveToken(token, forEndpoint: targetEndpoint, to: keychain)
+        }
+        return loadConfig()
+    }
+
+    func dismissLegacyPostgresSyncURL() -> LibraryConfigSnapshot {
+        try? userConfigStore.dismissLegacyPostgresSyncURL(vaultRoot: vaultRoot)
         return loadConfig()
     }
 
@@ -302,7 +315,8 @@ actor LibraryBackgroundStore {
         transport: any HTTPTransport
     ) async throws -> PostgresSyncStatus {
         let resolvedURL = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain)
+        _ = try PostgresSyncClient.parseEndpoint(resolvedURL)
+        let savedToken = try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: resolvedURL)
         let inputToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedToken = inputToken.isEmpty ? (savedToken ?? "") : inputToken
         let client = try PostgresSyncClient(endpoint: resolvedURL, token: resolvedToken, transport: transport)

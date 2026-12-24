@@ -44,6 +44,8 @@ final class LibraryModel {
     var lastSeq: Int64 = 0
     var localCacheBytes: Int64 = 0
     var config: VaultBlobConfig = VaultBlobConfig()
+    var postgresSyncURL: String? = nil
+    var pendingLegacyPostgresSyncURL: String? = nil
     var postgresTokenConfigured = false
 
     private var activeSearchQuery = ""
@@ -63,7 +65,7 @@ final class LibraryModel {
             let result = try await backgroundStore.bootstrap()
             applyConfig(result.config)
             applySnapshot(result.snapshot)
-            if config.postgresSyncURL != nil && postgresTokenConfigured {
+            if postgresSyncURL != nil && postgresTokenConfigured {
                 await syncNow()
             }
         } catch {
@@ -120,13 +122,13 @@ final class LibraryModel {
 
     func syncNow() async {
         guard !isSyncing else { return }
-        guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+        guard let endpoint = postgresSyncURL, !endpoint.isEmpty else {
             syncStatusText = "PG sync not configured"
             return
         }
         isSyncing = true
         defer { isSyncing = false }
-        guard let token = await backgroundStore.loadPostgresToken(), !token.isEmpty else {
+        guard let token = await backgroundStore.loadPostgresToken(forEndpoint: endpoint), !token.isEmpty else {
             syncStatusText = "Missing JWT token"
             return
         }
@@ -250,6 +252,11 @@ final class LibraryModel {
         applyConfig(cfg)
     }
 
+    func dismissLegacyPostgresSyncURL() async {
+        let cfg = await backgroundStore.dismissLegacyPostgresSyncURL()
+        applyConfig(cfg)
+    }
+
     func testPostgresConnection(endpoint: String, token: String) async throws -> PostgresSyncStatus {
         try await backgroundStore.testPostgresConnection(
             endpoint: endpoint,
@@ -284,6 +291,8 @@ final class LibraryModel {
 
     private func applyConfig(_ cfg: LibraryConfigSnapshot) {
         config = cfg.config
+        postgresSyncURL = cfg.postgresSyncURL
+        pendingLegacyPostgresSyncURL = cfg.pendingLegacyPostgresSyncURL
         postgresTokenConfigured = cfg.postgresTokenConfigured
         localCacheBytes = cfg.localCacheBytes
     }

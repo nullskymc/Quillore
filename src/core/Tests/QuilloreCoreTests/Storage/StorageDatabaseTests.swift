@@ -7,6 +7,7 @@ final class StorageDatabaseTests: XCTestCase {
 
     override func tearDown() {
         for root in roots {
+            LibraryStore.evictCached(vaultRoot: root)
             try? FileManager.default.removeItem(at: root)
         }
         roots.removeAll()
@@ -238,6 +239,200 @@ final class StorageDatabaseTests: XCTestCase {
         }
     }
 
+    func testApplySchemaOnUpToDateVaultExecutesOnlyUserVersionReadAndZeroWrites() throws {
+        let databaseURL = try makeDatabaseURL()
+        let initial = try DatabaseStore(path: databaseURL)
+        try initial.applySchema()
+        XCTAssertEqual(initial.writeGeneration, 1)
+
+        let recorder = SQLRecorder()
+        let reopened = try DatabaseStore(path: databaseURL, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+
+        try reopened.applySchema()
+        try reopened.applySchema()
+
+        XCTAssertEqual(reopened.writeGeneration, 0)
+        let statements = recorder.snapshot()
+        let userVersionReads = statements.filter { $0.localizedCaseInsensitiveContains("PRAGMA user_version") && !$0.contains("=") }
+        XCTAssertEqual(userVersionReads.count, 2, "Expected one PRAGMA user_version read per applySchema(), got: \(statements)")
+        XCTAssertFalse(
+            statements.contains { sql in
+                let upper = sql.uppercased()
+                return upper.contains("CREATE ")
+                    || upper.contains("ALTER ")
+                    || upper.contains("TABLE_INFO")
+                    || upper.contains("BEGIN IMMEDIATE")
+                    || upper.contains("PRAGMA USER_VERSION =")
+            },
+            "Expected zero DDL or write statements on an up-to-date vault, got: \(statements)"
+        )
+    }
+
+    func testApplySchemaUpgradesOlderVaultFromZeroAndSetsUserVersion() throws {
+        let databaseURL = try makeDatabaseURL()
+        let legacy = try DatabaseQueue(path: databaseURL.storagePath)
+        try legacy.write { database in
+            try database.execute(sql: "PRAGMA user_version = 0")
+            try database.execute(
+                sql: """
+                CREATE TABLE items (
+                    zotero_key TEXT PRIMARY KEY,
+                    item_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    creators_json TEXT NOT NULL DEFAULT '[]',
+                    year INTEGER,
+                    date_raw TEXT,
+                    venue TEXT,
+                    doi TEXT,
+                    arxiv_id TEXT,
+                    url TEXT,
+                    abstract TEXT,
+                    cite_key TEXT,
+                    folder_rel_path TEXT NOT NULL,
+                    extra TEXT,
+                    raw_zotero_json TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    sync_state TEXT NOT NULL DEFAULT 'synced',
+                    last_synced_json TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+        }
+        try legacy.close()
+
+        let store = try DatabaseStore(path: databaseURL)
+        try store.applySchema()
+
+        try store.read { database in
+            let version = try Int.fetchOne(database, sql: "PRAGMA user_version")
+            XCTAssertEqual(version, DatabaseStore.schemaVersion)
+
+            let itemColumns = Set(try database.columns(in: "items").map(\.name))
+            let attachmentColumns = Set(try database.columns(in: "attachments").map(\.name))
+            for (table, column, _) in DatabaseStore.addedColumns {
+                if table == "items" {
+                    XCTAssertTrue(itemColumns.contains(column), "Missing upgraded column items.\(column)")
+                } else if table == "attachments" {
+                    XCTAssertTrue(attachmentColumns.contains(column), "Missing upgraded column attachments.\(column)")
+                }
+            }
+        }
+    }
+
+    func testLibraryStoreSharedCachesPerVaultAndSharesAcrossConcurrentCallers() async throws {
+        let vaultRoot = try makeVaultRoot()
+        let unstandardizedRoot = vaultRoot
+            .appendingPathComponent("subdir", isDirectory: true)
+            .appendingPathComponent("..", isDirectory: true)
+
+        let ids = try await withThrowingTaskGroup(of: ObjectIdentifier.self) { group in
+            for idx in 0..<16 {
+                let target = idx.isMultiple(of: 2) ? vaultRoot : unstandardizedRoot
+                group.addTask {
+                    let store = try LibraryStore.shared(vaultRoot: target)
+                    return ObjectIdentifier(store)
+                }
+            }
+            var collected: Set<ObjectIdentifier> = []
+            for try await id in group {
+                collected.insert(id)
+            }
+            return collected
+        }
+        XCTAssertEqual(ids.count, 1, "Concurrent callers for the same vault must share one LibraryStore instance")
+
+        let cachedA = try LibraryStore.shared(vaultRoot: vaultRoot)
+        let cachedB = try LibraryStore.shared(vaultRoot: unstandardizedRoot)
+        XCTAssertTrue(cachedA === cachedB)
+
+        LibraryStore.evictCached(vaultRoot: vaultRoot)
+        let afterEvict = try LibraryStore.shared(vaultRoot: vaultRoot)
+        XCTAssertFalse(cachedA === afterEvict)
+    }
+
+    func testLibraryStoreSharedInvalidatesWhenDatabaseFileIsReplacedOrDeleted() throws {
+        let vaultRoot = try makeVaultRoot()
+        let dbURL = vaultRoot
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+
+        let first = try LibraryStore.shared(vaultRoot: vaultRoot)
+        let second = try LibraryStore.shared(vaultRoot: vaultRoot)
+        XCTAssertTrue(first === second)
+
+        // Deleting library.sqlite invalidates the cached entry on next access.
+        try removeSQLiteFiles(at: dbURL)
+        let afterDelete = try LibraryStore.shared(vaultRoot: vaultRoot)
+        XCTAssertFalse(first === afterDelete)
+
+        // Replacing library.sqlite with a new file (different systemFileNumber / inode) invalidates the cache.
+        let replacementRoot = try makeVaultRoot()
+        _ = try LibraryStore(vaultRoot: replacementRoot)
+        let replacementDB = replacementRoot
+            .appendingPathComponent(".quillore", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+        try removeSQLiteFiles(at: dbURL)
+        try FileManager.default.copyItem(at: replacementDB, to: dbURL)
+
+        let afterReplace = try LibraryStore.shared(vaultRoot: vaultRoot)
+        XCTAssertFalse(afterDelete === afterReplace)
+    }
+
+    func testConsecutiveStoreLookupsZeroDDLAndLatency() throws {
+        let vaultRoot = try makeVaultRoot()
+        let primed = try LibraryStore.shared(vaultRoot: vaultRoot)
+        let initialGeneration = primed.database.writeGeneration
+
+        let iterations = 50
+        let clock = ContinuousClock()
+
+        let uncachedDuration = try clock.measure {
+            for _ in 0..<iterations {
+                let opened = try LibraryStore(vaultRoot: vaultRoot)
+                XCTAssertEqual(opened.database.writeGeneration, 0)
+            }
+        }
+
+        let sharedDuration = try clock.measure {
+            for _ in 0..<iterations {
+                let cached = try LibraryStore.shared(vaultRoot: vaultRoot)
+                XCTAssertTrue(cached === primed)
+                XCTAssertEqual(cached.database.writeGeneration, initialGeneration)
+            }
+        }
+
+        XCTAssertLessThan(
+            sharedDuration,
+            uncachedDuration,
+            "Expected 50 shared cache lookups (\(sharedDuration)) to be faster than 50 uncached opens (\(uncachedDuration))"
+        )
+    }
+
+    private func makeVaultRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuilloreStoreCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        roots.append(root)
+        let resolved = root.resolvingSymlinksInPath().storagePath
+        XCTAssertFalse(resolved.contains("QuilloreVault"))
+        XCTAssertFalse(resolved.contains("/Zotero"))
+        return root
+    }
+
+    private func removeSQLiteFiles(at dbURL: URL) throws {
+        let fm = FileManager.default
+        for suffix in ["", "-wal", "-shm"] {
+            let candidate = URL(fileURLWithPath: dbURL.storagePath + suffix)
+            if fm.fileExists(atPath: candidate.storagePath) {
+                try fm.removeItem(at: candidate)
+            }
+        }
+    }
+
     private func makeDatabaseURL() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuilloreStorage-\(UUID().uuidString)", isDirectory: true)
@@ -247,5 +442,20 @@ final class StorageDatabaseTests: XCTestCase {
         XCTAssertFalse(resolved.contains("QuilloreVault"))
         XCTAssertFalse(resolved.contains("/Zotero"))
         return root.appendingPathComponent("library.sqlite")
+    }
+}
+
+private final class SQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.withLock {
+            statements.append(sql)
+        }
+    }
+
+    func snapshot() -> [String] {
+        lock.withLock { statements }
     }
 }
