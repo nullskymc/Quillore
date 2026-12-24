@@ -100,13 +100,21 @@ export function StatusPill({
   tone = "neutral",
   children,
   dot = true,
+  live,
 }: {
   tone?: PillTone
   children: ComponentChildren
   dot?: boolean
+  live?: "polite" | "assertive"
 }) {
+  const liveProps =
+    live === "assertive"
+      ? { role: "alert" as const, "aria-live": "assertive" as const, "aria-atomic": "true" as const }
+      : live === "polite"
+        ? { role: "status" as const, "aria-live": "polite" as const, "aria-atomic": "true" as const }
+        : {}
   return (
-    <span className={`s-pill ${tone}`}>
+    <span className={`s-pill ${tone}`} {...liveProps}>
       {dot ? <span className="s-pill-dot" aria-hidden="true" /> : null}
       {children}
     </span>
@@ -273,10 +281,12 @@ export function CopyField({
   value,
   onError,
   ariaLabel,
+  codeLabel,
 }: {
   value: string
   onError?: (message: string) => void
   ariaLabel?: string
+  codeLabel?: string
 }) {
   const [copied, setCopied] = useState(false)
   const timerRef = useRef<number | null>(null)
@@ -301,7 +311,9 @@ export function CopyField({
 
   return (
     <div className="s-copy-field">
-      <code>{value}</code>
+      <code tabIndex={0} role="region" aria-label={codeLabel ?? t("codeSnippet")}>
+        {value}
+      </code>
       <button
         type="button"
         className={copied ? "icon-btn copied" : "icon-btn"}

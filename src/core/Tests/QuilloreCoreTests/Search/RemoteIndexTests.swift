@@ -220,6 +220,7 @@ final class RemoteIndexTests: XCTestCase {
         try fixture.store.database.write { database in
             try insertChunk(database, item: "OLD", attachment: "OLDATT", text: "kept legacy chunk", sha: "legacy-sha")
             try database.execute(sql: "DROP TABLE attachment_index")
+            try database.execute(sql: "PRAGMA user_version = 0")
         }
         let missing = try fixture.store.database.read { database in
             try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attachment_index'") ?? 0

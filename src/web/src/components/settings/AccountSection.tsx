@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
+import { announcePolite } from "../../live-announcer"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
 import { CloudIcon, EyeIcon, EyeSlashIcon, SyncIcon } from "../Icons"
@@ -101,6 +102,7 @@ export function AccountSection({
     if (locked || busy) return
     setBusy("login")
     setWaiting(true)
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("sync.googleDriveLogin", {}, 0)) as GoogleDriveStatus
@@ -123,6 +125,7 @@ export function AccountSection({
   async function signOut() {
     if (locked || busy) return
     setBusy("logout")
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("sync.googleDriveLogout")) as GoogleDriveStatus
@@ -139,6 +142,7 @@ export function AccountSection({
   async function syncNow() {
     if (locked || busy || syncing) return
     setBusy("sync")
+    setErrorSource(null)
     onError("")
     syncStatus.value = { ...syncStatus.value, state: "syncing" }
     try {
@@ -181,7 +185,9 @@ export function AccountSection({
       setProxyDirty(false)
       setRevealProxy(false)
       onBlobReload(next)
-      setPgTestMsg(t("configSynced"))
+      const savedMsg = t("configSynced")
+      setPgTestMsg(savedMsg)
+      announcePolite(savedMsg)
     } catch (reason) {
       setErrorSource("pg")
       onError(presentError(reason))
@@ -203,7 +209,9 @@ export function AccountSection({
       })) as { schemaVersion?: number; latestSeq?: number; authMode?: string; userId?: string }
       const who = result.userId ? ` · ${result.userId}` : ""
       const mode = result.authMode ? ` (${result.authMode})` : ""
-      setPgTestMsg(`OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`)
+      const testMsg = `OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`
+      setPgTestMsg(testMsg)
+      announcePolite(testMsg)
     } catch (reason) {
       setErrorSource("pg")
       onError(presentError(reason))
@@ -441,8 +449,8 @@ export function AccountSection({
         <div className="s-form-grid-2">
           <FormField
             label={t("pgSyncEndpoint")}
-            invalid={Boolean(error) && errorSource !== "client"}
-            describedBy={error && errorSource !== "client" ? errorId : undefined}
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
           >
             {(controlProps) => (
               <input
@@ -461,8 +469,8 @@ export function AccountSection({
           </FormField>
           <FormField
             label={t("pgSyncTokenOptional")}
-            invalid={Boolean(error) && errorSource !== "client"}
-            describedBy={error && errorSource !== "client" ? errorId : undefined}
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
           >
             {(controlProps) => (
               <input
@@ -490,8 +498,8 @@ export function AccountSection({
             className="s-mt-md"
             hint={t("proxyUrlHint")}
             hintClassName="s-row-desc s-mt-xs"
-            invalid={Boolean(error) && errorSource !== "client"}
-            describedBy={error && errorSource !== "client" ? errorId : undefined}
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
           >
             {(controlProps) => (
               <div className="s-input-row">

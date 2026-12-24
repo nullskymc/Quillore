@@ -50,7 +50,7 @@
   margin: 0;
   font-size: 11.5px;
   line-height: 1.4;
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .att-list .att-drop-banner {
@@ -87,12 +87,12 @@
 }
 
 .att-list .att-row:hover {
-  background: var(--hover, rgba(0, 0, 0, 0.035));
+  background: var(--hover);
 }
 
 .att-list .att-row.active {
   background: var(--accent-soft);
-  border-color: rgba(0, 0, 0, 0.06);
+  border-color: var(--attachment-active-border);
 }
 
 .att-list .att-row-main {

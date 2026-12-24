@@ -1,19 +1,43 @@
 import { t, type MessageKey } from "../../i18n"
+import {
+  formatShortcutKeys,
+  resolveCurrentPlatform,
+  type PlatformName,
+  type ShortcutToken,
+} from "../../lib/platform"
 import { BooksIcon } from "../Icons"
 import { CopyIconButton, displayText, FactRow, SettingsGroup, StatusPill } from "./SettingsPrimitives"
 
-const navShortcuts: { keys: string[]; labelKey: MessageKey }[] = [
-  { keys: ["⌘", "K"], labelKey: "shortcutSearch" },
-  { keys: ["↑", "↓"], labelKey: "shortcutSelectPaper" },
-  { keys: ["⌘", "N"], labelKey: "shortcutAddItem" },
-  { keys: ["⌘", ","], labelKey: "shortcutSettings" },
+export type AboutConfigPaths = {
+  configPath: string
+  credentialsPath: string
+}
+
+export function getAboutConfigPaths(platform?: PlatformName): AboutConfigPaths {
+  if (resolveCurrentPlatform(platform) === "windows") {
+    return {
+      configPath: "%LOCALAPPDATA%\\Quillore\\config.json",
+      credentialsPath: "%LOCALAPPDATA%\\Quillore\\credentials.dpapi.json",
+    }
+  }
+  return {
+    configPath: "~/.config/quillore/config.json",
+    credentialsPath: "~/.config/quillore/credentials.json",
+  }
+}
+
+const navShortcuts: { tokens: ShortcutToken[]; labelKey: MessageKey }[] = [
+  { tokens: ["mod", "K"], labelKey: "shortcutSearch" },
+  { tokens: ["↑", "↓"], labelKey: "shortcutSelectPaper" },
+  { tokens: ["mod", "N"], labelKey: "shortcutAddItem" },
+  { tokens: ["mod", ","], labelKey: "shortcutSettings" },
 ]
 
-const readerShortcuts: { keys: string[]; labelKey: MessageKey }[] = [
-  { keys: ["⌘", "\\"], labelKey: "shortcutFocus" },
-  { keys: ["⌘", "1–4"], labelKey: "shortcutTabs" },
-  { keys: ["⌘", "W"], labelKey: "shortcutCloseTab" },
-  { keys: ["⌘", "⇧", "[ ]"], labelKey: "shortcutSwitchTabs" },
+const readerShortcuts: { tokens: ShortcutToken[]; labelKey: MessageKey }[] = [
+  { tokens: ["mod", "\\"], labelKey: "shortcutFocus" },
+  { tokens: ["mod", "1–4"], labelKey: "shortcutTabs" },
+  { tokens: ["mod", "W"], labelKey: "shortcutCloseTab" },
+  { tokens: ["mod", "shift", "[ ]"], labelKey: "shortcutSwitchTabs" },
 ]
 
 export function AboutSection({
@@ -32,6 +56,7 @@ export function AboutSection({
   const versionText = inApp ? displayText(version) : "dev"
   const badgeText = inApp && version ? (build ? `v${version} (${build})` : `v${version}`) : versionText
   const buildCommitValue = [build ? `build ${build}` : "", commit ?? ""].filter(Boolean).join(" · ")
+  const { configPath, credentialsPath } = getAboutConfigPaths()
 
   return (
     <div className="settings-stack">
@@ -80,15 +105,15 @@ export function AboutSection({
           <dl className="s-facts">
             <FactRow
               label={t("aboutConfigFile")}
-              value="~/.config/quillore/config.json"
+              value={configPath}
               mono
-              action={<CopyIconButton value="~/.config/quillore/config.json" />}
+              action={<CopyIconButton value={configPath} />}
             />
             <FactRow
               label={t("aboutCredentialsFile")}
-              value="~/.config/quillore/credentials.json"
+              value={credentialsPath}
               mono
-              action={<CopyIconButton value="~/.config/quillore/credentials.json" />}
+              action={<CopyIconButton value={credentialsPath} />}
             />
           </dl>
         </div>
@@ -103,7 +128,7 @@ export function AboutSection({
                 <li key={item.labelKey}>
                   <span>{t(item.labelKey)}</span>
                   <span className="s-shortcut-keys">
-                    {item.keys.map((key) => (
+                    {formatShortcutKeys(item.tokens).map((key) => (
                       <kbd key={key}>{key}</kbd>
                     ))}
                   </span>
@@ -119,7 +144,7 @@ export function AboutSection({
                 <li key={item.labelKey}>
                   <span>{t(item.labelKey)}</span>
                   <span className="s-shortcut-keys">
-                    {item.keys.map((key) => (
+                    {formatShortcutKeys(item.tokens).map((key) => (
                       <kbd key={key}>{key}</kbd>
                     ))}
                   </span>

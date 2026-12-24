@@ -44,6 +44,7 @@ test("NativePdfController delegates all 6 commands to existing pdf.* bridge RPCs
   })
 
   assert.equal(ctrl.kind, "native-pdfkit")
+  assert.deepEqual(ctrl.capabilities, { autoCrop: true, areaSelect: true })
   await ctrl.goToPage(7)
   await ctrl.zoom({ action: "in" })
   await ctrl.zoom({ mode: "fit-page" })
@@ -90,6 +91,7 @@ test("PdfJsController routes all 6 commands directly to PdfJsStage handlers", as
   })
 
   assert.equal(ctrl.kind, "pdfjs")
+  assert.deepEqual(ctrl.capabilities, { autoCrop: false, areaSelect: false })
   await ctrl.goToPage(4)
   await ctrl.zoom({ action: "out" })
   await ctrl.zoom({ mode: "actual" })

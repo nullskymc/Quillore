@@ -10,6 +10,7 @@
 		AB1000010000000000000003 /* PaperDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000003 /* PaperDetailView.swift */; };
 		AB1000010000000000000004 /* PDFReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000004 /* PDFReaderView.swift */; };
 		AB1000010000000000000005 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000005 /* SettingsView.swift */; };
+		AB1000010000000000000006 /* LibraryBackgroundStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000010000000000000007 /* LibraryBackgroundStore.swift */; };
 		AB100001000000000000000A /* QuilloreCore in Frameworks */ = {isa = PBXBuildFile; productRef = AP1000010000000000000002 /* QuilloreCore */; };
 /* End PBXBuildFile section */
 
@@ -21,6 +22,7 @@
 		AF1000010000000000000004 /* PDFReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFReaderView.swift; sourceTree = "<group>"; };
 		AF1000010000000000000005 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		AF1000010000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AF1000010000000000000007 /* LibraryBackgroundStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryBackgroundStore.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -51,6 +53,7 @@
 				AF1000010000000000000003 /* PaperDetailView.swift */,
 				AF1000010000000000000004 /* PDFReaderView.swift */,
 				AF1000010000000000000005 /* SettingsView.swift */,
+				AF1000010000000000000007 /* LibraryBackgroundStore.swift */,
 				AF1000010000000000000006 /* Info.plist */,
 			);
 			path = Sources;
@@ -140,6 +143,7 @@
 				AB1000010000000000000003 /* PaperDetailView.swift in Sources */,
 				AB1000010000000000000004 /* PDFReaderView.swift in Sources */,
 				AB1000010000000000000005 /* SettingsView.swift in Sources */,
+				AB1000010000000000000006 /* LibraryBackgroundStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -263,7 +263,8 @@ public enum VaultSync {
                     didWrite = true
                 }
             }
-        } else if let blob = resolvedBlob {
+        } else if let rawBlob = resolvedBlob {
+            let blob = (rawBlob as? SyncCycleBlobStore) ?? SyncCycleBlobStore(base: rawBlob)
             if !options.filesOnly {
                 progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
                 let pulled = try await BlobMetadataSync.pull(
@@ -344,7 +345,7 @@ public enum VaultSync {
             let factory: @Sendable () async throws -> any TextEmbedder =
                 dependencies.embedderFactory ?? { try await CoreMLEmbedder.load() }
             do {
-                index = try await LibraryIndex(store: LibraryStore(vaultRoot: vaultRoot)).run(
+                index = try await LibraryIndex(store: LibraryStore.shared(vaultRoot: vaultRoot)).run(
                     localAttachmentKeys: indexAll ? nil : changed,
                     embedderFactory: factory,
                     blobStore: resolvedBlob,

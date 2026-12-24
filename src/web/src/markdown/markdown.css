@@ -91,8 +91,10 @@
   border: 0;
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: var(--target-min);
+  height: var(--target-min);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   border-radius: var(--radius-1);
   padding: 0;
   opacity: 0;
@@ -151,8 +153,10 @@
   z-index: var(--z-base);
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: var(--target-min);
+  height: var(--target-min);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   margin: 0;
   padding: 0;
   box-sizing: border-box;
