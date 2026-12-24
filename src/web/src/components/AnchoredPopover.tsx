@@ -8,6 +8,7 @@ import {
   type ElementRefLike,
 } from "./anchored-position"
 import { modalStack } from "./modal-focus"
+import { restorePopoverFocus } from "./popover-focus"
 
 export interface AnchoredPopoverProps {
   open: boolean
@@ -106,11 +107,12 @@ export function AnchoredPopover({
       const reason = dismissReasonRef.current
       dismissReasonRef.current = "none"
       focusedOnOpenRef.current = false
-      if (restoreFocusOnClose && reason !== "outside" && modalStack.getStackSize() === 0) {
-        const target = triggerRef?.current ?? recordedTriggerRef.current ?? anchorRef.current
-        if (target && target.isConnected !== false && typeof target.focus === "function") {
-          target.focus()
-        }
+      if (restoreFocusOnClose && reason !== "outside") {
+        restorePopoverFocus({
+          trigger: triggerRef?.current ?? anchorRef.current,
+          fallback: recordedTriggerRef.current,
+          modalStack,
+        })
       }
       recordedTriggerRef.current = null
     }

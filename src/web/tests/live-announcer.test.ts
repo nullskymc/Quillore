@@ -34,6 +34,7 @@ const { LiveAnnouncer } = await import("../src/components/a11y/LiveAnnouncer.tsx
 const { EditToast } = await import("../src/components/EditToast.tsx")
 const { dismissEditToast, showEditToast } = await import("../src/edit-state.ts")
 const { collectIngestAnnouncements } = await import("../src/components/IngestQueuePill.tsx")
+const { collectSyncAnnouncements } = await import("../src/components/Collections.tsx")
 const { languagePref } = await import("../src/i18n.ts")
 
 type AnyVNode = VNode<Record<string, unknown>>
@@ -264,6 +265,64 @@ test("collectIngestAnnouncements emits polite and assertive transitions only whe
     assert.equal(transitioned.announcements[1].politeness, "assertive")
     assert.match(transitioned.announcements[1].message, /broken\.pdf/)
     assert.match(transitioned.announcements[1].message, /Invalid PDF/)
+  } finally {
+    languagePref.value = prevLang
+  }
+})
+
+test("collectSyncAnnouncements skips initial mount, deduplicates unchanged states, and uses assertive for sync errors", () => {
+  const prevLang = languagePref.value
+  languagePref.value = "en"
+  try {
+    const baseIdle = { state: "idle" as const, lastSyncedAt: 1_000, message: null, conflicts: 0, pending: 0 }
+
+    // Initial mount (prev === null) never announces, even if already syncing, errored, or conflicted
+    assert.deepEqual(collectSyncAnnouncements(null, baseIdle), [])
+    assert.deepEqual(
+      collectSyncAnnouncements(null, { state: "syncing", lastSyncedAt: null, message: null, conflicts: 0, pending: 1 }),
+      [],
+    )
+    assert.deepEqual(
+      collectSyncAnnouncements(null, { state: "error", lastSyncedAt: null, message: "Network down", conflicts: 2, pending: 0 }),
+      [],
+    )
+
+    // idle -> syncing announces politely once; repeated syncing stays silent
+    const syncing = { ...baseIdle, state: "syncing" as const }
+    assert.deepEqual(collectSyncAnnouncements(baseIdle, syncing), [{ message: "Syncing", politeness: "polite" }])
+    assert.deepEqual(collectSyncAnnouncements(syncing, { ...syncing, pending: 3 }), [])
+
+    // syncing -> idle announces completion; subsequent idle ticks/updates stay silent
+    const syncedIdle = { ...baseIdle, lastSyncedAt: 2_000 }
+    assert.deepEqual(collectSyncAnnouncements(syncing, syncedIdle), [{ message: "Synced just now", politeness: "polite" }])
+    assert.deepEqual(collectSyncAnnouncements(syncedIdle, { ...syncedIdle, lastSyncedAt: 62_000, pending: 1 }), [])
+
+    // idle -> offline announces politely once; offline -> idle stays silent (only idle after syncing announces)
+    const offline = { ...syncedIdle, state: "offline" as const }
+    assert.deepEqual(collectSyncAnnouncements(syncedIdle, offline), [{ message: "Offline", politeness: "polite" }])
+    assert.deepEqual(collectSyncAnnouncements(offline, { ...offline }), [])
+    assert.deepEqual(collectSyncAnnouncements(offline, syncedIdle), [])
+
+    // error transitions announce assertively with message or fallback; identical error deduplicates; new message re-announces
+    const errFallback = { ...syncedIdle, state: "error" as const, message: "   " }
+    assert.deepEqual(collectSyncAnnouncements(syncedIdle, errFallback), [{ message: "Sync failed", politeness: "assertive" }])
+    assert.deepEqual(collectSyncAnnouncements(errFallback, { ...errFallback, message: null }), [])
+
+    const errTimeout = { ...syncedIdle, state: "error" as const, message: "Request timed out" }
+    assert.deepEqual(collectSyncAnnouncements(errFallback, errTimeout), [{ message: "Request timed out", politeness: "assertive" }])
+    assert.deepEqual(collectSyncAnnouncements(errTimeout, { ...errTimeout }), [])
+
+    // New conflicts announce politely; unchanged or decreased conflicts stay silent
+    const withConflicts = { ...syncedIdle, conflicts: 2 }
+    assert.deepEqual(collectSyncAnnouncements(syncedIdle, withConflicts), [{ message: "2 conflicts", politeness: "polite" }])
+    assert.deepEqual(collectSyncAnnouncements(withConflicts, { ...withConflicts }), [])
+    assert.deepEqual(collectSyncAnnouncements(withConflicts, { ...withConflicts, conflicts: 1 }), [])
+
+    // syncing -> idle with newly discovered conflicts emits both polite announcements
+    assert.deepEqual(collectSyncAnnouncements(syncing, { ...syncedIdle, conflicts: 3 }), [
+      { message: "Synced just now", politeness: "polite" },
+      { message: "3 conflicts", politeness: "polite" },
+    ])
   } finally {
     languagePref.value = prevLang
   }

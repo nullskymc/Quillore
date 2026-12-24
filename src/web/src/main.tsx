@@ -38,7 +38,7 @@ function AppTheme() {
       accentColor="indigo"
       grayColor="slate"
       radius="medium"
-      scaling="95%"
+      scaling="100%"
       hasBackground={false}
     >
       <PaneErrorBoundary paneName="App" variant="root" showReload>

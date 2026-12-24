@@ -31,6 +31,7 @@ import {
 } from "../library"
 import { libraryPhase, vaultName } from "../library-data"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { DisclosureButton } from "./AriaPrimitives"
 import {
   accountStatus,
@@ -114,6 +115,55 @@ function syncedLabel(at: number | null | undefined): string {
   return t("minutesAgo", minutes)
 }
 
+export interface SyncAnnouncement {
+  message: string
+  politeness: AnnouncePoliteness
+}
+
+export function collectSyncAnnouncements(
+  prev: SyncStatus | null,
+  next: SyncStatus,
+): SyncAnnouncement[] {
+  if (!prev) return []
+
+  const announcements: SyncAnnouncement[] = []
+  const prevMessage = prev.message?.trim() ?? ""
+  const nextMessage = next.message?.trim() ?? ""
+
+  if (next.state === "error") {
+    if (prev.state !== "error" || prevMessage !== nextMessage) {
+      announcements.push({
+        message: nextMessage || t("syncFailed"),
+        politeness: "assertive",
+      })
+    }
+  } else if (next.state === "syncing" && prev.state !== "syncing") {
+    announcements.push({
+      message: t("syncing"),
+      politeness: "polite",
+    })
+  } else if (next.state === "offline" && prev.state !== "offline") {
+    announcements.push({
+      message: t("offline"),
+      politeness: "polite",
+    })
+  } else if (next.state === "idle" && prev.state === "syncing") {
+    announcements.push({
+      message: t("syncedJustNow"),
+      politeness: "polite",
+    })
+  }
+
+  if (next.conflicts > 0 && next.conflicts > prev.conflicts) {
+    announcements.push({
+      message: t("conflictCount", next.conflicts),
+      politeness: "polite",
+    })
+  }
+
+  return announcements
+}
+
 function SyncStatusBlock({
   phase,
   count,
@@ -124,6 +174,17 @@ function SyncStatusBlock({
   version: string | null
 }) {
   const status = syncStatus.value
+  const prevStatusRef = useRef<SyncStatus | null>(null)
+
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = status
+    const announcements = collectSyncAnnouncements(prev, status)
+    const polite = announcements.filter((a) => a.politeness === "polite").map((a) => a.message)
+    const assertive = announcements.filter((a) => a.politeness === "assertive").map((a) => a.message)
+    if (polite.length > 0) announcePolite(polite.join(" · "))
+    if (assertive.length > 0) announceAssertive(assertive.join(" · "))
+  }, [status.state, status.message, status.conflicts])
   const dot =
     status.state === "syncing"
       ? "sync-dot syncing"

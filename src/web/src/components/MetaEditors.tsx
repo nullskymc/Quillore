@@ -169,7 +169,6 @@ export function TagEditor({ item }: { item: LibraryItem }) {
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const query = text.trim().toLowerCase()
   const suggestions = knownTags().filter((tag) => !item.tags.includes(tag) && (!query || tag.toLowerCase().includes(query))).slice(0, 8)
-
   const commit = (value: string) => {
     addItemTag(item.key, value)
     setText("")
