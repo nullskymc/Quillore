@@ -21,6 +21,8 @@
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
   --control-border: #76767c;
+  --control-outline: inset 0 0 0 1px var(--control-border);
+  --control-surface: var(--well);
   --hover: rgba(0, 0, 0, 0.045);
 
   /* Accent & selection */

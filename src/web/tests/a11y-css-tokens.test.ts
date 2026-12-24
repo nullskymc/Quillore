@@ -12,6 +12,7 @@ const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"
 const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 const liveMarkdownCss = readFileSync(resolve(WEB_SRC, "components/live-markdown.css"), "utf8")
 const editingCss = readFileSync(resolve(WEB_SRC, "components/editing.css"), "utf8")
+const menusModalsCss = readFileSync(resolve(WEB_SRC, "components/menus-modals.css"), "utf8")
 const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
 const readerInspectorCss = readFileSync(resolve(WEB_SRC, "components/reader-inspector.css"), "utf8")
 
@@ -154,6 +155,19 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     }
   }
 
+  const lightControlBorder = getVar(lightRoot, "--control-border")
+  const lightWell = getVar(lightRoot, "--well")
+  for (const surface of lightSurfaces) {
+    const surfaceRgb = parseColor(surface, [0, 0, 0])
+    const wellRgb = parseColor(lightWell, surfaceRgb)
+    const borderRgb = parseColor(lightControlBorder, wellRgb)
+    const ratio = contrastRatioRgb(borderRgb, wellRgb)
+    assert.ok(
+      ratio >= 3.0,
+      `Light --control-border (${lightControlBorder}) against --well (${lightWell}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    )
+  }
+
   const lightOnAccent = getVar(lightRoot, "--on-accent")
   for (const trackToken of ["--control-border", "--accent"]) {
     const track = getVar(lightRoot, trackToken)
@@ -199,6 +213,19 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
         `Dark ${token} (${val}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
       )
     }
+  }
+
+  const darkControlBorder = getVar(darkRoot, "--control-border")
+  const darkWell = getVar(darkRoot, "--well")
+  for (const surface of darkSurfaces) {
+    const surfaceRgb = parseColor(surface, [0, 0, 0])
+    const wellRgb = parseColor(darkWell, surfaceRgb)
+    const borderRgb = parseColor(darkControlBorder, wellRgb)
+    const ratio = contrastRatioRgb(borderRgb, wellRgb)
+    assert.ok(
+      ratio >= 3.0,
+      `Dark --control-border (${darkControlBorder}) against --well (${darkWell}) on ${surface} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    )
   }
 
   const darkOnAccent = getVar(darkRoot, "--on-accent")
@@ -252,6 +279,85 @@ test("unchecked switches and selection checkboxes use --control-border and high-
   const selectBox = extractBlock(stylesCss, ".digest-select-box::before {")
   assert.match(selectBox, /border:\s*1px solid var\(--control-border\)/)
   assert.doesNotMatch(selectBox, /var\(--hairline-strong\)/)
+})
+
+test("shared control boundary tokens, classes, and all 8 form/toolbar selectors enforce WCAG 2.2 SC 1.4.11", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  assert.equal(getVar(lightRoot, "--control-outline"), "inset 0 0 0 1px var(--control-border)")
+  assert.equal(getVar(lightRoot, "--control-surface"), "var(--well)")
+
+  const sharedControls = extractBlock(stylesCss, ".control-field,\n.control-search,\n.control-button {")
+  assert.match(sharedControls, /border:\s*1px solid transparent/)
+  assert.match(sharedControls, /background:\s*var\(--control-surface\)/)
+  assert.match(sharedControls, /box-shadow:\s*(?:var\(--control-outline\)|inset 0 0 0 1px var\(--control-border\))/)
+
+  const forcedColors = extractBlock(stylesCss, "@media (forced-colors: active)")
+  assert.match(forcedColors, /border-color:\s*(ButtonBorder|CanvasText)/)
+  for (const selector of [
+    ".control-field",
+    ".control-search",
+    ".control-button",
+    ".modal-input",
+    ".modal-select",
+    ".modal-textarea",
+    ".modal-example-chip",
+    ".modal-btn.secondary",
+    ".s-input",
+    ".tag-search",
+    ".desk-search",
+    ".desk-pill-btn",
+    ".edit-field",
+  ]) {
+    assert.ok(
+      forcedColors.includes(selector),
+      `@media (forced-colors: active) should include ${selector}`,
+    )
+  }
+
+  const auditedControls: Array<{ name: string; css: string; marker: string }> = [
+    { name: ".modal-input/.modal-select/.modal-textarea", css: menusModalsCss, marker: ".modal-input,\n.modal-select,\n.modal-textarea {" },
+    { name: ".modal-example-chip", css: menusModalsCss, marker: ".modal-example-chip {" },
+    { name: ".modal-btn.secondary", css: menusModalsCss, marker: ".modal-btn.secondary {" },
+    { name: ".s-input", css: settingsCss, marker: ".s-input {" },
+    { name: ".tag-search", css: stylesCss, marker: "\n.tag-search {" },
+    { name: ".desk-search", css: stylesCss, marker: "\n.desk-search {" },
+    { name: ".desk-pill-btn", css: stylesCss, marker: "\n.desk-pill-btn {" },
+    { name: ".edit-field", css: editingCss, marker: ".edit-field {" },
+  ]
+
+  for (const control of auditedControls) {
+    const block = extractBlock(control.css, control.marker)
+    assert.match(
+      block,
+      /var\(--control-(?:border|outline)\)/,
+      `${control.name} must use --control-border or --control-outline`,
+    )
+    assert.doesNotMatch(
+      block,
+      /var\(--hairline(?:-strong)?\)/,
+      `${control.name} must not use --hairline or --hairline-strong`,
+    )
+    assert.match(
+      block,
+      /border:\s*1px solid (?:transparent|var\(--control-border\))/,
+      `${control.name} must preserve a 1px border for forced-colors compatibility`,
+    )
+  }
+
+  const modalInputFocus = extractBlock(menusModalsCss, ".modal-input:focus,\n.modal-select:focus,\n.modal-textarea:focus {")
+  assert.doesNotMatch(modalInputFocus, /outline:\s*(none|0)/)
+  assert.match(modalInputFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+
+  const tagSearchFocus = extractBlock(stylesCss, ".tag-search:focus-within {")
+  assert.match(tagSearchFocus, /var\(--focus-ring\)/)
+
+  const deskSearchFocus = extractBlock(stylesCss, ".desk-search:focus-within {")
+  assert.match(deskSearchFocus, /var\(--focus-ring\)/)
+
+  const editFieldFocus = extractBlock(editingCss, ".edit-field:focus {")
+  assert.doesNotMatch(editFieldFocus, /outline:\s*(none|0)/)
+  assert.match(editFieldFocus, /outline:\s*2px solid var\(--focus-ring\)/)
 })
 
 test("global focus ring and all 4 inputs/editors use high-contrast --focus-ring without suppressing outlines", () => {
@@ -409,4 +515,42 @@ test("tokens.css, styles.css, and notion-note.css define @media (forced-colors: 
   assert.match(notionForced, /Highlight/)
   assert.match(notionForced, /CanvasText/)
   assert.match(notionForced, /ButtonText/)
+})
+
+test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light and dark themes", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  const darkMedia = extractBlock(tokensCss, "@media (prefers-color-scheme: dark)")
+  const darkRoot = extractBlock(darkMedia, ":root {")
+
+  const popoverKbd = extractBlock(notionNoteCss, "\n.notion-popover-kbd {")
+  assert.doesNotMatch(popoverKbd, /\bopacity\s*:/, ".notion-popover-kbd must not reduce opacity over --text-3")
+
+  const popoverHead = extractBlock(notionNoteCss, "\n.notion-popover-head {")
+  assert.match(popoverHead, /color:\s*var\(--text-3\)/)
+
+  const activeBadge = extractBlock(
+    notionNoteCss,
+    ".notion-workspace .notion-popover-item.active .notion-popover-badge {",
+  )
+  assert.match(activeBadge, /background:\s*var\(--accent\)/)
+  assert.match(activeBadge, /color:\s*var\(--on-accent\)/)
+  assert.match(activeBadge, /box-shadow:\s*none/)
+
+  for (const [label, block] of [
+    ["Light", lightRoot],
+    ["Dark", darkRoot],
+  ] as const) {
+    const kbdRatio = contrastRatio(getVar(block, "--text-3"), getVar(block, "--raised-strong"))
+    assert.ok(
+      kbdRatio >= 4.5,
+      `${label} .notion-popover-kbd (--text-3 on --raised-strong) should be >= 4.5:1, got ${kbdRatio.toFixed(2)}:1`,
+    )
+
+    const badgeRatio = contrastRatio(getVar(block, "--on-accent"), getVar(block, "--accent"))
+    assert.ok(
+      badgeRatio >= 4.5,
+      `${label} active .notion-popover-badge (--on-accent on --accent) should be >= 4.5:1, got ${badgeRatio.toFixed(2)}:1`,
+    )
+  }
 })

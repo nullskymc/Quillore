@@ -30,8 +30,9 @@ public sealed class GoogleDriveClient : IDisposable
     private const string ObjectKeyHashProperty = "quillore_key_sha256";
     private const string Sha256Property = "quillore_sha256";
     private const string ZoteroKeyProperty = "quillore_zotero_key";
-    private const string DriveFileFields = "id,name,size,md5Checksum,modifiedTime,appProperties,description";
+    private const string DriveFileFields = "id,name,size,md5Checksum,modifiedTime,appProperties,description,trashed";
     private const int ResumableUploadChunkBytes = 8 * 1024 * 1024;
+    private const int MaxResumableUploadAttempts = 5;
 
     private const string AccAccessToken = "accessToken";
     private const string AccRefreshToken = "refreshToken";
@@ -57,6 +58,7 @@ public sealed class GoogleDriveClient : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly Action<string> _openBrowser;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private readonly SemaphoreSlim _folderLock = new(1, 1);
     private readonly object _folderCacheLock = new();
@@ -67,19 +69,21 @@ public sealed class GoogleDriveClient : IDisposable
     private readonly Dictionary<string, (string Jwt, DateTimeOffset Expiry)> _cachedSyncJwts = new(StringComparer.Ordinal);
 
     public GoogleDriveClient(ICredentialStore credentials, HttpClient? httpClient = null)
-        : this(credentials, httpClient, openBrowser: null)
+        : this(credentials, httpClient, openBrowser: null, delayAsync: null)
     {
     }
 
     internal GoogleDriveClient(
         ICredentialStore credentials,
         HttpClient? httpClient,
-        Action<string>? openBrowser)
+        Action<string>? openBrowser,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
         _credentials = credentials;
         _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
         _openBrowser = openBrowser ?? (static url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }));
+        _delayAsync = delayAsync ?? (static (delay, ct) => Task.Delay(delay, ct));
     }
 
     public void Dispose()
@@ -183,11 +187,8 @@ public sealed class GoogleDriveClient : IDisposable
         ClearSessionOnly();
     }
 
-    private void ClearSessionOnly()
+    private void ClearAccountScopedState()
     {
-        _credentials.Delete(Service, AccAccessToken);
-        _credentials.Delete(Service, AccRefreshToken);
-        _credentials.Delete(Service, AccExpiresAt);
         _credentials.Delete(Service, AccRootFolderId);
         _credentials.Delete(Service, AccEmail);
         _credentials.Delete(Service, AccName);
@@ -195,6 +196,14 @@ public sealed class GoogleDriveClient : IDisposable
         {
             _folderCache.Clear();
         }
+    }
+
+    private void ClearSessionOnly()
+    {
+        _credentials.Delete(Service, AccAccessToken);
+        _credentials.Delete(Service, AccRefreshToken);
+        _credentials.Delete(Service, AccExpiresAt);
+        ClearAccountScopedState();
         _tokenLock.Wait();
         try
         {
@@ -363,6 +372,7 @@ public sealed class GoogleDriveClient : IDisposable
             _credentials.Set(Service, AccAccessToken, accessToken);
             _credentials.Set(Service, AccRefreshToken, refreshToken);
             _credentials.Set(Service, AccExpiresAt, DateTimeOffset.UtcNow.AddSeconds(expiresIn).ToUnixTimeSeconds().ToString());
+            ClearAccountScopedState();
 
             await _tokenLock.WaitAsync(cts.Token);
             try
@@ -761,6 +771,8 @@ public sealed class GoogleDriveClient : IDisposable
             resp.EnsureSuccessStatusCode();
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
+            if (IsTrashedDriveFile(doc.RootElement))
+                return null;
             return ParseDriveDescriptor(objectKey, doc.RootElement);
         }
 
@@ -786,7 +798,13 @@ public sealed class GoogleDriveClient : IDisposable
         {
             return null;
         }
-        return ParseDriveDescriptor(objectKey, files[0]);
+        foreach (var file in files.EnumerateArray())
+        {
+            if (IsTrashedDriveFile(file))
+                continue;
+            return ParseDriveDescriptor(objectKey, file);
+        }
+        return null;
     }
 
     public async Task<BlobDescriptor> UploadFileAsync(
@@ -991,10 +1009,14 @@ public sealed class GoogleDriveClient : IDisposable
         var chunkSize = (int)Math.Min(ResumableUploadChunkBytes, totalBytes);
         var buffer = new byte[chunkSize];
         long offset = 0;
+        int attempt = 0;
 
         await using var fs = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         while (offset < totalBytes)
         {
+            if (fs.Position != offset)
+                fs.Seek(offset, SeekOrigin.Begin);
+
             var toRead = (int)Math.Min(buffer.Length, totalBytes - offset);
             int bytesRead = 0;
             while (bytesRead < toRead)
@@ -1011,30 +1033,325 @@ public sealed class GoogleDriveClient : IDisposable
             var start = offset;
             var end = offset + bytesRead - 1;
 
-            using var resp = await SendWithAuthRetryAsync(
-                token =>
-                {
-                    var req = new HttpRequestMessage(HttpMethod.Put, sessionUri)
+            HttpResponseMessage? resp = null;
+            try
+            {
+                resp = await SendWithAuthRetryAsync(
+                    token =>
                     {
-                        Content = new ByteArrayContent(chunk),
-                    };
-                    req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
-                    req.Content.Headers.TryAddWithoutValidation("Content-Range", $"bytes {start}-{end}/{totalBytes}");
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                    return req;
-                },
-                HttpCompletionOption.ResponseContentRead,
-                ct).ConfigureAwait(false);
+                        var req = new HttpRequestMessage(HttpMethod.Put, sessionUri)
+                        {
+                            Content = new ByteArrayContent(chunk),
+                        };
+                        req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+                        req.Content.Headers.TryAddWithoutValidation("Content-Range", $"bytes {start}-{end}/{totalBytes}");
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                        return req;
+                    },
+                    HttpCompletionOption.ResponseContentRead,
+                    ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+            {
+                var recovered = await RecoverUploadOffsetAsync(sessionUri, totalBytes, attempt, lastFailedStatus: null, lastRetryAfter: null, ct).ConfigureAwait(false);
+                if (recovered.FinishedBody is not null)
+                    return recovered.FinishedBody;
 
-            offset += bytesRead;
-            if ((int)resp.StatusCode == 308)
+                attempt = recovered.Attempt;
+                if (recovered.NextOffset > offset)
+                {
+                    offset = recovered.NextOffset;
+                    attempt = 0;
+                }
+                else
+                {
+                    offset = recovered.NextOffset;
+                    if (attempt >= MaxResumableUploadAttempts)
+                        throw new InvalidOperationException("Google Drive resumable upload made no progress.");
+                }
                 continue;
+            }
 
-            resp.EnsureSuccessStatusCode();
-            return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using (resp)
+            {
+                if (resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+                    return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+                if ((int)resp.StatusCode == 308)
+                {
+                    if (TryGetCommittedRangeNextOffset(resp, totalBytes, out var committedNext))
+                    {
+                        if (committedNext > offset)
+                        {
+                            offset = committedNext;
+                            attempt = 0;
+                        }
+                        else
+                        {
+                            offset = committedNext;
+                            attempt++;
+                            if (attempt >= MaxResumableUploadAttempts)
+                                throw new InvalidOperationException("Google Drive resumable upload made no progress.");
+                        }
+                        continue;
+                    }
+
+                    // HTTP 308 without a valid Range header: probe the session for the committed offset.
+                    var probed = await ProbeAfterMissingRangeAsync(sessionUri, totalBytes, attempt, ct).ConfigureAwait(false);
+                    if (probed.FinishedBody is not null)
+                        return probed.FinishedBody;
+
+                    attempt = probed.Attempt;
+                    if (probed.NextOffset > offset)
+                    {
+                        offset = probed.NextOffset;
+                        attempt = 0;
+                    }
+                    else
+                    {
+                        offset = probed.NextOffset;
+                        attempt++;
+                        if (attempt >= MaxResumableUploadAttempts)
+                            throw new InvalidOperationException("Google Drive resumable upload made no progress.");
+                        await _delayAsync(GetRetryDelay(attempt, retryAfter: null), ct).ConfigureAwait(false);
+                    }
+                    continue;
+                }
+
+                if (IsRetryableUploadStatus(resp.StatusCode))
+                {
+                    var recovered = await RecoverUploadOffsetAsync(
+                        sessionUri,
+                        totalBytes,
+                        attempt,
+                        resp.StatusCode,
+                        resp.Headers.RetryAfter,
+                        ct).ConfigureAwait(false);
+                    if (recovered.FinishedBody is not null)
+                        return recovered.FinishedBody;
+
+                    attempt = recovered.Attempt;
+                    if (recovered.NextOffset > offset)
+                    {
+                        offset = recovered.NextOffset;
+                        attempt = 0;
+                    }
+                    else
+                    {
+                        offset = recovered.NextOffset;
+                        if (attempt >= MaxResumableUploadAttempts)
+                            throw new InvalidOperationException("Google Drive resumable upload made no progress.");
+                    }
+                    continue;
+                }
+
+                resp.EnsureSuccessStatusCode();
+                return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
         }
 
+        // All bytes were committed via 308 Range responses; query final status for file metadata.
+        using var tailResp = await SendUploadStatusProbeAsync(sessionUri, totalBytes, ct).ConfigureAwait(false);
+        if (tailResp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+            return await tailResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
         throw new InvalidOperationException("Google Drive resumable upload completed without final file metadata.");
+    }
+
+    private async Task<(string? FinishedBody, long NextOffset, int Attempt)> ProbeAfterMissingRangeAsync(
+        string sessionUri,
+        long totalBytes,
+        int attempt,
+        CancellationToken ct)
+    {
+        HttpResponseMessage? probeResp;
+        try
+        {
+            probeResp = await SendUploadStatusProbeAsync(sessionUri, totalBytes, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            return await RecoverUploadOffsetAsync(sessionUri, totalBytes, attempt, lastFailedStatus: null, lastRetryAfter: null, ct).ConfigureAwait(false);
+        }
+
+        using (probeResp)
+        {
+            if (probeResp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+                return (await probeResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false), totalBytes, attempt);
+
+            if ((int)probeResp.StatusCode == 308)
+            {
+                var next = TryGetCommittedRangeNextOffset(probeResp, totalBytes, out var parsed) ? parsed : 0;
+                return (null, next, attempt);
+            }
+
+            if (IsRetryableUploadStatus(probeResp.StatusCode))
+            {
+                return await RecoverUploadOffsetAsync(
+                    sessionUri,
+                    totalBytes,
+                    attempt,
+                    probeResp.StatusCode,
+                    probeResp.Headers.RetryAfter,
+                    ct).ConfigureAwait(false);
+            }
+
+            probeResp.EnsureSuccessStatusCode();
+            return (await probeResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false), totalBytes, attempt);
+        }
+    }
+
+    private async Task<(string? FinishedBody, long NextOffset, int Attempt)> RecoverUploadOffsetAsync(
+        string sessionUri,
+        long totalBytes,
+        int attempt,
+        HttpStatusCode? lastFailedStatus,
+        RetryConditionHeaderValue? lastRetryAfter,
+        CancellationToken ct)
+    {
+        var currentStatus = lastFailedStatus;
+        var currentRetryAfter = lastRetryAfter;
+
+        while (true)
+        {
+            attempt++;
+            if (attempt > MaxResumableUploadAttempts)
+            {
+                if (currentStatus is not null)
+                {
+                    throw new HttpRequestException(
+                        $"Google Drive resumable upload failed after {MaxResumableUploadAttempts} attempts (HTTP {(int)currentStatus.Value}).",
+                        inner: null,
+                        statusCode: currentStatus.Value);
+                }
+                throw new InvalidOperationException($"Google Drive resumable upload failed after {MaxResumableUploadAttempts} attempts.");
+            }
+
+            await _delayAsync(GetRetryDelay(attempt, currentRetryAfter), ct).ConfigureAwait(false);
+
+            HttpResponseMessage? probeResp;
+            try
+            {
+                probeResp = await SendUploadStatusProbeAsync(sessionUri, totalBytes, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+            {
+                currentStatus = null;
+                currentRetryAfter = null;
+                continue;
+            }
+
+            using (probeResp)
+            {
+                if (probeResp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+                    return (await probeResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false), totalBytes, attempt);
+
+                if ((int)probeResp.StatusCode == 308)
+                {
+                    var next = TryGetCommittedRangeNextOffset(probeResp, totalBytes, out var parsed) ? parsed : 0;
+                    return (null, next, attempt);
+                }
+
+                if (IsRetryableUploadStatus(probeResp.StatusCode))
+                {
+                    currentStatus = probeResp.StatusCode;
+                    currentRetryAfter = probeResp.Headers.RetryAfter;
+                    continue;
+                }
+
+                probeResp.EnsureSuccessStatusCode();
+                return (await probeResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false), totalBytes, attempt);
+            }
+        }
+    }
+
+    private Task<HttpResponseMessage> SendUploadStatusProbeAsync(string sessionUri, long totalBytes, CancellationToken ct) =>
+        SendWithAuthRetryAsync(
+            token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Put, sessionUri)
+                {
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                req.Content.Headers.TryAddWithoutValidation("Content-Range", $"bytes */{totalBytes}");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                return req;
+            },
+            HttpCompletionOption.ResponseContentRead,
+            ct);
+
+    private static bool TryGetCommittedRangeNextOffset(HttpResponseMessage response, long totalBytes, out long nextOffset)
+    {
+        nextOffset = 0;
+        if (!response.Headers.TryGetValues("Range", out var values))
+            return false;
+
+        foreach (var value in values)
+        {
+            if (TryParseRangeNextOffset(value, out var parsed))
+            {
+                nextOffset = Math.Clamp(parsed, 0, totalBytes);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool TryParseRangeNextOffset(string? rangeHeader, out long nextOffset)
+    {
+        nextOffset = 0;
+        if (string.IsNullOrWhiteSpace(rangeHeader))
+            return false;
+
+        var trimmed = rangeHeader.Trim();
+        string value;
+        var equalsIdx = trimmed.IndexOf('=');
+        if (equalsIdx >= 0)
+        {
+            value = trimmed[(equalsIdx + 1)..];
+        }
+        else if (trimmed.StartsWith("bytes ", StringComparison.OrdinalIgnoreCase))
+        {
+            value = trimmed["bytes ".Length..];
+        }
+        else
+        {
+            value = trimmed;
+        }
+
+        var commaIdx = value.IndexOf(',');
+        var first = commaIdx >= 0 ? value[..commaIdx] : value;
+        var bounds = first.Split('-');
+        if (bounds.Length != 2)
+            return false;
+
+        var endText = bounds[1].Trim();
+        if (string.IsNullOrEmpty(endText) || !long.TryParse(endText, out var end) || end < 0 || end == long.MaxValue)
+            return false;
+
+        nextOffset = end + 1;
+        return true;
+    }
+
+    private static bool IsRetryableUploadStatus(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.TooManyRequests
+            or HttpStatusCode.InternalServerError
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
+
+    private static TimeSpan GetRetryDelay(int attempt, RetryConditionHeaderValue? retryAfter)
+    {
+        if (retryAfter?.Delta is TimeSpan delta && delta > TimeSpan.Zero)
+            return delta;
+        if (retryAfter?.Date is DateTimeOffset date)
+        {
+            var remaining = date - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+                return remaining;
+        }
+        var shift = Math.Clamp(attempt - 1, 0, 5);
+        return TimeSpan.FromSeconds(Math.Min(1 << shift, 32));
     }
 
     private async Task<string> EnsureParentFolderAsync(string objectKey, CancellationToken ct)
@@ -1165,6 +1482,11 @@ public sealed class GoogleDriveClient : IDisposable
         using var retryReq = requestFactory(refreshedToken);
         return await _http.SendAsync(retryReq, completionOption, ct).ConfigureAwait(false);
     }
+
+    private static bool IsTrashedDriveFile(JsonElement fileEl) =>
+        fileEl.ValueKind == JsonValueKind.Object
+        && fileEl.TryGetProperty("trashed", out var trashedEl)
+        && trashedEl.ValueKind == JsonValueKind.True;
 
     private static BlobDescriptor ParseDriveDescriptor(
         string objectKey,
@@ -1297,17 +1619,20 @@ public sealed class GoogleDriveClient : IDisposable
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
             using var resp = await _http.SendAsync(req, ct);
-            if (resp.IsSuccessStatusCode)
+            if (!resp.IsSuccessStatusCode)
             {
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-                if (doc.RootElement.TryGetProperty("files", out var files) && files.GetArrayLength() > 0)
+                _credentials.Delete(Service, AccRootFolderId);
+                return;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("files", out var files) && files.GetArrayLength() > 0)
+            {
+                var id = files[0].GetProperty("id").GetString();
+                if (!string.IsNullOrEmpty(id))
                 {
-                    var id = files[0].GetProperty("id").GetString();
-                    if (!string.IsNullOrEmpty(id))
-                    {
-                        _credentials.Set(Service, AccRootFolderId, id);
-                        return;
-                    }
+                    _credentials.Set(Service, AccRootFolderId, id);
+                    return;
                 }
             }
         }
@@ -1328,8 +1653,14 @@ public sealed class GoogleDriveClient : IDisposable
         {
             using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct));
             var id = doc.RootElement.GetProperty("id").GetString();
-            if (!string.IsNullOrEmpty(id)) _credentials.Set(Service, AccRootFolderId, id);
+            if (!string.IsNullOrEmpty(id))
+            {
+                _credentials.Set(Service, AccRootFolderId, id);
+                return;
+            }
         }
+
+        _credentials.Delete(Service, AccRootFolderId);
     }
 
     private (string clientId, string? clientSecret, string tokenEndpoint, bool isCustom) ResolveOAuth()

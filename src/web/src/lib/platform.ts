@@ -3,9 +3,10 @@
  *
  * data-platform          "macos" | "windows" | "linux"
  * data-native-vibrancy   "true" | "false" (left untouched on macOS until the shell sets it)
+ * data-titlebar-overlay  "true" | "false" (optional host-owned flag when caption buttons overlay web headers)
  *
- * The macOS shell owns data-native-vibrancy through the window.state event, so
- * this initializer never overwrites an attribute that is already present.
+ * Native hosts own data-native-vibrancy and data-titlebar-overlay, so this
+ * initializer never overwrites an attribute that is already present.
  */
 
 export type PlatformName = "macos" | "windows" | "linux"

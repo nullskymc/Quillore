@@ -242,7 +242,6 @@
 .notion-popover-kbd {
   font-family: var(--mono);
   font-size: 10px;
-  opacity: 0.8;
 }
 .notion-workspace .notion-popover-list {
   overflow-y: auto;
@@ -279,8 +278,9 @@
   place-items: center;
 }
 .notion-workspace .notion-popover-item.active .notion-popover-badge {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: none;
 }
 .notion-workspace .notion-popover-copy {
   flex: 1;

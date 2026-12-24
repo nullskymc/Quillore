@@ -1015,4 +1015,693 @@ public sealed class GoogleDriveClientTests : IDisposable
         await loginTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Null(store.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt));
     }
+
+    [Fact]
+    public async Task UploadFileAsync_Partial308RangeCommit_SeeksAndUploadsRemainingBytesAccurately()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        const int eightMiB = 8 * 1024 * 1024;
+        const int totalLength = eightMiB + 4096;
+        var payload = new byte[totalLength];
+        new Random(42).NextBytes(payload);
+
+        var localFile = Path.Combine(_tempDir, "large-partial.pdf");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var received = new byte[totalLength];
+        var observedRanges = new List<string>();
+        int putCall = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/partial-308");
+                return initResp;
+            }
+            if (req.Method == HttpMethod.Put && path == "/upload/session/partial-308")
+            {
+                putCall++;
+                var contentRange = req.Content!.Headers.GetValues("Content-Range").Single();
+                observedRanges.Add(contentRange);
+                var bodyBytes = await req.Content.ReadAsByteArrayAsync(ct);
+
+                if (putCall == 1)
+                {
+                    Assert.Equal($"bytes 0-{eightMiB - 1}/{totalLength}", contentRange);
+                    Assert.Equal(eightMiB, bodyBytes.Length);
+                    // Simulate Drive committing only the first 1024 bytes of the 8 MiB chunk.
+                    Buffer.BlockCopy(bodyBytes, 0, received, 0, 1024);
+                    var r = new HttpResponseMessage((HttpStatusCode)308);
+                    r.Headers.TryAddWithoutValidation("Range", "bytes=0-1023");
+                    return r;
+                }
+                if (putCall == 2)
+                {
+                    var expectedEnd = 1024 + eightMiB - 1;
+                    Assert.Equal($"bytes 1024-{expectedEnd}/{totalLength}", contentRange);
+                    Assert.Equal(eightMiB, bodyBytes.Length);
+                    Buffer.BlockCopy(bodyBytes, 0, received, 1024, bodyBytes.Length);
+                    var r = new HttpResponseMessage((HttpStatusCode)308);
+                    r.Headers.TryAddWithoutValidation("Range", $"bytes=0-{expectedEnd}");
+                    return r;
+                }
+                if (putCall == 3)
+                {
+                    var start = 1024 + eightMiB;
+                    Assert.Equal($"bytes {start}-{totalLength - 1}/{totalLength}", contentRange);
+                    Assert.Equal(totalLength - start, bodyBytes.Length);
+                    Buffer.BlockCopy(bodyBytes, 0, received, start, bodyBytes.Length);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            JsonSerializer.Serialize(new
+                            {
+                                id = "drv-large-1",
+                                name = "large-partial.pdf",
+                                size = totalLength.ToString(),
+                                appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                            }),
+                            Encoding.UTF8,
+                            "application/json"),
+                    };
+                }
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(store, http, openBrowser: null, delayAsync: (_, _) => Task.CompletedTask);
+        var uploaded = await client.UploadFileAsync(localFile, "library/ITEM1/large-partial.pdf", "application/pdf", sha);
+
+        Assert.Equal("drv-large-1", uploaded.ProviderId);
+        Assert.Equal(3, putCall);
+        Assert.Equal(3, observedRanges.Count);
+        Assert.Equal(payload, received);
+    }
+
+    [Fact]
+    public async Task UploadFileAsync_308WithoutRange_ProbesCommittedOffsetAndResumes()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        var payload = new byte[4096];
+        new Random(7).NextBytes(payload);
+        var localFile = Path.Combine(_tempDir, "missing-range.pdf");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var received = new byte[payload.Length];
+        var observedRanges = new List<string>();
+        int putCall = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/missing-range");
+                return initResp;
+            }
+            if (req.Method == HttpMethod.Put && path == "/upload/session/missing-range")
+            {
+                putCall++;
+                var contentRange = req.Content!.Headers.GetValues("Content-Range").Single();
+                observedRanges.Add(contentRange);
+                var bodyBytes = await req.Content.ReadAsByteArrayAsync(ct);
+
+                if (putCall == 1)
+                {
+                    Assert.Equal("bytes 0-4095/4096", contentRange);
+                    Buffer.BlockCopy(bodyBytes, 0, received, 0, 1024);
+                    // Return 308 without a Range header.
+                    return new HttpResponseMessage((HttpStatusCode)308);
+                }
+                if (putCall == 2)
+                {
+                    // Must probe with Content-Range: bytes */4096 and empty body.
+                    Assert.Equal("bytes */4096", contentRange);
+                    Assert.Empty(bodyBytes);
+                    var probeResp = new HttpResponseMessage((HttpStatusCode)308);
+                    probeResp.Headers.TryAddWithoutValidation("Range", "bytes=0-1023");
+                    return probeResp;
+                }
+                if (putCall == 3)
+                {
+                    Assert.Equal("bytes 1024-4095/4096", contentRange);
+                    Buffer.BlockCopy(bodyBytes, 0, received, 1024, bodyBytes.Length);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            JsonSerializer.Serialize(new
+                            {
+                                id = "drv-probe-1",
+                                name = "missing-range.pdf",
+                                size = payload.Length.ToString(),
+                                appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                            }),
+                            Encoding.UTF8,
+                            "application/json"),
+                    };
+                }
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(store, http, openBrowser: null, delayAsync: (_, _) => Task.CompletedTask);
+        var uploaded = await client.UploadFileAsync(localFile, "library/ITEM1/missing-range.pdf", "application/pdf", sha);
+
+        Assert.Equal("drv-probe-1", uploaded.ProviderId);
+        Assert.Equal(new[] { "bytes 0-4095/4096", "bytes */4096", "bytes 1024-4095/4096" }, observedRanges);
+        Assert.Equal(payload, received);
+    }
+
+    [Fact]
+    public async Task UploadFileAsync_Transient503_ProbesCommittedOffsetAndResumes()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        var payload = new byte[4096];
+        new Random(99).NextBytes(payload);
+        var localFile = Path.Combine(_tempDir, "transient-503.pdf");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var received = new byte[payload.Length];
+        var observedRanges = new List<string>();
+        var delays = new List<TimeSpan>();
+        int putCall = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/transient-503");
+                return initResp;
+            }
+            if (req.Method == HttpMethod.Put && path == "/upload/session/transient-503")
+            {
+                putCall++;
+                var contentRange = req.Content!.Headers.GetValues("Content-Range").Single();
+                observedRanges.Add(contentRange);
+                var bodyBytes = await req.Content.ReadAsByteArrayAsync(ct);
+
+                if (putCall == 1)
+                {
+                    Assert.Equal("bytes 0-4095/4096", contentRange);
+                    Buffer.BlockCopy(bodyBytes, 0, received, 0, 512);
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                }
+                if (putCall == 2)
+                {
+                    Assert.Equal("bytes */4096", contentRange);
+                    Assert.Empty(bodyBytes);
+                    var probeResp = new HttpResponseMessage((HttpStatusCode)308);
+                    probeResp.Headers.TryAddWithoutValidation("Range", "bytes=0-511");
+                    return probeResp;
+                }
+                if (putCall == 3)
+                {
+                    Assert.Equal("bytes 512-4095/4096", contentRange);
+                    Buffer.BlockCopy(bodyBytes, 0, received, 512, bodyBytes.Length);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            JsonSerializer.Serialize(new
+                            {
+                                id = "drv-503-1",
+                                name = "transient-503.pdf",
+                                size = payload.Length.ToString(),
+                                appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                            }),
+                            Encoding.UTF8,
+                            "application/json"),
+                    };
+                }
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(
+            store,
+            http,
+            openBrowser: null,
+            delayAsync: (d, _) =>
+            {
+                delays.Add(d);
+                return Task.CompletedTask;
+            });
+
+        var uploaded = await client.UploadFileAsync(localFile, "library/ITEM1/transient-503.pdf", "application/pdf", sha);
+
+        Assert.Equal("drv-503-1", uploaded.ProviderId);
+        Assert.Equal(new[] { "bytes 0-4095/4096", "bytes */4096", "bytes 512-4095/4096" }, observedRanges);
+        Assert.Single(delays);
+        Assert.Equal(payload, received);
+    }
+
+    [Fact]
+    public async Task UploadFileAsync_Persistent503_FailsAfterBoundedAttempts()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        var payload = Encoding.UTF8.GetBytes("bounded-503-test");
+        var localFile = Path.Combine(_tempDir, "persistent-503.pdf");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        int putCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/always-503");
+                return Task.FromResult(initResp);
+            }
+            if (req.Method == HttpMethod.Put && path == "/upload/session/always-503")
+            {
+                putCalls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http, openBrowser: null, delayAsync: (_, _) => Task.CompletedTask);
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.UploadFileAsync(localFile, "library/ITEM1/persistent-503.pdf", "application/pdf", sha));
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+        Assert.Equal(6, putCalls); // 1 initial chunk PUT + 5 recovery probes
+    }
+
+    [Fact]
+    public async Task UploadFileAsync_ZeroProgress308_AbortsAfterBoundedAttempts()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-0");
+
+        var payload = new byte[2048];
+        new Random(123).NextBytes(payload);
+        var localFile = Path.Combine(_tempDir, "zero-progress.pdf");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        int putCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Post && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/zero-progress");
+                return Task.FromResult(initResp);
+            }
+            if (req.Method == HttpMethod.Put && path == "/upload/session/zero-progress")
+            {
+                putCalls++;
+                // Always report the same Range: bytes=0-511 so after the first advance, no further progress is made.
+                var r = new HttpResponseMessage((HttpStatusCode)308);
+                r.Headers.TryAddWithoutValidation("Range", "bytes=0-511");
+                return Task.FromResult(r);
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http, openBrowser: null, delayAsync: (_, _) => Task.CompletedTask);
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.UploadFileAsync(localFile, "library/ITEM1/zero-progress.pdf", "application/pdf", sha));
+
+        Assert.Contains("no progress", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(6, putCalls); // 1 advancing PUT (0 -> 512) + 5 zero-progress PUTs
+    }
+
+    [Fact]
+    public async Task StatFileAsync_ExplicitProviderId_ReturnsNullWhenTrashed_AndRequestsTrashedField()
+    {
+        var store = CreateSignedInStore();
+        string? observedFields = null;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/drive/v3/files/drv-trashed-1")
+            {
+                observedFields = HttpUtility.ParseQueryString(req.RequestUri.Query)["fields"];
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"id":"drv-trashed-1","name":"paper.pdf","size":"128","trashed":true}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/drive/v3/files/drv-live-1")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"id":"drv-live-1","name":"paper.pdf","size":"128","trashed":false}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+
+        var trashedResult = await client.StatFileAsync("library/ITEM1/paper.pdf", "drv-trashed-1");
+        Assert.Null(trashedResult);
+        Assert.NotNull(observedFields);
+        Assert.Contains("trashed", observedFields.Split(','));
+
+        var liveResult = await client.StatFileAsync("library/ITEM1/paper.pdf", "drv-live-1");
+        Assert.NotNull(liveResult);
+        Assert.Equal("drv-live-1", liveResult!.ProviderId);
+    }
+
+    [Fact]
+    public async Task LoginAsync_SwitchingAccount_ClearsFolderCacheRootFolderAndProfileBeforeRefresh_AndPreservesCustomClient()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-account-A");
+        store.Set(GoogleDriveClient.Service, "accountEmail", "alice@example.com");
+        store.Set(GoogleDriveClient.Service, "accountName", "Alice");
+        store.Set(GoogleDriveClient.Service, "clientId", "custom-client-id.apps.googleusercontent.com");
+        store.Set(GoogleDriveClient.Service, "clientSecret", "custom-client-secret");
+        store.Set(
+            GoogleDriveClient.Service,
+            GoogleDriveClient.AccSyncJwt,
+            """{"endpoint":"https://quillore-sync.nullskymc.site","token":"alice-jwt","expiresAt":9999999999}""");
+
+        var localFile = Path.Combine(_tempDir, "switch-account.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.4\naccount-switch\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var authUrlTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool inAccountBLogin = false;
+        string? rootIdDuringRootLookup = "sentinel";
+        string? emailDuringRootLookup = "sentinel";
+        string? nameDuringRootLookup = "sentinel";
+        string? syncJwtDuringRootLookup = "sentinel";
+        var accountBFolderQueries = new List<string>();
+        var accountBFileParents = new List<string>();
+
+        using var stubHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var uri = req.RequestUri!;
+            var path = uri.AbsolutePath;
+
+            if (uri.AbsoluteUri == GoogleDriveClient.GoogleTokenEndpoint)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"access_token":"acc-account-B","refresh_token":"ref-account-B","expires_in":3600}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                var q = HttpUtility.ParseQueryString(uri.Query)["q"] ?? "";
+                if (inAccountBLogin && q.Contains($"name = '{GoogleDriveClient.RootFolderName}'"))
+                {
+                    // Account A's rootFolderId, email, name, and syncJwt must already be cleared before EnsureRootFolderAsync runs.
+                    rootIdDuringRootLookup = store.Get(GoogleDriveClient.Service, "rootFolderId");
+                    emailDuringRootLookup = store.Get(GoogleDriveClient.Service, "accountEmail");
+                    nameDuringRootLookup = store.Get(GoogleDriveClient.Service, "accountName");
+                    syncJwtDuringRootLookup = store.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"files":[{"id":"root-account-B"}]}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                if (inAccountBLogin && q.Contains("application/vnd.google-apps.folder"))
+                {
+                    accountBFolderQueries.Add(q);
+                    if (q.Contains("'root-account-B' in parents") && q.Contains("name = 'library'"))
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"files":[{"id":"folder-B-library"}]}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                    if (q.Contains("'folder-B-library' in parents") && q.Contains("name = 'ITEM1'"))
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"files":[{"id":"folder-B-item1"}]}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                }
+                else if (!inAccountBLogin && q.Contains("application/vnd.google-apps.folder"))
+                {
+                    if (q.Contains("'root-account-A' in parents") && q.Contains("name = 'library'"))
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"files":[{"id":"folder-A-library"}]}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                    if (q.Contains("'folder-A-library' in parents") && q.Contains("name = 'ITEM1'"))
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"files":[{"id":"folder-A-item1"}]}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/about")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"user":{"emailAddress":"bob@example.com","displayName":"Bob"}}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/upload/drive/v3/files")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                if (inAccountBLogin)
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    foreach (var parent in doc.RootElement.GetProperty("parents").EnumerateArray())
+                        accountBFileParents.Add(parent.GetString()!);
+                }
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.Location = new Uri("https://www.googleapis.com/upload/session/switch-test");
+                return resp;
+            }
+
+            if (req.Method == HttpMethod.Put && path == "/upload/session/switch-test")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            id = inAccountBLogin ? "file-B-1" : "file-A-1",
+                            name = "switch-account.pdf",
+                            size = payload.Length.ToString(),
+                            appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(store, stubHttp, url => authUrlTcs.TrySetResult(url));
+
+        // 1. Upload under Account A to populate _folderCache with Account A's folder IDs.
+        var uploadedA = await client.UploadFileAsync(localFile, "library/ITEM1/switch-account.pdf", "application/pdf", sha);
+        Assert.Equal("file-A-1", uploadedA.ProviderId);
+
+        // 2. Re-login directly as Account B without calling Logout().
+        inAccountBLogin = true;
+        var loginTask = client.LoginAsync();
+
+        var authUrl = await authUrlTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var authParams = HttpUtility.ParseQueryString(new Uri(authUrl).Query);
+        var redirectUri = new Uri(authParams["redirect_uri"]!);
+        var state = authParams["state"]!;
+
+        using var browserHttp = new HttpClient();
+        using var cbResp = await browserHttp.GetAsync($"{redirectUri}?state={Uri.EscapeDataString(state)}&code=account-b-code");
+        Assert.Equal(HttpStatusCode.OK, cbResp.StatusCode);
+
+        await loginTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Verify Account A state was cleared before EnsureRootFolderAsync ran.
+        Assert.Null(rootIdDuringRootLookup);
+        Assert.Null(emailDuringRootLookup);
+        Assert.Null(nameDuringRootLookup);
+        Assert.Null(syncJwtDuringRootLookup);
+
+        // Verify Account B state is now stored and custom OAuth client settings were preserved.
+        Assert.Equal("root-account-B", store.Get(GoogleDriveClient.Service, "rootFolderId"));
+        Assert.Equal("bob@example.com", store.Get(GoogleDriveClient.Service, "accountEmail"));
+        Assert.Equal("Bob", store.Get(GoogleDriveClient.Service, "accountName"));
+        Assert.Equal("custom-client-id.apps.googleusercontent.com", store.Get(GoogleDriveClient.Service, "clientId"));
+        Assert.Equal("custom-client-secret", store.Get(GoogleDriveClient.Service, "clientSecret"));
+
+        // 3. Upload under Account B must resolve folders under root-account-B rather than reusing Account A's _folderCache.
+        var uploadedB = await client.UploadFileAsync(localFile, "library/ITEM1/switch-account.pdf", "application/pdf", sha);
+        Assert.Equal("file-B-1", uploadedB.ProviderId);
+        Assert.Equal(new[] { "folder-B-item1" }, accountBFileParents);
+        Assert.Contains(accountBFolderQueries, q => q.Contains("'root-account-B' in parents"));
+    }
+
+    [Fact]
+    public async Task LoginAsync_WhenEnsureRootFolderReturnsNon2xx_DoesNotLeaveStaleRootFolderIdBehind()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "stale-root-A");
+        store.Set(GoogleDriveClient.Service, "accountEmail", "alice@example.com");
+        store.Set(GoogleDriveClient.Service, "accountName", "Alice");
+
+        var authUrlTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool createFolderCalled = false;
+
+        using var stubHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == GoogleDriveClient.BrokerTokenEndpoint)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"access_token":"acc-new","refresh_token":"ref-new","expires_in":3600}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == "/drive/v3/files")
+            {
+                createFolderCalled = true;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            }
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath == "/drive/v3/about")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, stubHttp, url => authUrlTcs.TrySetResult(url));
+        var loginTask = client.LoginAsync();
+
+        var authUrl = await authUrlTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var authParams = HttpUtility.ParseQueryString(new Uri(authUrl).Query);
+        var redirectUri = new Uri(authParams["redirect_uri"]!);
+        var state = authParams["state"]!;
+
+        using var browserHttp = new HttpClient();
+        using var cbResp = await browserHttp.GetAsync($"{redirectUri}?state={Uri.EscapeDataString(state)}&code=valid-code");
+        Assert.Equal(HttpStatusCode.OK, cbResp.StatusCode);
+
+        await loginTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(createFolderCalled);
+        Assert.Null(store.Get(GoogleDriveClient.Service, "rootFolderId"));
+        Assert.Null(store.Get(GoogleDriveClient.Service, "accountEmail"));
+        Assert.Null(store.Get(GoogleDriveClient.Service, "accountName"));
+    }
 }
