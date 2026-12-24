@@ -96,6 +96,7 @@ public sealed class VaultServices : IAsyncDisposable, IDisposable
 
     private void DisposeResourcesAfterDrain()
     {
+        try { EventHub.Dispose(); } catch { }
         try { Search.Dispose(); } catch { }
         try { Google.Dispose(); } catch { }
         try { Blobs.Dispose(); } catch { }

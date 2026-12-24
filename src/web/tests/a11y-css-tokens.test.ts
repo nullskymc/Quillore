@@ -364,3 +364,41 @@ test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce 
   assert.match(tagBtn, /min-width:\s*var\(--target-min\)/)
   assert.match(tagBtn, /min-height:\s*var\(--target-min\)/)
 })
+
+test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light and dark themes", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  const darkMedia = extractBlock(tokensCss, "@media (prefers-color-scheme: dark)")
+  const darkRoot = extractBlock(darkMedia, ":root {")
+
+  const popoverKbd = extractBlock(notionNoteCss, ".notion-workspace .notion-popover-kbd {")
+  assert.doesNotMatch(popoverKbd, /\bopacity\s*:/, ".notion-popover-kbd must not reduce opacity over --text-3")
+
+  const popoverHead = extractBlock(notionNoteCss, ".notion-workspace .notion-popover-head {")
+  assert.match(popoverHead, /color:\s*var\(--text-3\)/)
+
+  const activeBadge = extractBlock(
+    notionNoteCss,
+    ".notion-workspace .notion-popover-item.active .notion-popover-badge {",
+  )
+  assert.match(activeBadge, /background:\s*var\(--accent\)/)
+  assert.match(activeBadge, /color:\s*var\(--on-accent\)/)
+  assert.match(activeBadge, /box-shadow:\s*none/)
+
+  for (const [label, block] of [
+    ["Light", lightRoot],
+    ["Dark", darkRoot],
+  ] as const) {
+    const kbdRatio = contrastRatio(getVar(block, "--text-3"), getVar(block, "--raised-strong"))
+    assert.ok(
+      kbdRatio >= 4.5,
+      `${label} .notion-popover-kbd (--text-3 on --raised-strong) should be >= 4.5:1, got ${kbdRatio.toFixed(2)}:1`,
+    )
+
+    const badgeRatio = contrastRatio(getVar(block, "--on-accent"), getVar(block, "--accent"))
+    assert.ok(
+      badgeRatio >= 4.5,
+      `${label} active .notion-popover-badge (--on-accent on --accent) should be >= 4.5:1, got ${badgeRatio.toFixed(2)}:1`,
+    )
+  }
+})

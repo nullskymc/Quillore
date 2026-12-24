@@ -32,6 +32,7 @@ public sealed class RpcDispatcher : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly WindowEventHub? _eventHub;
+    private readonly long? _subscriberId;
     private readonly string _appHost;
     private readonly AutoExportBibStore _autoExportBibStore;
     private int _disposed;
@@ -46,6 +47,7 @@ public sealed class RpcDispatcher : IDisposable
         HttpClient? httpClient = null,
         string appHost = WebViewOriginPolicy.DefaultAppHost,
         WindowEventHub? eventHub = null,
+        long? subscriberId = null,
         string? userConfigPath = null)
     {
         _vault = vault;
@@ -63,6 +65,7 @@ public sealed class RpcDispatcher : IDisposable
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
         _appHost = appHost;
         _eventHub = eventHub;
+        _subscriberId = subscriberId;
         _autoExportBibStore = new AutoExportBibStore(userConfigPath);
     }
 
@@ -411,7 +414,7 @@ public sealed class RpcDispatcher : IDisposable
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                             lastSyncedAt = syncedAt,
                         });
-                        NotifyVaultChanged();
+                        NotifyVaultChanged(isExternal: true);
                         TriggerBackgroundIndexIfReady(null);
                         return (object)res;
                     }
@@ -450,7 +453,7 @@ public sealed class RpcDispatcher : IDisposable
                     RunAutoExportBibSafe(lease.Db);
                     return (object)new { id = conflictId, resolved = true };
                 }).ConfigureAwait(false);
-                NotifyVaultChanged();
+                NotifyVaultChanged(isExternal: true);
                 return resolved;
             }
 
@@ -1580,7 +1583,7 @@ public sealed class RpcDispatcher : IDisposable
             try { _host.SaveVaultRootConfig(newVaultDir); } catch { }
         }).ConfigureAwait(false);
         _eventHub?.NotifyVaultSwitched(newVaultDir);
-        NotifyVaultChanged();
+        NotifyVaultChanged(isExternal: true);
         return dbPath;
     }
 
@@ -1596,7 +1599,26 @@ public sealed class RpcDispatcher : IDisposable
         }
     }
 
-    private void NotifyVaultChanged() => BroadcastEvent("vaultDidChange", new { });
+    private void NotifyVaultChanged(bool isExternal = false)
+    {
+        if (_eventHub is not null)
+        {
+            if (isExternal)
+            {
+                _eventHub.NotifyExternalVaultChanged();
+            }
+            else
+            {
+                _eventHub.NotifyLocalVaultChanged(_subscriberId);
+            }
+            return;
+        }
+
+        object payload = isExternal
+            ? new { type = "vaultDidChange", source = "external" }
+            : new { type = "vaultDidChange", source = "local", mutationToken = Guid.NewGuid().ToString("D") };
+        _host.EmitEvent("vaultDidChange", payload);
+    }
 
     private void TriggerBackgroundIndexIfReady(string? singleAttachmentKey)
     {
