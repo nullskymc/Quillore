@@ -503,6 +503,7 @@ public enum BlobMetadataSync {
     public static let snapshotObjectKey = "_sync/snapshot.json"
     public static let opsPrefix = "_sync/ops/"
     public static let defaultCompactionThreshold = 50
+    static let maxConcurrentTransfers = 4
 
     private enum StateKey {
         static let deviceID = "blob_sync_device_id"
@@ -569,13 +570,12 @@ public enum BlobMetadataSync {
                 return lhs.seq < rhs.seq
             }
 
-        var downloadedBatches: [MetadataSyncOpBatch] = []
-        for entry in pendingRemoteOps {
-            let (data, _) = try await downloadBytes(descriptor: entry.descriptor, blobStore: blobStore)
-            let batch = try decodeJSON(MetadataSyncOpBatch.self, from: data)
-            downloadedBatches.append(batch)
-            report.opsBatchesDownloaded += 1
-        }
+        let downloadedBatches = try await downloadPendingOpBatches(
+            pendingRemoteOps,
+            blobStore: blobStore,
+            maxConcurrency: maxConcurrentTransfers
+        )
+        report.opsBatchesDownloaded = downloadedBatches.count
 
         if downloadedSnapshot == nil && downloadedBatches.isEmpty {
             return report
@@ -630,7 +630,7 @@ public enum BlobMetadataSync {
         if outcome.counts.total > 0 {
             _ = try VaultProjector(vaultRoot: vaultRoot).project(
                 store: library,
-                itemKeys: outcome.affectedItemKeys.isEmpty ? nil : outcome.affectedItemKeys
+                itemKeys: outcome.affectedItemKeys
             )
         }
 
@@ -798,10 +798,11 @@ public enum BlobMetadataSync {
         compactionThreshold: Int = defaultCompactionThreshold,
         clock: any SyncClock = SystemSyncClock()
     ) async throws -> BlobMetadataSyncReport {
-        let pulled = try await pull(vaultRoot: vaultRoot, store: blobStore, dryRun: dryRun, clock: clock)
+        let cycleStore = (blobStore as? SyncCycleBlobStore) ?? SyncCycleBlobStore(base: blobStore)
+        let pulled = try await pull(vaultRoot: vaultRoot, store: cycleStore, dryRun: dryRun, clock: clock)
         let pushed = try await push(
             vaultRoot: vaultRoot,
-            store: blobStore,
+            store: cycleStore,
             dryRun: dryRun,
             compactionThreshold: compactionThreshold,
             clock: clock
@@ -829,10 +830,51 @@ public enum BlobMetadataSync {
         var initialized: Bool
     }
 
-    private struct ParsedOpDescriptor {
+    private struct ParsedOpDescriptor: Sendable {
         var deviceID: String
         var seq: Int
         var descriptor: BlobDescriptor
+    }
+
+    private static func downloadPendingOpBatches(
+        _ pending: [ParsedOpDescriptor],
+        blobStore: any BlobStore,
+        maxConcurrency: Int
+    ) async throws -> [MetadataSyncOpBatch] {
+        guard !pending.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, pending.count))
+        return try await withThrowingTaskGroup(of: (Int, MetadataSyncOpBatch).self) { group in
+            var results: [(Int, MetadataSyncOpBatch)] = []
+            results.reserveCapacity(pending.count)
+            var nextIndex = 0
+
+            while nextIndex < limit {
+                let index = nextIndex
+                let entry = pending[index]
+                group.addTask {
+                    let (data, _) = try await downloadBytes(descriptor: entry.descriptor, blobStore: blobStore)
+                    let batch = try decodeJSON(MetadataSyncOpBatch.self, from: data)
+                    return (index, batch)
+                }
+                nextIndex += 1
+            }
+
+            while let result = try await group.next() {
+                results.append(result)
+                if nextIndex < pending.count {
+                    let index = nextIndex
+                    let entry = pending[index]
+                    group.addTask {
+                        let (data, _) = try await downloadBytes(descriptor: entry.descriptor, blobStore: blobStore)
+                        let batch = try decodeJSON(MetadataSyncOpBatch.self, from: data)
+                        return (index, batch)
+                    }
+                    nextIndex += 1
+                }
+            }
+
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
     }
 
     private struct PendingOpsResult {

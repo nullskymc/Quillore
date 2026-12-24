@@ -7,7 +7,10 @@ import GRDB
 /// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items` and
 /// `fts_chunks`, and `chunks.embedding`) and gates migrations with `PRAGMA user_version`.
 public final class DatabaseStore: Sendable {
-    public static let schemaVersion: Int = 1
+    /// Schema version 2 ensures Swift-only tables (`note_blob_sync`, `sync_entity_meta`) and
+    /// columns (`attachments.local_mtime`) are applied even on vaults initialized by Windows
+    /// (which already sets `PRAGMA user_version = 1`).
+    public static let schemaVersion: Int = 2
 
     public let path: URL
     private let databaseQueue: DatabaseQueue
@@ -85,9 +88,26 @@ public final class DatabaseStore: Sendable {
         ("attachments", "local_mtime", "INTEGER"),
     ]
 
+    private static let readObserverLock = NSLock()
+    nonisolated(unsafe) private static var readObserver: (@Sendable (URL) -> Void)?
+
+    static func setReadObserver(_ observer: (@Sendable (URL) -> Void)?) {
+        readObserverLock.lock()
+        readObserver = observer
+        readObserverLock.unlock()
+    }
+
+    private func notifyReadObserver() {
+        Self.readObserverLock.lock()
+        let observer = Self.readObserver
+        Self.readObserverLock.unlock()
+        observer?(path)
+    }
+
     /// Runs `body` inside a read transaction on `library.sqlite`.
     public func read<T>(_ body: (Database) throws -> T) throws -> T {
-        try databaseQueue.read(body)
+        notifyReadObserver()
+        return try databaseQueue.read(body)
     }
 
     /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.
