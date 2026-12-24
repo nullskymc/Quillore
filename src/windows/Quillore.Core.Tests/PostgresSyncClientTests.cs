@@ -289,7 +289,7 @@ VALUES ('ATT1', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/paper.pdf
         var client = new PostgresSyncClient(db, http);
         await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
 
-        Assert.Equal("local", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT1'"));
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal(9, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal(1.5, QueryScalar<double>(db, "SELECT last_read_scale FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal("page-fit", QueryScalar<string>(db, "SELECT last_read_zoom_mode FROM attachments WHERE zotero_key = 'ATT1'"));
@@ -625,6 +625,431 @@ VALUES ('COL_WIN', NULL, 'From Windows', 0, 'dirty', 3000)");
 
         Assert.Equal(0L, observedSinceSeq);
         Assert.Equal(0L, result.GetType().GetProperty("seq")!.GetValue(result));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullSetsLocalStatePresentWhenAttachmentFileExistsOnDisk()
+    {
+        using var db = CreateDb("attachment-present-on-disk");
+        var relPath = "library/test/paper.pdf";
+        var fullPath = db.ResolveSafePath(relPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        await File.WriteAllBytesAsync(fullPath, "%PDF-1.4\n"u8.ToArray());
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'On-Disk Paper', '[]', 'library/test', '{}', 1, 'synced', 100, 100)");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 5L,
+            hasMore = false,
+            changes = new
+            {
+                collections = Array.Empty<object>(),
+                items = Array.Empty<object>(),
+                attachments = new[]
+                {
+                    new
+                    {
+                        zotero_key = "ATT_DISK",
+                        parent_item_key = "ITEM1",
+                        filename = "paper.pdf",
+                        content_type = "application/pdf",
+                        rel_path = relPath,
+                        zotero_link_mode = "imported_file",
+                        updated_at = 2000L,
+                        deleted_at = (long?)null,
+                        seq = 5L,
+                    },
+                },
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_DISK'"));
+    }
+
+    [Fact]
+    public void VaultDatabase_OpenMigratesLegacyLocalAttachmentStateToPresent()
+    {
+        var dir = Path.Combine(_tempRoot, "migrate-local-state");
+        Directory.CreateDirectory(dir);
+
+        using (var db = new VaultDatabase(dir))
+        {
+            ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Legacy Paper', '[]', 'library/legacy', '{}', 1, 'synced', 100, 100)");
+            ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, version, sync_state, updated_at)
+VALUES ('ATT_LEG', 'ITEM1', 'legacy.pdf', 'application/pdf', 'library/legacy/legacy.pdf', 'local', 'imported_file', 1, 'synced', 100)");
+        }
+
+        using (var reopened = new VaultDatabase(dir))
+        {
+            Assert.Equal("present", QueryScalar<string>(reopened, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_LEG'"));
+        }
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullAppliesChildCollectionBeforeParentUnderForeignKeysOn()
+    {
+        using var db = CreateDb("nested-collections-fk");
+
+        // Verify PRAGMA foreign_keys is ON
+        Assert.Equal(1L, QueryScalar<long>(db, "PRAGMA foreign_keys;"));
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 10L,
+            hasMore = false,
+            changes = new
+            {
+                // Child and grandchild appear BEFORE their parent in server response
+                collections = new[]
+                {
+                    new { zotero_key = "COL_GRANDCHILD", parent_key = (string?)"COL_CHILD", name = "Grandchild", updated_at = 1003L, deleted_at = (long?)null, seq = 8L },
+                    new { zotero_key = "COL_CHILD", parent_key = (string?)"COL_ROOT", name = "Child", updated_at = 1002L, deleted_at = (long?)null, seq = 9L },
+                    new { zotero_key = "COL_ROOT", parent_key = (string?)null, name = "Root", updated_at = 1001L, deleted_at = (long?)null, seq = 10L },
+                },
+                items = Array.Empty<object>(),
+                attachments = Array.Empty<object>(),
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("Root", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_ROOT'"));
+        Assert.Equal("COL_ROOT", QueryScalar<string>(db, "SELECT parent_key FROM collections WHERE zotero_key = 'COL_CHILD'"));
+        Assert.Equal("COL_CHILD", QueryScalar<string>(db, "SELECT parent_key FROM collections WHERE zotero_key = 'COL_GRANDCHILD'"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullDoesNotAdvanceCursorPastSkippedDirtyOrConflictedRow()
+    {
+        using var db = CreateDb("cursor-no-skip-dirty");
+        db.SetSyncState("pg_last_seq", "5");
+
+        ExecSql(db, @"
+INSERT INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at)
+VALUES ('COL_CONFLICT', NULL, 'Conflicted Local', 1, 'conflict', 2000)");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 5L,
+            nextSeq = 12L,
+            hasMore = false,
+            changes = new
+            {
+                collections = new[]
+                {
+                    new { zotero_key = "COL_OK_1", parent_key = (string?)null, name = "Before Conflict", updated_at = 2001L, deleted_at = (long?)null, seq = 7L },
+                    new { zotero_key = "COL_CONFLICT", parent_key = (string?)null, name = "Remote Version", updated_at = 3000L, deleted_at = (long?)null, seq = 9L },
+                    new { zotero_key = "COL_OK_2", parent_key = (string?)null, name = "After Conflict", updated_at = 3001L, deleted_at = (long?)null, seq = 12L },
+                },
+                items = Array.Empty<object>(),
+                attachments = Array.Empty<object>(),
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        // Non-conflicting collections still applied
+        Assert.Equal("Before Conflict", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_OK_1'"));
+        Assert.Equal("After Conflict", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_OK_2'"));
+        // Conflicted row was NOT overwritten
+        Assert.Equal("Conflicted Local", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_CONFLICT'"));
+        // Cursor stopped at minSkippedSeq - 1 = 8 (did NOT advance to 12)
+        Assert.Equal("8", db.GetSyncState("pg_last_seq", "0"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_DeleteMutationUsesMaxOfCreatedAtAndNow()
+    {
+        using var db = CreateDb("delete-timestamp-max");
+        var staleCreatedAt = 1000L;
+        ExecSql(db, "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('collection', 'COL_OLD', 'delete', 'tok1', $t)", ("$t", staleCreatedAt));
+
+        long? pushedUpdatedAt = null;
+        long? pushedDeletedAt = null;
+        var beforeSync = VaultDatabase.NowMs();
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+            {
+                using var doc = JsonDocument.Parse(body);
+                var mut = doc.RootElement.GetProperty("p_mutations")[0];
+                pushedUpdatedAt = mut.GetProperty("updatedAt").GetInt64();
+                pushedDeletedAt = mut.GetProperty("deletedAt").GetInt64();
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    serverSeq = 3L,
+                    applied = new[] { new { entity = "collections", key = "COL_OLD", seq = 3L } },
+                    conflicts = Array.Empty<object>(),
+                });
+            }
+            return JsonResponse(EmptyPullResponse(0, 3));
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.NotNull(pushedUpdatedAt);
+        Assert.Equal(pushedUpdatedAt, pushedDeletedAt);
+        Assert.True(pushedUpdatedAt >= beforeSync, $"Expected delete timestamp {pushedUpdatedAt} >= {beforeSync}");
+    }
+
+    [Fact]
+    public async Task SyncAsync_RecordsPushConflictsAndResolvesWithKeepLocalKeepRemoteAndMerged()
+    {
+        using var db = CreateDb("conflict-lifecycle");
+
+        // Seed 3 dirty items (one for each resolution strategy) + 1 clean dirty item that succeeds
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES
+  ('ITEM_LOCAL', 'journalArticle', 'Local Title A', '[]', 'library/a', '{}', 1, 'dirty', 1000, 2000),
+  ('ITEM_REMOTE', 'journalArticle', 'Local Title B', '[]', 'library/b', '{}', 1, 'dirty', 1000, 2000),
+  ('ITEM_MERGED', 'journalArticle', 'Local Title C', '[]', 'library/c', '{}', 1, 'dirty', 1000, 2000),
+  ('ITEM_OK', 'journalArticle', 'Clean Item', '[]', 'library/ok', '{}', 1, 'dirty', 1000, 2000)");
+
+        var pushBatches = new List<List<(string Key, long BaseSeq, long UpdatedAt, string Title)>>();
+        int pushCall = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_push"))
+            {
+                pushCall++;
+                using var doc = JsonDocument.Parse(body);
+                var batch = doc.RootElement.GetProperty("p_mutations").EnumerateArray()
+                    .Select(m => (
+                        Key: m.GetProperty("key").GetString()!,
+                        BaseSeq: m.GetProperty("baseSeq").GetInt64(),
+                        UpdatedAt: m.GetProperty("updatedAt").GetInt64(),
+                        Title: m.GetProperty("payload").GetProperty("title").GetString()!))
+                    .ToList();
+                pushBatches.Add(batch);
+
+                if (pushCall == 1)
+                {
+                    return JsonResponse(new
+                    {
+                        schemaVersion = 2,
+                        serverSeq = 20L,
+                        applied = new[] { new { entity = "items", key = "ITEM_OK", seq = 20L } },
+                        conflicts = new object[]
+                        {
+                            new
+                            {
+                                entity = "items",
+                                key = "ITEM_LOCAL",
+                                reason = "stale_update",
+                                serverRow = new
+                                {
+                                    zotero_key = "ITEM_LOCAL",
+                                    item_type = "journalArticle",
+                                    title = "Remote Title A",
+                                    creators_json = Array.Empty<object>(),
+                                    folder_rel_path = "library/a",
+                                    raw_zotero_json = new { },
+                                    starred = false,
+                                    collection_keys = Array.Empty<string>(),
+                                    tags = Array.Empty<string>(),
+                                    created_at = 1000L,
+                                    updated_at = 5000L,
+                                    deleted_at = (long?)null,
+                                    seq = 15L,
+                                },
+                            },
+                            new
+                            {
+                                entity = "items",
+                                key = "ITEM_REMOTE",
+                                reason = "stale_update",
+                                serverRow = new
+                                {
+                                    zotero_key = "ITEM_REMOTE",
+                                    item_type = "journalArticle",
+                                    title = "Remote Title B",
+                                    creators_json = Array.Empty<object>(),
+                                    folder_rel_path = "library/b",
+                                    raw_zotero_json = new { },
+                                    starred = true,
+                                    collection_keys = Array.Empty<string>(),
+                                    tags = Array.Empty<string>(),
+                                    created_at = 1000L,
+                                    updated_at = 5100L,
+                                    deleted_at = (long?)null,
+                                    seq = 16L,
+                                },
+                            },
+                            new
+                            {
+                                entity = "items",
+                                key = "ITEM_MERGED",
+                                reason = "stale_update",
+                                serverRow = new
+                                {
+                                    zotero_key = "ITEM_MERGED",
+                                    item_type = "journalArticle",
+                                    title = "Remote Title C",
+                                    creators_json = Array.Empty<object>(),
+                                    folder_rel_path = "library/c",
+                                    raw_zotero_json = new { },
+                                    starred = false,
+                                    collection_keys = Array.Empty<string>(),
+                                    tags = Array.Empty<string>(),
+                                    created_at = 1000L,
+                                    updated_at = 5200L,
+                                    deleted_at = (long?)null,
+                                    seq = 17L,
+                                },
+                            },
+                        },
+                    });
+                }
+
+                // Subsequent push accepts resolved mutations
+                long nextSeq = 21;
+                var appliedList = batch.Select(m => new { entity = "items", key = m.Key, seq = nextSeq++ }).ToArray();
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    serverSeq = nextSeq - 1,
+                    applied = appliedList,
+                    conflicts = Array.Empty<object>(),
+                });
+            }
+
+            return JsonResponse(EmptyPullResponse(0, 20));
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        // Non-conflicting item synced cleanly; conflicted items marked 'conflict'
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_OK'"));
+        Assert.Equal("conflict", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_LOCAL'"));
+        Assert.Equal("conflict", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_REMOTE'"));
+        Assert.Equal("conflict", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_MERGED'"));
+
+        // Conflicts surfaced via ListConflicts with local and remote versions
+        var conflicts = db.ListConflicts();
+        Assert.Equal(3, conflicts.Count);
+        var cLocal = conflicts.Single(c => c.entityKey == "ITEM_LOCAL");
+        var cRemote = conflicts.Single(c => c.entityKey == "ITEM_REMOTE");
+        var cMerged = conflicts.Single(c => c.entityKey == "ITEM_MERGED");
+        Assert.Equal("stale_update", cLocal.remoteSummary);
+        Assert.Contains("Local Title A", cLocal.localContent);
+        Assert.Contains("Remote Title A", cLocal.remoteContent);
+
+        // Unresolved conflicts are NOT re-pushed on another sync
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        Assert.Single(pushBatches);
+
+        // Resolve each conflict with its strategy
+        db.ResolveConflict(cLocal.id, "keepLocal", null);
+        db.ResolveConflict(cRemote.id, "keepRemote", null);
+        db.ResolveConflict(cMerged.id, "merged", JsonSerializer.Serialize(new { title = "Merged Title C" }));
+
+        Assert.Empty(db.ListConflicts());
+        Assert.Equal("Remote Title B", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_REMOTE'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_REMOTE'"));
+        Assert.Equal("Merged Title C", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_MERGED'"));
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_MERGED'"));
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_LOCAL'"));
+
+        // Next sync pushes keepLocal and merged items with baseSeq >= serverSeq and updatedAt > serverUpdatedAt
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        Assert.Equal(2, pushBatches.Count);
+        var resolvedBatch = pushBatches[1];
+        Assert.Equal(2, resolvedBatch.Count);
+
+        var pushedLocal = resolvedBatch.Single(m => m.Key == "ITEM_LOCAL");
+        Assert.Equal("Local Title A", pushedLocal.Title);
+        Assert.True(pushedLocal.BaseSeq >= 15L);
+        Assert.True(pushedLocal.UpdatedAt > 5000L);
+
+        var pushedMerged = resolvedBatch.Single(m => m.Key == "ITEM_MERGED");
+        Assert.Equal("Merged Title C", pushedMerged.Title);
+        Assert.True(pushedMerged.BaseSeq >= 17L);
+        Assert.True(pushedMerged.UpdatedAt > 5200L);
+
+        // All items converged to synced
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_LOCAL'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_REMOTE'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_MERGED'"));
+    }
+
+    [Theory]
+    [InlineData("http://sync.example.com")]
+    [InlineData("http://192.168.1.50:3000")]
+    [InlineData("http://localhost.evil.com")]
+    [InlineData("ftp://sync.example.com")]
+    [InlineData("https://user:pass@sync.example.com")]
+    public async Task PostRpcAsync_RejectsNonHttpsRemoteEndpointsBeforeSendingBearerToken(string insecureEndpoint)
+    {
+        using var db = CreateDb("https-reject-" + Guid.NewGuid().ToString("N")[..8]);
+        bool tokenProviderCalled = false;
+        bool httpCalled = false;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) =>
+        {
+            httpCalled = true;
+            return JsonResponse(new { ok = true });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.StatusAsync(insecureEndpoint, _ =>
+            {
+                tokenProviderCalled = true;
+                return Task.FromResult("secret-bearer-token");
+            }, allowRetryOn401: false));
+
+        Assert.False(tokenProviderCalled, "Token provider must not be invoked for insecure endpoints.");
+        Assert.False(httpCalled, "HTTP request must not be sent for insecure endpoints.");
+    }
+
+    [Theory]
+    [InlineData("https://sync.example.invalid")]
+    [InlineData("http://localhost:3000")]
+    [InlineData("http://127.0.0.1:3000")]
+    public async Task PostRpcAsync_AllowsHttpsAndLoopbackDevEndpoints(string allowedEndpoint)
+    {
+        using var db = CreateDb("https-allow-" + Guid.NewGuid().ToString("N")[..8]);
+        string? observedAuthScheme = null;
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            observedAuthScheme = req.Headers.Authorization?.Scheme;
+            return JsonResponse(new { schemaVersion = 2, latestSeq = 0L, serverTimeMs = 1L });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        var res = await client.StatusAsync(allowedEndpoint, _ => Task.FromResult("dev-jwt"), allowRetryOn401: false);
+
+        Assert.Equal("Bearer", observedAuthScheme);
+        Assert.Equal(2, res.GetProperty("schemaVersion").GetInt32());
     }
 
     [Fact]

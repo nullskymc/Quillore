@@ -314,32 +314,49 @@ public sealed class RpcDispatcher
                 }, ct).ConfigureAwait(false);
 
             case "sync.status":
-                return await RunWithVaultAsync(lease => (object)new
+                return await RunWithVaultAsync(lease =>
                 {
-                    state = "idle",
-                    conflicts = lease.Db.ListConflicts().Count,
-                    pending = 0,
-                    localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
+                    var (state, lastSyncedAt, lastError) = lease.GetSyncStatusSnapshot();
+                    return (object)new
+                    {
+                        state,
+                        conflicts = lease.Db.ListConflicts().Count,
+                        pending = lease.Db.CountPendingSyncChanges(),
+                        localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
+                        lastSyncedAt,
+                        message = lastError,
+                    };
                 }).ConfigureAwait(false);
 
             case "sync.runNow":
                 return await RunWithVaultAsync(async lease =>
                 {
-                    _host.EmitEvent("sync.status", new { state = "syncing" });
+                    await lease.SyncGate.WaitAsync(lease.Token).ConfigureAwait(false);
                     try
                     {
+                        lease.SetSyncStatus("syncing", preserveLastSyncedAt: true);
+                        _host.EmitEvent("sync.status", new
+                        {
+                            state = "syncing",
+                            conflicts = lease.Db.ListConflicts().Count,
+                            pending = lease.Db.CountPendingSyncChanges(),
+                            localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
+                        });
                         var url = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
                         if (string.IsNullOrWhiteSpace(url))
                             throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
                         var (provider, mode) = ResolveSyncTokenProvider(url, null);
                         var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
                         RunAutoExportBibSafe(lease.Db);
+                        var syncedAt = VaultDatabase.NowMs();
+                        lease.SetSyncStatus("idle", lastSyncedAt: syncedAt, lastError: null);
                         _host.EmitEvent("sync.status", new
                         {
                             state = "idle",
                             conflicts = lease.Db.ListConflicts().Count,
-                            pending = 0,
-                            lastSyncedAt = VaultDatabase.NowMs(),
+                            pending = lease.Db.CountPendingSyncChanges(),
+                            localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
+                            lastSyncedAt = syncedAt,
                         });
                         _host.EmitEvent("vaultDidChange", new { });
                         TriggerBackgroundIndexIfReady(null);
@@ -347,8 +364,20 @@ public sealed class RpcDispatcher
                     }
                     catch (Exception ex)
                     {
-                        _host.EmitEvent("sync.status", new { state = "error", message = ex.Message });
+                        lease.SetSyncStatus("error", lastError: ex.Message, preserveLastSyncedAt: true);
+                        _host.EmitEvent("sync.status", new
+                        {
+                            state = "error",
+                            message = ex.Message,
+                            conflicts = lease.Db.ListConflicts().Count,
+                            pending = lease.Db.CountPendingSyncChanges(),
+                            localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
+                        });
                         throw;
+                    }
+                    finally
+                    {
+                        lease.SyncGate.Release();
                     }
                 }).ConfigureAwait(false);
 
