@@ -47,6 +47,7 @@ import {
 import type { Collection, GoogleDriveStatus, SyncStatus } from "../types"
 import { isIdentifierTag } from "../venue-tags"
 import { openContextMenu } from "./ContextMenu"
+import { usePopoverFocusRestore } from "./popover-focus"
 import {
   BookOpenIcon,
   BooksIcon,
@@ -394,8 +395,10 @@ function SidebarTagPanel() {
   const [showIdTags, setShowIdTags] = useState(false)
   const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null)
   const panelRef = useRef<HTMLElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const { suppressNextRestore } = usePopoverFocusRestore({ open, triggerRef })
 
   const activeTags = selectedTags.value
   const scoped = tagsInScope(selectedCollectionKey.value)
@@ -428,9 +431,12 @@ function SidebarTagPanel() {
       setPopoverPos({ left, bottom })
     }
     updatePosition()
-    requestAnimationFrame(() => searchInputRef.current?.focus())
+    const focusFrame = requestAnimationFrame(() => searchInputRef.current?.focus())
     window.addEventListener("resize", updatePosition)
-    return () => window.removeEventListener("resize", updatePosition)
+    return () => {
+      cancelAnimationFrame(focusFrame)
+      window.removeEventListener("resize", updatePosition)
+    }
   }, [open])
 
   useEffect(() => {
@@ -440,6 +446,7 @@ function SidebarTagPanel() {
       if (!target) return
       if (panelRef.current?.contains(target) || popoverRef.current?.contains(target)) return
       if (target.closest(".ctx-menu")) return
+      suppressNextRestore()
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -455,7 +462,7 @@ function SidebarTagPanel() {
       window.removeEventListener("pointerdown", onPointerDown, true)
       window.removeEventListener("keydown", onKeyDown, true)
     }
-  }, [open])
+  }, [open, suppressNextRestore])
 
   if (combined.length === 0) return null
 
@@ -463,6 +470,7 @@ function SidebarTagPanel() {
     <section ref={panelRef} className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
+          ref={triggerRef}
           type="button"
           className={open ? "tag-panel-toggle active" : "tag-panel-toggle"}
           aria-expanded={open}
