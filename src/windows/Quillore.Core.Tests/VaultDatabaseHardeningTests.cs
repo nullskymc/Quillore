@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
 using Xunit;
 
@@ -592,5 +593,400 @@ END;";
 
         await Task.WhenAll(readers.Append(writer));
         Assert.Empty(errors);
+    }
+
+    private static List<(string EntityType, string EntityKey, string Operation)> ReadOutboxDeletes(VaultDatabase db)
+    {
+        var rows = new List<(string, string, string)>();
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT entity_type, entity_key, operation FROM sync_outbox ORDER BY id ASC";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            rows.Add((r.GetString(0), r.GetString(1), r.GetString(2)));
+        }
+        return rows;
+    }
+
+    [Fact]
+    public void PurgeItems_EnqueuesChildAttachmentNoteAndAnnotationDeleteTombstones()
+    {
+        using var db = new VaultDatabase(NewVaultDir("purge-tombstones"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Purge Target Paper","kind":"journalArticle","year":2025}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+
+        var attKey1 = db.ImportLocalPdf(itemKey, CreatePdf(db.VaultRoot, "a1.pdf"));
+        var attKey2 = db.ImportLocalPdf(itemKey, CreatePdf(db.VaultRoot, "a2.pdf"));
+
+        using var noteDoc1 = JsonDocument.Parse($$"""{"itemKey":"{{itemKey}}","markdown":"# Note 1"}""");
+        var noteKey1 = GetStringProp(db.SaveNote(noteDoc1.RootElement), "key");
+        using var noteDoc2 = JsonDocument.Parse($$"""{"itemKey":"{{itemKey}}","markdown":"# Note 2"}""");
+        var noteKey2 = GetStringProp(db.SaveNote(noteDoc2.RootElement), "key");
+
+        using var annDoc1 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey1}}","parentItemKey":"{{itemKey}}","annotationType":"highlight","pageIndex":0,"text":"h1"}""");
+        var annKey1 = GetStringProp(db.CreateAnnotation(annDoc1.RootElement), "key");
+        using var annDoc2 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey2}}","parentItemKey":"{{itemKey}}","annotationType":"highlight","pageIndex":1,"text":"h2"}""");
+        var annKey2 = GetStringProp(db.CreateAnnotation(annDoc2.RootElement), "key");
+
+        db.PurgeItems(new[] { itemKey });
+
+        var outbox = ReadOutboxDeletes(db);
+        Assert.Contains(("item", itemKey, "delete"), outbox);
+        Assert.Contains(("attachment", attKey1, "delete"), outbox);
+        Assert.Contains(("attachment", attKey2, "delete"), outbox);
+        Assert.Contains(("note", noteKey1, "delete"), outbox);
+        Assert.Contains(("note", noteKey2, "delete"), outbox);
+        Assert.Contains(("annotation", annKey1, "delete"), outbox);
+        Assert.Contains(("annotation", annKey2, "delete"), outbox);
+        Assert.Equal(7, outbox.Count);
+    }
+
+    [Fact]
+    public void DeleteEntity_ItemsAndAttachments_EnqueueChildDeleteTombstones()
+    {
+        using var db = new VaultDatabase(NewVaultDir("delete-entity-tombstones"));
+
+        // 1. DeleteEntity("attachments") enqueues child annotation tombstones.
+        using var itemDoc1 = JsonDocument.Parse("""{"title":"Attachment Delete Entity Paper","kind":"journalArticle"}""");
+        var itemKey1 = GetStringProp(db.CreateItem(itemDoc1.RootElement), "key");
+        var attKey1 = db.ImportLocalPdf(itemKey1, CreatePdf(db.VaultRoot, "de1.pdf"));
+        using var annDoc1 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey1}}","parentItemKey":"{{itemKey1}}","annotationType":"highlight","pageIndex":0,"text":"ann1"}""");
+        var annKey1 = GetStringProp(db.CreateAnnotation(annDoc1.RootElement), "key");
+
+        db.DeleteEntity("attachments", "attachment", attKey1);
+
+        var outbox1 = ReadOutboxDeletes(db);
+        Assert.Contains(("annotation", annKey1, "delete"), outbox1);
+        Assert.Contains(("attachment", attKey1, "delete"), outbox1);
+        Assert.Equal(2, outbox1.Count);
+
+        // 2. DeleteEntity("items") enqueues child attachment, note, and annotation tombstones.
+        using var itemDoc2 = JsonDocument.Parse("""{"title":"Item Delete Entity Paper","kind":"journalArticle"}""");
+        var itemKey2 = GetStringProp(db.CreateItem(itemDoc2.RootElement), "key");
+        var attKey2 = db.ImportLocalPdf(itemKey2, CreatePdf(db.VaultRoot, "de2.pdf"));
+        using var noteDoc2 = JsonDocument.Parse($$"""{"itemKey":"{{itemKey2}}","markdown":"# Child Note"}""");
+        var noteKey2 = GetStringProp(db.SaveNote(noteDoc2.RootElement), "key");
+        using var annDoc2 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey2}}","parentItemKey":"{{itemKey2}}","annotationType":"highlight","pageIndex":0,"text":"ann2"}""");
+        var annKey2 = GetStringProp(db.CreateAnnotation(annDoc2.RootElement), "key");
+
+        db.DeleteEntity("items", "item", itemKey2);
+
+        var outbox2 = ReadOutboxDeletes(db);
+        Assert.Contains(("annotation", annKey2, "delete"), outbox2);
+        Assert.Contains(("note", noteKey2, "delete"), outbox2);
+        Assert.Contains(("attachment", attKey2, "delete"), outbox2);
+        Assert.Contains(("item", itemKey2, "delete"), outbox2);
+        Assert.Equal(6, outbox2.Count);
+    }
+
+    [Fact]
+    public void DeleteAttachment_EnqueuesChildAnnotationTombstones_AndRefreshesParentFts()
+    {
+        using var db = new VaultDatabase(NewVaultDir("delete-attachment"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"RetainedParentTitleToken","kind":"journalArticle","year":2025}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+        var attKey = db.ImportLocalPdf(itemKey, CreatePdf(db.VaultRoot, "att-fts.pdf"));
+
+        using var annDoc1 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey}}","parentItemKey":"{{itemKey}}","annotationType":"highlight","pageIndex":0,"text":"UniqueDeletedAnnotationToken","comment":"UniqueDeletedCommentToken"}""");
+        var annKey1 = GetStringProp(db.CreateAnnotation(annDoc1.RootElement), "key");
+        using var annDoc2 = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey}}","parentItemKey":"{{itemKey}}","annotationType":"highlight","pageIndex":1,"text":"SecondDeletedToken"}""");
+        var annKey2 = GetStringProp(db.CreateAnnotation(annDoc2.RootElement), "key");
+
+        Assert.Contains(itemKey, SearchItemKeys(db, "UniqueDeletedAnnotationToken"));
+        Assert.Contains(itemKey, SearchItemKeys(db, "UniqueDeletedCommentToken"));
+
+        db.DeleteAttachment(attKey);
+
+        var outbox = ReadOutboxDeletes(db);
+        Assert.Contains(("annotation", annKey1, "delete"), outbox);
+        Assert.Contains(("annotation", annKey2, "delete"), outbox);
+        Assert.Contains(("attachment", attKey, "delete"), outbox);
+        Assert.Equal(3, outbox.Count);
+
+        // Parent FTS must be refreshed so deleted annotation text is no longer searchable while item title remains searchable.
+        Assert.DoesNotContain(itemKey, SearchItemKeys(db, "UniqueDeletedAnnotationToken"));
+        Assert.DoesNotContain(itemKey, SearchItemKeys(db, "UniqueDeletedCommentToken"));
+        Assert.DoesNotContain(itemKey, SearchItemKeys(db, "SecondDeletedToken"));
+        Assert.Contains(itemKey, SearchItemKeys(db, "RetainedParentTitleToken"));
+    }
+
+    [Fact]
+    public void ResolveConflict_EnqueuesDeleteTombstonesForRemovedNotes()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-tombstones"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Conflict Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+
+        using var noteDoc1 = JsonDocument.Parse($$"""{"itemKey":"{{itemKey}}","markdown":"# Local Note A"}""");
+        var noteKey1 = GetStringProp(db.SaveNote(noteDoc1.RootElement), "key");
+        using var noteDoc2 = JsonDocument.Parse($$"""{"itemKey":"{{itemKey}}","markdown":"# Local Note B"}""");
+        var noteKey2 = GetStringProp(db.SaveNote(noteDoc2.RootElement), "key");
+
+        var folderRel = db.GetItemFolderRelPath(itemKey)!;
+        var folderPath = db.ResolveSafePath(folderRel);
+        Directory.CreateDirectory(folderPath);
+        var conflictFile = "notes.conflict-20260101.md";
+        File.WriteAllText(Path.Combine(folderPath, conflictFile), "# Remote Winner\nRemote body");
+
+        db.ResolveConflict($"note:{itemKey}:{conflictFile}", "keepRemote", null);
+
+        var outbox = ReadOutboxDeletes(db);
+        Assert.Contains(("note", noteKey1, "delete"), outbox);
+        Assert.Contains(("note", noteKey2, "delete"), outbox);
+        Assert.Equal(2, outbox.Count);
+
+        // Also verify merged strategy enqueues tombstone for the replaced note.
+        string? replacementNoteKey;
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT zotero_key FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            replacementNoteKey = cmd.ExecuteScalar() as string;
+        }
+        Assert.NotNull(replacementNoteKey);
+
+        db.ResolveConflict($"note:{itemKey}:", "merged", "# Merged Content\nCombined");
+
+        var outboxAfterMerge = ReadOutboxDeletes(db);
+        Assert.Contains(("note", replacementNoteKey!, "delete"), outboxAfterMerge);
+        Assert.Equal(3, outboxAfterMerge.Count);
+    }
+
+    [Fact]
+    public void LegacySchemaWithout14AddedColumns_MigratesAllColumnsWithoutDataLoss()
+    {
+        var vaultDir = NewVaultDir("legacy-14-cols");
+        var metaDir = Path.Combine(vaultDir, ".quillore");
+        Directory.CreateDirectory(metaDir);
+        var dbPath = Path.Combine(metaDir, "library.sqlite");
+
+        var cs = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+        }.ToString();
+
+        // Create legacy items and attachments tables lacking all 14 added columns.
+        using (var legacyConn = new SqliteConnection(cs))
+        {
+            legacyConn.Open();
+            using var cmd = legacyConn.CreateCommand();
+            cmd.CommandText = @"
+CREATE TABLE items (
+    zotero_key TEXT PRIMARY KEY,
+    item_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    creators_json TEXT NOT NULL DEFAULT '[]',
+    year INTEGER,
+    date_raw TEXT,
+    venue TEXT,
+    doi TEXT,
+    arxiv_id TEXT,
+    url TEXT,
+    abstract TEXT,
+    cite_key TEXT,
+    folder_rel_path TEXT NOT NULL,
+    extra TEXT,
+    raw_zotero_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'synced',
+    last_synced_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE attachments (
+    zotero_key TEXT PRIMARY KEY,
+    parent_item_key TEXT NOT NULL REFERENCES items(zotero_key) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/pdf',
+    rel_path TEXT NOT NULL,
+    sha256 TEXT,
+    size_bytes INTEGER,
+    page_count INTEGER,
+    local_state TEXT NOT NULL DEFAULT 'missing',
+    remote_backend TEXT,
+    remote_object_key TEXT,
+    remote_provider_id TEXT,
+    remote_etag TEXT,
+    zotero_link_mode TEXT NOT NULL DEFAULT 'linked_url',
+    version INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'synced',
+    last_accessed_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+
+INSERT INTO items (zotero_key, item_type, title, folder_rel_path, created_at, updated_at)
+VALUES ('OLDITEM1', 'journalArticle', 'Legacy Schema Paper', 'library/OLDITEM1', 1000, 1000);
+
+INSERT INTO attachments (zotero_key, parent_item_key, filename, rel_path, updated_at)
+VALUES ('OLDATT01', 'OLDITEM1', 'paper.pdf', 'library/OLDITEM1/paper.pdf', 1000);
+
+PRAGMA user_version = 0;
+";
+            cmd.ExecuteNonQuery();
+            SqliteConnection.ClearPool(legacyConn);
+        }
+
+        string[] expectedItemCols = ["starred", "read_status", "trashed_at", "cover_annotation_key", "primary_attachment_key"];
+        string[] expectedAttCols = ["title", "url", "linked_path", "last_read_page", "last_read_scale", "last_read_zoom_mode", "last_read_dest_y", "auto_crop", "local_mtime"];
+
+        static HashSet<string> GetColumns(SqliteConnection conn, string table)
+        {
+            var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"PRAGMA table_info({table});";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) cols.Add(r.GetString(1));
+            return cols;
+        }
+
+        using (var db = new VaultDatabase(vaultDir))
+        {
+            lock (db.SyncRoot)
+            {
+                var itemCols = GetColumns(db.Connection, "items");
+                foreach (var col in expectedItemCols) Assert.Contains(col, itemCols);
+
+                var attCols = GetColumns(db.Connection, "attachments");
+                foreach (var col in expectedAttCols) Assert.Contains(col, attCols);
+
+                // Verify pre-existing rows are preserved and defaults work.
+                using var checkItem = db.Connection.CreateCommand();
+                checkItem.CommandText = "SELECT title, starred FROM items WHERE zotero_key = 'OLDITEM1';";
+                using (var r = checkItem.ExecuteReader())
+                {
+                    Assert.True(r.Read());
+                    Assert.Equal("Legacy Schema Paper", r.GetString(0));
+                    Assert.Equal(0, r.GetInt32(1));
+                }
+
+                using var checkAtt = db.Connection.CreateCommand();
+                checkAtt.CommandText = "SELECT filename, local_mtime FROM attachments WHERE zotero_key = 'OLDATT01';";
+                using (var r = checkAtt.ExecuteReader())
+                {
+                    Assert.True(r.Read());
+                    Assert.Equal("paper.pdf", r.GetString(0));
+                    Assert.True(r.IsDBNull(1));
+                }
+            }
+
+            // Library snapshot must work cleanly on the migrated vault.
+            var item = db.GetLibraryItem("OLDITEM1");
+            Assert.NotNull(item);
+        }
+
+        // Re-opening must be idempotent.
+        using (var reopened = new VaultDatabase(vaultDir))
+        {
+            Assert.NotNull(reopened.GetLibraryItem("OLDITEM1"));
+        }
+    }
+
+    [Fact]
+    public void GetLibraryItems_With1500Keys_ChunksQueriesBelowSqliteParameterLimit()
+    {
+        using var db = new VaultDatabase(NewVaultDir("chunked-1500"));
+
+        const int itemCount = 1500;
+        var keys = new List<string>(itemCount);
+        var now = VaultDatabase.NowMs();
+
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            for (int i = 0; i < itemCount; i++)
+            {
+                var key = $"K{i:D7}";
+                keys.Add(key);
+                using var cmd = db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, year, folder_rel_path, created_at, updated_at)
+VALUES ($k, 'journalArticle', $t, '[]', $y, $f, $now, $now)";
+                cmd.Parameters.AddWithValue("$k", key);
+                cmd.Parameters.AddWithValue("$t", $"Paper {i:D4}");
+                cmd.Parameters.AddWithValue("$y", 2000 + (i % 25));
+                cmd.Parameters.AddWithValue("$f", $"library/{key}");
+                cmd.Parameters.AddWithValue("$now", now);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
+        var items = db.GetLibraryItems(keys);
+        Assert.Equal(itemCount, items.Count);
+
+        var returnedKeys = items.Select(o => GetStringProp(o, "key")).ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(itemCount, returnedKeys.Count);
+        foreach (var k in keys)
+        {
+            Assert.Contains(k, returnedKeys);
+        }
+    }
+
+    [Fact]
+    public void SaveNote_RefusesToOverwriteNoteOwnedByDifferentItem()
+    {
+        using var db = new VaultDatabase(NewVaultDir("save-note-ownership"));
+
+        using var itemDoc1 = JsonDocument.Parse("""{"title":"Owner Item","kind":"journalArticle"}""");
+        var itemKey1 = GetStringProp(db.CreateItem(itemDoc1.RootElement), "key");
+
+        using var itemDoc2 = JsonDocument.Parse("""{"title":"Other Item","kind":"journalArticle"}""");
+        var itemKey2 = GetStringProp(db.CreateItem(itemDoc2.RootElement), "key");
+
+        using var createNoteDoc = JsonDocument.Parse($$"""{"itemKey":"{{itemKey1}}","markdown":"# Original Owner Note\nSecret content"}""");
+        var noteKey = GetStringProp(db.SaveNote(createNoteDoc.RootElement), "key");
+
+        // Attempt to overwrite itemKey1's note while passing itemKey2 as itemKey.
+        using var hijackDoc = JsonDocument.Parse($$"""{"itemKey":"{{itemKey2}}","noteKey":"{{noteKey}}","markdown":"# Hijacked"}""");
+        var ex = Assert.Throws<RpcException>(() => db.SaveNote(hijackDoc.RootElement));
+        Assert.Equal("invalidFormat", ex.Category);
+
+        // Original note must remain intact and owned by itemKey1.
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT parent_item_key, markdown FROM notes WHERE zotero_key = $k";
+        cmd.Parameters.AddWithValue("$k", noteKey);
+        using var r = cmd.ExecuteReader();
+        Assert.True(r.Read());
+        Assert.Equal(itemKey1, r.GetString(0));
+        Assert.Equal("# Original Owner Note\nSecret content", r.GetString(1));
+    }
+
+    [Fact]
+    public void CreateAnnotation_ReturnsClonedRectsAfterDisposingJsonDocument()
+    {
+        using var db = new VaultDatabase(NewVaultDir("create-ann-rects"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Annotation Rects Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+        var attKey = db.ImportLocalPdf(itemKey, CreatePdf(db.VaultRoot, "rects.pdf"));
+
+        using var annDoc = JsonDocument.Parse(
+            $$"""{"attachmentKey":"{{attKey}}","parentItemKey":"{{itemKey}}","annotationType":"highlight","pageIndex":2,"text":"highlighted","rects":[[10,20,30,40]]}""");
+        var created = db.CreateAnnotation(annDoc.RootElement);
+
+        // Returned object's rects JsonElement must still be safely serializable after CreateAnnotation returns.
+        var json = JsonSerializer.Serialize(created);
+        using var parsed = JsonDocument.Parse(json);
+        var rects = parsed.RootElement.GetProperty("rects");
+        Assert.Equal(JsonValueKind.Array, rects.ValueKind);
+        Assert.Equal(1, rects.GetArrayLength());
+        Assert.Equal(10, rects[0][0].GetInt32());
+        Assert.Equal(40, rects[0][3].GetInt32());
     }
 }

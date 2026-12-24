@@ -130,7 +130,7 @@ public actor QuilloreSearchService {
     private var embedder: LoadedEmbedder?
     private var embedderLoadTask: Task<LoadedEmbedder, Error>?
     private var cachedStore: (vaultRoot: URL, fileNumber: UInt64?, store: LibraryStore)?
-    private var cachedMatrix: (vaultRoot: URL, dataVersion: Int64, matrix: VectorMatrix)?
+    private var cachedMatrix: (vaultRoot: URL, dataVersion: Int64, writeGeneration: UInt64, matrix: VectorMatrix)?
     private var cachedRemoteTransport: (timeout: TimeInterval, transport: any HTTPTransport)?
     private var epoch = 0
     private var releaseTask: Task<Void, Never>?
@@ -495,7 +495,7 @@ public actor QuilloreSearchService {
         let dbURL = vaultRoot
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
-        let fileNumber = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.systemFileNumber]) as? UInt64
+        let fileNumber = Self.systemFileNumber(at: dbURL)
         if let existing = cachedStore,
            existing.vaultRoot == vaultRoot,
            fileNumber != nil,
@@ -503,8 +503,8 @@ public actor QuilloreSearchService {
             return existing.store
         }
         do {
-            let opened = try LibraryStore(vaultRoot: vaultRoot)
-            let openedNumber = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.systemFileNumber]) as? UInt64
+            let opened = try LibraryStore.shared(vaultRoot: vaultRoot)
+            let openedNumber = Self.systemFileNumber(at: dbURL)
             cachedStore = (vaultRoot, openedNumber, opened)
             cachedMatrix = nil
             return opened
@@ -515,21 +515,34 @@ public actor QuilloreSearchService {
         }
     }
 
+    private static func systemFileNumber(at url: URL) -> UInt64? {
+        guard let value = try? FileManager.default.attributesOfItem(atPath: url.storagePath)[.systemFileNumber] else {
+            return nil
+        }
+        if let number = value as? NSNumber {
+            return number.uint64Value
+        }
+        return value as? UInt64
+    }
+
     private func borrowMatrix(vaultRoot: URL, store: LibraryStore) async throws -> VectorMatrix {
-        let dataVersion: Int64 = try store.database.read { database in
-            try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? 0
+        let (dataVersion, writeGeneration): (Int64, UInt64) = try store.database.read { database in
+            let version = try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? 0
+            return (version, store.database.writeGeneration)
         }
         if let cached = cachedMatrix,
            cached.vaultRoot == vaultRoot,
-           cached.dataVersion == dataVersion {
+           cached.dataVersion == dataVersion,
+           cached.writeGeneration == writeGeneration {
             return cached.matrix
         }
-        let (loaded, versionAfterLoad): (VectorMatrix, Int64) = try store.database.read { database in
+        let (loaded, versionAfterLoad, generationAfterLoad): (VectorMatrix, Int64, UInt64) = try store.database.read { database in
             let version = try Int64.fetchOne(database, sql: "PRAGMA data_version") ?? dataVersion
+            let generation = store.database.writeGeneration
             let matrix = try VectorMatrix.load(from: database, dimension: matrixDimension)
-            return (matrix, version)
+            return (matrix, version, generation)
         }
-        cachedMatrix = (vaultRoot, versionAfterLoad, loaded)
+        cachedMatrix = (vaultRoot, versionAfterLoad, generationAfterLoad, loaded)
         if let onMatrixLoad {
             await onMatrixLoad()
         }

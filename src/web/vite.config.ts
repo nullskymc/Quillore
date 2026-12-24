@@ -1,5 +1,23 @@
 import { defineConfig, type Plugin } from "vite"
 import { quilloreDevPlugin } from "./dev/vault-dev"
+import { pruneRadixComponentsCss } from "./radix-css-prune"
+
+// Prune unused @radix-ui/themes component CSS rules at build and dev time so
+// only the Radix components imported by Quillore ship in the eager stylesheet.
+function radixComponentsCssPrune(): Plugin {
+  return {
+    name: "radix-components-css-prune",
+    enforce: "pre",
+    transform(code, id) {
+      const cleanId = id.split("?")[0]!.replace(/\\/g, "/")
+      if (!cleanId.endsWith("/@radix-ui/themes/components.css")) return null
+      return {
+        code: pruneRadixComponentsCss(code, { stripBreakpoints: true }),
+        map: null,
+      }
+    },
+  }
+}
 
 // KaTeX ships woff2, woff, and ttf for the same faces. Safari 18 takes woff2.
 // Match `.woff)` exactly so `.woff2)` stays.
@@ -41,7 +59,7 @@ export default defineConfig(({ command }) => ({
     __QUILLORE_DEV_PDF__: JSON.stringify(command === "serve" && Boolean(process.env.QUILLORE_DEV_VAULT)),
   },
   // Dev server also serves /__quillore/search for lexical checks.
-  plugins: [katexWoff2Only(), ...(command === "serve" ? [quilloreDevPlugin()] : [])],
+  plugins: [radixComponentsCssPrune(), katexWoff2Only(), ...(command === "serve" ? [quilloreDevPlugin()] : [])],
   server: {
     host: "127.0.0.1",
     port: 5174,

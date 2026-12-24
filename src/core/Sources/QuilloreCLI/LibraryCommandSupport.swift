@@ -26,7 +26,7 @@ enum LibraryCLI {
         guard FileManager.default.fileExists(atPath: database.path(percentEncoded: false)) else {
             throw LibraryError.databaseNotFound(database.path(percentEncoded: false))
         }
-        return try LibraryStore(vaultRoot: root)
+        return try LibraryStore.shared(vaultRoot: root)
     }
 
     static func writeJSONObject(_ object: Any) throws {

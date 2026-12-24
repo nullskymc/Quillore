@@ -65,6 +65,7 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     public nonisolated let authMode: String = "google"
 
     private let endpoint: URL
+    private let origin: String
     private let googleTokens: any GoogleDriveAccessTokenProviding
     private let transport: any HTTPTransport
     private let keychain: (any KeychainStore)?
@@ -73,7 +74,7 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     private var expiresAt: Date?
     private var loadedFromStore = false
 
-    private static let cacheAccount = "google-jwt"
+    private var cacheAccount: String { "google-jwt:\(origin)" }
 
     private struct PersistedJWT: Codable {
         var endpoint: String
@@ -89,7 +90,9 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
         expiryLeeway: TimeInterval = 120
     ) {
         let trimmed = endpoint.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        self.endpoint = URL(string: trimmed) ?? endpoint
+        let resolvedURL = URL(string: trimmed) ?? endpoint
+        self.endpoint = resolvedURL
+        self.origin = PostgresSyncClient.normalizedOrigin(for: resolvedURL)
         self.googleTokens = googleTokenProvider
         self.transport = transport
         self.keychain = keychain
@@ -185,10 +188,10 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     private func loadPersistedJWTIfNeeded() {
         loadedFromStore = true
         guard let keychain,
-              let raw = try? keychain.copyPassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount),
+              let raw = try? keychain.copyPassword(service: PostgresSyncCredentials.service, account: cacheAccount),
               let data = raw.data(using: .utf8),
               let record = try? JSONDecoder().decode(PersistedJWT.self, from: data),
-              record.endpoint == endpoint.absoluteString,
+              record.endpoint == origin,
               !record.token.isEmpty else {
             return
         }
@@ -203,7 +206,7 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
     private func persistJWT(_ token: String, expiresAt: Date) {
         guard let keychain else { return }
         let record = PersistedJWT(
-            endpoint: endpoint.absoluteString,
+            endpoint: origin,
             token: token,
             expiresAt: expiresAt.timeIntervalSince1970
         )
@@ -211,7 +214,7 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
               let raw = String(data: data, encoding: .utf8) else {
             return
         }
-        try? keychain.setPassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount, value: raw)
+        try? keychain.setPassword(service: PostgresSyncCredentials.service, account: cacheAccount, value: raw)
     }
 
     private func clearCachedJWT() {
@@ -219,7 +222,7 @@ public actor GoogleOAuthPostgresTokenProvider: PostgresSyncTokenProvider {
         expiresAt = nil
         loadedFromStore = true
         guard let keychain else { return }
-        try? keychain.deletePassword(service: PostgresSyncCredentials.service, account: Self.cacheAccount)
+        try? keychain.deletePassword(service: PostgresSyncCredentials.service, account: cacheAccount)
     }
 }
 
@@ -482,13 +485,64 @@ public final class PostgresSyncClient: Sendable {
 
     public static func parseEndpoint(_ endpoint: String) throws -> URL {
         let cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: cleaned),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.host != nil else {
+        guard !cleaned.isEmpty,
+              let schemeRange = cleaned.range(of: "://") else {
+            throw PostgresSyncError.invalidEndpoint(endpoint)
+        }
+        let afterScheme = cleaned[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let rawAuthority = afterScheme[..<authorityEnd]
+        guard !rawAuthority.contains("@") else {
+            throw PostgresSyncError.invalidEndpoint(endpoint)
+        }
+        guard let components = URLComponents(string: cleaned),
+              components.user == nil,
+              components.password == nil,
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              let url = components.url else {
+            throw PostgresSyncError.invalidEndpoint(endpoint)
+        }
+        let isHTTPS = scheme == "https"
+        let isLoopbackHTTP = scheme == "http"
+            && (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]")
+        guard isHTTPS || isLoopbackHTTP else {
             throw PostgresSyncError.invalidEndpoint(endpoint)
         }
         return url
+    }
+
+    public static func normalizedOrigin(for url: URL) -> String {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        }
+        let defaultPort = (scheme == "https") ? 443 : (scheme == "http" ? 80 : nil)
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        if let port = components.port, port != defaultPort {
+            return "\(scheme)://\(formattedHost):\(port)"
+        }
+        return "\(scheme)://\(formattedHost)"
+    }
+
+    public static func normalizedOrigin(forEndpoint endpoint: String) throws -> String {
+        normalizedOrigin(for: try parseEndpoint(endpoint))
+    }
+
+    public static func normalizedEndpointString(_ endpoint: String) throws -> String {
+        let url = try parseEndpoint(endpoint)
+        return url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    public static func isDefaultEndpoint(_ endpoint: String?) -> Bool {
+        guard let endpoint else { return false }
+        guard let normalized = try? normalizedEndpointString(endpoint) else { return false }
+        return normalized.caseInsensitiveCompare(PostgresSyncDefaults.defaultEndpoint) == .orderedSame
     }
 
     /// Resolves a client for `endpoint`, preferring the user's existing Google Drive OAuth session
@@ -527,7 +581,7 @@ public final class PostgresSyncClient: Sendable {
             }
         }
 
-        if let staticToken = try PostgresSyncCredentials.loadToken(from: keychain) {
+        if let staticToken = try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: url.absoluteString) {
             return PostgresSyncClient(baseURL: url, token: staticToken, transport: transport, sleeper: sleeper)
         }
         return nil
