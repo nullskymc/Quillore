@@ -177,14 +177,17 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
     }
 
     [Fact]
-    public async Task OverlappingIndexLibraryAsync_DoesNotClearIsIndexing_WhenEarlierRunCancelled()
+    public async Task OverlappingIndexLibraryAsync_CancelsPriorRunAndWaitsBeforeStartingSecondRun()
     {
         using var db = new VaultDatabase(_tempRoot);
         var run1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run1Cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var run1AllowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var run2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var run2AllowFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int runCount = 0;
+        int run1Exited = 0;
+        bool run2SawRun1Exited = false;
 
         using var service = new OnnxSearchService(
             isInstalled: () => true,
@@ -201,13 +204,15 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
                     }
                     catch (OperationCanceledException)
                     {
-                        // Wait until Run 2 is active before exiting Run 1's finally block.
+                        run1Cancelled.TrySetResult();
                         await run1AllowExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Interlocked.Exchange(ref run1Exited, 1);
                         throw;
                     }
                 }
                 else
                 {
+                    run2SawRun1Exited = Volatile.Read(ref run1Exited) == 1;
                     run2Entered.TrySetResult();
                     await run2AllowFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 }
@@ -219,14 +224,17 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
         await run1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(service.IsIndexing);
 
+        // Start Run 2: it must cancel Run 1 and wait for Run 1 to finish before entering indexLibraryAsync.
         var run2 = service.IndexLibraryAsync(db, rebuild: false, onProgress: null);
-        await run2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await run1Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        Assert.False(run2Entered.Task.IsCompleted, "Run 2 must not start before Run 1 finishes cancelling.");
 
-        // Let Run 1 exit its finally block while Run 2 is still running.
+        // Let Run 1 exit; Run 2 should now start and keep IsIndexing true.
         run1AllowExit.TrySetResult();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run1);
-
-        // Run 2 is still active, so IsIndexing MUST still be true!
+        await run2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(run2SawRun1Exited);
         Assert.True(service.IsIndexing);
 
         run2AllowFinish.TrySetResult();
@@ -235,10 +243,11 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
     }
 
     [Fact]
-    public async Task TriggerBackgroundIndexIfReady_DoesNotClearIsIndexing_WhenSupersededByExplicitIndex()
+    public async Task TriggerBackgroundIndexIfReady_SerializedAndDoesNotClearIsIndexing_WhenSupersededByExplicitIndex()
     {
         using var db = new VaultDatabase(_tempRoot);
         var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bgCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bgAllowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bgLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var explicitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -260,6 +269,7 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
                     }
                     catch (OperationCanceledException)
                     {
+                        bgCancelled.TrySetResult();
                         await bgAllowExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
                         throw;
                     }
@@ -282,13 +292,16 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
         await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(service.IsIndexing);
 
-        // Explicit IndexLibraryAsync cancels background indexing and installs a new CTS.
+        // Explicit IndexLibraryAsync cancels background indexing and waits on the index gate.
         var explicitRun = service.IndexLibraryAsync(db, rebuild: true, onProgress: null);
-        await explicitEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await bgCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        Assert.False(explicitEntered.Task.IsCompleted, "Explicit index must wait for cancelled background index to finish.");
 
-        // Let the cancelled background run finish its finally block (disposing its vaultLease).
+        // Let the cancelled background run finish its finally block (releasing the gate and disposing its vaultLease).
         bgAllowExit.TrySetResult();
         await bgLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await explicitEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Explicit run is still active, so IsIndexing MUST remain true.
         Assert.True(service.IsIndexing);
@@ -296,6 +309,125 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
         explicitAllowFinish.TrySetResult();
         await explicitRun;
         Assert.False(service.IsIndexing);
+    }
+
+    [Fact]
+    public async Task OverlappingInstallModelAsync_CancelsPriorRunAndWaitsBeforeStartingSecondRun()
+    {
+        var run1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run1Cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run1AllowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run2AllowFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int runCount = 0;
+        int run1Exited = 0;
+        bool run2SawRun1Exited = false;
+
+        ModelStatusDto MakeStatus() => new(
+            embedderID: OnnxEmbeddingContract.EmbedderId,
+            installed: true,
+            isManagedInstall: true,
+            neuralEngineAvailable: false,
+            acceleratorLabel: "ONNX CPU",
+            path: _tempRoot,
+            installDirectory: _tempRoot,
+            diskBytes: 123,
+            downloadURL: "https://example.invalid/model",
+            expectedDownloadBytes: 123,
+            expectedSHA256: "abc");
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            installModelAsync: async (_, _, _, ct) =>
+            {
+                int id = Interlocked.Increment(ref runCount);
+                if (id == 1)
+                {
+                    run1Entered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        run1Cancelled.TrySetResult();
+                        await run1AllowExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Interlocked.Exchange(ref run1Exited, 1);
+                        throw;
+                    }
+                }
+                else
+                {
+                    run2SawRun1Exited = Volatile.Read(ref run1Exited) == 1;
+                    run2Entered.TrySetResult();
+                    await run2AllowFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                return MakeStatus();
+            });
+
+        var run1 = service.InstallModelAsync(null, skipVerify: true, (_, _, _) => { });
+        await run1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var run2 = service.InstallModelAsync(null, skipVerify: true, (_, _, _) => { });
+        await run1Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        Assert.False(run2Entered.Task.IsCompleted, "Second install must not start before first install finishes cancelling.");
+
+        run1AllowExit.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run1);
+        await run2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(run2SawRun1Exited);
+
+        run2AllowFinish.TrySetResult();
+        var status = await run2;
+        Assert.True(status.installed);
+    }
+
+    [Fact]
+    public async Task QueryAsync_UnrecoveredInferenceError_InvalidatesEmbedderAndReloadsOnNextQuery()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Neural Scaling Laws", "c1", "scaling laws for neural language models", new[] { 1f, 0f, 0f, 0f });
+
+        int factoryCalls = 0;
+        FakeTextEmbedder? firstEmbedder = null;
+        FakeTextEmbedder? secondEmbedder = null;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                int call = Interlocked.Increment(ref factoryCalls);
+                if (call == 1)
+                {
+                    firstEmbedder = new FakeTextEmbedder(
+                        dimension: 4,
+                        onEmbed: () => throw new InvalidOperationException("Unrecovered ONNX runtime failure"));
+                    return firstEmbedder;
+                }
+
+                secondEmbedder = new FakeTextEmbedder(dimension: 4);
+                return secondEmbedder;
+            });
+
+        // First query hits an unrecovered inference error -> falls back to lexical and invalidates embedder.
+        var firstResponse = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.NotNull(firstResponse.warning);
+        Assert.Contains("本地 ONNX 推理失败", firstResponse.warning, StringComparison.Ordinal);
+        Assert.NotNull(firstEmbedder);
+        Assert.True(firstEmbedder!.IsDisposed, "Failed embedder must be invalidated and disposed.");
+        Assert.Equal(0, service.ActiveLeaseCount);
+
+        // Next query must reload a fresh embedder and succeed without warning.
+        var secondResponse = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.Null(secondResponse.warning);
+        Assert.NotEmpty(secondResponse.results);
+        Assert.Equal(2, factoryCalls);
+        Assert.NotNull(secondEmbedder);
+        Assert.False(secondEmbedder!.IsDisposed);
+        Assert.Equal(1, secondEmbedder.EmbedCallCount);
     }
 
     private sealed class CallbackDisposable(Action onDispose) : IDisposable

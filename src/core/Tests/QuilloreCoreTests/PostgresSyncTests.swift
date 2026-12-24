@@ -161,26 +161,202 @@ private func makeTempVault(name: String) throws -> URL {
 
 @Suite("PostgreSQL Sync")
 struct PostgresSyncTests {
-    @Test("VaultBlobConfig preserves postgresSyncURL alongside existing keys")
+    @Test("VaultBlobConfig ignores legacy postgresSyncURL while preserving non-security fields and unknown keys")
     func vaultBlobConfigPersistence() throws {
         let vault = try makeTempVault(name: "config")
-        defer { try? FileManager.default.removeItem(at: vault) }
+        let userConfigDir = try makeTempVault(name: "user-config")
+        defer {
+            try? FileManager.default.removeItem(at: vault)
+            try? FileManager.default.removeItem(at: userConfigDir)
+        }
 
         let configURL = VaultLayout(root: vault).configURL
         try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("{\"customFlag\": true, \"activeBlobBackend\": \"s3\"}\n".utf8).write(to: configURL)
+        try Data("{\"customFlag\": true, \"activeBlobBackend\": \"s3\", \"cachePolicy\": \"on_demand\", \"maxCacheGB\": 25, \"postgresSyncURL\": \"https://legacy.example.com\"}\n".utf8).write(to: configURL)
 
         var loaded = try VaultBlobConfig.load(vaultRoot: vault)
-        loaded.postgresSyncURL = "https://quillore-sync.nullskymc.site"
+        #expect(loaded.activeBlobBackend == "s3")
+        #expect(loaded.cachePolicy == "on_demand")
+        #expect(loaded.maxCacheGB == 25)
+        loaded.maxCacheGB = 42
         try loaded.save(vaultRoot: vault)
 
         let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
         #expect(raw?["customFlag"] as? Bool == true)
         #expect(raw?["activeBlobBackend"] as? String == "s3")
-        #expect(raw?["postgresSyncURL"] as? String == "https://quillore-sync.nullskymc.site")
+        #expect(raw?["cachePolicy"] as? String == "on_demand")
+        #expect((raw?["maxCacheGB"] as? NSNumber)?.doubleValue == 42)
+        // Legacy unknown key is preserved harmlessly without failing load
+        #expect(VaultBlobConfig.legacyPostgresSyncURL(vaultRoot: vault) == "https://legacy.example.com")
 
-        let reloaded = try VaultBlobConfig.load(vaultRoot: vault)
-        #expect(reloaded.postgresSyncURL == "https://quillore-sync.nullskymc.site")
+        // Authoritative sync endpoint lives in user-level config outside the vault
+        let userConfig = QuilloreUserConfigStore(directory: userConfigDir)
+        try userConfig.setPostgresSyncURL("https://quillore-sync.nullskymc.site/")
+        #expect(try userConfig.postgresSyncURL() == "https://quillore-sync.nullskymc.site")
+    }
+
+    @Test("PostgresSyncClient.parseEndpoint enforces HTTPS-only (with loopback exception) and rejects userinfo")
+    func parseEndpointSecurityValidation() throws {
+        let rejected = [
+            "http://sync.example.com",
+            "http://sync.example.com:8443/api",
+            "http://127.0.0.1.evil.invalid",
+            "http://localhost.evil.invalid",
+            "ftp://sync.example.com",
+            "file:///tmp/sync",
+            "https://user:pass@sync.example.com",
+            "https://user@sync.example.com",
+            "https://@sync.example.com",
+            "not-a-url",
+            "",
+            "   ",
+        ]
+        for candidate in rejected {
+            #expect(throws: PostgresSyncError.self) {
+                _ = try PostgresSyncClient.parseEndpoint(candidate)
+            }
+        }
+
+        let allowed = [
+            "https://quillore-sync.nullskymc.site",
+            "https://sync.example.com:8443/api/",
+            "http://localhost:8787",
+            "http://127.0.0.1:8787/",
+            "http://[::1]:8787",
+        ]
+        for candidate in allowed {
+            let parsed = try PostgresSyncClient.parseEndpoint(candidate)
+            #expect(parsed.host != nil)
+        }
+    }
+
+    @Test("Untrusted vault config.json postgresSyncURL never triggers token exchange or static JWT transmission")
+    func untrustedVaultPostgresSyncURLNeverTransmitsCredentials() async throws {
+        let vault = try makeTempVault(name: "untrusted-vault")
+        let userConfigDir = try makeTempVault(name: "untrusted-user-config")
+        defer {
+            try? FileManager.default.removeItem(at: vault)
+            try? FileManager.default.removeItem(at: userConfigDir)
+        }
+
+        _ = try LibraryStore(vaultRoot: vault)
+        let configURL = VaultLayout(root: vault).configURL
+        try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{\"postgresSyncURL\": \"http://127.0.0.1:18765\"}\n".utf8).write(to: configURL)
+
+        let keychain = InMemoryKeychain()
+        try keychain.setPassword(service: GoogleDriveBlobStore.keychainService, account: GoogleDriveKeychainAccount.refreshToken, value: "marker-google-refresh-token")
+        try keychain.setPassword(service: GoogleDriveBlobStore.keychainService, account: GoogleDriveKeychainAccount.accessToken, value: "marker-google-access-token")
+        try PostgresSyncCredentials.saveToken("marker-static-jwt", forEndpoint: "http://127.0.0.1:18765", to: keychain)
+        try keychain.setPassword(service: PostgresSyncCredentials.service, account: PostgresSyncCredentials.account, value: "marker-legacy-jwt")
+
+        final class RecordingTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var requests: [HTTPRequest] = []
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                lock.withLock { requests.append(request) }
+                return HTTPResponse(statusCode: 200, body: Data())
+            }
+        }
+
+        let transport = RecordingTransport()
+        let report = try await VaultSync.run(
+            vaultRoot: vault,
+            options: VaultSyncOptions(metaOnly: true),
+            dependencies: VaultSyncDependencies(
+                transport: transport,
+                keychain: keychain,
+                userConfigDirectory: userConfigDir
+            ),
+            progress: nil
+        )
+
+        #expect(report.metadata == nil)
+        #expect(transport.requests.isEmpty)
+    }
+
+    @Test("QuilloreUserConfigStore silently migrates default endpoint and prompts for non-default legacy endpoint")
+    func userConfigMigrationRules() throws {
+        let defaultVault = try makeTempVault(name: "legacy-default")
+        let customVault = try makeTempVault(name: "legacy-custom")
+        let userConfigDefault = try makeTempVault(name: "uc-default")
+        let userConfigCustom = try makeTempVault(name: "uc-custom")
+        defer {
+            try? FileManager.default.removeItem(at: defaultVault)
+            try? FileManager.default.removeItem(at: customVault)
+            try? FileManager.default.removeItem(at: userConfigDefault)
+            try? FileManager.default.removeItem(at: userConfigCustom)
+        }
+
+        // Built-in default endpoint silently migrates into user config
+        let defaultCfgURL = VaultLayout(root: defaultVault).configURL
+        try FileManager.default.createDirectory(at: defaultCfgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{\"postgresSyncURL\": \"https://quillore-sync.nullskymc.site/\"}\n".utf8).write(to: defaultCfgURL)
+
+        let defaultStore = QuilloreUserConfigStore(directory: userConfigDefault)
+        #expect(try defaultStore.resolvePostgresSyncURL(vaultRoot: defaultVault) == PostgresSyncDefaults.defaultEndpoint)
+        #expect(try defaultStore.postgresSyncURL() == PostgresSyncDefaults.defaultEndpoint)
+        #expect(try defaultStore.pendingLegacyPostgresSyncURL(vaultRoot: defaultVault) == nil)
+
+        // Non-default endpoint is never auto-adopted; surfaces as pending until dismissed or adopted
+        let customCfgURL = VaultLayout(root: customVault).configURL
+        try FileManager.default.createDirectory(at: customCfgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{\"postgresSyncURL\": \"https://selfhosted.example.com\"}\n".utf8).write(to: customCfgURL)
+
+        let customStore = QuilloreUserConfigStore(directory: userConfigCustom)
+        #expect(try customStore.resolvePostgresSyncURL(vaultRoot: customVault) == nil)
+        #expect(try customStore.pendingLegacyPostgresSyncURL(vaultRoot: customVault) == "https://selfhosted.example.com")
+
+        try customStore.dismissLegacyPostgresSyncURL(vaultRoot: customVault)
+        #expect(try customStore.pendingLegacyPostgresSyncURL(vaultRoot: customVault) == nil)
+        #expect(try customStore.resolvePostgresSyncURL(vaultRoot: customVault) == nil)
+    }
+
+    @Test("Static sync JWTs and cached exchanged JWTs are isolated by normalized endpoint origin")
+    func originKeyedJwtIsolation() async throws {
+        let keychain = InMemoryKeychain()
+        try PostgresSyncCredentials.saveToken("token-a", forEndpoint: "https://a.example.com/path", to: keychain)
+        #expect(try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: "https://A.EXAMPLE.COM:443/") == "token-a")
+        #expect(try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: "https://b.example.com") == nil)
+        #expect(try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: "https://a.example.com:8443") == nil)
+
+        // Legacy unscoped "jwt" applies only to built-in default endpoint
+        try keychain.setPassword(service: PostgresSyncCredentials.service, account: PostgresSyncCredentials.account, value: "legacy-default")
+        #expect(try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: PostgresSyncDefaults.defaultEndpoint) == "legacy-default")
+        #expect(try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: "https://b.example.com") == nil)
+
+        actor StaticGoogleTokens: GoogleDriveAccessTokenProviding {
+            func accessToken() async throws -> String { "ya29.test" }
+            func forceRefresh() async throws -> String { "ya29.test" }
+        }
+        final class HostEchoTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var hosts: [String] = []
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                let host = request.url.host ?? "unknown"
+                lock.withLock { hosts.append(host) }
+                let body = "{\"token\":\"jwt-\(host)\",\"expiresIn\":3600}"
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+            }
+        }
+
+        let transport = HostEchoTransport()
+        let google = StaticGoogleTokens()
+        let providerA = GoogleOAuthPostgresTokenProvider(
+            endpoint: URL(string: "https://a.example.com")!,
+            googleTokenProvider: google,
+            transport: transport,
+            keychain: keychain
+        )
+        let providerB = GoogleOAuthPostgresTokenProvider(
+            endpoint: URL(string: "https://b.example.com")!,
+            googleTokenProvider: google,
+            transport: transport,
+            keychain: keychain
+        )
+        #expect(try await providerA.bearerToken(forceRefresh: false) == "jwt-a.example.com")
+        #expect(try await providerB.bearerToken(forceRefresh: false) == "jwt-b.example.com")
+        #expect(transport.hosts == ["a.example.com", "b.example.com"])
     }
 
     @Test("Round-trip push, pull, FTS5 indexing, conflict resolution, and soft-delete")
