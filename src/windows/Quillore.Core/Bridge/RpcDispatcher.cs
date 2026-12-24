@@ -361,7 +361,42 @@ public sealed class RpcDispatcher : IDisposable
                         if (string.IsNullOrWhiteSpace(url))
                             throw new RpcException("PostgreSQL sync endpoint is not configured. Configure it under Account & Sync settings first.", "vault");
                         var (provider, mode) = ResolveSyncTokenProvider(url, null);
-                        var res = await lease.Pg.SyncAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
+                        // 1. Metadata pull
+                        var (pulled, pulledSeq) = await lease.Pg.PullAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
+
+                        // 2. Attachment file sync (upload, move, discover, download, evict, remote delete cleanup)
+                        AttachmentFileSyncReport? filesReport = null;
+                        var blobStore = TryResolveBlobStore(lease.Db);
+                        if (blobStore is not null)
+                        {
+                            var cachePolicy = FirstNonEmpty(lease.Db.GetSyncState("cache_policy"), "on_demand");
+                            var maxCacheGb = double.TryParse(
+                                lease.Db.GetSyncState("max_cache_gb"),
+                                System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                out var parsedGb)
+                                ? parsedGb
+                                : 0.0;
+                            filesReport = await AttachmentFileSync.RunAsync(
+                                lease.Db,
+                                blobStore,
+                                cachePolicy,
+                                maxCacheGb,
+                                dryRun: false,
+                                ct: lease.Token).ConfigureAwait(false);
+                        }
+
+                        // 3. Metadata push (includes newly uploaded remote_backend / remote_object_key / remote_provider_id)
+                        var pushed = await lease.Pg.PushAsync(url, provider, mode == "google", lease.Token).ConfigureAwait(false);
+
+                        var res = new
+                        {
+                            ok = true,
+                            pulled,
+                            pushed,
+                            seq = Math.Max(pulledSeq, lease.Pg.ReadLastSeq()),
+                            files = filesReport,
+                        };
                         RunAutoExportBibSafe(lease.Db);
                         var syncedAt = VaultDatabase.NowMs();
                         lease.SetSyncStatus("idle", lastSyncedAt: syncedAt, lastError: null);
@@ -375,7 +410,7 @@ public sealed class RpcDispatcher : IDisposable
                         });
                         NotifyVaultChanged();
                         TriggerBackgroundIndexIfReady(null);
-                        return res;
+                        return (object)res;
                     }
                     catch (Exception ex)
                     {
@@ -722,9 +757,10 @@ public sealed class RpcDispatcher : IDisposable
             case "items.purge":
             {
                 var itemKeys = RequireItemKeys(p);
-                var result = await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(async lease =>
                 {
                     lease.Db.PurgeItems(itemKeys);
+                    await TryDrainPendingBlobDeletesAsync(lease.Db, lease.Token).ConfigureAwait(false);
                     RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsRemoveDelta(itemKeys);
                     return (object)new { ok = true, itemKeys, delta };
@@ -881,10 +917,11 @@ public sealed class RpcDispatcher : IDisposable
             case "attachments.delete":
             {
                 var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
-                var result = await RunWithVaultAsync(lease =>
+                var result = await RunWithVaultAsync(async lease =>
                 {
                     var parentItemKey = lease.Db.GetAttachmentParentItemKey(attachmentKey);
                     lease.Db.DeleteAttachment(attachmentKey);
+                    await TryDrainPendingBlobDeletesAsync(lease.Db, lease.Token).ConfigureAwait(false);
                     var delta = !string.IsNullOrEmpty(parentItemKey) ? lease.Db.BuildItemUpsertDelta(parentItemKey) : null;
                     return (object)new { ok = true, attachmentKey, delta };
                 }).ConfigureAwait(false);
@@ -1353,9 +1390,9 @@ public sealed class RpcDispatcher : IDisposable
         return new { revealed, ok = true };
     }
 
-    private async Task<string> EnsureAttachmentDownloadedAsync(VaultDatabase db, string attachmentKey)
+    private async Task<string> EnsureAttachmentDownloadedAsync(VaultDatabase db, string attachmentKey, CancellationToken ct = default)
     {
-        var (rel, remoteKey, providerId, _) = db.GetAttachmentBlobInfo(attachmentKey);
+        var (rel, remoteKey, providerId, expectedSha256) = db.GetAttachmentBlobInfo(attachmentKey);
         if (string.IsNullOrEmpty(rel)) throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
         var localPath = db.ResolveSafePath(rel);
         if (File.Exists(localPath))
@@ -1366,38 +1403,121 @@ public sealed class RpcDispatcher : IDisposable
             return targetState;
         }
 
-        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "");
-        byte[] bytes;
-        if (backend == "gdrive")
+        var blobStore = ResolveBlobStoreOrThrow(db);
+        var objectKey = !string.IsNullOrWhiteSpace(remoteKey) ? remoteKey : rel;
+        BlobObjectKey.Validate(objectKey);
+
+        BlobDescriptor descriptor;
+        try
         {
-            bytes = await _google.DownloadFileAsync(providerId, remoteKey).ConfigureAwait(false);
+            descriptor = await blobStore.GetToFileAsync(
+                objectKey,
+                providerId,
+                localPath,
+                expectedSha256: expectedSha256,
+                ct: ct).ConfigureAwait(false);
         }
-        else if (backend == "local")
+        catch (InvalidDataException ex)
+        {
+            throw new RpcException(ex.Message, "integrity");
+        }
+
+        var (sizeBytes, mtimeMs) = BlobFileHelper.GetFileMetadata(localPath);
+        var sha = !string.IsNullOrWhiteSpace(descriptor.Sha256)
+            ? descriptor.Sha256!
+            : BlobFileHelper.ComputeFileDigestAndMetadata(localPath).Sha256;
+        db.MarkAttachmentDownloaded(
+            attachmentKey,
+            blobStore.BackendKind,
+            descriptor,
+            sha,
+            sizeBytes,
+            mtimeMs,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            VaultDatabase.NowMs());
+        return "present";
+    }
+
+    private IBlobStore? TryResolveBlobStore(VaultDatabase db)
+    {
+        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "").Trim();
+        if (string.IsNullOrEmpty(backend) || string.Equals(backend, "none", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (string.Equals(backend, "gdrive", StringComparison.OrdinalIgnoreCase))
+        {
+            return _google.HasRefreshToken ? new GoogleDriveBlobStoreAdapter(_google) : null;
+        }
+
+        if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
             var localRoot = db.GetSyncState("local_blob_path");
-            if (string.IsNullOrEmpty(localRoot) || string.IsNullOrEmpty(remoteKey))
-                throw new RpcException($"Local blob missing for {attachmentKey}", "notFound");
-            bytes = await _blobs.GetFromLocalAsync(localRoot, remoteKey).ConfigureAwait(false);
+            return string.IsNullOrWhiteSpace(localRoot) ? null : new LocalBlobStoreAdapter(_blobs, localRoot);
         }
-        else if (backend == "s3")
+
+        if (string.Equals(backend, "s3", StringComparison.OrdinalIgnoreCase))
         {
-            if (string.IsNullOrEmpty(remoteKey)) throw new RpcException($"Missing remote object key for {attachmentKey}", "notFound");
+            var endpoint = _credentials.Get(S3Service, "endpoint");
+            var bucket = _credentials.Get(S3Service, "bucket");
+            var accessKey = _credentials.Get(S3Service, "accessKeyId");
+            var secretKey = _credentials.Get(S3Service, "secretAccessKey");
+            if (string.IsNullOrWhiteSpace(endpoint)
+                || string.IsNullOrWhiteSpace(bucket)
+                || string.IsNullOrWhiteSpace(accessKey)
+                || string.IsNullOrWhiteSpace(secretKey))
+            {
+                return null;
+            }
+            var region = _credentials.Get(S3Service, "region") ?? "auto";
+            var keyPrefix = _credentials.Get(S3Service, "keyPrefix") ?? "";
+            return new S3BlobStoreAdapter(_blobs, endpoint, region, bucket, accessKey, secretKey, keyPrefix);
+        }
+
+        return null;
+    }
+
+    private IBlobStore ResolveBlobStoreOrThrow(VaultDatabase db)
+    {
+        var backend = db.GetSyncState("blob_backend", _google.HasRefreshToken ? "gdrive" : "").Trim();
+        if (string.Equals(backend, "gdrive", StringComparison.OrdinalIgnoreCase))
+            return new GoogleDriveBlobStoreAdapter(_google);
+
+        if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
+        {
+            var localRoot = db.GetSyncState("local_blob_path");
+            if (string.IsNullOrWhiteSpace(localRoot))
+                throw new RpcException("Local blob directory is not configured.", "vault");
+            return new LocalBlobStoreAdapter(_blobs, localRoot);
+        }
+
+        if (string.Equals(backend, "s3", StringComparison.OrdinalIgnoreCase))
+        {
             var endpoint = _credentials.Get(S3Service, "endpoint") ?? throw new RpcException("S3 endpoint missing", "vault");
             var region = _credentials.Get(S3Service, "region") ?? "auto";
             var bucket = _credentials.Get(S3Service, "bucket") ?? throw new RpcException("S3 bucket missing", "vault");
             var accessKey = _credentials.Get(S3Service, "accessKeyId") ?? throw new RpcException("S3 access key missing", "vault");
             var secretKey = _credentials.Get(S3Service, "secretAccessKey") ?? throw new RpcException("S3 secret key missing", "vault");
-            bytes = await _blobs.GetObjectAsync(endpoint, region, bucket, remoteKey, accessKey, secretKey).ConfigureAwait(false);
-        }
-        else
-        {
-            throw new RpcException("No cloud storage backend configured for attachment downloads.", "vault");
+            var keyPrefix = _credentials.Get(S3Service, "keyPrefix") ?? "";
+            return new S3BlobStoreAdapter(_blobs, endpoint, region, bucket, accessKey, secretKey, keyPrefix);
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
-        await File.WriteAllBytesAsync(localPath, bytes).ConfigureAwait(false);
-        db.MarkAttachmentLocal(attachmentKey, "present");
-        return "present";
+        throw new RpcException("No cloud storage backend configured for attachment downloads.", "vault");
+    }
+
+    private async Task TryDrainPendingBlobDeletesAsync(VaultDatabase db, CancellationToken ct)
+    {
+        try
+        {
+            var blobStore = TryResolveBlobStore(db);
+            if (blobStore is not null)
+            {
+                await AttachmentFileSync.ProcessPendingDeletesAsync(db, blobStore, dryRun: false, report: null, ct: ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Keep pending_blob_deletes queued for retry on the next sync.runNow.
+        }
     }
 
     private object BuildBlobConfigReply(VaultDatabase db)

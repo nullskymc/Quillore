@@ -1,10 +1,12 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace Quillore.Windows.Core;
 
 /// <summary>
-/// Minimal AWS SigV4 S3/R2 + local directory blob client for immutable PDF/figure downloads.
+/// AWS SigV4 S3/R2 + local directory blob client supporting stat, upload, download, move, and delete.
 /// </summary>
 public sealed class S3BlobClient : IDisposable
 {
@@ -27,7 +29,122 @@ public sealed class S3BlobClient : IDisposable
         }
     }
 
+    // ── Local directory blob backend ────────────────────────────────────────────
+
     public Task<byte[]> GetFromLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)
+    {
+        var full = ResolveLocalBlobPath(localRoot, objectKey);
+        return File.ReadAllBytesAsync(full, ct);
+    }
+
+    public Task<BlobDescriptor?> StatLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)
+    {
+        var full = ResolveLocalBlobPath(localRoot, objectKey);
+        if (!File.Exists(full))
+            return Task.FromResult<BlobDescriptor?>(null);
+
+        var (sha256, sizeBytes, mtimeMs) = BlobFileHelper.ComputeFileDigestAndMetadata(full);
+        return Task.FromResult<BlobDescriptor?>(new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: sizeBytes,
+            Etag: sha256,
+            Sha256: sha256,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.FromUnixTimeMilliseconds(mtimeMs)));
+    }
+
+    public async Task<BlobDescriptor> PutToLocalAsync(
+        string localRoot,
+        string objectKey,
+        string sourceFilePath,
+        string sha256,
+        CancellationToken ct = default)
+    {
+        var full = ResolveLocalBlobPath(localRoot, objectKey);
+        var (computedSha, _, _) = BlobFileHelper.ComputeFileDigestAndMetadata(sourceFilePath);
+        BlobFileHelper.VerifyDigest(objectKey, computedSha, sha256);
+
+        await using var src = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var (actualSha, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
+            src,
+            full,
+            objectKey,
+            expectedSha256: computedSha,
+            ct: ct).ConfigureAwait(false);
+
+        return new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: sizeBytes,
+            Etag: actualSha,
+            Sha256: actualSha,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.UtcNow);
+    }
+
+    public async Task<BlobDescriptor> GetFromLocalToFileAsync(
+        string localRoot,
+        string objectKey,
+        string destinationPath,
+        string? expectedSha256 = null,
+        CancellationToken ct = default)
+    {
+        var full = ResolveLocalBlobPath(localRoot, objectKey);
+        if (!File.Exists(full))
+            throw new FileNotFoundException($"Local blob not found: {objectKey}", full);
+
+        await using var src = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var (actualSha, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
+            src,
+            destinationPath,
+            objectKey,
+            expectedSha256: expectedSha256,
+            ct: ct).ConfigureAwait(false);
+
+        return new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: sizeBytes,
+            Etag: actualSha,
+            Sha256: actualSha,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.UtcNow);
+    }
+
+    public Task<BlobDescriptor> MoveLocalAsync(
+        string localRoot,
+        string oldKey,
+        string newKey,
+        CancellationToken ct = default)
+    {
+        var oldPath = ResolveLocalBlobPath(localRoot, oldKey);
+        var newPath = ResolveLocalBlobPath(localRoot, newKey);
+        if (!File.Exists(oldPath))
+            throw new FileNotFoundException($"Local blob not found: {oldKey}", oldPath);
+
+        if (!string.Equals(oldPath, newPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(newPath)!);
+            File.Move(oldPath, newPath, overwrite: true);
+        }
+
+        var (sha256, sizeBytes, mtimeMs) = BlobFileHelper.ComputeFileDigestAndMetadata(newPath);
+        return Task.FromResult(new BlobDescriptor(
+            ObjectKey: newKey,
+            SizeBytes: sizeBytes,
+            Etag: sha256,
+            Sha256: sha256,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.FromUnixTimeMilliseconds(mtimeMs)));
+    }
+
+    public Task DeleteFromLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)
+    {
+        var full = ResolveLocalBlobPath(localRoot, objectKey);
+        if (File.Exists(full))
+            File.Delete(full);
+        return Task.CompletedTask;
+    }
+
+    private static string ResolveLocalBlobPath(string localRoot, string objectKey)
     {
         if (string.IsNullOrWhiteSpace(localRoot))
             throw new ArgumentException("Local root is required.", nameof(localRoot));
@@ -41,8 +158,20 @@ public sealed class S3BlobClient : IDisposable
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (!full.StartsWith(rootSep, comparison))
             throw new UnauthorizedAccessException($"Blob key escapes local root: {objectKey}");
-        return File.ReadAllBytesAsync(full, ct);
+        return full;
     }
+
+    // ── S3 / R2 SigV4 backend ───────────────────────────────────────────────────
+
+    public Task<byte[]> GetObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string accessKey,
+        string secretKey,
+        CancellationToken ct = default) =>
+        GetObjectAsync(endpoint, region, bucket, objectKey, accessKey, secretKey, keyPrefix: null, ct);
 
     public async Task<byte[]> GetObjectAsync(
         string endpoint,
@@ -51,23 +180,323 @@ public sealed class S3BlobClient : IDisposable
         string objectKey,
         string accessKey,
         string secretKey,
+        string? keyPrefix,
         CancellationToken ct = default)
     {
         var baseUri = ValidateRemoteEndpoint(endpoint);
         ValidateObjectKey(objectKey);
+        var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
 
-        var escapedKey = string.Join("/", objectKey.TrimStart('/').Split('/').Select(Uri.EscapeDataString));
+        using var resp = await SendSignedAsync(
+            HttpMethod.Get,
+            baseUri,
+            region,
+            bucket,
+            fullKey,
+            accessKey,
+            secretKey,
+            extraHeaders: null,
+            bodyBytes: null,
+            contentType: null,
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false);
+
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            throw new FileNotFoundException($"S3 object not found: {objectKey}");
+        resp.EnsureSuccessStatusCode();
+        var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        var remoteSha = GetHeader(resp, "x-amz-meta-sha256");
+        if (!string.IsNullOrWhiteSpace(remoteSha))
+        {
+            var actual = BlobFileHelper.ComputeBytesSha256Hex(bytes);
+            BlobFileHelper.VerifyDigest(objectKey, actual, remoteSha);
+        }
+        return bytes;
+    }
+
+    public async Task<BlobDescriptor> GetObjectToFileAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string accessKey,
+        string secretKey,
+        string destinationPath,
+        string? keyPrefix = null,
+        string? expectedSha256 = null,
+        CancellationToken ct = default)
+    {
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(objectKey);
+        var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
+
+        using var resp = await SendSignedAsync(
+            HttpMethod.Get,
+            baseUri,
+            region,
+            bucket,
+            fullKey,
+            accessKey,
+            secretKey,
+            extraHeaders: null,
+            bodyBytes: null,
+            contentType: null,
+            HttpCompletionOption.ResponseHeadersRead,
+            ct).ConfigureAwait(false);
+
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            throw new FileNotFoundException($"S3 object not found: {objectKey}");
+        resp.EnsureSuccessStatusCode();
+
+        var remoteSha = GetHeader(resp, "x-amz-meta-sha256");
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var (actualSha, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
+            stream,
+            destinationPath,
+            objectKey,
+            expectedSha256: expectedSha256,
+            remoteSha256: remoteSha,
+            ct: ct).ConfigureAwait(false);
+
+        return new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: sizeBytes,
+            Etag: StripQuotes(GetHeader(resp, "ETag")),
+            Sha256: actualSha,
+            ProviderId: null,
+            ModifiedAt: resp.Content.Headers.LastModified);
+    }
+
+    public async Task<BlobDescriptor?> HeadObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string accessKey,
+        string secretKey,
+        string? keyPrefix = null,
+        CancellationToken ct = default)
+    {
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(objectKey);
+        var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
+
+        using var resp = await SendSignedAsync(
+            HttpMethod.Head,
+            baseUri,
+            region,
+            bucket,
+            fullKey,
+            accessKey,
+            secretKey,
+            extraHeaders: null,
+            bodyBytes: null,
+            contentType: null,
+            HttpCompletionOption.ResponseHeadersRead,
+            ct).ConfigureAwait(false);
+
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        resp.EnsureSuccessStatusCode();
+
+        var size = resp.Content.Headers.ContentLength ?? 0;
+        return new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: size,
+            Etag: StripQuotes(GetHeader(resp, "ETag")),
+            Sha256: GetHeader(resp, "x-amz-meta-sha256"),
+            ProviderId: null,
+            ModifiedAt: resp.Content.Headers.LastModified);
+    }
+
+    public async Task<BlobDescriptor> PutObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string localFilePath,
+        string contentType,
+        string sha256,
+        string accessKey,
+        string secretKey,
+        string? keyPrefix = null,
+        CancellationToken ct = default)
+    {
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(objectKey);
+        var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
+
+        var bytes = await File.ReadAllBytesAsync(localFilePath, ct).ConfigureAwait(false);
+        var computedSha = BlobFileHelper.ComputeBytesSha256Hex(bytes);
+        BlobFileHelper.VerifyDigest(objectKey, computedSha, sha256);
+
+        var resolvedContentType = string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType.Trim();
+        var extraHeaders = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["content-type"] = resolvedContentType,
+            ["x-amz-meta-sha256"] = computedSha,
+        };
+
+        using var resp = await SendSignedAsync(
+            HttpMethod.Put,
+            baseUri,
+            region,
+            bucket,
+            fullKey,
+            accessKey,
+            secretKey,
+            extraHeaders,
+            bodyBytes: bytes,
+            contentType: resolvedContentType,
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false);
+
+        resp.EnsureSuccessStatusCode();
+        return new BlobDescriptor(
+            ObjectKey: objectKey,
+            SizeBytes: bytes.Length,
+            Etag: StripQuotes(GetHeader(resp, "ETag")),
+            Sha256: computedSha,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.UtcNow);
+    }
+
+    public async Task<BlobDescriptor> MoveObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string oldKey,
+        string newKey,
+        string accessKey,
+        string secretKey,
+        string? keyPrefix = null,
+        CancellationToken ct = default)
+    {
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(oldKey);
+        ValidateObjectKey(newKey);
+
+        var source = await HeadObjectAsync(endpoint, region, bucket, oldKey, accessKey, secretKey, keyPrefix, ct).ConfigureAwait(false);
+        if (source is null)
+            throw new FileNotFoundException($"S3 object not found: {oldKey}");
+
+        var fullOldKey = ApplyKeyPrefix(keyPrefix, oldKey);
+        var fullNewKey = ApplyKeyPrefix(keyPrefix, newKey);
+        var copySource = $"/{Uri.EscapeDataString(bucket)}/{EncodeKey(fullOldKey)}";
+        var extraHeaders = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["x-amz-copy-source"] = copySource,
+        };
+
+        using var copyResp = await SendSignedAsync(
+            HttpMethod.Put,
+            baseUri,
+            region,
+            bucket,
+            fullNewKey,
+            accessKey,
+            secretKey,
+            extraHeaders,
+            bodyBytes: Array.Empty<byte>(),
+            contentType: null,
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false);
+
+        copyResp.EnsureSuccessStatusCode();
+        var copyBody = await copyResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        await DeleteObjectAsync(endpoint, region, bucket, oldKey, accessKey, secretKey, keyPrefix, ct).ConfigureAwait(false);
+
+        var etag = StripQuotes(GetHeader(copyResp, "ETag") ?? ExtractXmlTag(copyBody, "ETag"));
+        return new BlobDescriptor(
+            ObjectKey: newKey,
+            SizeBytes: source.SizeBytes,
+            Etag: etag ?? source.Etag,
+            Sha256: source.Sha256,
+            ProviderId: null,
+            ModifiedAt: DateTimeOffset.UtcNow);
+    }
+
+    public async Task DeleteObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string accessKey,
+        string secretKey,
+        string? keyPrefix = null,
+        CancellationToken ct = default)
+    {
+        var baseUri = ValidateRemoteEndpoint(endpoint);
+        ValidateObjectKey(objectKey);
+        var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
+
+        using var resp = await SendSignedAsync(
+            HttpMethod.Delete,
+            baseUri,
+            region,
+            bucket,
+            fullKey,
+            accessKey,
+            secretKey,
+            extraHeaders: null,
+            bodyBytes: null,
+            contentType: null,
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false);
+
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            return;
+        resp.EnsureSuccessStatusCode();
+    }
+
+    private async Task<HttpResponseMessage> SendSignedAsync(
+        HttpMethod method,
+        Uri baseUri,
+        string region,
+        string bucket,
+        string fullObjectKey,
+        string accessKey,
+        string secretKey,
+        IReadOnlyDictionary<string, string>? extraHeaders,
+        byte[]? bodyBytes,
+        string? contentType,
+        HttpCompletionOption completionOption,
+        CancellationToken ct)
+    {
+        var escapedKey = EncodeKey(fullObjectKey);
         var targetUri = new Uri(baseUri, $"{Uri.EscapeDataString(bucket)}/{escapedKey}");
 
         var now = DateTime.UtcNow;
         var amzDate = now.ToString("yyyyMMddTHHmmssZ");
         var dateStamp = now.ToString("yyyyMMdd");
-        var emptyHash = HexHash(Array.Empty<byte>());
+        var payloadHash = HexHash(bodyBytes ?? Array.Empty<byte>());
         var host = targetUri.IsDefaultPort ? targetUri.Host : $"{targetUri.Host}:{targetUri.Port}";
 
-        var canonicalHeaders = $"host:{host}\nx-amz-content-sha256:{emptyHash}\nx-amz-date:{amzDate}\n";
-        const string signedHeaders = "host;x-amz-content-sha256;x-amz-date";
-        var canonicalRequest = $"GET\n{targetUri.AbsolutePath}\n\n{canonicalHeaders}\n{signedHeaders}\n{emptyHash}";
+        var headersToSign = new SortedDictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["host"] = host,
+            ["x-amz-content-sha256"] = payloadHash,
+            ["x-amz-date"] = amzDate,
+        };
+        if (extraHeaders is not null)
+        {
+            foreach (var kv in extraHeaders)
+            {
+                headersToSign[kv.Key.ToLowerInvariant()] = kv.Value.Trim();
+            }
+        }
+
+        var canonicalHeadersBuilder = new StringBuilder();
+        var signedHeaderNames = new List<string>(headersToSign.Count);
+        foreach (var kv in headersToSign)
+        {
+            canonicalHeadersBuilder.Append(kv.Key).Append(':').Append(kv.Value).Append('\n');
+            signedHeaderNames.Add(kv.Key);
+        }
+
+        var signedHeaders = string.Join(";", signedHeaderNames);
+        var canonicalRequest = $"{method.Method}\n{targetUri.AbsolutePath}\n\n{canonicalHeadersBuilder}\n{signedHeaders}\n{payloadHash}";
         var scope = $"{dateStamp}/{region}/s3/aws4_request";
         var stringToSign = $"AWS4-HMAC-SHA256\n{amzDate}\n{scope}\n{HexHash(Encoding.UTF8.GetBytes(canonicalRequest))}";
 
@@ -75,14 +504,74 @@ public sealed class S3BlobClient : IDisposable
         var signature = Convert.ToHexString(Hmac(signingKey, stringToSign)).ToLowerInvariant();
         var auth = $"AWS4-HMAC-SHA256 Credential={accessKey}/{scope}, SignedHeaders={signedHeaders}, Signature={signature}";
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, targetUri);
-        req.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
-        req.Headers.TryAddWithoutValidation("x-amz-content-sha256", emptyHash);
-        req.Headers.TryAddWithoutValidation("Authorization", auth);
+        using var req = new HttpRequestMessage(method, targetUri);
+        if (bodyBytes is not null)
+        {
+            req.Content = new ByteArrayContent(bodyBytes);
+            if (!string.IsNullOrWhiteSpace(contentType))
+            {
+                req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+            }
+        }
 
-        using var resp = await _http.SendAsync(req, ct);
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsByteArrayAsync(ct);
+        req.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
+        req.Headers.TryAddWithoutValidation("x-amz-content-sha256", payloadHash);
+        req.Headers.TryAddWithoutValidation("Authorization", auth);
+        if (extraHeaders is not null)
+        {
+            foreach (var kv in extraHeaders)
+            {
+                if (string.Equals(kv.Key, "content-type", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+            }
+        }
+
+        return await _http.SendAsync(req, completionOption, ct).ConfigureAwait(false);
+    }
+
+    internal static string ApplyKeyPrefix(string? keyPrefix, string objectKey)
+    {
+        BlobObjectKey.ValidateOptionalPrefix(keyPrefix);
+        var trimmedPrefix = keyPrefix?.Trim('/');
+        if (string.IsNullOrEmpty(trimmedPrefix))
+            return objectKey;
+        if (string.IsNullOrEmpty(objectKey))
+            return trimmedPrefix;
+        return $"{trimmedPrefix}/{objectKey.TrimStart('/')}";
+    }
+
+    private static string EncodeKey(string key) =>
+        string.Join("/", key.TrimStart('/').Split('/').Select(Uri.EscapeDataString));
+
+    private static string? GetHeader(HttpResponseMessage resp, string name)
+    {
+        if (resp.Headers.TryGetValues(name, out var values))
+            return values.FirstOrDefault();
+        if (resp.Content.Headers.TryGetValues(name, out var contentValues))
+            return contentValues.FirstOrDefault();
+        return null;
+    }
+
+    private static string? StripQuotes(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        if (trimmed.Length >= 2 && trimmed.StartsWith('"') && trimmed.EndsWith('"'))
+            return trimmed[1..^1];
+        return trimmed;
+    }
+
+    private static string? ExtractXmlTag(string xml, string tag)
+    {
+        var open = $"<{tag}>";
+        var close = $"</{tag}>";
+        var start = xml.IndexOf(open, StringComparison.Ordinal);
+        if (start < 0) return null;
+        start += open.Length;
+        var end = xml.IndexOf(close, start, StringComparison.Ordinal);
+        if (end < start) return null;
+        return xml[start..end].Replace("&quot;", "\"");
     }
 
     internal static Uri ValidateRemoteEndpoint(string endpoint)
@@ -109,23 +598,7 @@ public sealed class S3BlobClient : IDisposable
         return new Uri(normalized);
     }
 
-    internal static void ValidateObjectKey(string objectKey)
-    {
-        if (string.IsNullOrWhiteSpace(objectKey))
-            throw new ArgumentException("Object key is required.", nameof(objectKey));
-
-        if (objectKey.Contains('\0'))
-            throw new ArgumentException("Object key must not contain null characters.", nameof(objectKey));
-
-        if (objectKey.Contains('\\'))
-            throw new ArgumentException("Object key must not contain backslashes.", nameof(objectKey));
-
-        foreach (var segment in objectKey.Split('/'))
-        {
-            if (segment == "..")
-                throw new ArgumentException("Object key must not contain '..' traversal segments.", nameof(objectKey));
-        }
-    }
+    internal static void ValidateObjectKey(string objectKey) => BlobObjectKey.Validate(objectKey);
 
     private static byte[] DeriveSigningKey(string secretKey, string dateStamp, string region, string service)
     {
