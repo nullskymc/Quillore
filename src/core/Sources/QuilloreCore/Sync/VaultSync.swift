@@ -5,12 +5,20 @@ public struct VaultSyncOptions: Sendable, Equatable {
     public var filesOnly: Bool
     public var reindex: Bool
     public var dryRun: Bool
+    public var postgresSyncURL: String?
 
-    public init(metaOnly: Bool = false, filesOnly: Bool = false, reindex: Bool = false, dryRun: Bool = false) {
+    public init(
+        metaOnly: Bool = false,
+        filesOnly: Bool = false,
+        reindex: Bool = false,
+        dryRun: Bool = false,
+        postgresSyncURL: String? = nil
+    ) {
         self.metaOnly = metaOnly
         self.filesOnly = filesOnly
         self.reindex = reindex
         self.dryRun = dryRun
+        self.postgresSyncURL = postgresSyncURL
     }
 }
 
@@ -25,6 +33,8 @@ public struct VaultSyncDependencies: Sendable {
     public var materializer: AttachmentMaterializer?
     /// When enabled, semantic search runs on the remote host so sync skips local ANE indexing unless `--reindex` is requested.
     public var remoteSearchConfigurationProvider: @Sendable () -> RemoteSearchConfiguration?
+    /// Directory containing user-level `config.json` (injectable for tests).
+    public var userConfigDirectory: URL
 
     public init(
         transport: any HTTPTransport,
@@ -34,7 +44,8 @@ public struct VaultSyncDependencies: Sendable {
         blobStore: (any BlobStore)? = nil,
         embedderFactory: (@Sendable () async throws -> any TextEmbedder)? = nil,
         materializer: AttachmentMaterializer? = nil,
-        remoteSearchConfigurationProvider: (@Sendable () -> RemoteSearchConfiguration?)? = nil
+        remoteSearchConfigurationProvider: (@Sendable () -> RemoteSearchConfiguration?)? = nil,
+        userConfigDirectory: URL = QuilloreUserConfigStore.defaultDirectory()
     ) {
         self.transport = transport
         self.keychain = keychain
@@ -46,6 +57,7 @@ public struct VaultSyncDependencies: Sendable {
         self.remoteSearchConfigurationProvider = remoteSearchConfigurationProvider ?? {
             RemoteSearchConfiguration.load(credentials: keychain)
         }
+        self.userConfigDirectory = userConfigDirectory
     }
 }
 
@@ -190,7 +202,11 @@ public enum VaultSync {
 
         let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let resolvedBlob = try await resolveBlob(vaultRoot: vaultRoot, config: config, dependencies: dependencies)
-        let pgClient = try await resolvePostgresClient(config: config, dependencies: dependencies)
+        let pgClient = try await resolvePostgresClient(
+            vaultRoot: vaultRoot,
+            options: options,
+            dependencies: dependencies
+        )
 
         if let pgClient {
             if !options.filesOnly {
@@ -247,7 +263,8 @@ public enum VaultSync {
                     didWrite = true
                 }
             }
-        } else if let blob = resolvedBlob {
+        } else if let rawBlob = resolvedBlob {
+            let blob = (rawBlob as? SyncCycleBlobStore) ?? SyncCycleBlobStore(base: rawBlob)
             if !options.filesOnly {
                 progress?(VaultSyncProgress(phase: .pullingMetadata, completed: 0, total: 1, message: "pull"))
                 let pulled = try await BlobMetadataSync.pull(
@@ -328,7 +345,7 @@ public enum VaultSync {
             let factory: @Sendable () async throws -> any TextEmbedder =
                 dependencies.embedderFactory ?? { try await CoreMLEmbedder.load() }
             do {
-                index = try await LibraryIndex(store: LibraryStore(vaultRoot: vaultRoot)).run(
+                index = try await LibraryIndex(store: LibraryStore.shared(vaultRoot: vaultRoot)).run(
                     localAttachmentKeys: indexAll ? nil : changed,
                     embedderFactory: factory,
                     blobStore: resolvedBlob,
@@ -381,10 +398,19 @@ public enum VaultSync {
     }
 
     private static func resolvePostgresClient(
-        config: VaultBlobConfig,
+        vaultRoot: URL,
+        options: VaultSyncOptions,
         dependencies: VaultSyncDependencies
     ) async throws -> PostgresSyncClient? {
-        guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+        let explicit = options.postgresSyncURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint: String?
+        if let explicit, !explicit.isEmpty {
+            endpoint = explicit
+        } else {
+            let userConfig = QuilloreUserConfigStore(directory: dependencies.userConfigDirectory)
+            endpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: vaultRoot)
+        }
+        guard let endpoint, !endpoint.isEmpty else {
             return nil
         }
         return try await PostgresSyncClient.resolve(

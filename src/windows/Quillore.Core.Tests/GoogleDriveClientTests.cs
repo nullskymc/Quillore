@@ -707,4 +707,312 @@ public sealed class GoogleDriveClientTests : IDisposable
         await client.DeleteFileAsync("library/ITEM2/renamed.pdf", "drv-file-1");
         Assert.Equal("drv-file-1", deletedFileId);
     }
+
+    [Fact]
+    public async Task ExchangeForSyncJwtAsync_ReusesPersistedJwtAcrossInstances_WithZeroAuthExchangeCalls()
+    {
+        var store = CreateStore();
+        store.Set(GoogleDriveClient.Service, "accessToken", "valid-google-token");
+        store.Set(GoogleDriveClient.Service, "refreshToken", "1//refresh-token");
+        store.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+
+        var authExchangeCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/auth/google"))
+            {
+                authExchangeCalls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"token":"persisted-sync-jwt","expiresIn":3600}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var firstClient = new GoogleDriveClient(store, http);
+        var firstJwt = await firstClient.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site/");
+        Assert.Equal("persisted-sync-jwt", firstJwt);
+        Assert.Equal(1, authExchangeCalls);
+
+        var rawPersisted = store.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt);
+        Assert.False(string.IsNullOrWhiteSpace(rawPersisted));
+        using (var doc = JsonDocument.Parse(rawPersisted!))
+        {
+            Assert.Equal("https://quillore-sync.nullskymc.site", doc.RootElement.GetProperty("endpoint").GetString());
+            Assert.Equal("persisted-sync-jwt", doc.RootElement.GetProperty("token").GetString());
+            Assert.True(doc.RootElement.GetProperty("expiresAt").GetDouble() > DateTimeOffset.UtcNow.AddSeconds(120).ToUnixTimeSeconds());
+        }
+
+        // Cold-start second instance sharing the same encrypted credential store must make zero /auth/google calls.
+        var secondClient = new GoogleDriveClient(store, http);
+        var secondJwt = await secondClient.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site");
+        Assert.Equal("persisted-sync-jwt", secondJwt);
+        Assert.Equal(1, authExchangeCalls);
+
+        // Cold-start PostgresSyncClient.SyncAsync using a third GoogleDriveClient instance also makes zero /auth/google calls.
+        var syncPullCalls = 0;
+        using var syncHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/rpc/sync_pull"))
+            {
+                syncPullCalls++;
+                Assert.Equal("Bearer", req.Headers.Authorization?.Scheme);
+                Assert.Equal("persisted-sync-jwt", req.Headers.Authorization?.Parameter);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"schemaVersion":2,"sinceSeq":0,"nextSeq":0,"hasMore":false,"changes":{"collections":[],"items":[],"attachments":[],"notes":[],"annotations":[]}}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+            throw new InvalidOperationException($"Unexpected request during warm-token cold sync: {req.RequestUri}");
+        }));
+
+        using var db = new VaultDatabase(Path.Combine(_tempDir, "cold-sync-vault"));
+        var thirdClient = new GoogleDriveClient(store, http);
+        var syncClient = new PostgresSyncClient(db, syncHttp);
+        await syncClient.SyncAsync(
+            "https://quillore-sync.nullskymc.site",
+            force => thirdClient.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site", force),
+            allowRetryOn401: true);
+
+        Assert.Equal(1, syncPullCalls);
+        Assert.Equal(1, authExchangeCalls);
+    }
+
+    [Fact]
+    public async Task ExchangeForSyncJwtAsync_ForceRefresh_DeletesPersistedJwtAndExchangesFreshToken()
+    {
+        var store = CreateSignedInStore();
+        store.Set(
+            GoogleDriveClient.Service,
+            GoogleDriveClient.AccSyncJwt,
+            JsonSerializer.Serialize(new
+            {
+                endpoint = "https://quillore-sync.nullskymc.site",
+                token = "stale-jwt",
+                expiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),
+            }));
+
+        string? persistedDuringExchange = "sentinel";
+        var authExchangeCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/auth/google"))
+            {
+                authExchangeCalls++;
+                persistedDuringExchange = store.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"token":"fresh-jwt","expiresIn":3600}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"access_token":"ya29.refreshed","expires_in":3600}""", Encoding.UTF8, "application/json"),
+            });
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        var jwt = await client.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site", forceRefresh: true);
+
+        Assert.Null(persistedDuringExchange);
+        Assert.Equal("fresh-jwt", jwt);
+        Assert.Equal(1, authExchangeCalls);
+
+        var secondClient = new GoogleDriveClient(store, http);
+        var reused = await secondClient.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site");
+        Assert.Equal("fresh-jwt", reused);
+        Assert.Equal(1, authExchangeCalls);
+    }
+
+    [Theory]
+    [InlineData("expired")]
+    [InlineData("within-leeway")]
+    [InlineData("mismatched-endpoint")]
+    [InlineData("empty-token")]
+    [InlineData("corrupt-json")]
+    public async Task ExchangeForSyncJwtAsync_FallsBackToAuthExchange_WhenPersistedJwtIsInvalid(string scenario)
+    {
+        var store = CreateSignedInStore();
+        var endpoint = "https://quillore-sync.nullskymc.site";
+        var payload = scenario switch
+        {
+            "expired" => JsonSerializer.Serialize(new
+            {
+                endpoint,
+                token = "old-jwt",
+                expiresAt = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
+            }),
+            "within-leeway" => JsonSerializer.Serialize(new
+            {
+                endpoint,
+                token = "soon-expiring-jwt",
+                expiresAt = DateTimeOffset.UtcNow.AddSeconds(90).ToUnixTimeSeconds(),
+            }),
+            "mismatched-endpoint" => JsonSerializer.Serialize(new
+            {
+                endpoint = "https://other-sync.example.com",
+                token = "other-endpoint-jwt",
+                expiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),
+            }),
+            "empty-token" => JsonSerializer.Serialize(new
+            {
+                endpoint,
+                token = "",
+                expiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),
+            }),
+            "corrupt-json" => "{not valid json",
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
+        };
+        store.Set(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt, payload);
+
+        var authExchangeCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/auth/google"))
+            {
+                authExchangeCalls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"token":"re-exchanged-jwt","expiresIn":3600}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        var jwt = await client.ExchangeForSyncJwtAsync(endpoint);
+
+        Assert.Equal("re-exchanged-jwt", jwt);
+        Assert.Equal(1, authExchangeCalls);
+    }
+
+    private sealed class ThrowingSyncJwtReadStore : ICredentialStore
+    {
+        private readonly InMemoryCredentialStore _inner;
+
+        public ThrowingSyncJwtReadStore(InMemoryCredentialStore inner) => _inner = inner;
+
+        public void Set(string service, string account, string secret) => _inner.Set(service, account, secret);
+
+        public string? Get(string service, string account)
+        {
+            if (service == GoogleDriveClient.Service && account == GoogleDriveClient.AccSyncJwt)
+                throw new CryptographicException("Simulated DPAPI corruption");
+            return _inner.Get(service, account);
+        }
+
+        public void Delete(string service, string account) => _inner.Delete(service, account);
+    }
+
+    [Fact]
+    public async Task ExchangeForSyncJwtAsync_TreatsUnreadableCredentialStoreEntryAsCacheMiss()
+    {
+        var inner = CreateSignedInStore();
+        var store = new ThrowingSyncJwtReadStore(inner);
+
+        var authExchangeCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/auth/google"))
+            {
+                authExchangeCalls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"token":"recovered-jwt","expiresIn":3600}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        var jwt = await client.ExchangeForSyncJwtAsync("https://quillore-sync.nullskymc.site");
+
+        Assert.Equal("recovered-jwt", jwt);
+        Assert.Equal(1, authExchangeCalls);
+    }
+
+    [Fact]
+    public void LogoutAndSwitchingOAuthClientIds_RemovePersistedSyncJwt()
+    {
+        const string persistedJson = """{"endpoint":"https://quillore-sync.nullskymc.site","token":"cached-jwt","expiresAt":9999999999}""";
+
+        // 1. Logout() clears persisted JWT.
+        var logoutStore = CreateSignedInStore();
+        logoutStore.Set(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt, persistedJson);
+        var logoutClient = new GoogleDriveClient(logoutStore);
+        logoutClient.Logout();
+        Assert.Null(logoutStore.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt));
+
+        // 2. SaveCustomClient() switching to a custom OAuth client ID clears persisted JWT.
+        var customStore = CreateSignedInStore();
+        customStore.Set(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt, persistedJson);
+        var customClient = new GoogleDriveClient(customStore);
+        customClient.SaveCustomClient("custom-client-id.apps.googleusercontent.com", "custom-secret");
+        Assert.Null(customStore.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt));
+
+        // 3. ClearCustomClient() switching back to built-in OAuth client clears persisted JWT.
+        customStore.Set(GoogleDriveClient.Service, "refreshToken", "1//new-refresh-token");
+        customStore.Set(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt, persistedJson);
+        customClient.ClearCustomClient();
+        Assert.Null(customStore.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt));
+    }
+
+    [Fact]
+    public async Task LoginAsync_RemovesPersistedSyncJwtFromPreviousSession()
+    {
+        var store = CreateStore();
+        store.Set(
+            GoogleDriveClient.Service,
+            GoogleDriveClient.AccSyncJwt,
+            """{"endpoint":"https://quillore-sync.nullskymc.site","token":"previous-account-jwt","expiresAt":9999999999}""");
+
+        var authUrlTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stubHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == GoogleDriveClient.BrokerTokenEndpoint)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"access_token":"acc-new","refresh_token":"ref-new","expires_in":3600}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+            if (req.RequestUri.AbsoluteUri.StartsWith("https://www.googleapis.com/drive/v3/files", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[{"id":"root-folder-new"}]}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (req.RequestUri.AbsoluteUri.StartsWith("https://www.googleapis.com/drive/v3/about", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"user":{"emailAddress":"new@example.com","displayName":"New User"}}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var client = new GoogleDriveClient(store, stubHttp, url => authUrlTcs.TrySetResult(url));
+        var loginTask = client.LoginAsync();
+
+        var authUrl = await authUrlTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var authParams = HttpUtility.ParseQueryString(new Uri(authUrl).Query);
+        var redirectUri = new Uri(authParams["redirect_uri"]!);
+        var state = authParams["state"]!;
+
+        using var browserHttp = new HttpClient();
+        using var cbResp = await browserHttp.GetAsync($"{redirectUri}?state={Uri.EscapeDataString(state)}&code=valid-auth-code");
+        Assert.Equal(HttpStatusCode.OK, cbResp.StatusCode);
+
+        await loginTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(store.Get(GoogleDriveClient.Service, GoogleDriveClient.AccSyncJwt));
+    }
 }

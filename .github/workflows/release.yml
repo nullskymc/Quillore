@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build and publish (macOS arm64)
+    name: Build and package (macOS arm64)
     runs-on: xcode-27
     steps:
       - name: Checkout
@@ -86,14 +86,6 @@ jobs:
           rm -rf "$STAGING" "$MOUNT"
           ls -lh "$DMG"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: Quillore-${{ github.ref_name }}.dmg
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -102,7 +94,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build and publish (Windows x64)
+    name: Build and package (Windows x64)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -139,45 +131,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $OutDir = "src/windows/dist/win-x64"
-          Push-Location src/windows
           dotnet --info
-          if (Test-Path "dist/cli-stage-x64") { Remove-Item -Recurse -Force "dist/cli-stage-x64" }
-          dotnet publish Quillore.Windows/Quillore.Windows.csproj `
-            -c Release `
-            -p:Platform=x64 `
-            -r win-x64 `
-            --self-contained true `
-            -o dist/win-x64
-          $publishExit = $LASTEXITCODE
-          if ($publishExit -eq 0) {
-            dotnet publish Quillore.Cli/Quillore.Cli.csproj `
-              -c Release `
-              -p:Platform=x64 `
-              -r win-x64 `
-              --self-contained true `
-              -o dist/cli-stage-x64
-            $publishExit = $LASTEXITCODE
-          }
-          if ($publishExit -eq 0) {
-            foreach ($f in @("quillore-cli.exe", "quillore-cli.dll", "quillore-cli.deps.json", "quillore-cli.runtimeconfig.json")) {
-              Copy-Item -Force "dist/cli-stage-x64/$f" "dist/win-x64/$f"
-            }
-            Remove-Item -Recurse -Force "dist/cli-stage-x64"
-            if (Test-Path "dist/win-x64/cli") { Remove-Item -Recurse -Force "dist/win-x64/cli" }
-            dotnet build Quillore.Cli.Launcher/Quillore.Cli.Launcher.csproj `
-              -c Release `
-              -p:Platform=x64 `
-              -o dist/win-x64/cli
-            $publishExit = $LASTEXITCODE
-          }
-          Pop-Location
-          if ($publishExit -ne 0) { exit $publishExit }
-          Copy-Item -Recurse src/web/dist "$OutDir/WebDist"
-          if (-not (Test-Path "$OutDir/Quillore.exe")) { throw "Missing Quillore.exe" }
-          if (-not (Test-Path "$OutDir/quillore-cli.exe")) { throw "Missing quillore-cli.exe" }
-          if (-not (Test-Path "$OutDir/cli/quillore.exe")) { throw "Missing cli/quillore.exe" }
-          if (-not (Test-Path "$OutDir/WebDist/index.html")) { throw "Missing WebDist/index.html" }
+          & src/windows/build.ps1 -Configuration Release -Platform x64 -SkipWebBuild
 
       - name: Smoke-test packaged CLI and verify runtime deduplication
         shell: pwsh
@@ -186,27 +141,79 @@ jobs:
           $OutDir = Resolve-Path "src/windows/dist/win-x64"
           $CliExe = Join-Path $OutDir "cli\quillore.exe"
 
-          $psi = [System.Diagnostics.ProcessStartInfo]::new()
-          $psi.FileName = $CliExe
-          $psi.Arguments = "--version --json"
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $psi.UseShellExecute = $false
-          $proc = [System.Diagnostics.Process]::Start($psi)
-          $ms = [System.IO.MemoryStream]::new()
-          $proc.StandardOutput.BaseStream.CopyTo($ms)
-          $stderr = $proc.StandardError.ReadToEnd()
-          $proc.WaitForExit()
-          if ($proc.ExitCode -ne 0) { throw "cli/quillore.exe --version --json failed with exit $($proc.ExitCode): $stderr" }
+          function Invoke-PackagedCliJson {
+            param(
+              [string]$ExePath,
+              [string]$Arguments
+            )
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $ExePath
+            $psi.Arguments = $Arguments
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $ms = [System.IO.MemoryStream]::new()
+            $proc.StandardOutput.BaseStream.CopyTo($ms)
+            $stderr = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+              throw "cli/quillore.exe $Arguments failed with exit $($proc.ExitCode): $stderr"
+            }
 
-          $bytes = $ms.ToArray()
-          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
-            throw "cli/quillore.exe emitted a UTF-8 BOM"
+            $bytes = $ms.ToArray()
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+              throw "cli/quillore.exe $Arguments emitted a UTF-8 BOM"
+            }
+            return [System.Text.Json.JsonDocument]::Parse([System.Text.Encoding]::UTF8.GetString($bytes))
           }
-          $doc = [System.Text.Json.JsonDocument]::Parse([System.Text.Encoding]::UTF8.GetString($bytes))
-          $version = $doc.RootElement.GetProperty("version").GetString()
-          if ([string]::IsNullOrWhiteSpace($version)) { throw "Empty version in JSON output" }
-          Write-Host "Packaged CLI smoke check passed: version=$version"
+
+          $versionDoc = Invoke-PackagedCliJson -ExePath $CliExe -Arguments "--version --json"
+          try {
+            $version = $versionDoc.RootElement.GetProperty("version").GetString()
+            if ([string]::IsNullOrWhiteSpace($version)) { throw "Empty version in JSON output" }
+            Write-Host "Packaged CLI version smoke check passed: version=$version"
+          } finally {
+            $versionDoc.Dispose()
+          }
+
+          $TempVault = Join-Path ([System.IO.Path]::GetTempPath()) "quillore-smoke-$([Guid]::NewGuid().ToString('N'))"
+          try {
+            $initDoc = Invoke-PackagedCliJson -ExePath $CliExe -Arguments "init `"$TempVault`" --json"
+            try {
+              $vaultRoot = $initDoc.RootElement.GetProperty("vault_root").GetString()
+              if ([string]::IsNullOrWhiteSpace($vaultRoot)) { throw "Empty vault_root in init JSON output" }
+            } finally {
+              $initDoc.Dispose()
+            }
+
+            $doctorDoc = Invoke-PackagedCliJson -ExePath $CliExe -Arguments "doctor --vault `"$TempVault`" --json"
+            try {
+              $root = $doctorDoc.RootElement
+              if (-not $root.GetProperty("ok").GetBoolean()) {
+                throw "Expected doctor ok=true, got: $($root.GetRawText())"
+              }
+              $integrity = $root.GetProperty("sqlite_integrity").GetString()
+              if ($integrity -ne "ok") {
+                throw "Expected sqlite_integrity='ok', got '$integrity'"
+              }
+              $embedderId = $root.GetProperty("model").GetProperty("embedder_id").GetString()
+              if ([string]::IsNullOrWhiteSpace($embedderId)) {
+                throw "Expected non-empty model.embedder_id from search service"
+              }
+              $issueCount = $root.GetProperty("issues").GetArrayLength()
+              if ($issueCount -ne 0) {
+                throw "Expected 0 doctor issues, got $issueCount"
+              }
+              Write-Host "Packaged CLI doctor smoke check passed: integrity=$integrity embedder=$embedderId"
+            } finally {
+              $doctorDoc.Dispose()
+            }
+          } finally {
+            if (Test-Path $TempVault) {
+              Remove-Item -Recurse -Force $TempVault -ErrorAction SilentlyContinue
+            }
+          }
 
           foreach ($dll in @("coreclr.dll", "hostfxr.dll", "onnxruntime.dll")) {
             $matches = @(Get-ChildItem -Path $OutDir -Recurse -Filter $dll)
@@ -235,17 +242,36 @@ jobs:
           }
           Get-Item $Zip | Format-List Name, Length
 
-      - name: Attach Windows zip to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: Quillore-${{ github.ref_name }}-win-x64.zip
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: Quillore-${{ github.ref_name }}-win-x64
           path: Quillore-${{ github.ref_name }}-win-x64.zip
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-and-release, build-windows]
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          ls -lh release-assets
+          test -f "release-assets/Quillore-${{ github.ref_name }}.dmg"
+          test -f "release-assets/Quillore-${{ github.ref_name }}-win-x64.zip"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/Quillore-${{ github.ref_name }}.dmg
+            release-assets/Quillore-${{ github.ref_name }}-win-x64.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false

@@ -669,6 +669,88 @@ final class AttachmentFileSyncTests: XCTestCase {
         XCTAssertEqual(recorder.bytesHashed, 0)
         XCTAssertGreaterThanOrEqual(elapsed, .zero)
     }
+
+    func testMaterializeProjectsOnlyTargetItemKey() async throws {
+        let box = try BlobSyncFixture.make()
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(UUID().uuidString).pdf")
+        try BlobSyncFixture.writePDF(at: source, pages: ["QUILLORETOKEN materialize scoped"])
+        let digest = try ContentHash.sha256Hex(file: source)
+        let remoteKey = BlobSyncFixture.folder(key: "ITEMKEY1") + "/paper.pdf"
+        _ = try await box.blobStore.put(localURL: source, objectKey: remoteKey, contentType: "application/pdf", sha256: digest, onProgress: nil)
+        _ = try BlobSyncFixture.addItem(
+            box,
+            itemKey: "ITEMKEY1",
+            attachmentKey: "ATTKEY01",
+            localState: "missing",
+            sha256: digest,
+            remoteBackend: "local",
+            remoteObjectKey: remoteKey,
+            writeFile: false
+        )
+        _ = try BlobSyncFixture.addItem(
+            box,
+            itemKey: "ITEMKEY2",
+            attachmentKey: "ATTKEY02",
+            localState: "present",
+            writeFile: true
+        )
+        _ = try VaultProjector(vaultRoot: box.root).project(store: box.store)
+
+        let item2MetaURL = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY2") + "/meta.json")
+        let sentinel = "UNTOUCHED_BY_MATERIALIZE"
+        try Data(sentinel.utf8).write(to: item2MetaURL)
+
+        let materializer = AttachmentMaterializer(vaultRoot: box.root, store: box.blobStore)
+        _ = try await materializer.materialize(attachmentKey: "ATTKEY01", onProgress: nil)
+
+        // ITEMKEY1 meta.json is updated to present, while unrelated ITEMKEY2 meta.json stays untouched.
+        let item1MetaURL = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY1") + "/meta.json")
+        let item1Meta = try String(contentsOf: item1MetaURL, encoding: .utf8)
+        let item1MetaObject = try XCTUnwrap(try StableJSON.object(from: item1Meta) as? [String: Any])
+        let item1Attachments = try XCTUnwrap(item1MetaObject["attachments"] as? [[String: Any]])
+        XCTAssertEqual(item1Attachments.first?["local_state"] as? String, "present")
+        XCTAssertEqual(try String(contentsOf: item2MetaURL, encoding: .utf8), sentinel)
+    }
+
+    func testAttachmentFileSyncProjectsOnlyAffectedItemKeys() async throws {
+        let box = try BlobSyncFixture.make()
+        let file1 = try BlobSyncFixture.addItem(box, itemKey: "ITEMKEY1", attachmentKey: "ATTKEY01")
+        _ = try BlobSyncFixture.addItem(box, itemKey: "ITEMKEY2", attachmentKey: "ATTKEY02")
+        _ = try VaultProjector(vaultRoot: box.root).project(store: box.store)
+
+        // Pre-populate ITEMKEY2 as already synced so only ITEMKEY1 uploads.
+        let file2 = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY2") + "/paper.pdf")
+        let digest2 = try ContentHash.sha256Hex(file: file2)
+        let metadata2 = try AttachmentBytes.fileMetadata(file2)
+        let remoteKey2 = BlobSyncFixture.folder(key: "ITEMKEY2") + "/paper.pdf"
+        _ = try await box.blobStore.put(localURL: file2, objectKey: remoteKey2, contentType: "application/pdf", sha256: digest2, onProgress: nil)
+        try box.store.database.write { db in
+            try db.execute(
+                sql: """
+                UPDATE attachments
+                SET remote_backend = 'local', remote_object_key = ?, sha256 = ?, size_bytes = ?, local_mtime = ?
+                WHERE zotero_key = 'ATTKEY02'
+                """,
+                arguments: [remoteKey2, digest2, metadata2.sizeBytes, metadata2.mtimeMillis]
+            )
+        }
+        _ = file1
+
+        let item2MetaURL = try VaultLayout(root: box.root).url(relativePath: BlobSyncFixture.folder(key: "ITEMKEY2") + "/meta.json")
+        let sentinel = "UNTOUCHED_BY_FILE_SYNC"
+        try Data(sentinel.utf8).write(to: item2MetaURL)
+
+        let report = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(report.uploaded, 1)
+        XCTAssertEqual(report.failed, [])
+        XCTAssertEqual(try String(contentsOf: item2MetaURL, encoding: .utf8), sentinel)
+    }
 }
 
 final class FileHashRecorder: @unchecked Sendable {
