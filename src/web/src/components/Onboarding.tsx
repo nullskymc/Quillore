@@ -212,7 +212,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "location" ? (
           <section className="ob-step">
-            <h2 className="ob-title">{t("chooseVaultLocationTitle")}</h2>
+            <h1 className="ob-title">{t("chooseVaultLocationTitle")}</h1>
             <div className="ob-path-row">
               <code className="ob-path mono">{path || "—"}</code>
               <button type="button" className="tool-btn" onClick={() => void changeLocation()} disabled={busy}>
@@ -241,7 +241,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
 
         {step === "drive" ? (
           <section className="ob-step">
-            <h2 className="ob-title">{t("connectGoogleDriveTitle")}</h2>
+            <h1 className="ob-title">{t("connectGoogleDriveTitle")}</h1>
             <p className="ob-sub">{t("connectGoogleDriveSub")}</p>
             {error ? <p className="ob-error" role="alert">{error}</p> : null}
             <div className="ob-actions">

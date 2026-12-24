@@ -230,7 +230,7 @@ private enum SyncLaunchGate {
     static func counts(vault: String) -> (conflicts: Int, pending: Int) {
         let root = URL(fileURLWithPath: vault, isDirectory: true)
         guard !VaultGuard.isProductionVault(url: root),
-              let store = try? LibraryStore(vaultRoot: root),
+              let store = try? LibraryStore.shared(vaultRoot: root),
               let outbox = try? SyncOutbox(database: store.database)
         else { return (0, 0) }
         let conflicts = SyncConflictResolver.count(vaultRoot: root)
