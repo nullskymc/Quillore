@@ -1,5 +1,5 @@
 import type { JSX } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import {
   batchOrganizeItems,
   batchTagModalKeys,
@@ -10,6 +10,7 @@ import {
 import { t } from "../i18n"
 import { tagHue } from "../library"
 import { itemsSignal } from "../library-data"
+import { FormField } from "./FormField"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
 import "./menus-modals.css"
@@ -24,6 +25,7 @@ export function BatchTagModal(): JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
   const inputRef = useRef<HTMLInputElement>(null)
+  const errorId = useId()
 
   useEffect(() => {
     if (!keys) return
@@ -124,35 +126,40 @@ export function BatchTagModal(): JSX.Element | null {
           <CloseIcon size={14} />
         </button>
       </header>
-      <form className="modal-form" onSubmit={handleSubmit}>
+      <form className="modal-form" noValidate onSubmit={handleSubmit}>
         <div className="modal-body">
           <div className="modal-parent-pill">{t("batchSelectedCount", keys.length)}</div>
-          <label className="modal-field">
-            <span className="modal-label">
-              {t("batchEnterTagPrompt")}
-              <span className="modal-label-req">*</span>
-            </span>
-            <input
-              ref={inputRef}
-              type="text"
-              className="modal-input"
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded={suggestions.length > 0}
-              aria-controls="batch-tag-suggestions"
-              aria-activedescendant={activeOptionId}
-              placeholder={t("tagInputPlaceholder")}
-              value={text}
-              spellcheck={false}
-              disabled={busy}
-              onInput={(event) => {
-                setText(event.currentTarget.value)
-                setActiveIndex(-1)
-                if (localError) setLocalError("")
-              }}
-              onKeyDown={handleInputKeyDown}
-            />
-          </label>
+          <FormField
+            variant="modal"
+            required
+            label={t("batchEnterTagPrompt")}
+            invalid={Boolean(displayError)}
+            describedBy={displayError ? errorId : undefined}
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                ref={inputRef}
+                type="text"
+                className="modal-input"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={suggestions.length > 0}
+                aria-controls={suggestions.length > 0 ? "batch-tag-suggestions" : undefined}
+                aria-activedescendant={activeOptionId}
+                placeholder={t("tagInputPlaceholder")}
+                value={text}
+                spellcheck={false}
+                disabled={busy}
+                onInput={(event) => {
+                  setText(event.currentTarget.value)
+                  setActiveIndex(-1)
+                  if (localError) setLocalError("")
+                }}
+                onKeyDown={handleInputKeyDown}
+              />
+            )}
+          </FormField>
           {suggestions.length > 0 ? (
             <ul
               id="batch-tag-suggestions"
@@ -185,7 +192,7 @@ export function BatchTagModal(): JSX.Element | null {
           ) : text.trim() ? (
             <p className="modal-hint">{t("batchTagSuggestionsEmpty")}</p>
           ) : null}
-          <ModalAlert>{displayError}</ModalAlert>
+          <ModalAlert id={errorId}>{displayError}</ModalAlert>
         </div>
         <footer className="modal-foot">
           <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeBatchTagModal}>
