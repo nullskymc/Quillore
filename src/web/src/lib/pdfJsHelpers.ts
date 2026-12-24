@@ -75,6 +75,284 @@ export function normalizeRotation(degrees: number): 0 | 90 | 180 | 270 {
   return 0
 }
 
+export function computeEffectiveRotation(
+  intrinsicRotation: number | undefined,
+  userRotation: number,
+): 0 | 90 | 180 | 270 {
+  const base = Number.isFinite(intrinsicRotation) ? intrinsicRotation! : 0
+  const delta = Number.isFinite(userRotation) ? userRotation : 0
+  return normalizeRotation(base + delta)
+}
+
+export function computeDisplayDimensions(
+  pdfWidth: number,
+  pdfHeight: number,
+  effectiveRotation: 0 | 90 | 180 | 270,
+): { width: number; height: number } {
+  return effectiveRotation === 90 || effectiveRotation === 270
+    ? { width: pdfHeight, height: pdfWidth }
+    : { width: pdfWidth, height: pdfHeight }
+}
+
+export type PdfJsViewportLike = {
+  width: number
+  height: number
+  convertToViewportRectangle?: (rect: [number, number, number, number]) => readonly number[]
+  convertToViewportPoint?: (x: number, y: number) => readonly number[]
+  convertToPdfPoint: (x: number, y: number) => readonly number[]
+}
+
+function round3(v: number): number {
+  const rounded = Math.round(v * 1000) / 1000
+  return rounded === 0 ? 0 : rounded
+}
+
+/**
+ * Projects a stored PDF user-space rect [x1, y1, x2, y2] onto CSS viewport pixels
+ * using the active PDF.js PageViewport transform, normalizing corners for any rotation
+ * or CropBox offset.
+ */
+export function projectPdfRectToViewportBox(
+  rect: readonly number[],
+  viewport: PdfJsViewportLike,
+): ViewportBox | null {
+  if (rect.length < 4) return null
+  const [x1, y1, x2, y2] = rect
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return null
+
+  let vx1: number
+  let vy1: number
+  let vx2: number
+  let vy2: number
+
+  if (typeof viewport.convertToViewportRectangle === "function") {
+    const projected = viewport.convertToViewportRectangle([x1, y1, x2, y2])
+    if (!projected || projected.length < 4) return null
+    ;[vx1, vy1, vx2, vy2] = projected
+  } else if (typeof viewport.convertToViewportPoint === "function") {
+    const p1 = viewport.convertToViewportPoint(x1, y1)
+    const p2 = viewport.convertToViewportPoint(x2, y2)
+    if (!p1 || p1.length < 2 || !p2 || p2.length < 2) return null
+    ;[vx1, vy1] = p1
+    ;[vx2, vy2] = p2
+  } else {
+    return null
+  }
+
+  if (![vx1, vy1, vx2, vy2].every(Number.isFinite)) return null
+  const left = Math.min(vx1, vx2)
+  const top = Math.min(vy1, vy2)
+  const width = Math.abs(vx2 - vx1)
+  const height = Math.abs(vy2 - vy1)
+  return { left, top, width, height }
+}
+
+/**
+ * Converts CSS pixel selection boxes (relative to a page wrapper) back into stored
+ * unrotated PDF user-space point rects [minX, minY, maxX, maxY] rounded to 3 decimals
+ * using the active PDF.js PageViewport inverse transform.
+ */
+export function clientRectsToPdfPointRectsWithViewport(
+  boxes: readonly ViewportBox[],
+  viewport: PdfJsViewportLike,
+  hostWidth?: number,
+  hostHeight?: number,
+): [number, number, number, number][] {
+  const vpW = viewport.width
+  const vpH = viewport.height
+  if (!Number.isFinite(vpW) || !Number.isFinite(vpH) || vpW <= 0 || vpH <= 0) {
+    return []
+  }
+  const clampW = hostWidth && Number.isFinite(hostWidth) && hostWidth > 0 ? hostWidth : vpW
+  const clampH = hostHeight && Number.isFinite(hostHeight) && hostHeight > 0 ? hostHeight : vpH
+  const scaleX = vpW / clampW
+  const scaleY = vpH / clampH
+
+  const out: [number, number, number, number][] = []
+  for (const raw of boxes) {
+    const left = Math.max(0, Math.min(clampW, raw.left))
+    const top = Math.max(0, Math.min(clampH, raw.top))
+    const right = Math.max(0, Math.min(clampW, raw.left + raw.width))
+    const bottom = Math.max(0, Math.min(clampH, raw.top + raw.height))
+    const width = right - left
+    const height = bottom - top
+    if (width < 1 || height < 1) continue
+
+    const p1 = viewport.convertToPdfPoint(left * scaleX, top * scaleY)
+    const p2 = viewport.convertToPdfPoint(right * scaleX, bottom * scaleY)
+    if (!p1 || p1.length < 2 || !p2 || p2.length < 2) continue
+    const [x1, y1] = p1
+    const [x2, y2] = p2
+    if (![x1, y1, x2, y2].every(Number.isFinite)) continue
+    out.push([
+      round3(Math.min(x1, x2)),
+      round3(Math.min(y1, y2)),
+      round3(Math.max(x1, x2)),
+      round3(Math.max(y1, y2)),
+    ])
+  }
+  return out
+}
+
+/**
+ * Joins non-empty PDF text-content items into a searchable string matching
+ * rendered PDF.js TextLayer leaf spans (omitting empty str items and avoiding
+ * duplicate spaces around whitespace-only spans such as `" "`).
+ */
+export function joinPageTextItems(parts: readonly (string | null | undefined)[]): string {
+  let out = ""
+  for (const part of parts) {
+    if (!part || part.length === 0) continue
+    if (out.length === 0) {
+      out = part
+      continue
+    }
+    const prevEndsWithWs = /\s$/.test(out)
+    const currStartsWithWs = /^\s/.test(part)
+    if (prevEndsWithWs && /^\s+$/.test(part)) {
+      continue
+    }
+    if (!prevEndsWithWs && !currStartsWithWs) {
+      out += " "
+    }
+    out += part
+  }
+  return out
+}
+
+export type TextLayerSpanMatchResult = {
+  joinedText: string
+  matchCount: number
+  matchedSpanIndices: number[]
+  activeSpanIndices: number[]
+}
+
+/**
+ * Maps case-insensitive Find matches across a joined sequence of text-layer spans
+ * back to every overlapping span index, preserving exact indexInPage parity with
+ * `findMatchesAcrossPages`.
+ */
+export function findSpanMatchesInTextLayer(
+  spanTexts: readonly string[],
+  query: string,
+  activeIndexInPage: number | null,
+): TextLayerSpanMatchResult {
+  const ranges: { spanIndex: number; start: number; end: number }[] = []
+  let joinedText = ""
+
+  for (let i = 0; i < spanTexts.length; i += 1) {
+    const text = spanTexts[i] ?? ""
+    if (text.length === 0) continue
+    if (joinedText.length > 0) {
+      const prevEndsWithWs = /\s$/.test(joinedText)
+      const currStartsWithWs = /^\s/.test(text)
+      if (prevEndsWithWs && /^\s+$/.test(text)) {
+        continue
+      }
+      if (!prevEndsWithWs && !currStartsWithWs) {
+        joinedText += " "
+      }
+    }
+    const start = joinedText.length
+    joinedText += text
+    const end = joinedText.length
+    ranges.push({ spanIndex: i, start, end })
+  }
+
+  const q = query.trim().toLowerCase()
+  if (!q || !joinedText) {
+    return {
+      joinedText,
+      matchCount: 0,
+      matchedSpanIndices: [],
+      activeSpanIndices: [],
+    }
+  }
+
+  const lower = joinedText.toLowerCase()
+  const matchedSet = new Set<number>()
+  const activeSet = new Set<number>()
+  let matchCount = 0
+  let pos = 0
+
+  while ((pos = lower.indexOf(q, pos)) !== -1) {
+    const matchStart = pos
+    const matchEnd = pos + q.length
+    const isActive = activeIndexInPage !== null && matchCount === activeIndexInPage
+
+    for (const r of ranges) {
+      if (r.end <= matchStart) continue
+      if (r.start >= matchEnd) break
+      matchedSet.add(r.spanIndex)
+      if (isActive) {
+        activeSet.add(r.spanIndex)
+      }
+    }
+
+    matchCount += 1
+    pos += q.length
+  }
+
+  return {
+    joinedText,
+    matchCount,
+    matchedSpanIndices: [...matchedSet].sort((a, b) => a - b),
+    activeSpanIndices: [...activeSet].sort((a, b) => a - b),
+  }
+}
+
+export type TextLayerSpanLike = {
+  textContent: string | null
+  classList: {
+    contains: (token: string) => boolean
+    add: (...tokens: string[]) => void
+    remove: (...tokens: string[]) => void
+  }
+  querySelector?: (selectors: string) => unknown
+  scrollIntoView?: (arg?: ScrollIntoViewOptions) => void
+}
+
+export type TextLayerContainerLike = {
+  querySelectorAll: (selectors: string) => Iterable<TextLayerSpanLike> | ArrayLike<TextLayerSpanLike>
+}
+
+export function applyTextLayerFindHighlights(
+  container: TextLayerContainerLike,
+  query: string,
+  activeIndexInPage: number | null,
+): TextLayerSpanMatchResult {
+  const allSpans = Array.from(container.querySelectorAll("span"))
+  for (const span of allSpans) {
+    span.classList.remove("pdf-js-find-match", "pdf-js-find-match-active")
+  }
+
+  const leafSpans = allSpans.filter(
+    (span) =>
+      !span.classList.contains("markedContent") &&
+      (typeof span.querySelector !== "function" || span.querySelector("span") === null),
+  )
+
+  const result = findSpanMatchesInTextLayer(
+    leafSpans.map((span) => span.textContent ?? ""),
+    query,
+    activeIndexInPage,
+  )
+
+  for (const idx of result.matchedSpanIndices) {
+    leafSpans[idx]?.classList.add("pdf-js-find-match")
+  }
+  for (const idx of result.activeSpanIndices) {
+    leafSpans[idx]?.classList.add("pdf-js-find-match-active")
+  }
+
+  if (result.activeSpanIndices.length > 0) {
+    const firstActive = leafSpans[result.activeSpanIndices[0]!]
+    firstActive?.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+  }
+
+  return result
+}
+
 export type PdfNavigationHistory = {
   back: number[]
   forward: number[]

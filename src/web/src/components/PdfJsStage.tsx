@@ -15,27 +15,32 @@ import {
   type PdfZoomCommand,
 } from "../lib/pdfController"
 import {
+  applyTextLayerFindHighlights,
   clampScale,
-  clientRectsToPdfPointRects,
+  clientRectsToPdfPointRectsWithViewport,
+  computeDisplayDimensions,
+  computeEffectiveRotation,
   computeFitPageScale,
   computeFitWidthScale,
   computeRenderWindow,
   createNavigationHistory,
   findMatchesAcrossPages,
+  joinPageTextItems,
   normalizePdfOutline,
   normalizeRotation,
   pickActivePage,
+  projectPdfRectToViewportBox,
   recordHistoryJump,
   stepHistoryBack,
   stepHistoryForward,
   stepMatchIndex,
   stepScale,
+  type PdfJsViewportLike,
   type PdfNavigationHistory,
   type PdfOutlineItem,
   type PdfPageTextEntry,
   type PdfSearchMatch,
 } from "../lib/pdfJsHelpers"
-import { pdfPointsToUnitRects, unitRectToViewportPx } from "../lib/pdfMode"
 import type { PaperTone, PdfDisplayMode, PdfFindResult, PdfStateEvent, PdfZoomMode } from "../types"
 
 type PdfJsStageProps = {
@@ -105,6 +110,7 @@ type PendingSelection = {
 type PageDimensions = {
   pdfWidth: number
   pdfHeight: number
+  intrinsicRotation: 0 | 90 | 180 | 270
 }
 
 function pdfAssetUrl(attachmentKey: string): string {
@@ -118,40 +124,7 @@ function highlightTextLayerMatches(
   query: string,
   activeIndexInPage: number | null,
 ) {
-  const q = query.trim().toLowerCase()
-  const spans = Array.from(container.querySelectorAll<HTMLElement>("span"))
-  for (const span of spans) {
-    span.classList.remove("pdf-js-find-match", "pdf-js-find-match-active")
-  }
-  if (!q) return
-
-  let seenOnPage = 0
-  let activeSpan: HTMLElement | null = null
-  for (const span of spans) {
-    const raw = (span.textContent ?? "").toLowerCase()
-    if (!raw) continue
-    let pos = 0
-    let matchedInSpan = false
-    let isActive = false
-    while ((pos = raw.indexOf(q, pos)) !== -1) {
-      matchedInSpan = true
-      if (activeIndexInPage !== null && seenOnPage === activeIndexInPage) {
-        isActive = true
-      }
-      seenOnPage += 1
-      pos += q.length
-    }
-    if (matchedInSpan) {
-      span.classList.add("pdf-js-find-match")
-      if (isActive) {
-        span.classList.add("pdf-js-find-match-active")
-        activeSpan = span
-      }
-    }
-  }
-  if (activeSpan) {
-    activeSpan.scrollIntoView({ block: "nearest", inline: "nearest" })
-  }
+  applyTextLayerFindHighlights(container, query, activeIndexInPage)
 }
 
 type PdfJsPageProps = {
@@ -192,16 +165,17 @@ function PdfJsPage({
   const textLayerRef = useRef<HTMLDivElement | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
   const [rendered, setRendered] = useState(false)
+  const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
-  const rotated = rotation === 90 || rotation === 270
-  const displayPdfWidth = rotated ? dims.pdfHeight : dims.pdfWidth
-  const displayPdfHeight = rotated ? dims.pdfWidth : dims.pdfHeight
-  const viewportWidth = Math.max(1, Math.round(displayPdfWidth * scale))
-  const viewportHeight = Math.max(1, Math.round(displayPdfHeight * scale))
+  const effectiveRotation = computeEffectiveRotation(dims.intrinsicRotation, rotation)
+  const displayDims = computeDisplayDimensions(dims.pdfWidth, dims.pdfHeight, effectiveRotation)
+  const viewportWidth = Math.max(1, Math.round(displayDims.width * scale))
+  const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
     if (!shouldRender || !doc || !pdfjs) {
       setRendered(false)
+      setActiveViewport(null)
       return
     }
     let cancelled = false
@@ -212,12 +186,19 @@ function PdfJsPage({
       try {
         const page = await doc.getPage(pageNum)
         if (cancelled) return
-        const unscaled = page.getViewport({ scale: 1 })
-        const nextDims = { pdfWidth: unscaled.width, pdfHeight: unscaled.height }
+        const intrinsicRotation = normalizeRotation(page.rotate || 0)
+        const unscaled = page.getViewport({ scale: 1, rotation: 0 })
+        const nextDims: PageDimensions = {
+          pdfWidth: unscaled.width,
+          pdfHeight: unscaled.height,
+          intrinsicRotation,
+        }
         setDims(nextDims)
         onMeasured(pageNum, nextDims)
 
-        const viewport = page.getViewport({ scale, rotation })
+        const effectiveRot = computeEffectiveRotation(intrinsicRotation, rotation)
+        const viewport = page.getViewport({ scale, rotation: effectiveRot })
+        setActiveViewport(viewport)
         const canvas = canvasRef.current
         if (!canvas || cancelled) return
         const ctx = canvas.getContext("2d")
@@ -245,6 +226,7 @@ function PdfJsPage({
         if (textEl && pdfjs.TextLayer) {
           textEl.innerHTML = ""
           textEl.style.setProperty("--scale-factor", String(viewport.scale))
+          textEl.style.setProperty("--total-scale-factor", String(viewport.scale))
           const textContent = await page.getTextContent()
           if (cancelled) return
           textLayerInstance = new pdfjs.TextLayer({
@@ -301,18 +283,21 @@ function PdfJsPage({
       return
     }
     const hostRect = host.getBoundingClientRect()
+    if (!activeViewport) {
+      onSelectionCaptured(null)
+      return
+    }
     const rawRects = Array.from(range.getClientRects()).map((r) => ({
       left: r.left - hostRect.left,
       top: r.top - hostRect.top,
       width: r.width,
       height: r.height,
     }))
-    const pdfRects = clientRectsToPdfPointRects(
+    const pdfRects = clientRectsToPdfPointRectsWithViewport(
       rawRects,
+      activeViewport,
       hostRect.width || viewportWidth,
       hostRect.height || viewportHeight,
-      dims.pdfWidth,
-      dims.pdfHeight,
     )
     if (pdfRects.length === 0) {
       onSelectionCaptured(null)
@@ -342,30 +327,33 @@ function PdfJsPage({
         >
           <canvas ref={canvasRef} className="pdf-js-canvas" />
           <div className="pdf-js-annotation-layer">
-            {annotations.flatMap((ann) =>
-              pdfPointsToUnitRects(ann.rects, dims.pdfWidth, dims.pdfHeight).map((unit, idx) => {
-                const box = unitRectToViewportPx(unit, viewportWidth, viewportHeight)
-                return (
-                  <div
-                    key={ann.key + "-" + idx}
-                    data-annotation-key={ann.key}
-                    className={
-                      "pdf-js-highlight" +
-                      (focusedAnnotationKey === ann.key ? " is-focused" : "")
-                    }
-                    title={ann.text || undefined}
-                    style={{
-                      position: "absolute",
-                      left: box.left + "px",
-                      top: box.top + "px",
-                      width: box.width + "px",
-                      height: box.height + "px",
-                      backgroundColor: ann.color || DEFAULT_HIGHLIGHT_COLOR,
-                    }}
-                  />
+            {activeViewport
+              ? annotations.flatMap((ann) =>
+                  ann.rects.flatMap((rect, idx) => {
+                    const box = projectPdfRectToViewportBox(rect, activeViewport)
+                    if (!box) return []
+                    return [
+                      <div
+                        key={ann.key + "-" + idx}
+                        data-annotation-key={ann.key}
+                        className={
+                          "pdf-js-highlight" +
+                          (focusedAnnotationKey === ann.key ? " is-focused" : "")
+                        }
+                        title={ann.text || undefined}
+                        style={{
+                          position: "absolute",
+                          left: box.left + "px",
+                          top: box.top + "px",
+                          width: box.width + "px",
+                          height: box.height + "px",
+                          backgroundColor: ann.color || DEFAULT_HIGHLIGHT_COLOR,
+                        }}
+                      />,
+                    ]
+                  }),
                 )
-              }),
-            )}
+              : null}
           </div>
           <div
             ref={textLayerRef}
@@ -457,7 +445,11 @@ export function PdfJsStage({
   const [errorMsg, setErrorMsg] = useState("")
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(Math.max(1, initialPage))
-  const [defaultDims, setDefaultDims] = useState<PageDimensions>({ pdfWidth: 612, pdfHeight: 792 })
+  const [defaultDims, setDefaultDims] = useState<PageDimensions>({
+    pdfWidth: 612,
+    pdfHeight: 792,
+    intrinsicRotation: 0,
+  })
   const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
   const [scale, setScale] = useState(() => clampScale(initialScaleProp || 1))
   const [displayMode, setDisplayMode] = useState<PdfDisplayMode>("single")
@@ -514,9 +506,13 @@ export function PdfJsStage({
 
   const computeEffectiveDims = useCallback((pageNum: number, rot: 0 | 90 | 180 | 270): PageDimensions => {
     const raw = pageDimsRef.current.get(pageNum) ?? stateRef.current.defaultDims
-    return rot === 90 || rot === 270
-      ? { pdfWidth: raw.pdfHeight, pdfHeight: raw.pdfWidth }
-      : raw
+    const effectiveRot = computeEffectiveRotation(raw.intrinsicRotation, rot)
+    const display = computeDisplayDimensions(raw.pdfWidth, raw.pdfHeight, effectiveRot)
+    return {
+      pdfWidth: display.width,
+      pdfHeight: display.height,
+      intrinsicRotation: raw.intrinsicRotation,
+    }
   }, [])
 
   const scrollToPage = useCallback(
@@ -693,12 +689,19 @@ export function PdfJsStage({
         try {
           const firstPage = await pdf.getPage(1)
           if (!cancelled) {
-            const unscaled = firstPage.getViewport({ scale: 1 })
-            const firstDims = { pdfWidth: unscaled.width, pdfHeight: unscaled.height }
+            const intrinsicRotation = normalizeRotation(firstPage.rotate || 0)
+            const unscaled = firstPage.getViewport({ scale: 1, rotation: 0 })
+            const firstDims: PageDimensions = {
+              pdfWidth: unscaled.width,
+              pdfHeight: unscaled.height,
+              intrinsicRotation,
+            }
             pageDimsRef.current.set(1, firstDims)
             setDefaultDims(firstDims)
             if (viewportRef.current) {
-              setScale(computeFitWidthScale(viewportRef.current.clientWidth, firstDims.pdfWidth))
+              const effectiveRot = computeEffectiveRotation(intrinsicRotation, stateRef.current.rotation)
+              const display = computeDisplayDimensions(firstDims.pdfWidth, firstDims.pdfHeight, effectiveRot)
+              setScale(computeFitWidthScale(viewportRef.current.clientWidth, display.width))
             }
           }
         } catch {
@@ -873,9 +876,9 @@ export function PdfJsStage({
         try {
           const page = await doc.getPage(p)
           const content = await page.getTextContent()
-          const text = (content.items as Array<{ str?: string }>)
-            .map((item) => item.str ?? "")
-            .join(" ")
+          const text = joinPageTextItems(
+            (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
+          )
           entries.push({ page: p, text })
         } catch {
           entries.push({ page: p, text: "" })

@@ -1,18 +1,27 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  applyTextLayerFindHighlights,
   clampScale,
   clientRectsToPdfPointRects,
+  clientRectsToPdfPointRectsWithViewport,
+  computeDisplayDimensions,
+  computeEffectiveRotation,
   computeFitWidthScale,
   computeRenderWindow,
   findMatchesAcrossPages,
+  findSpanMatchesInTextLayer,
   formatZoomPercent,
+  joinPageTextItems,
   MAX_PDF_SCALE,
   MIN_PDF_SCALE,
   normalizePdfOutline,
   pickActivePage,
+  projectPdfRectToViewportBox,
   stepMatchIndex,
   stepScale,
+  type PdfJsViewportLike,
+  type TextLayerSpanLike,
 } from "../src/lib/pdfJsHelpers.ts"
 import { pdfPointsToUnitRects, unitRectToViewportPx } from "../src/lib/pdfMode.ts"
 
@@ -139,4 +148,147 @@ test("normalizePdfOutline resolves nested destinations and tolerates missing/fai
     },
     { title: "Untitled", page: null, children: [] },
   ])
+})
+
+test("computeEffectiveRotation and computeDisplayDimensions compose intrinsic /Rotate with user rotation", () => {
+  assert.equal(computeEffectiveRotation(undefined, 0), 0)
+  assert.equal(computeEffectiveRotation(90, 0), 90)
+  assert.equal(computeEffectiveRotation(90, 90), 180)
+  assert.equal(computeEffectiveRotation(90, 270), 0)
+  assert.equal(computeEffectiveRotation(270, -90), 180)
+  assert.equal(computeEffectiveRotation(180, 180), 0)
+
+  assert.deepEqual(computeDisplayDimensions(612, 792, 0), { width: 612, height: 792 })
+  assert.deepEqual(computeDisplayDimensions(612, 792, 90), { width: 792, height: 612 })
+  assert.deepEqual(computeDisplayDimensions(612, 792, 180), { width: 612, height: 792 })
+  assert.deepEqual(computeDisplayDimensions(612, 792, 270), { width: 792, height: 612 })
+})
+
+test("projectPdfRectToViewportBox supports convertToViewportRectangle and normalizes rotated corners", () => {
+  const viewportWithRect: PdfJsViewportLike = {
+    width: 792,
+    height: 612,
+    convertToViewportRectangle: ([x1, y1, x2, y2]) => [792 - y1, x1, 792 - y2, x2],
+    convertToPdfPoint: (vx, vy) => [vy, 792 - vx],
+  }
+  const box = projectPdfRectToViewportBox([72, 600, 300, 620], viewportWithRect)
+  assert.deepEqual(box, { left: 172, top: 72, width: 20, height: 228 })
+
+  // Clamping and degenerate filtering with viewport inverse transform
+  const rects = clientRectsToPdfPointRectsWithViewport(
+    [
+      { left: 10, top: 10, width: 0.5, height: 10 }, // degenerate -> filtered
+      { left: 172, top: 72, width: 20, height: 228 },
+    ],
+    viewportWithRect,
+  )
+  assert.deepEqual(rects, [[72, 600, 300, 620]])
+})
+
+test("findSpanMatchesInTextLayer maps cross-span matches and preserves activeMatchIndexInPage parity", () => {
+  const spans = ["Transfer", "Learning with", "LoRA", "", "and", "LoRA adapters"]
+  const joined = joinPageTextItems(spans)
+  assert.equal(joined, "Transfer Learning with LoRA and LoRA adapters")
+
+  // Cross-span match ("with LoRA") is match 0; verify all overlapping spans highlight
+  const cross = findSpanMatchesInTextLayer(spans, "with lora", 0)
+  assert.equal(cross.matchCount, 1)
+  assert.deepEqual(cross.matchedSpanIndices, [1, 2])
+  assert.deepEqual(cross.activeSpanIndices, [1, 2])
+
+  // Verify parity with findMatchesAcrossPages when a page has both cross-span and single-span matches
+  const pageSpans = ["Intro to", "LoRA", "and", "LoRA", "tuning with", "LoRA adapters"]
+  const pageMatches = findMatchesAcrossPages([{ page: 1, text: joinPageTextItems(pageSpans) }], "lora")
+  assert.equal(pageMatches.length, 3)
+
+  // Multi-span query: "to LoRA" (cross-span, indexInPage 0) and later single-span query
+  const multiSpans = ["Alpha", "Beta", "Gamma", "Alpha Beta", "Delta"]
+  const across = findMatchesAcrossPages([{ page: 1, text: joinPageTextItems(multiSpans) }], "alpha beta")
+  assert.equal(across.length, 2)
+  assert.equal(across[0]!.indexInPage, 0)
+  assert.equal(across[1]!.indexInPage, 1)
+
+  const activeFirst = findSpanMatchesInTextLayer(multiSpans, "alpha beta", 0)
+  assert.equal(activeFirst.matchCount, 2)
+  assert.deepEqual(activeFirst.matchedSpanIndices, [0, 1, 3])
+  assert.deepEqual(activeFirst.activeSpanIndices, [0, 1])
+
+  const activeSecond = findSpanMatchesInTextLayer(multiSpans, "alpha beta", 1)
+  assert.equal(activeSecond.matchCount, 2)
+  assert.deepEqual(activeSecond.matchedSpanIndices, [0, 1, 3])
+  assert.deepEqual(activeSecond.activeSpanIndices, [3])
+
+  // PDF.js frequently emits standalone whitespace spans (" ") between text runs
+  const withSpaceSpans = ["Transfer Learning", " ", "with LoRA adapters"]
+  assert.equal(joinPageTextItems(withSpaceSpans), "Transfer Learning with LoRA adapters")
+  const spaceSpanMatch = findSpanMatchesInTextLayer(withSpaceSpans, "learning with lora", 0)
+  assert.equal(spaceSpanMatch.matchCount, 1)
+  assert.deepEqual(spaceSpanMatch.matchedSpanIndices, [0, 1, 2])
+  assert.deepEqual(spaceSpanMatch.activeSpanIndices, [0, 1, 2])
+})
+
+test("applyTextLayerFindHighlights updates DOM span classes, skips markedContent wrappers, and scrolls active span", () => {
+  function makeSpan(text: string, initialClasses: string[] = [], nestedSpan = false): TextLayerSpanLike & {
+    classes: Set<string>
+    scrolled: boolean
+  } {
+    const classes = new Set<string>(initialClasses)
+    const span = {
+      textContent: text,
+      classes,
+      scrolled: false,
+      classList: {
+        contains: (token: string) => classes.has(token),
+        add: (...tokens: string[]) => {
+          for (const t of tokens) classes.add(t)
+        },
+        remove: (...tokens: string[]) => {
+          for (const t of tokens) classes.delete(t)
+        },
+      },
+      querySelector: (sel: string) => (nestedSpan && sel === "span" ? {} : null),
+      scrollIntoView: () => {
+        span.scrolled = true
+      },
+    }
+    return span
+  }
+
+  const wrapper = makeSpan("Alpha Beta Gamma", ["markedContent", "pdf-js-find-match"], true)
+  const s0 = makeSpan("Alpha", ["pdf-js-find-match-active"])
+  const s1 = makeSpan("Beta")
+  const s2 = makeSpan("Gamma")
+  const s3 = makeSpan("Alpha Beta")
+
+  const container = {
+    querySelectorAll: () => [wrapper, s0, s1, s2, s3],
+  }
+
+  const res = applyTextLayerFindHighlights(container, "alpha beta", 0)
+  assert.equal(res.matchCount, 2)
+  assert.equal(wrapper.classes.has("pdf-js-find-match"), false)
+  assert.equal(s0.classes.has("pdf-js-find-match"), true)
+  assert.equal(s0.classes.has("pdf-js-find-match-active"), true)
+  assert.equal(s1.classes.has("pdf-js-find-match"), true)
+  assert.equal(s1.classes.has("pdf-js-find-match-active"), true)
+  assert.equal(s2.classes.has("pdf-js-find-match"), false)
+  assert.equal(s3.classes.has("pdf-js-find-match"), true)
+  assert.equal(s3.classes.has("pdf-js-find-match-active"), false)
+  assert.equal(s0.scrolled, true)
+  assert.equal(s1.scrolled, false)
+
+  // Stepping to activeIndexInPage=1 moves active class & scroll to s3
+  s0.scrolled = false
+  applyTextLayerFindHighlights(container, "alpha beta", 1)
+  assert.equal(s0.classes.has("pdf-js-find-match-active"), false)
+  assert.equal(s1.classes.has("pdf-js-find-match-active"), false)
+  assert.equal(s3.classes.has("pdf-js-find-match-active"), true)
+  assert.equal(s3.scrolled, true)
+
+  // Clearing query removes all classes
+  applyTextLayerFindHighlights(container, "  ", null)
+  for (const s of [wrapper, s0, s1, s2, s3]) {
+    assert.equal(s.classes.has("pdf-js-find-match"), false)
+    assert.equal(s.classes.has("pdf-js-find-match-active"), false)
+  }
 })
