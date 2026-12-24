@@ -228,7 +228,7 @@ public enum AutoExportBibRunner {
     ) -> Int {
         let storeConfig = QuilloreUserConfigStore(directory: configDirectory)
         guard let rules = try? storeConfig.autoExportBibRules(), !rules.isEmpty else { return 0 }
-        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return 0 }
+        guard let store = try? LibraryStore.shared(vaultRoot: vaultRoot) else { return 0 }
         var total = 0
         for rule in rules where rule.enabled {
             if let count = try? export(rule: rule, store: store) {

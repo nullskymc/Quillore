@@ -523,7 +523,7 @@ public enum BlobMetadataSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         var state = try loadSyncState(library: library, now: clock.now(), persistIfCreated: !dryRun)
         var report = BlobMetadataSyncReport(deviceID: state.deviceID, localSeq: state.localSeq)
 
@@ -647,7 +647,7 @@ public enum BlobMetadataSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         let now = clock.now()
         let nowSec = Int64(now.timeIntervalSince1970)
         var state = try loadSyncState(library: library, now: now, persistIfCreated: !dryRun)

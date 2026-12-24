@@ -96,7 +96,7 @@ public enum NoteBlobSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         let now = Int64(clock.now().timeIntervalSince1970.rounded())
         var report = NoteBlobSyncReport()
         var changed = Set<String>()

@@ -5,12 +5,27 @@ import GRDB
 ///
 /// Every connection uses WAL, `foreign_keys = ON`, and a 5 second busy timeout.
 /// `applySchema()` installs the vault DDL (12 tables, FTS5 `fts_items` and
-/// `fts_chunks`, and `chunks.embedding`) and can be called again without dropping data.
+/// `fts_chunks`, and `chunks.embedding`) and gates migrations with `PRAGMA user_version`.
 public final class DatabaseStore: Sendable {
+    /// Schema version 2 ensures Swift-only tables (`note_blob_sync`, `sync_entity_meta`) and
+    /// columns (`attachments.local_mtime`) are applied even on vaults initialized by Windows
+    /// (which already sets `PRAGMA user_version = 1`).
+    public static let schemaVersion: Int = 2
+
     public let path: URL
     private let databaseQueue: DatabaseQueue
+    private let writeCounter = WriteGenerationCounter()
 
-    public init(path: URL) throws {
+    /// Monotonically increasing counter incremented after every committed `write(_:)` transaction.
+    public var writeGeneration: UInt64 {
+        writeCounter.current
+    }
+
+    public convenience init(path: URL) throws {
+        try self.init(path: path, sqlObserver: nil)
+    }
+
+    internal init(path: URL, sqlObserver: (@Sendable (String) -> Void)?) throws {
         self.path = path
         let parent = path.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -22,19 +37,36 @@ public final class DatabaseStore: Sendable {
             try database.execute(sql: "PRAGMA journal_mode = WAL")
             try database.execute(sql: "PRAGMA foreign_keys = ON")
             try database.execute(sql: "PRAGMA busy_timeout = 5000")
+            if let sqlObserver {
+                database.trace { event in
+                    sqlObserver(event.description)
+                }
+            }
         }
         databaseQueue = try DatabaseQueue(path: path.storagePath, configuration: configuration)
     }
 
     /// Creates the documented schema if it is missing. Existing tables are left in place.
+    /// Returns immediately without a write transaction when `PRAGMA user_version` is already up to date.
     public func applySchema() throws {
-        try databaseQueue.write { database in
+        let currentVersion = try read { database in
+            try Int.fetchOne(database, sql: "PRAGMA user_version") ?? 0
+        }
+        if currentVersion >= Self.schemaVersion {
+            return
+        }
+        try write { database in
+            let versionInWrite = try Int.fetchOne(database, sql: "PRAGMA user_version") ?? 0
+            if versionInWrite >= Self.schemaVersion {
+                return
+            }
             for statement in Self.schemaStatements {
                 try database.execute(sql: statement)
             }
             for (table, column, definition) in Self.addedColumns where try !database.columns(in: table).contains(where: { $0.name == column }) {
                 try database.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) \(definition)")
             }
+            try database.execute(sql: "PRAGMA user_version = \(Self.schemaVersion)")
         }
     }
 
@@ -80,9 +112,11 @@ public final class DatabaseStore: Sendable {
 
     /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.
     public func write<T>(_ body: (Database) throws -> T) throws -> T {
-        try Self.withBusyRetry {
+        let result = try Self.withBusyRetry {
             try databaseQueue.write(body)
         }
+        writeCounter.increment()
+        return result
     }
 
     static func withBusyRetry<T>(
@@ -317,6 +351,21 @@ public final class DatabaseStore: Sendable {
         )
         """,
     ]
+}
+
+private final class WriteGenerationCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    var current: UInt64 {
+        lock.withLock { value }
+    }
+
+    func increment() {
+        lock.withLock {
+            value &+= 1
+        }
+    }
 }
 
 extension URL {

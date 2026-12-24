@@ -345,7 +345,7 @@ public enum VaultSync {
             let factory: @Sendable () async throws -> any TextEmbedder =
                 dependencies.embedderFactory ?? { try await CoreMLEmbedder.load() }
             do {
-                index = try await LibraryIndex(store: LibraryStore(vaultRoot: vaultRoot)).run(
+                index = try await LibraryIndex(store: LibraryStore.shared(vaultRoot: vaultRoot)).run(
                     localAttachmentKeys: indexAll ? nil : changed,
                     embedderFactory: factory,
                     blobStore: resolvedBlob,

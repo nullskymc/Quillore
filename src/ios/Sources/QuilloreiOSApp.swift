@@ -56,7 +56,7 @@ final class LibraryModel {
     func bootstrap() async {
         do {
             try FileManager.default.createDirectory(at: vaultRoot, withIntermediateDirectories: true)
-            _ = try LibraryStore(vaultRoot: vaultRoot)
+            _ = try LibraryStore.shared(vaultRoot: vaultRoot)
             reloadConfig()
             reloadSnapshot()
             if postgresSyncURL != nil && postgresTokenConfigured {
@@ -77,7 +77,7 @@ final class LibraryModel {
 
     func reloadSnapshot() {
         do {
-            let store = try LibraryStore(vaultRoot: vaultRoot)
+            let store = try LibraryStore.shared(vaultRoot: vaultRoot)
             let snap = try store.appSnapshot()
             collections = snap.collections
             items = snap.items.filter { $0.trashedAt == nil }
@@ -92,7 +92,7 @@ final class LibraryModel {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard let ftsQuery = SearchTextTokenizer.ftsMatchQuery(from: trimmed) else { return nil }
-        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return nil }
+        guard let store = try? LibraryStore.shared(vaultRoot: vaultRoot) else { return nil }
         let hits = (try? store.database.read { db in
             try String.fetchAll(
                 db,
@@ -144,21 +144,21 @@ final class LibraryModel {
     }
 
     func saveNote(itemKey: String, noteKey: String?, markdown: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         _ = try store.saveNote(itemKey: itemKey, noteKey: noteKey, markdown: markdown)
         reloadSnapshot()
         await syncNow()
     }
 
     func deleteNote(noteKey: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         try store.deleteNote(noteKey: noteKey)
         reloadSnapshot()
         await syncNow()
     }
 
     func listAnnotations(attachmentKey: String) -> [StoredAnnotation] {
-        guard let store = try? LibraryStore(vaultRoot: vaultRoot) else { return [] }
+        guard let store = try? LibraryStore.shared(vaultRoot: vaultRoot) else { return [] }
         return (try? AnnotationStore(library: store).list(attachmentKey: attachmentKey)) ?? []
     }
 
@@ -171,7 +171,7 @@ final class LibraryModel {
         text: String?,
         color: String
     ) async throws -> StoredAnnotation {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let ann = try AnnotationStore(library: store).create(
             attachmentKey: attachmentKey,
             type: "highlight",
@@ -189,7 +189,7 @@ final class LibraryModel {
     }
 
     func deleteAnnotation(key: String) async throws {
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         try AnnotationStore(library: store).delete(key: key)
         reloadSnapshot()
         await syncNow()
@@ -257,7 +257,7 @@ final class LibraryModel {
         if FileManager.default.fileExists(atPath: libDir.path) {
             try FileManager.default.removeItem(at: libDir)
         }
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         try store.database.write { db in
             try db.execute(sql: "UPDATE attachments SET local_state = 'missing'")
         }
