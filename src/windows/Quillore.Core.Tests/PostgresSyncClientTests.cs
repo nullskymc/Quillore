@@ -1726,4 +1726,747 @@ VALUES ($k, 'journalArticle', $ti, '[]', 'abstract', $fp, '{}', 1, 'dirty', 1000
         Assert.Equal(itemCount, ftsSql.Count(s => s.TrimStart().StartsWith("INSERT INTO fts_items", StringComparison.OrdinalIgnoreCase)));
         Assert.Equal((long)itemCount, QueryScalar<long>(db, "SELECT COUNT(*) FROM fts_items"));
     }
+
+    [Fact]
+    public async Task PullAsync_MultiPageChildrenBeforeParentItem_InsertsAllAndRefreshesFtsOnce()
+    {
+        using var db = CreateDb("multipage-children-before-item");
+        var pdfRelPath = "library/ITEM_P2/paper.pdf";
+        var pdfFullPath = db.ResolveSafePath(pdfRelPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(pdfFullPath)!);
+        await File.WriteAllBytesAsync(pdfFullPath, "%PDF-1.4\n%%EOF\n"u8.ToArray());
+
+        var observedSinceSeqs = new List<long>();
+        using var http = new HttpClient(new StubHttpMessageHandler((req, body) =>
+        {
+            Assert.EndsWith("/rpc/sync_pull", req.RequestUri!.AbsolutePath);
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+            observedSinceSeqs.Add(sinceSeq);
+
+            if (sinceSeq == 0L)
+            {
+                // Page 1: attachment, note, and annotation arrive BEFORE their parent item
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 0L,
+                    nextSeq = 500L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = Array.Empty<object>(),
+                        attachments = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ATT_P1",
+                                parent_item_key = "ITEM_P2",
+                                filename = "paper.pdf",
+                                content_type = "application/pdf",
+                                rel_path = pdfRelPath,
+                                zotero_link_mode = "imported_file",
+                                updated_at = 1001L,
+                                deleted_at = (long?)null,
+                                seq = 10L,
+                            },
+                        },
+                        notes = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "NOTE_P1",
+                                parent_item_key = "ITEM_P2",
+                                title = "Reading Note",
+                                markdown = "Key insight from page 1",
+                                updated_at = 1002L,
+                                deleted_at = (long?)null,
+                                seq = 20L,
+                            },
+                        },
+                        annotations = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ANN_P1",
+                                attachment_key = "ATT_P1",
+                                parent_item_key = "ITEM_P2",
+                                annotation_type = "highlight",
+                                color = "#ffd400",
+                                page_index = 1,
+                                text = "highlighted theorem",
+                                comment = "verify proof",
+                                position_json = new { },
+                                updated_at = 1003L,
+                                deleted_at = (long?)null,
+                                seq = 30L,
+                            },
+                        },
+                    },
+                });
+            }
+
+            if (sinceSeq == 500L)
+            {
+                // Page 2: parent item arrives later because it was edited after its children
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 500L,
+                    nextSeq = 520L,
+                    hasMore = false,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_P2",
+                                item_type = "journalArticle",
+                                title = "Edited Parent Paper",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_P2",
+                                raw_zotero_json = new { },
+                                starred = true,
+                                collection_keys = Array.Empty<string>(),
+                                tags = new[] { "staged" },
+                                created_at = 900L,
+                                updated_at = 2000L,
+                                deleted_at = (long?)null,
+                                seq = 520L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            throw new InvalidOperationException($"Unexpected sinceSeq={sinceSeq}");
+        }));
+
+        var profiledSql = new List<string>();
+        raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile)((_, sql, _) =>
+        {
+            if (sql is not null) profiledSql.Add(sql);
+        }), null);
+
+        (int pulled, long seq) result;
+        try
+        {
+            var client = new PostgresSyncClient(db, http);
+            result = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+        }
+        finally
+        {
+            raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile?)null, null);
+        }
+
+        Assert.Equal(new[] { 0L, 500L }, observedSinceSeqs);
+        Assert.Equal(4, result.pulled);
+        Assert.Equal(520L, result.seq);
+        Assert.Equal("520", db.GetSyncState("pg_last_seq", "0"));
+
+        Assert.Equal("Edited Parent Paper", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_P2'"));
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_P1'"));
+        Assert.Equal("Key insight from page 1", QueryScalar<string>(db, "SELECT markdown FROM notes WHERE zotero_key = 'NOTE_P1'"));
+        Assert.Equal("highlighted theorem", QueryScalar<string>(db, "SELECT text FROM annotations WHERE zotero_key = 'ANN_P1'"));
+
+        // FTS was refreshed once for the committed batch and indexes title + note + annotation text
+        Assert.Equal(1, profiledSql.Count(s => s.StartsWith("DELETE FROM fts_items", StringComparison.OrdinalIgnoreCase)));
+        var ftsNotes = QueryScalar<string>(db, "SELECT notes FROM fts_items WHERE item_key = 'ITEM_P2'");
+        Assert.Contains("Key insight from page 1", ftsNotes);
+        Assert.Contains("highlighted theorem", ftsNotes);
+    }
+
+    [Fact]
+    public async Task PullAsync_MultiPageItemBeforeParentCollection_CreatesCollectionMembership()
+    {
+        using var db = CreateDb("multipage-item-before-collection");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+
+            if (sinceSeq == 0L)
+            {
+                // Page 1: item + child collection arrive before root parent collection
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 0L,
+                    nextSeq = 500L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = new[]
+                        {
+                            new { zotero_key = "COL_CHILD", parent_key = (string?)"COL_ROOT", name = "Child Collection", updated_at = 1001L, deleted_at = (long?)null, seq = 15L },
+                        },
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_P1",
+                                item_type = "journalArticle",
+                                title = "Member Paper",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_P1",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = new[] { "COL_ROOT", "COL_CHILD" },
+                                tags = Array.Empty<object>(),
+                                created_at = 1000L,
+                                updated_at = 1002L,
+                                deleted_at = (long?)null,
+                                seq = 25L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            return JsonResponse(new
+            {
+                schemaVersion = 2,
+                sinceSeq = 500L,
+                nextSeq = 510L,
+                hasMore = false,
+                changes = new
+                {
+                    collections = new[]
+                    {
+                        new { zotero_key = "COL_ROOT", parent_key = (string?)null, name = "Root Collection", updated_at = 2000L, deleted_at = (long?)null, seq = 510L },
+                    },
+                    items = Array.Empty<object>(),
+                    attachments = Array.Empty<object>(),
+                    notes = Array.Empty<object>(),
+                    annotations = Array.Empty<object>(),
+                },
+            });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        var (pulled, seq) = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(3, pulled);
+        Assert.Equal(510L, seq);
+        Assert.Equal("510", db.GetSyncState("pg_last_seq", "0"));
+        Assert.Equal("COL_ROOT", QueryScalar<string>(db, "SELECT parent_key FROM collections WHERE zotero_key = 'COL_CHILD'"));
+        Assert.Equal(1L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collection_items WHERE collection_key = 'COL_ROOT' AND item_key = 'ITEM_P1'"));
+        Assert.Equal(1L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collection_items WHERE collection_key = 'COL_CHILD' AND item_key = 'ITEM_P1'"));
+    }
+
+    [Theory]
+    [InlineData(2000, false)]
+    [InlineData(1, true)]
+    public async Task PullAsync_ThreePageChain_AnnotationPage1AttachmentPage2ItemPage3_InsertsAllThree(int spillThreshold, bool expectSpill)
+    {
+        using var db = CreateDb($"threepage-ann-att-item-{spillThreshold}");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+
+            return sinceSeq switch
+            {
+                0L => JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 0L,
+                    nextSeq = 100L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = Array.Empty<object>(),
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ANN_1",
+                                attachment_key = "ATT_2",
+                                parent_item_key = "ITEM_3",
+                                annotation_type = "highlight",
+                                color = "#ffd400",
+                                page_index = 4,
+                                text = "three page chain",
+                                comment = "arrived on page 1",
+                                position_json = new { },
+                                updated_at = 1001L,
+                                deleted_at = (long?)null,
+                                seq = 100L,
+                            },
+                        },
+                    },
+                }),
+                100L => JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 100L,
+                    nextSeq = 200L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = Array.Empty<object>(),
+                        attachments = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ATT_2",
+                                parent_item_key = "ITEM_3",
+                                filename = "chain.pdf",
+                                content_type = "application/pdf",
+                                rel_path = "library/ITEM_3/chain.pdf",
+                                zotero_link_mode = "imported_file",
+                                updated_at = 1002L,
+                                deleted_at = (long?)null,
+                                seq = 200L,
+                            },
+                        },
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                }),
+                200L => JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 200L,
+                    nextSeq = 300L,
+                    hasMore = false,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_3",
+                                item_type = "journalArticle",
+                                title = "Page 3 Parent Item",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_3",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = Array.Empty<string>(),
+                                tags = Array.Empty<object>(),
+                                created_at = 900L,
+                                updated_at = 1003L,
+                                deleted_at = (long?)null,
+                                seq = 300L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                }),
+                _ => throw new InvalidOperationException($"Unexpected sinceSeq={sinceSeq}"),
+            };
+        }));
+
+        var client = new PostgresSyncClient(db, http)
+        {
+            PullStageSpillThreshold = spillThreshold,
+        };
+        var (pulled, seq) = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(expectSpill, client.LastPullSpilledToDisk);
+        if (expectSpill)
+        {
+            Assert.NotNull(client.LastPullSpillPath);
+            Assert.False(File.Exists(client.LastPullSpillPath));
+        }
+        Assert.Equal(3, pulled);
+        Assert.Equal(300L, seq);
+        Assert.Equal("300", db.GetSyncState("pg_last_seq", "0"));
+        Assert.Equal("Page 3 Parent Item", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_3'"));
+        Assert.Equal("chain.pdf", QueryScalar<string>(db, "SELECT filename FROM attachments WHERE zotero_key = 'ATT_2'"));
+        Assert.Equal("three page chain", QueryScalar<string>(db, "SELECT text FROM annotations WHERE zotero_key = 'ANN_1'"));
+    }
+
+    [Fact]
+    public async Task PullAsync_NetworkErrorOnPage2_LeavesCursorAndDatabaseUnchangedUntilRetry()
+    {
+        using var db = CreateDb("multipage-error-page2");
+        db.SetSyncState("pg_last_seq", "50");
+
+        bool failPage2 = true;
+        using var http = new HttpClient(new StubHttpMessageHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+
+            if (sinceSeq == 50L)
+            {
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 50L,
+                    nextSeq = 150L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = new[]
+                        {
+                            new { zotero_key = "COL_P1", parent_key = (string?)null, name = "Page 1 Collection", updated_at = 1001L, deleted_at = (long?)null, seq = 60L },
+                        },
+                        items = Array.Empty<object>(),
+                        attachments = Array.Empty<object>(),
+                        notes = new[]
+                        {
+                            new { zotero_key = "NOTE_P1", parent_item_key = "ITEM_P2", title = "Child Note", markdown = "Do not drop me", updated_at = 1002L, deleted_at = (long?)null, seq = 150L },
+                        },
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            if (sinceSeq == 150L)
+            {
+                if (failPage2)
+                {
+                    throw new HttpRequestException("Simulated network drop on page 2");
+                }
+
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 150L,
+                    nextSeq = 200L,
+                    hasMore = false,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_P2",
+                                item_type = "journalArticle",
+                                title = "Recovered Parent Item",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_P2",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = new[] { "COL_P1" },
+                                tags = Array.Empty<object>(),
+                                created_at = 900L,
+                                updated_at = 2000L,
+                                deleted_at = (long?)null,
+                                seq = 200L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            throw new InvalidOperationException($"Unexpected sinceSeq={sinceSeq}");
+        }));
+
+        var client = new PostgresSyncClient(db, http)
+        {
+            PullStageSpillThreshold = 1, // Force spill on page 1 so cleanup on failure is also verified
+        };
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false));
+
+        // Cursor stayed at initial 50, page 1 rows were NOT committed, and spill file was cleaned up
+        Assert.Equal("50", db.GetSyncState("pg_last_seq", "0"));
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collections"));
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM notes"));
+        Assert.True(client.LastPullSpilledToDisk);
+        Assert.NotNull(client.LastPullSpillPath);
+        Assert.False(File.Exists(client.LastPullSpillPath));
+
+        // Next pull retries cleanly from cursor 50 and inserts everything
+        failPage2 = false;
+        var (pulled, seq) = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(3, pulled);
+        Assert.Equal(200L, seq);
+        Assert.Equal("200", db.GetSyncState("pg_last_seq", "0"));
+        Assert.Equal("Recovered Parent Item", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_P2'"));
+        Assert.Equal("Do not drop me", QueryScalar<string>(db, "SELECT markdown FROM notes WHERE zotero_key = 'NOTE_P1'"));
+        Assert.Equal(1L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collection_items WHERE collection_key = 'COL_P1' AND item_key = 'ITEM_P2'"));
+        Assert.False(File.Exists(client.LastPullSpillPath));
+    }
+
+    [Fact]
+    public async Task PullAsync_MultiPageGuardedDirtyRow_HoldsCursorAtMinSkippedSeqMinusOne()
+    {
+        using var db = CreateDb("multipage-guarded-dirty");
+        db.SetSyncState("pg_last_seq", "10");
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM_DIRTY', 'journalArticle', 'Local Unsynced Title', '[]', 'library/ITEM_DIRTY', '{}', 5, 'dirty', 1000, 3000)");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+
+            if (sinceSeq == 10L)
+            {
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 10L,
+                    nextSeq = 100L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_DIRTY",
+                                item_type = "journalArticle",
+                                title = "Remote Overwrite Attempt",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_DIRTY",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = Array.Empty<string>(),
+                                tags = Array.Empty<object>(),
+                                created_at = 1000L,
+                                updated_at = 4000L,
+                                deleted_at = (long?)null,
+                                seq = 42L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = new[]
+                        {
+                            new { zotero_key = "NOTE_CLEAN", parent_item_key = "ITEM_CLEAN", title = "Note", markdown = "Cross-page child", updated_at = 2000L, deleted_at = (long?)null, seq = 90L },
+                        },
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            return JsonResponse(new
+            {
+                schemaVersion = 2,
+                sinceSeq = 100L,
+                nextSeq = 150L,
+                hasMore = false,
+                changes = new
+                {
+                    collections = Array.Empty<object>(),
+                    items = new[]
+                    {
+                        new
+                        {
+                            zotero_key = "ITEM_CLEAN",
+                            item_type = "journalArticle",
+                            title = "Clean Parent",
+                            creators_json = Array.Empty<object>(),
+                            folder_rel_path = "library/ITEM_CLEAN",
+                            raw_zotero_json = new { },
+                            starred = false,
+                            collection_keys = Array.Empty<string>(),
+                            tags = Array.Empty<object>(),
+                            created_at = 1000L,
+                            updated_at = 2100L,
+                            deleted_at = (long?)null,
+                            seq = 150L,
+                        },
+                    },
+                    attachments = Array.Empty<object>(),
+                    notes = Array.Empty<object>(),
+                    annotations = Array.Empty<object>(),
+                },
+            });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        var (_, seq) = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        // Guarded row was NOT overwritten and held cursor back to 42 - 1 = 41
+        Assert.Equal("Local Unsynced Title", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_DIRTY'"));
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT sync_state FROM items WHERE zotero_key = 'ITEM_DIRTY'"));
+        Assert.Equal(41L, seq);
+        Assert.Equal("41", db.GetSyncState("pg_last_seq", "0"));
+
+        // Non-guarded cross-page parent and child were both applied cleanly
+        Assert.Equal("Clean Parent", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_CLEAN'"));
+        Assert.Equal("Cross-page child", QueryScalar<string>(db, "SELECT markdown FROM notes WHERE zotero_key = 'NOTE_CLEAN'"));
+    }
+
+    [Theory]
+    [InlineData(2000, false)]
+    [InlineData(2, true)]
+    public async Task PullAsync_DeduplicatesAcrossPagesAndAppliesLatestSeqVersion(int spillThreshold, bool expectSpill)
+    {
+        using var db = CreateDb($"dedup-spill-{spillThreshold}");
+
+        // Pre-seed an item that will be upserted on page 1 and deleted on page 2
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM_DEL', 'journalArticle', 'Initial Title', '[]', 'library/ITEM_DEL', '{}', 1, 'synced', 1000, 1000)");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sinceSeq = doc.RootElement.GetProperty("p_since_seq").GetInt64();
+
+            if (sinceSeq == 0L)
+            {
+                return JsonResponse(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 0L,
+                    nextSeq = 100L,
+                    hasMore = true,
+                    changes = new
+                    {
+                        collections = new[]
+                        {
+                            new { zotero_key = "COL_DUP", parent_key = (string?)null, name = "Old Collection Name", updated_at = 1001L, deleted_at = (long?)null, seq = 10L },
+                            new { zotero_key = "COL_REVIVE", parent_key = (string?)null, name = "Deleted On Page 1", updated_at = 1002L, deleted_at = (long?)1002L, seq = 20L },
+                        },
+                        items = new[]
+                        {
+                            new
+                            {
+                                zotero_key = "ITEM_DUP",
+                                item_type = "journalArticle",
+                                title = "Old Item Title",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_DUP",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = new[] { "COL_DUP" },
+                                tags = Array.Empty<object>(),
+                                created_at = 1000L,
+                                updated_at = 1003L,
+                                deleted_at = (long?)null,
+                                seq = 30L,
+                            },
+                            new
+                            {
+                                zotero_key = "ITEM_DEL",
+                                item_type = "journalArticle",
+                                title = "Updated On Page 1",
+                                creators_json = Array.Empty<object>(),
+                                folder_rel_path = "library/ITEM_DEL",
+                                raw_zotero_json = new { },
+                                starred = false,
+                                collection_keys = Array.Empty<string>(),
+                                tags = Array.Empty<object>(),
+                                created_at = 1000L,
+                                updated_at = 1004L,
+                                deleted_at = (long?)null,
+                                seq = 40L,
+                            },
+                        },
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+            }
+
+            return JsonResponse(new
+            {
+                schemaVersion = 2,
+                sinceSeq = 100L,
+                nextSeq = 200L,
+                hasMore = false,
+                changes = new
+                {
+                    collections = new[]
+                    {
+                        new { zotero_key = "COL_DUP", parent_key = (string?)null, name = "Latest Collection Name", updated_at = 2001L, deleted_at = (long?)null, seq = 110L },
+                        new { zotero_key = "COL_REVIVE", parent_key = (string?)"COL_DUP", name = "Revived Collection", updated_at = 2002L, deleted_at = (long?)null, seq = 120L },
+                    },
+                    items = new[]
+                    {
+                        new
+                        {
+                            zotero_key = "ITEM_DUP",
+                            item_type = "journalArticle",
+                            title = "Latest Item Title",
+                            creators_json = Array.Empty<object>(),
+                            folder_rel_path = "library/ITEM_DUP",
+                            raw_zotero_json = new { },
+                            starred = true,
+                            collection_keys = new[] { "COL_DUP", "COL_REVIVE" },
+                            tags = Array.Empty<object>(),
+                            created_at = 1000L,
+                            updated_at = 2003L,
+                            deleted_at = (long?)null,
+                            seq = 130L,
+                        },
+                        new
+                        {
+                            zotero_key = "ITEM_DEL",
+                            item_type = "journalArticle",
+                            title = "Deleted On Page 2",
+                            creators_json = Array.Empty<object>(),
+                            folder_rel_path = "library/ITEM_DEL",
+                            raw_zotero_json = new { },
+                            starred = false,
+                            collection_keys = Array.Empty<string>(),
+                            tags = Array.Empty<object>(),
+                            created_at = 1000L,
+                            updated_at = 2004L,
+                            deleted_at = (long?)2004L,
+                            seq = 140L,
+                        },
+                    },
+                    attachments = Array.Empty<object>(),
+                    notes = Array.Empty<object>(),
+                    annotations = Array.Empty<object>(),
+                },
+            });
+        }));
+
+        var client = new PostgresSyncClient(db, http)
+        {
+            PullStageSpillThreshold = spillThreshold,
+        };
+        var (pulled, seq) = await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal(expectSpill, client.LastPullSpilledToDisk);
+        if (expectSpill)
+        {
+            Assert.NotNull(client.LastPullSpillPath);
+            Assert.False(File.Exists(client.LastPullSpillPath));
+        }
+
+        Assert.Equal(4, pulled);
+        Assert.Equal(200L, seq);
+        Assert.Equal("200", db.GetSyncState("pg_last_seq", "0"));
+
+        Assert.Equal("Latest Collection Name", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_DUP'"));
+        Assert.Equal(110L, QueryScalar<long>(db, "SELECT version FROM collections WHERE zotero_key = 'COL_DUP'"));
+
+        Assert.Equal("Revived Collection", QueryScalar<string>(db, "SELECT name FROM collections WHERE zotero_key = 'COL_REVIVE'"));
+        Assert.Equal("COL_DUP", QueryScalar<string>(db, "SELECT parent_key FROM collections WHERE zotero_key = 'COL_REVIVE'"));
+
+        Assert.Equal("Latest Item Title", QueryScalar<string>(db, "SELECT title FROM items WHERE zotero_key = 'ITEM_DUP'"));
+        Assert.Equal(130L, QueryScalar<long>(db, "SELECT version FROM items WHERE zotero_key = 'ITEM_DUP'"));
+        Assert.Equal(1L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collection_items WHERE collection_key = 'COL_REVIVE' AND item_key = 'ITEM_DUP'"));
+
+        Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM items WHERE zotero_key = 'ITEM_DEL'"));
+    }
 }

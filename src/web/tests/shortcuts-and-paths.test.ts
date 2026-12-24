@@ -33,6 +33,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const webSrc = path.resolve(here, "..", "src")
 
 const SHORTCUT_I18N_KEYS = [
+  "undoShortcut",
   "showSidebarShortcut",
   "hideSidebarShortcut",
   "focusModeShortcut",
@@ -75,7 +76,7 @@ test("formatShortcut and formatShortcutKeys map modifiers across macOS, Windows,
   assert.deepEqual(formatShortcutKeys(["mod", "shift", "[ ]"], "linux"), ["Ctrl", "Shift", "[ ]"])
 })
 
-test("all 18 i18n shortcut keys omit macOS glyphs on Windows and Linux across en and zh locales", () => {
+test("all 19 i18n shortcut keys omit macOS glyphs on Windows and Linux across en and zh locales", () => {
   const prevPlatform = document.documentElement.dataset.platform
   const prevLang = languagePref.value
 
@@ -129,6 +130,7 @@ test("UI components do not hardcode macOS shortcut glyphs and PdfJsStage removes
   for (const rel of [
     "components/CommandPalette.tsx",
     "components/DeskInspector.tsx",
+    "components/EditToast.tsx",
     "components/TopicDesk.tsx",
     "components/settings/AboutSection.tsx",
     "i18n.ts",

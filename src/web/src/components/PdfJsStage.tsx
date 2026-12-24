@@ -25,12 +25,14 @@ import {
   computeRenderWindow,
   createNavigationHistory,
   findMatchesAcrossPages,
+  FIT_RESIZE_DEBOUNCE_MS,
   joinPageTextItems,
   normalizePdfOutline,
   normalizeRotation,
   pickActivePage,
   projectPdfRectToViewportBox,
   recordHistoryJump,
+  shouldCommitFitScale,
   stepHistoryBack,
   stepHistoryForward,
   stepMatchIndex,
@@ -767,20 +769,36 @@ export function PdfJsStage({
     if ((zoomMode !== "fit-width" && zoomMode !== "fit-page") || status !== "ready") return
     const el = viewportRef.current
     if (!el) return
-    const updateFit = () => {
-      const dims = computeEffectiveDims(currentPage, rotation)
-      const availW = displayMode === "twoUp" ? Math.max(160, (el.clientWidth - 64) / 2) : el.clientWidth
-      if (zoomMode === "fit-width") {
-        setScale(computeFitWidthScale(availW, dims.pdfWidth))
-      } else {
-        setScale(computeFitPageScale(availW, el.clientHeight, dims.pdfWidth, dims.pdfHeight))
+    let resizeTimer: number | null = null
+    const cancelPendingResize = () => {
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer)
+        resizeTimer = null
       }
     }
+    const updateFit = () => {
+      const dims = computeEffectiveDims(stateRef.current.currentPage, rotation)
+      const availW = displayMode === "twoUp" ? Math.max(160, (el.clientWidth - 64) / 2) : el.clientWidth
+      const nextScale =
+        zoomMode === "fit-width"
+          ? computeFitWidthScale(availW, dims.pdfWidth)
+          : computeFitPageScale(availW, el.clientHeight, dims.pdfWidth, dims.pdfHeight)
+      setScale((prev) => (shouldCommitFitScale(prev, nextScale) ? nextScale : prev))
+    }
     updateFit()
-    const observer = new ResizeObserver(updateFit)
+    const observer = new ResizeObserver(() => {
+      cancelPendingResize()
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null
+        updateFit()
+      }, FIT_RESIZE_DEBOUNCE_MS)
+    })
     observer.observe(el)
-    return () => observer.disconnect()
-  }, [zoomMode, status, defaultDims, currentPage, rotation, displayMode, computeEffectiveDims])
+    return () => {
+      cancelPendingResize()
+      observer.disconnect()
+    }
+  }, [zoomMode, status, defaultDims, rotation, displayMode, computeEffectiveDims])
 
   // Emit state updates to parent PdfView
   useEffect(() => {
@@ -831,7 +849,7 @@ export function PdfJsStage({
         const vis = new Set<number>(intersectionRatiosRef.current.keys())
         if (vis.size > 0) {
           setVisiblePages(vis)
-          const active = pickActivePage(intersectionRatiosRef.current, currentPage)
+          const active = pickActivePage(intersectionRatiosRef.current, stateRef.current.currentPage)
           setCurrentPage(active)
         }
       },
@@ -847,7 +865,7 @@ export function PdfJsStage({
     }
 
     return () => observer.disconnect()
-  }, [status, pageCount, scale])
+  }, [status, pageCount])
 
   // Ctrl+F / Cmd+F keyboard shortcut opens PdfView's unified find bar when not already handled
   useEffect(() => {

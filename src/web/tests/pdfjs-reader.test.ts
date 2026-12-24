@@ -11,6 +11,8 @@ import {
   computeRenderWindow,
   findMatchesAcrossPages,
   findSpanMatchesInTextLayer,
+  FIT_RESIZE_DEBOUNCE_MS,
+  FIT_SCALE_EPSILON,
   formatZoomPercent,
   joinPageTextItems,
   MAX_PDF_SCALE,
@@ -18,6 +20,7 @@ import {
   normalizePdfOutline,
   pickActivePage,
   projectPdfRectToViewportBox,
+  shouldCommitFitScale,
   stepMatchIndex,
   stepScale,
   type PdfJsViewportLike,
@@ -40,6 +43,38 @@ test("zoom helpers clamp within 50%-300%, step cleanly, and compute fit-width", 
   assert.equal(computeFitWidthScale(800, 612, 48), 1.229)
   assert.equal(computeFitWidthScale(3000, 612, 48), MAX_PDF_SCALE)
   assert.equal(computeFitWidthScale(200, 612, 48), MIN_PDF_SCALE)
+})
+
+test("shouldCommitFitScale ignores sub-epsilon jitter, commits above-epsilon deltas, and respects clamped bounds", () => {
+  assert.equal(FIT_RESIZE_DEBOUNCE_MS, 150)
+  assert.equal(FIT_SCALE_EPSILON, 0.005)
+
+  // Sub-epsilon jitter (e.g. 1-2px container wobble on a 612pt page) is ignored
+  assert.equal(shouldCommitFitScale(1, 1), false)
+  assert.equal(shouldCommitFitScale(1, 1.002), false)
+  assert.equal(shouldCommitFitScale(1, 1.004), false)
+  assert.equal(shouldCommitFitScale(1, 0.996), false)
+
+  // At-epsilon and above-epsilon changes commit cleanly (including 1.005 boundary)
+  assert.equal(shouldCommitFitScale(1, 1.005), true)
+  assert.equal(shouldCommitFitScale(1, 0.995), true)
+  assert.equal(shouldCommitFitScale(1, 1.02), true)
+  assert.equal(shouldCommitFitScale(1.229, 1.15), true)
+
+  // Clamped scale bounds: values already pinned at MIN_PDF_SCALE / MAX_PDF_SCALE do not thrash
+  assert.equal(shouldCommitFitScale(MIN_PDF_SCALE, 0.2), false)
+  assert.equal(shouldCommitFitScale(MIN_PDF_SCALE, MIN_PDF_SCALE + 0.004), false)
+  assert.equal(shouldCommitFitScale(MIN_PDF_SCALE, MIN_PDF_SCALE + 0.005), true)
+  assert.equal(shouldCommitFitScale(MAX_PDF_SCALE, 4.5), false)
+  assert.equal(shouldCommitFitScale(MAX_PDF_SCALE, MAX_PDF_SCALE - 0.004), false)
+  assert.equal(shouldCommitFitScale(2.5, 4.5), true)
+
+  // Non-finite inputs and custom epsilon
+  assert.equal(shouldCommitFitScale(1, Number.NaN), false)
+  assert.equal(shouldCommitFitScale(1, Number.POSITIVE_INFINITY), false)
+  assert.equal(shouldCommitFitScale(Number.NaN, 1), true)
+  assert.equal(shouldCommitFitScale(1, 1.002, 0.001), true)
+  assert.equal(shouldCommitFitScale(1, 1, 0), false)
 })
 
 test("computeRenderWindow includes visible pages plus 1-page buffer clamped to document bounds", () => {
