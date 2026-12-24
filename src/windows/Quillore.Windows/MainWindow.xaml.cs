@@ -1,24 +1,25 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
-using System.Text.Json;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
-using Quillore.Windows.Core.Search;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
+using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
 namespace Quillore.Windows;
 
 /// <summary>
-/// Native WinUI 3 + WebView2 host backed directly by in-process C# Core:
-/// VaultDatabase (SQLite WAL + FTS5 + chunks) + OnnxSearchService (DirectML/CPU Qwen3-Embedding)
-/// + GoogleDriveClient (OAuth PKCE + Drive blobs + /auth/google JWT)
+/// Native WinUI 3 + WebView2 host backed directly by shared app-level C# Core services
+/// (<see cref="VaultServices"/>): VaultDatabase (SQLite WAL + FTS5 + chunks)
+/// + OnnxSearchService (DirectML/CPU Qwen3-Embedding) + GoogleDriveClient
 /// + PostgresSyncClient + S3BlobClient + DPAPI. Zero Rust dependency.
 /// </summary>
 public sealed partial class MainWindow : Window
@@ -26,19 +27,21 @@ public sealed partial class MainWindow : Window
     private const string AppHost = WebViewOriginPolicy.DefaultAppHost;
     private const string AssetHost = "quillore-asset.local";
 
-    private readonly DpapiCredentialStore _credentials = new();
-    private readonly S3BlobClient _blobs = new();
-    private readonly OnnxSearchService _search = new();
-    private readonly GoogleDriveClient _google;
-    private readonly VaultSessionCoordinator _vault;
+    private readonly App _app;
+    private readonly VaultServices _services;
+    private readonly bool _isPrimary;
     private readonly RpcDispatcher _rpc;
+    private readonly ExternalDropRouter _dropRouter;
+    private readonly IDisposable _hubSubscription;
+    private readonly WebViewBridgeCoordinator _bridge;
     private readonly string? _startQuery;
-    private volatile bool _isReady;
+
+    private CoreWebView2? _coreWebView;
+    private bool _webViewEventsAttached;
+    private bool _fallbackNewWindowAttached;
     private volatile bool _isClosing;
 
-    public MainWindow() : this(VaultConfigStore.ResolveVaultRoot(null), null) { }
-
-    public MainWindow(string vaultDir, string? startQuery = null)
+    internal MainWindow(App app, VaultServices services, bool isPrimary, string? startQuery = null)
     {
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
@@ -46,25 +49,91 @@ public sealed partial class MainWindow : Window
         TrySetAppIcon();
         TrySetMicaBackdrop();
 
+        _app = app;
+        _services = services;
+        _isPrimary = isPrimary;
         _startQuery = startQuery;
-        _google = new GoogleDriveClient(_credentials);
-        _vault = new VaultSessionCoordinator(vaultDir);
-        _rpc = new RpcDispatcher(
-            _vault,
-            _credentials,
-            _blobs,
-            _search,
-            _google,
-            new WinUiRpcHostAdapter(this),
-            appHost: AppHost);
+        _bridge = new WebViewBridgeCoordinator(
+            enqueueOnUiThread: action => DispatcherQueue.TryEnqueue(() => action()),
+            getMessageTarget: () => (_coreWebView ?? WebView.CoreWebView2) is { } core ? new CoreWebView2MessageTarget(core) : null,
+            appHost: AppHost,
+            onError: LogBridgeError);
+        _dropRouter = new ExternalDropRouter(EmitEvent);
+        _hubSubscription = _app.RegisterWindow(this, _isPrimary);
 
-        Closed += (_, _) =>
+        var savedProxy = _services.Credentials.Get(ProxySettings.Service, ProxySettings.Account);
+        if (!string.IsNullOrWhiteSpace(savedProxy))
         {
-            _isClosing = true;
-            var drainTask = _vault.BeginClose(() => _search.InvalidateVault());
-            _ = drainTask.ContinueWith(_ => _search.Dispose(), TaskScheduler.Default);
-        };
+            try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
+        }
+
+        _rpc = new RpcDispatcher(
+            _services.Vault,
+            _services.Credentials,
+            _services.Blobs,
+            _services.Search,
+            _services.Google,
+            new WinUiRpcHostAdapter(this),
+            httpClient: _services.ApiHttpClient,
+            appHost: AppHost,
+            eventHub: _services.EventHub);
+
+        Closed += OnWindowClosed;
         _ = InitializeWebViewAsync();
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        _isClosing = true;
+        _bridge.MarkClosing();
+        _dropRouter.HandleDragLeave();
+
+        DetachWebViewEvents();
+        _hubSubscription.Dispose();
+        _rpc.Dispose();
+        _app.OnWindowClosed(this, _isPrimary);
+    }
+
+    private void DetachWebViewEvents()
+    {
+        var core = _coreWebView;
+        _coreWebView = null;
+        if (core is null) return;
+
+        if (_webViewEventsAttached)
+        {
+            core.WebResourceRequested -= OnAssetRequested;
+            core.NavigationStarting -= OnNavigationStarting;
+            core.NewWindowRequested -= OnNewWindowRequested;
+            core.WebMessageReceived -= OnWebMessageReceived;
+            _webViewEventsAttached = false;
+        }
+        else if (_fallbackNewWindowAttached)
+        {
+            core.NewWindowRequested -= OnNewWindowRequested;
+            _fallbackNewWindowAttached = false;
+        }
+    }
+
+    internal void RequestClose()
+    {
+        if (_isClosing) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosing) return;
+            Close();
+        });
+    }
+
+    internal void UpdateWindowTitle(string title)
+    {
+        var resolved = string.IsNullOrWhiteSpace(title) ? "Quillore" : title;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosing) return;
+            Title = resolved;
+            TitleBarText.Text = resolved;
+        });
     }
 
     private void TrySetAppIcon()
@@ -77,7 +146,7 @@ public sealed partial class MainWindow : Window
     private void TrySetMicaBackdrop()
     {
         if (MicaController.IsSupported())
-            SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
+            SystemBackdrop = new MicaBackdrop();
     }
 
     private const string MissingWebDistErrorHtml = """
@@ -114,40 +183,199 @@ public sealed partial class MainWindow : Window
 #endif
     }
 
-    private async Task InitializeWebViewAsync()
+    private Task InitializeWebViewAsync()
     {
-        await WebView.EnsureCoreWebView2Async();
-        var core = WebView.CoreWebView2;
-        ConfigureWebViewSettings(core.Settings);
+        return _bridge.InitializeAsync(
+            initializeCoreAsync: async () =>
+            {
+                WebViewRetryButton.IsEnabled = false;
+                await WebView.EnsureCoreWebView2Async();
+                if (_bridge.IsClosing || _isClosing)
+                {
+                    return false;
+                }
 
-        var webDist = FindWebDist();
-        if (webDist is null)
+                var core = WebView.CoreWebView2
+                    ?? throw new InvalidOperationException("CoreWebView2 was not initialized.");
+                _coreWebView = core;
+                ConfigureWebViewSettings(core.Settings);
+
+                var webDist = FindWebDist();
+                if (webDist is null)
+                {
+                    core.Settings.IsScriptEnabled = false;
+                    core.Settings.IsWebMessageEnabled = false;
+                    core.NewWindowRequested -= OnNewWindowRequested;
+                    core.NewWindowRequested += OnNewWindowRequested;
+                    _fallbackNewWindowAttached = true;
+                    ShowWebViewSurface();
+                    core.NavigateToString(MissingWebDistErrorHtml);
+                    return false;
+                }
+
+                core.SetVirtualHostNameToFolderMapping(AppHost, webDist, CoreWebView2HostResourceAccessKind.Allow);
+
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                    $"window.__QUILLORE_ASSET_BASE__ = 'https://{AssetHost}';" +
+                    "document.documentElement.dataset.platform = 'windows';" +
+                    "document.documentElement.dataset.nativeVibrancy = 'true';");
+                if (_bridge.IsClosing || _isClosing)
+                {
+                    return false;
+                }
+
+                core.AddWebResourceRequestedFilter($"https://{AssetHost}/*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested -= OnAssetRequested;
+                core.WebResourceRequested += OnAssetRequested;
+                core.NavigationStarting -= OnNavigationStarting;
+                core.NavigationStarting += OnNavigationStarting;
+                core.NewWindowRequested -= OnNewWindowRequested;
+                core.NewWindowRequested += OnNewWindowRequested;
+                core.WebMessageReceived -= OnWebMessageReceived;
+                core.WebMessageReceived += OnWebMessageReceived;
+                _webViewEventsAttached = true;
+
+                ShowWebViewSurface();
+                var url = string.IsNullOrEmpty(_startQuery)
+                    ? $"https://{AppHost}/index.html"
+                    : $"https://{AppHost}/index.html?{_startQuery}";
+                core.Navigate(url);
+                return true;
+            },
+            onStartupFailure: ShowWebViewInitializationError);
+    }
+
+    private void ShowWebViewSurface()
+    {
+        WebViewErrorPanel.Visibility = Visibility.Collapsed;
+        WebView.Visibility = Visibility.Visible;
+        WebViewRetryButton.IsEnabled = true;
+    }
+
+    private void ShowWebViewInitializationError(Exception ex)
+    {
+        if (_bridge.IsClosing || _isClosing)
         {
-            core.Settings.IsScriptEnabled = false;
-            core.Settings.IsWebMessageEnabled = false;
-            core.NewWindowRequested += OnNewWindowRequested;
-            core.NavigateToString(MissingWebDistErrorHtml);
             return;
         }
 
-        core.SetVirtualHostNameToFolderMapping(AppHost, webDist, CoreWebView2HostResourceAccessKind.Allow);
+        WebView.Visibility = Visibility.Collapsed;
+        WebViewErrorDetails.Text = string.IsNullOrWhiteSpace(ex.Message)
+            ? ex.GetType().Name
+            : $"Details: {ex.Message}";
+        WebViewRetryButton.IsEnabled = true;
+        WebViewErrorPanel.Visibility = Visibility.Visible;
+    }
 
-        await core.AddScriptToExecuteOnDocumentCreatedAsync(
-            $"window.__QUILLORE_ASSET_BASE__ = 'https://{AssetHost}';" +
-            "document.documentElement.dataset.platform = 'windows';" +
-            "document.documentElement.dataset.nativeVibrancy = 'true';");
+    private void OnRetryWebViewClick(object sender, RoutedEventArgs e)
+    {
+        _ = InitializeWebViewAsync();
+    }
 
-        core.AddWebResourceRequestedFilter($"https://{AssetHost}/*", CoreWebView2WebResourceContext.All);
-        core.WebResourceRequested += OnAssetRequested;
-        core.NavigationStarting += OnNavigationStarting;
-        core.NewWindowRequested += OnNewWindowRequested;
-        core.WebMessageReceived += OnWebMessageReceived;
+    private static void LogBridgeError(string operation, Exception ex)
+    {
+        Debug.WriteLine($"[Quillore.Windows] {operation} failed: {ex}");
+    }
 
-        var url = string.IsNullOrEmpty(_startQuery)
-            ? $"https://{AppHost}/index.html"
-            : $"https://{AppHost}/index.html?{_startQuery}";
-        core.Navigate(url);
-        _isReady = true;
+    private double CurrentTitleBarOffsetDip()
+    {
+        var actual = TitleBarDragRegion.ActualHeight;
+        return actual > 0 ? actual : ExternalDropRouter.DefaultTitleBarOffsetDip;
+    }
+
+    private async void OnDragOver(object sender, DragEventArgs e)
+    {
+        if (_isClosing || !e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        // Capture WinUI DIP coordinates synchronously before yielding on GetStorageItemsAsync.
+        var pos = e.GetPosition(RootGrid);
+        var titleBarOffset = CurrentTitleBarOffsetDip();
+        var deferral = e.GetDeferral();
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            if (_isClosing)
+            {
+                e.AcceptedOperation = DataPackageOperation.None;
+                return;
+            }
+
+            var paths = ExtractStorageFilePaths(items);
+            var decision = _dropRouter.HandleDragOver(paths, pos.X, pos.Y, titleBarOffset, dpiScale: 1.0);
+            e.AcceptedOperation = decision.Accepted ? DataPackageOperation.Copy : DataPackageOperation.None;
+        }
+        catch
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private void OnDragLeave(object sender, DragEventArgs e)
+    {
+        _dropRouter.HandleDragLeave();
+    }
+
+    private async void OnDrop(object sender, DragEventArgs e)
+    {
+        if (_isClosing || !e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            _dropRouter.HandleDragLeave();
+            return;
+        }
+
+        var pos = e.GetPosition(RootGrid);
+        var titleBarOffset = CurrentTitleBarOffsetDip();
+        var deferral = e.GetDeferral();
+        ExternalDragDecision decision = new(false, null, Array.Empty<string>());
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            if (!_isClosing)
+            {
+                var paths = ExtractStorageFilePaths(items);
+                decision = _dropRouter.ResolveDrop(paths, pos.X, pos.Y, titleBarOffset, dpiScale: 1.0);
+                e.AcceptedOperation = decision.Accepted ? DataPackageOperation.Copy : DataPackageOperation.None;
+            }
+        }
+        catch
+        {
+            _dropRouter.HandleDragLeave();
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+
+        if (decision.Accepted && !_isClosing)
+        {
+            _ = _dropRouter.ExecuteDropAsync(
+                decision,
+                _services.Vault,
+                _services.Search,
+                _services.ApiHttpClient,
+                _services.EventHub);
+        }
+    }
+
+    private static List<string> ExtractStorageFilePaths(IReadOnlyList<IStorageItem> items)
+    {
+        var paths = new List<string>(items.Count);
+        foreach (var item in items)
+        {
+            if (item is StorageFile file && !string.IsNullOrWhiteSpace(file.Path))
+            {
+                paths.Add(file.Path);
+            }
+        }
+        return paths;
     }
 
     private void OnNavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
@@ -187,42 +415,29 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void EmitEvent(string eventName, object? payload)
+    internal void EmitEvent(string eventName, object? payload)
     {
-        if (_isClosing || !_isReady || WebView.CoreWebView2 is null) return;
-        var json = JsonSerializer.Serialize(new { kind = "event", @event = eventName, payload });
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_isClosing) return;
-            var core = WebView.CoreWebView2;
-            if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
-            core.PostWebMessageAsJson(json);
-        });
+        _bridge.EmitEvent(eventName, payload);
     }
 
-    private async Task SendReplyEnvelopeAsync(RpcReplyEnvelope reply)
+    private Task SendReplyEnvelopeAsync(RpcReplyEnvelope reply)
     {
-        if (_isClosing) return;
-        var json = await Task.Run(() => JsonSerializer.Serialize(reply)).ConfigureAwait(false);
-        if (_isClosing) return;
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_isClosing) return;
-            var core = WebView.CoreWebView2;
-            if (core is null || !WebViewOriginPolicy.IsTrustedAppOrigin(core.Source, AppHost)) return;
-            core.PostWebMessageAsJson(json);
-        });
+        return _bridge.SendReplyEnvelopeAsync(reply);
     }
 
     private async void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
-        if (!WebViewOriginPolicy.IsTrustedAppOrigin(args.Source, AppHost))
+        try
         {
-            return;
+            await _bridge.HandleWebMessageAsync(
+                args.Source,
+                () => args.WebMessageAsJson,
+                rawJson => _rpc.HandleMessageAsync(rawJson));
         }
-
-        var reply = await _rpc.HandleMessageAsync(args.WebMessageAsJson);
-        await SendReplyEnvelopeAsync(reply);
+        catch (Exception ex)
+        {
+            LogBridgeError("OnWebMessageReceived", ex);
+        }
     }
 
     private async void OnAssetRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
@@ -255,7 +470,7 @@ public sealed partial class MainWindow : Window
         {
             plan = await Task.Run(() =>
             {
-                using var lease = _vault.TryAcquireLease();
+                using var lease = _services.Vault.TryAcquireLease();
                 if (lease is null) return AssetRangeResponse.NotFound(originHeader);
 
                 if (isPdf)
@@ -294,7 +509,7 @@ public sealed partial class MainWindow : Window
                 }
             });
 
-            if (_isClosing)
+            if (_bridge.IsClosing)
             {
                 plan.Dispose();
                 return;
@@ -305,7 +520,7 @@ public sealed partial class MainWindow : Window
         catch
         {
             plan?.Dispose();
-            if (!_isClosing)
+            if (!_bridge.IsClosing)
             {
                 try { args.Response = NotFound(sender, originHeader); } catch { }
             }
@@ -398,7 +613,7 @@ public sealed partial class MainWindow : Window
 
     private Task<string?> ShowContextMenuAsync(double x, double y, IReadOnlyList<RpcContextMenuItem> items)
     {
-        if (items.Count == 0 || _isClosing)
+        if (items.Count == 0 || _bridge.IsClosing)
         {
             return Task.FromResult<string?>(null);
         }
@@ -406,7 +621,7 @@ public sealed partial class MainWindow : Window
         var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!DispatcherQueue.TryEnqueue(() =>
         {
-            if (_isClosing)
+            if (_bridge.IsClosing)
             {
                 tcs.TrySetResult(null);
                 return;
@@ -414,7 +629,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 var flyout = new MenuFlyout();
-                PopulateFlyoutItems(flyout.Items, items, selectedId => tcs.TrySetResult(selectedId));
+                PopulateFlyoutItems(flyout.Items, items, selectedId => tcs.TrySetResult(selectedId), ResolveDangerBrush());
                 flyout.Closed += (_, _) => tcs.TrySetResult(null);
                 flyout.ShowAt(WebView, new FlyoutShowOptions { Position = new Point(x, y) });
             }
@@ -429,10 +644,21 @@ public sealed partial class MainWindow : Window
         return tcs.Task;
     }
 
+    private static Brush ResolveDangerBrush()
+    {
+        if (Application.Current?.Resources.TryGetValue("SystemFillColorCriticalBrush", out var resource) == true
+            && resource is Brush criticalBrush)
+        {
+            return criticalBrush;
+        }
+        return new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0xC4, 0x2B, 0x1C));
+    }
+
     private static void PopulateFlyoutItems(
         IList<MenuFlyoutItemBase> target,
         IReadOnlyList<RpcContextMenuItem> items,
-        Action<string> onSelected)
+        Action<string> onSelected,
+        Brush dangerBrush)
     {
         foreach (var entry in items)
         {
@@ -449,7 +675,11 @@ public sealed partial class MainWindow : Window
                     Text = entry.Label ?? "",
                     IsEnabled = !entry.Disabled,
                 };
-                PopulateFlyoutItems(sub.Items, entry.Children, onSelected);
+                if (entry.Danger)
+                {
+                    sub.Foreground = dangerBrush;
+                }
+                PopulateFlyoutItems(sub.Items, entry.Children, onSelected, dangerBrush);
                 target.Add(sub);
                 continue;
             }
@@ -462,6 +692,7 @@ public sealed partial class MainWindow : Window
                     IsEnabled = !entry.Disabled,
                     IsChecked = true,
                 };
+                ApplyFlyoutItemMetadata(toggle, entry, dangerBrush);
                 if (!string.IsNullOrEmpty(entry.Id))
                 {
                     var id = entry.Id;
@@ -476,6 +707,7 @@ public sealed partial class MainWindow : Window
                 Text = entry.Label ?? "",
                 IsEnabled = !entry.Disabled,
             };
+            ApplyFlyoutItemMetadata(item, entry, dangerBrush);
             if (!string.IsNullOrEmpty(entry.Id))
             {
                 var id = entry.Id;
@@ -485,8 +717,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private static void ApplyFlyoutItemMetadata(MenuFlyoutItem item, RpcContextMenuItem entry, Brush dangerBrush)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.Shortcut))
+        {
+            item.KeyboardAcceleratorTextOverride = entry.Shortcut;
+        }
+        if (entry.Danger)
+        {
+            item.Foreground = dangerBrush;
+        }
+    }
+
     private static string? FindWebDist() =>
         WebViewAssetPolicy.TryFindWebDist(AppContext.BaseDirectory);
+
+    private sealed class CoreWebView2MessageTarget : IWebViewMessageTarget
+    {
+        private readonly CoreWebView2 _core;
+
+        public CoreWebView2MessageTarget(CoreWebView2 core)
+        {
+            _core = core;
+        }
+
+        public string? Source => _core.Source;
+
+        public void PostWebMessageAsJson(string messageJson) => _core.PostWebMessageAsJson(messageJson);
+    }
 
     private sealed class WinUiRpcHostAdapter : IRpcHostAdapter
     {
@@ -508,6 +766,12 @@ public sealed partial class MainWindow : Window
 
         public bool OpenLocalFile(string fullPath)
         {
+            if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+            {
+                RevealInFileManager(fullPath);
+                return false;
+            }
+
             try
             {
                 Process.Start(new ProcessStartInfo(fullPath) { UseShellExecute = true });
@@ -536,25 +800,17 @@ public sealed partial class MainWindow : Window
         {
             _window.DispatcherQueue.TryEnqueue(() =>
             {
-                var reader = new MainWindow(vaultRoot, query);
-                reader.Activate();
+                if (_window._isClosing) return;
+                _window._app.OpenReaderWindow(query);
             });
         }
 
-        public void SetWindowTitle(string title)
-        {
-            _window.DispatcherQueue.TryEnqueue(() => _window.Title = title);
-        }
+        public void SetWindowTitle(string title) => _window.UpdateWindowTitle(title);
 
-        public void CloseWindow()
-        {
-            _window.DispatcherQueue.TryEnqueue(() => _window.Close());
-        }
+        public void CloseWindow() => _window.RequestClose();
 
-        public void SetAttachmentDropTarget(string? itemKey, RpcDropTargetRect? rect)
-        {
-            // Native drag-and-drop hit-target bookkeeping is handled on Windows via WebView2 drop events.
-        }
+        public void SetAttachmentDropTarget(string? itemKey, RpcDropTargetRect? rect) =>
+            _window._dropRouter.SetAttachmentDropTarget(itemKey, rect);
 
         public void EmitEvent(string eventName, object? payload) => _window.EmitEvent(eventName, payload);
         public void SaveVaultRootConfig(string vaultDir) => VaultConfigStore.SaveVaultRoot(vaultDir);

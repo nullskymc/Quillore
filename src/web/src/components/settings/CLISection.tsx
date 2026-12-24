@@ -202,7 +202,7 @@ export function CLISection({
         {!view.pathContainsBin ? (
           <InlineBanner tone="warn">
             <p className="s-mt-0 s-mb-sm">{isWindows ? t("cliPathMissingWin") : t("cliPathMissing")}</p>
-            <CopyField value={pathHint} onError={setError} />
+            <CopyField value={pathHint} onError={setError} codeLabel={t("cliPathCommandLabel")} />
           </InlineBanner>
         ) : null}
 
@@ -229,7 +229,7 @@ export function CLISection({
               {t("bookmarkletHint")}
             </p>
             <div className="s-mt-sm">
-              <CopyField value={BOOKMARKLET_URL} onError={setError} />
+              <CopyField value={BOOKMARKLET_URL} onError={setError} codeLabel={t("bookmarkletTitle")} />
             </div>
           </div>
         </div>
