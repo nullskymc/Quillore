@@ -12,6 +12,7 @@ import {
   vaultFolderName,
   vaultName,
 } from "./library-data"
+import { pruneDeskSelection } from "./state"
 import type { Collection, LibraryDelta, LibraryItem, Note } from "./types"
 
 let librarySnapshotSeq = 0
@@ -26,6 +27,7 @@ export async function refreshLibrary(): Promise<void> {
     const snapshot = parseLibrarySnapshot(raw)
     collectionsSignal.value = snapshot.collections
     itemsSignal.value = snapshot.items
+    pruneDeskSelection(snapshot.items.map((item) => item.key))
     vaultName.value = vaultFolderName(snapshot.vaultRoot)
     libraryError.value = null
     libraryPhase.value = "ready"
@@ -35,6 +37,7 @@ export async function refreshLibrary(): Promise<void> {
     if (vaultError || !bridgeAvailable()) {
       collectionsSignal.value = []
       itemsSignal.value = []
+      pruneDeskSelection([])
       vaultName.value = ""
       libraryError.value = null
       libraryPhase.value = "unconfigured"
@@ -158,6 +161,9 @@ export function applyLibraryDelta(rawDelta: unknown): boolean {
       if (!seen.has(item.key)) inserted.push(item)
     }
     itemsSignal.value = inserted.length > 0 ? [...inserted, ...nextItems] : nextItems
+    if (removedItemSet.size > 0) {
+      pruneDeskSelection(itemsSignal.value.map((item) => item.key))
+    }
   }
 
   return true

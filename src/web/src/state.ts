@@ -2,7 +2,7 @@ import { batch, computed, signal } from "@preact/signals"
 import { bridgeAvailable, callBridge, setSyncStatusListener } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollections } from "./library"
 import type { SortBy, SortDir } from "./library"
-import { libraryPhase } from "./library-data"
+import { itemsSignal, libraryPhase } from "./library-data"
 import type { DeepLinkPayload, GoogleDriveStatus, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
 import {
   COMPANION_WIDTH_DEFAULT,
@@ -247,6 +247,23 @@ export const deskYearFilter = signal<number | null>(null)
 export const selectedItemKeys = signal<string[]>([])
 const lastClickedItemKey = signal<string | null>(null)
 
+export const visibleSelectedItemKeys = computed<string[]>(() => {
+  const selected = selectedItemKeys.value
+  if (selected.length === 0) return []
+  const visibleSet = new Set(deskOrderedKeys.value)
+  if (visibleSet.size === 0) return []
+  const existingSet = new Set(itemsSignal.value.map((item) => item.key))
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const key of selected) {
+    if (!seen.has(key) && visibleSet.has(key) && existingSet.has(key)) {
+      seen.add(key)
+      result.push(key)
+    }
+  }
+  return result
+})
+
 export function setDeskDrawerMode(narrow: boolean): void {
   if (deskDrawerMode.value === narrow) return
   deskDrawerMode.value = narrow
@@ -307,6 +324,21 @@ export function setGroupBy(next: GroupByMode): void {
 
 export function clearDeskSelection(): void {
   if (selectedItemKeys.value.length > 0) selectedItemKeys.value = []
+  if (lastClickedItemKey.value !== null) lastClickedItemKey.value = null
+}
+
+export function pruneDeskSelection(allowedKeys: Iterable<string>): void {
+  const allowed = allowedKeys instanceof Set ? allowedKeys : new Set(allowedKeys)
+  const current = selectedItemKeys.value
+  if (current.length > 0) {
+    const next = current.filter((key) => allowed.has(key))
+    if (next.length !== current.length) {
+      selectedItemKeys.value = next
+    }
+  }
+  if (lastClickedItemKey.value !== null && !allowed.has(lastClickedItemKey.value)) {
+    lastClickedItemKey.value = null
+  }
 }
 
 export function setSingleDeskSelection(itemKey: string): void {
@@ -553,6 +585,7 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
     batch(() => {
       commandPaletteOpen.value = false
       focusMode.value = false
+      clearDeskSelection()
       if (payload.collection) selectedCollectionKey.value = payload.collection
       if (payload.tag) selectedTags.value = [payload.tag]
       if (payload.mode) searchMode.value = payload.mode
