@@ -630,7 +630,7 @@ public enum BlobMetadataSync {
         if outcome.counts.total > 0 {
             _ = try VaultProjector(vaultRoot: vaultRoot).project(
                 store: library,
-                itemKeys: outcome.affectedItemKeys.isEmpty ? nil : outcome.affectedItemKeys
+                itemKeys: outcome.affectedItemKeys
             )
         }
 

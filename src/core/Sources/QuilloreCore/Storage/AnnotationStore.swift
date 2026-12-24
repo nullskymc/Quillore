@@ -569,7 +569,11 @@ public struct AnnotationStore: Sendable {
     }
 
     private func project(itemKey: String) throws {
-        _ = try VaultProjector(vaultRoot: library.vaultRoot).project(store: library, itemKeys: [itemKey])
+        _ = try VaultProjector(vaultRoot: library.vaultRoot).project(
+            store: library,
+            itemKeys: [itemKey],
+            reconcileSymlinks: false
+        )
         notifier.vaultDidChange()
     }
 
