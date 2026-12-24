@@ -7,7 +7,13 @@ import {
   type AnchoredSide,
   type ElementRefLike,
 } from "./anchored-position"
-import { modalStack } from "./modal-focus"
+import {
+  canFocusElement,
+  getFocusableElements,
+  modalStack,
+  type ModalDocumentLike,
+  type ModalElementLike,
+} from "./modal-focus"
 import { restorePopoverFocus } from "./popover-focus"
 
 export interface AnchoredPopoverProps {
@@ -51,6 +57,60 @@ function matchesAnySelector(target: EventTarget | null, selectors: ReadonlyArray
   return false
 }
 
+function resolveTriggerElement(
+  trigger: HTMLElement | null | undefined,
+  anchor: HTMLElement | null | undefined,
+  recorded: HTMLElement | null | undefined,
+): HTMLElement | null {
+  const candidates = [trigger, anchor, recorded]
+  for (const el of candidates) {
+    if (el && typeof el.focus === "function" && el.isConnected !== false) {
+      return el
+    }
+  }
+  return null
+}
+
+function findNextFocusableAfterTrigger(
+  triggerEl: HTMLElement,
+  popoverEl: HTMLElement,
+  doc: ModalDocumentLike | null,
+): ModalElementLike | null {
+  const docRoot =
+    typeof document !== "undefined"
+      ? ((document.body ?? document.documentElement) as unknown as ModalElementLike | null)
+      : null
+  if (!docRoot || typeof docRoot.querySelectorAll !== "function") return null
+
+  const allFocusables = getFocusableElements(docRoot, doc)
+  const triggerLike = triggerEl as unknown as ModalElementLike
+  const triggerIdx = allFocusables.indexOf(triggerLike)
+
+  if (triggerIdx >= 0) {
+    for (let i = triggerIdx + 1; i < allFocusables.length; i += 1) {
+      const candidate = allFocusables[i]
+      const candidateNode = candidate as unknown as Node
+      if (!popoverEl.contains(candidateNode) && !triggerEl.contains(candidateNode)) {
+        return candidate
+      }
+    }
+    return null
+  }
+
+  if (typeof triggerEl.compareDocumentPosition === "function") {
+    const DOCUMENT_POSITION_FOLLOWING = 4
+    for (const candidate of allFocusables) {
+      const candidateNode = candidate as unknown as Node
+      if (popoverEl.contains(candidateNode) || triggerEl.contains(candidateNode)) continue
+      if ((triggerEl.compareDocumentPosition(candidateNode) & DOCUMENT_POSITION_FOLLOWING) !== 0) {
+        return candidate
+      }
+    }
+  }
+
+  return null
+}
+
 export function AnchoredPopover({
   open,
   onClose,
@@ -81,7 +141,7 @@ export function AnchoredPopover({
 
   const wasOpenRef = useRef(false)
   const focusedOnOpenRef = useRef(false)
-  const dismissReasonRef = useRef<"none" | "escape" | "outside">("none")
+  const dismissReasonRef = useRef<"none" | "escape" | "outside" | "tab-exit">("none")
   const recordedTriggerRef = useRef<HTMLElement | null>(null)
 
   const position = useAnchoredPosition({
@@ -107,7 +167,7 @@ export function AnchoredPopover({
       const reason = dismissReasonRef.current
       dismissReasonRef.current = "none"
       focusedOnOpenRef.current = false
-      if (restoreFocusOnClose && reason !== "outside") {
+      if (restoreFocusOnClose && reason !== "outside" && reason !== "tab-exit") {
         restorePopoverFocus({
           trigger: triggerRef?.current ?? anchorRef.current,
           fallback: recordedTriggerRef.current,
@@ -121,9 +181,23 @@ export function AnchoredPopover({
 
   useLayoutEffect(() => {
     if (!open || !position || focusedOnOpenRef.current) return
+    const popoverEl = popoverRef.current
+    if (!popoverEl) return
     focusedOnOpenRef.current = true
-    if (initialFocusRef?.current && typeof initialFocusRef.current.focus === "function") {
-      initialFocusRef.current.focus()
+    const doc = typeof document !== "undefined" ? (document as unknown as ModalDocumentLike) : null
+    const popoverLike = popoverEl as unknown as ModalElementLike
+    const explicit = initialFocusRef?.current as unknown as ModalElementLike | null | undefined
+    if (canFocusElement(explicit, popoverLike, doc)) {
+      explicit.focus()
+      return
+    }
+    const focusables = getFocusableElements(popoverLike, doc)
+    if (focusables.length > 0) {
+      focusables[0].focus()
+      return
+    }
+    if (typeof popoverEl.focus === "function") {
+      popoverEl.focus()
     }
   }, [open, position, initialFocusRef])
 
@@ -153,12 +227,56 @@ export function AnchoredPopover({
     // before window-level bubble listeners in app.tsx clear desk selection.
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented) return
-      if (event.key !== "Escape") return
       if (modalStack.getStackSize() > 0) return
-      event.preventDefault()
-      event.stopPropagation()
-      dismissReasonRef.current = "escape"
-      onCloseRef.current()
+
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        dismissReasonRef.current = "escape"
+        onCloseRef.current()
+        return
+      }
+
+      if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) return
+
+      const popoverEl = popoverRef.current
+      if (!popoverEl) return
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !popoverEl.contains(active)) return
+
+      const doc = document as unknown as ModalDocumentLike
+      const popoverLike = popoverEl as unknown as ModalElementLike
+      const focusables = getFocusableElements(popoverLike, doc)
+      const first = focusables[0] ?? null
+      const last = focusables.length > 0 ? focusables[focusables.length - 1] : null
+
+      if (event.shiftKey) {
+        if (!first || active === popoverEl || active === (first as unknown as HTMLElement)) {
+          event.preventDefault()
+          event.stopPropagation()
+          const triggerEl = resolveTriggerElement(triggerRef?.current, anchorRef.current, recordedTriggerRef.current)
+          dismissReasonRef.current = "tab-exit"
+          if (triggerEl) {
+            triggerEl.focus()
+          }
+          onCloseRef.current()
+        }
+        return
+      }
+
+      if (!last || active === (last as unknown as HTMLElement)) {
+        event.preventDefault()
+        event.stopPropagation()
+        const triggerEl = resolveTriggerElement(triggerRef?.current, anchorRef.current, recordedTriggerRef.current)
+        const nextEl = triggerEl ? findNextFocusableAfterTrigger(triggerEl, popoverEl, doc) : null
+        dismissReasonRef.current = "tab-exit"
+        if (nextEl) {
+          nextEl.focus()
+        } else if (triggerEl) {
+          triggerEl.focus()
+        }
+        onCloseRef.current()
+      }
     }
 
     document.addEventListener("pointerdown", handlePointerDown, true)
@@ -194,6 +312,7 @@ export function AnchoredPopover({
       role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
+      tabIndex={-1}
       data-side={position?.side ?? side}
       style={style}
     >

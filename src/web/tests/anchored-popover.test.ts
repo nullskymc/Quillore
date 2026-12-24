@@ -90,8 +90,33 @@ class MiniElement extends MiniNode {
     return this.parentNode
   }
 
-  querySelectorAll(_selector: string): MiniElement[] {
-    return []
+  querySelectorAll(selector: string): MiniElement[] {
+    const results: MiniElement[] = []
+    const isFocusableQuery = selector.includes("button:not([disabled])")
+    const walk = (node: MiniElement) => {
+      for (const child of node.childNodes) {
+        if (!(child instanceof MiniElement)) continue
+        if (isFocusableQuery && child.matchesFocusableSelector()) {
+          results.push(child)
+        }
+        walk(child)
+      }
+    }
+    walk(this)
+    return results
+  }
+
+  private matchesFocusableSelector(): boolean {
+    const tag = this.localName
+    const isDisabled = this.disabled || this.hasAttribute("disabled")
+    if ((tag === "a" || tag === "area") && this.hasAttribute("href")) return true
+    if (tag === "button" && !isDisabled) return true
+    if (tag === "input" && !isDisabled && this.getAttribute("type") !== "hidden") return true
+    if ((tag === "select" || tag === "textarea") && !isDisabled) return true
+    if (tag === "iframe" || tag === "object" || tag === "embed") return true
+    if (this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false") return true
+    if (this.hasAttribute("tabindex") || this.tabIndex < 0) return true
+    return false
   }
 
   getBoundingClientRect() {
@@ -170,22 +195,35 @@ class MiniElement extends MiniNode {
 
   focus(): void {
     this.focusCount += 1
+    const doc = (globalThis as { document?: { activeElement?: unknown } }).document
+    if (doc) {
+      doc.activeElement = this
+    }
   }
 }
 
 interface MiniEnv {
+  body: MiniElement
   root: MiniElement
+  doc: { activeElement: MiniElement | null; body: MiniElement }
   dispatchBubbleKeyDown: (target: MiniElement, event: ReturnType<typeof makeKeyEvent>["event"]) => void
   dispatchCapturePointerDown: (target: MiniElement) => void
   windowEscapeCalls: () => number
 }
 
-function makeKeyEvent(key: string, opts: { isComposing?: boolean } = {}) {
+function makeKeyEvent(
+  key: string,
+  opts: { isComposing?: boolean; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean } = {},
+) {
   let defaultPrevented = false
   let propagationStopped = false
   const event = {
     key,
     isComposing: Boolean(opts.isComposing),
+    shiftKey: Boolean(opts.shiftKey),
+    ctrlKey: Boolean(opts.ctrlKey),
+    metaKey: Boolean(opts.metaKey),
+    altKey: Boolean(opts.altKey),
     get defaultPrevented() {
       return defaultPrevented
     },
@@ -224,8 +262,14 @@ async function withMiniDom<T>(fn: (env: MiniEnv) => T | Promise<T>): Promise<T> 
     }
   }
 
+  const body = new MiniElement("body")
+  const root = new MiniElement("div")
+  body.appendChild(root)
+
   const miniDoc = {
     activeElement: null as MiniElement | null,
+    body,
+    documentElement: body,
     createElement: (tag: string) => new MiniElement(tag),
     createElementNS: (_ns: string, tag: string) => new MiniElement(tag),
     createTextNode: (text: string) => new MiniText(text),
@@ -263,7 +307,6 @@ async function withMiniDom<T>(fn: (env: MiniEnv) => T | Promise<T>): Promise<T> 
 
   g.document = miniDoc
   g.window = miniWin
-  const root = new MiniElement("div")
 
   const dispatchBubbleKeyDown = (target: MiniElement, event: ReturnType<typeof makeKeyEvent>["event"]) => {
     let stopped = false
@@ -314,7 +357,9 @@ async function withMiniDom<T>(fn: (env: MiniEnv) => T | Promise<T>): Promise<T> 
 
   try {
     return await fn({
+      body,
       root,
+      doc: miniDoc,
       dispatchBubbleKeyDown,
       dispatchCapturePointerDown,
       windowEscapeCalls: () => windowEscapeCount,
@@ -658,5 +703,315 @@ test("DisclosureButton forwards ref to the underlying button element", async () 
     assert.equal(el.tagName, "BUTTON")
     assert.equal(el.getAttribute("aria-expanded"), "false")
     assert.equal(el.getAttribute("aria-controls"), "ingest-queue-drawer")
+  })
+})
+
+test("AnchoredPopover automatically focuses first focusable descendant when initialFocusRef is omitted", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+    const closeBtnRef = createRef<HTMLButtonElement>()
+    const openBtnRef = createRef<HTMLButtonElement>()
+
+    render(
+      h(
+        AnchoredPopover,
+        {
+          open: true,
+          onClose: () => {},
+          anchorRef: triggerRef,
+          triggerRef,
+          id: "ingest-queue-drawer",
+          role: "region",
+          ariaLabel: "Ingest queue",
+        },
+        h("div", null, h("button", { ref: closeBtnRef, type: "button" }, "Close"), h("button", { ref: openBtnRef, type: "button" }, "Open")),
+      ),
+      env.root as unknown as Element,
+    )
+    await flushEffects()
+
+    const closeBtn = closeBtnRef.current as unknown as MiniElement
+    const openBtn = openBtnRef.current as unknown as MiniElement
+    assert.ok(closeBtn)
+    assert.ok(openBtn)
+    assert.equal(closeBtn.focusCount, 1)
+    assert.equal(openBtn.focusCount, 0)
+    assert.equal(env.doc.activeElement, closeBtn)
+  })
+})
+
+test("AnchoredPopover falls back to focusing popover container with tabIndex=-1 when no focusable child exists", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+
+    render(
+      h(
+        AnchoredPopover,
+        {
+          open: true,
+          onClose: () => {},
+          anchorRef: triggerRef,
+          triggerRef,
+          className: "empty-popover",
+        },
+        h("p", null, "No interactive controls"),
+      ),
+      env.root as unknown as Element,
+    )
+    await flushEffects()
+
+    const popoverEl = env.body.children.find((el) => el.className === "empty-popover")
+    assert.ok(popoverEl)
+    assert.equal(popoverEl.tabIndex, -1)
+    assert.equal(popoverEl.focusCount, 1)
+    assert.equal(env.doc.activeElement, popoverEl)
+  })
+})
+
+test("AnchoredPopover forward Tab from last control closes popover, focuses next control after trigger, and suppresses close-effect restore", async () => {
+  await withMiniDom(async (env) => {
+    const beforeBtn = new MiniElement("button")
+    const trigger = new MiniElement("button")
+    const afterBtn = new MiniElement("button")
+    const host = new MiniElement("div")
+    env.root.appendChild(beforeBtn)
+    env.root.appendChild(trigger)
+    env.root.appendChild(host)
+    env.root.appendChild(afterBtn)
+
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+    const firstRef = createRef<HTMLInputElement>()
+    const lastRef = createRef<HTMLButtonElement>()
+    let open = true
+    let closeCount = 0
+
+    const renderPopover = () => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {
+              closeCount += 1
+              open = false
+            },
+            anchorRef: triggerRef,
+            triggerRef,
+            initialFocusRef: firstRef,
+            className: "tag-popover",
+          },
+          h("input", { ref: firstRef }),
+          h("button", { ref: lastRef, type: "button" }, "Last"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    renderPopover()
+    await flushEffects()
+
+    const firstEl = firstRef.current as unknown as MiniElement
+    const lastEl = lastRef.current as unknown as MiniElement
+    assert.equal(env.doc.activeElement, firstEl)
+
+    // Mid-popover Tab on first control is not intercepted
+    const midTab = makeKeyEvent("Tab")
+    env.dispatchBubbleKeyDown(firstEl, midTab.event)
+    assert.equal(midTab.defaultPrevented, false)
+    assert.equal(open, true)
+    assert.equal(closeCount, 0)
+
+    // Move focus to last control and press Tab -> exits to afterBtn, skipping portaled popover
+    lastEl.focus()
+    const exitTab = makeKeyEvent("Tab")
+    env.dispatchBubbleKeyDown(lastEl, exitTab.event)
+    assert.equal(exitTab.defaultPrevented, true)
+    assert.equal(closeCount, 1)
+    assert.equal(open, false)
+    assert.equal(env.doc.activeElement, afterBtn)
+    assert.equal(afterBtn.focusCount, 1)
+
+    // Commit closed state: close effect must NOT snap focus back to trigger
+    renderPopover()
+    await flushEffects()
+    assert.equal(env.doc.activeElement, afterBtn)
+    assert.equal(trigger.focusCount, 0)
+  })
+})
+
+test("AnchoredPopover forward Tab falls back to trigger when no focusable element follows trigger", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    const host = new MiniElement("div")
+    env.root.appendChild(trigger)
+    env.root.appendChild(host)
+
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+    const onlyBtnRef = createRef<HTMLButtonElement>()
+    let open = true
+    let closeCount = 0
+
+    const renderPopover = () => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {
+              closeCount += 1
+              open = false
+            },
+            anchorRef: triggerRef,
+            triggerRef,
+          },
+          h("button", { ref: onlyBtnRef, type: "button" }, "Only"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    renderPopover()
+    await flushEffects()
+
+    const onlyBtn = onlyBtnRef.current as unknown as MiniElement
+    assert.equal(env.doc.activeElement, onlyBtn)
+
+    const tab = makeKeyEvent("Tab")
+    env.dispatchBubbleKeyDown(onlyBtn, tab.event)
+    assert.equal(tab.defaultPrevented, true)
+    assert.equal(closeCount, 1)
+    assert.equal(open, false)
+    assert.equal(env.doc.activeElement, trigger)
+    assert.equal(trigger.focusCount, 1)
+
+    renderPopover()
+    await flushEffects()
+    assert.equal(env.doc.activeElement, trigger)
+    assert.equal(trigger.focusCount, 1)
+  })
+})
+
+test("AnchoredPopover backward Shift+Tab from first control or empty container closes popover and returns focus to trigger", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    const host = new MiniElement("div")
+    env.root.appendChild(trigger)
+    env.root.appendChild(host)
+
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+    const firstRef = createRef<HTMLInputElement>()
+    const lastRef = createRef<HTMLButtonElement>()
+    let open = true
+    let closeCount = 0
+
+    const renderPopover = () => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {
+              closeCount += 1
+              open = false
+            },
+            anchorRef: triggerRef,
+            triggerRef,
+            initialFocusRef: firstRef,
+          },
+          h("input", { ref: firstRef }),
+          h("button", { ref: lastRef, type: "button" }, "Last"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    renderPopover()
+    await flushEffects()
+
+    const firstEl = firstRef.current as unknown as MiniElement
+    const lastEl = lastRef.current as unknown as MiniElement
+
+    // Shift+Tab from last control is not intercepted
+    lastEl.focus()
+    const midShiftTab = makeKeyEvent("Tab", { shiftKey: true })
+    env.dispatchBubbleKeyDown(lastEl, midShiftTab.event)
+    assert.equal(midShiftTab.defaultPrevented, false)
+    assert.equal(open, true)
+    assert.equal(closeCount, 0)
+
+    // Shift+Tab from first control closes and returns focus to trigger
+    firstEl.focus()
+    const exitShiftTab = makeKeyEvent("Tab", { shiftKey: true })
+    env.dispatchBubbleKeyDown(firstEl, exitShiftTab.event)
+    assert.equal(exitShiftTab.defaultPrevented, true)
+    assert.equal(closeCount, 1)
+    assert.equal(open, false)
+    assert.equal(env.doc.activeElement, trigger)
+    assert.equal(trigger.focusCount, 1)
+
+    renderPopover()
+    await flushEffects()
+    assert.equal(env.doc.activeElement, trigger)
+    assert.equal(trigger.focusCount, 1)
+  })
+})
+
+test("AnchoredPopover ignores Tab and Shift+Tab while a modal is active in modalStack", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    const afterBtn = new MiniElement("button")
+    const host = new MiniElement("div")
+    env.root.appendChild(trigger)
+    env.root.appendChild(host)
+    env.root.appendChild(afterBtn)
+
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+    const onlyBtnRef = createRef<HTMLButtonElement>()
+    const modalRoot = new MiniElement("div")
+    const modalDialog = new MiniElement("div")
+    modalRoot.appendChild(modalDialog)
+
+    let closeCount = 0
+    render(
+      h(
+        AnchoredPopover,
+        {
+          open: true,
+          onClose: () => {
+            closeCount += 1
+          },
+          anchorRef: triggerRef,
+          triggerRef,
+        },
+        h("button", { ref: onlyBtnRef, type: "button" }, "Tag"),
+      ),
+      host as unknown as Element,
+    )
+    await flushEffects()
+
+    const onlyBtn = onlyBtnRef.current as unknown as MiniElement
+    onlyBtn.focus()
+
+    const handle = modalStack.register({
+      rootEl: modalRoot as unknown as Parameters<typeof modalStack.register>[0]["rootEl"],
+      dialogEl: modalDialog as unknown as Parameters<typeof modalStack.register>[0]["dialogEl"],
+      onClose: () => {},
+    })
+    try {
+      onlyBtn.focus()
+      const fwdTab = makeKeyEvent("Tab")
+      env.dispatchBubbleKeyDown(onlyBtn, fwdTab.event)
+      const backTab = makeKeyEvent("Tab", { shiftKey: true })
+      env.dispatchBubbleKeyDown(onlyBtn, backTab.event)
+      assert.equal(fwdTab.defaultPrevented, false)
+      assert.equal(backTab.defaultPrevented, false)
+      assert.equal(closeCount, 0)
+      assert.equal(afterBtn.focusCount, 0)
+      assert.equal(trigger.focusCount, 0)
+    } finally {
+      handle.unregister()
+    }
   })
 })
