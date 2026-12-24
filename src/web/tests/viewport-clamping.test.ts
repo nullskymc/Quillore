@@ -7,6 +7,7 @@ import {
   COMPANION_WIDTH_MAX,
   COMPANION_WIDTH_MIN,
   DESK_INSPECTOR_DRAWER_BREAKPOINT,
+  NARROW_STACKED_BREAKPOINT,
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
   clampCompanionWidth,
@@ -15,16 +16,22 @@ import {
   isDeskDrawerViewport,
 } from "../src/lib/viewport.ts"
 
-test("viewport drawer breakpoints match 1060px (desk) and 900px (companion)", () => {
+test("viewport drawer breakpoints are exclusive with 640px stacked reflow: (640, 1060] desk and (640, 900] companion", () => {
+  assert.equal(NARROW_STACKED_BREAKPOINT, 640)
+
   assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT), true)
   assert.equal(isDeskDrawerViewport(800), true)
-  assert.equal(isDeskDrawerViewport(640), true)
+  assert.equal(isDeskDrawerViewport(NARROW_STACKED_BREAKPOINT + 1), true)
+  assert.equal(isDeskDrawerViewport(NARROW_STACKED_BREAKPOINT), false)
+  assert.equal(isDeskDrawerViewport(500), false)
   assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT + 1), false)
   assert.equal(isDeskDrawerViewport(1400), false)
 
   assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT), true)
   assert.equal(isCompanionDrawerViewport(720), true)
-  assert.equal(isCompanionDrawerViewport(640), true)
+  assert.equal(isCompanionDrawerViewport(NARROW_STACKED_BREAKPOINT + 1), true)
+  assert.equal(isCompanionDrawerViewport(NARROW_STACKED_BREAKPOINT), false)
+  assert.equal(isCompanionDrawerViewport(500), false)
   assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT + 1), false)
   assert.equal(isCompanionDrawerViewport(1280), false)
 })
@@ -128,17 +135,88 @@ test("narrow drawer toggles and transitions do not overwrite persisted localStor
   state.setCompanionDrawerMode(true)
   assert.equal(state.companionDrawerMode.value, true)
   assert.equal(state.companionDrawerOpen.value, false)
+  assert.equal(state.isCompanionDrawerOpen(), false)
   assert.equal(state.isCompanionVisible(), false)
   state.toggleCompanionPane()
   assert.equal(state.companionDrawerOpen.value, true)
+  assert.equal(state.isCompanionDrawerOpen(), true)
   assert.equal(state.isCompanionVisible(), true)
   state.setCompanionOpen(false)
   assert.equal(state.companionDrawerOpen.value, false)
+  assert.equal(state.isCompanionDrawerOpen(), false)
   assert.equal(storage.get("quillore.companionOpen"), "true")
   assert.equal(storage.get("quillore.companionWidth"), "960")
 
   // Return to wide reader -> persisted companion open and width restored
   state.setCompanionDrawerMode(false)
+  assert.equal(state.isCompanionDrawerOpen(), false)
   assert.equal(state.isCompanionVisible(), true)
   assert.equal(state.companionWidth.value, 960)
+})
+
+test("handleDeskItemClick opens Studio at narrow drawer viewports when drawer is closed and previews when open", async () => {
+  const openedUrls: string[] = []
+  ;(globalThis as Record<string, unknown>).window = {
+    innerWidth: 900,
+    localStorage: globalThis.localStorage,
+    location: { pathname: "/" },
+    open: (url: string) => {
+      openedUrls.push(url)
+      return null
+    },
+    setTimeout,
+    clearTimeout,
+    confirm: () => true,
+  }
+
+  const state = await import("../src/state.ts")
+  const { handleDeskItemClick } = await import("../src/components/DigestCardGrid.tsx")
+
+  const paper = {
+    key: "PAPER001",
+    title: "Test Paper",
+    kind: "journalArticle",
+    authors: [],
+    year: 2026,
+    venue: "NeurIPS",
+    abstract: "",
+    tags: [],
+    collections: [],
+    attachments: [],
+    notes: [],
+    dateAdded: "2026-01-01T00:00:00Z",
+    dateModified: "2026-01-01T00:00:00Z",
+  }
+
+  const fakeEvent = {
+    target: { closest: () => null },
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    preventDefault() {},
+  } as unknown as MouseEvent
+
+  // Narrow drawer mode (641-1060px): persisted deskInspectorOpen is true, but drawer is closed.
+  state.deskInspectorOpen.value = true
+  state.setDeskDrawerMode(true)
+  state.setDeskDrawerOpen(false)
+  state.deskActiveKey.value = null
+  assert.equal(state.isDeskInspectorVisible(), false)
+
+  handleDeskItemClick(fakeEvent, paper as never, false, [paper.key])
+  // Should open Studio instead of only setting deskActiveKey.
+  assert.equal(openedUrls.length, 1)
+  assert.match(openedUrls[0], /item=PAPER001/)
+
+  // When the inspector drawer IS open, clicking selects the paper in the inspector instead of opening Studio.
+  openedUrls.length = 0
+  state.setDeskDrawerOpen(true)
+  assert.equal(state.isDeskInspectorVisible(), true)
+  handleDeskItemClick(fakeEvent, paper as never, false, [paper.key])
+  assert.equal(state.deskActiveKey.value, "PAPER001")
+  assert.equal(openedUrls.length, 0)
+
+  // Clean up drawer state
+  state.setDeskDrawerOpen(false)
+  state.setDeskDrawerMode(false)
 })

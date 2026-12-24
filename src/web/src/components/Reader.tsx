@@ -50,6 +50,7 @@ import {
 } from "./Icons"
 import { PdfView } from "./PdfView"
 import { PaneErrorBoundary } from "./PaneErrorBoundary"
+import { SlideOverDrawer } from "./SlideOverDrawer"
 
 function NoPdfStudioStage({ item }: { item: LibraryItem }) {
   return (
@@ -651,18 +652,38 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             }}
           />
         ) : null}
-        {item && companion && isCompanionDrawer ? (
-          <div
-            className="drawer-backdrop companion-drawer-backdrop"
-            aria-hidden="true"
-            onClick={() => setCompanionOpen(false)}
-          />
-        ) : null}
-        {item ? (
+        {item && isCompanionDrawer ? (
+          <SlideOverDrawer
+            open={companion}
+            onClose={() => setCompanionOpen(false)}
+            backdropClassName="companion-drawer-backdrop"
+            panelClassName="companion-pane is-drawer"
+            panelStyle={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
+            ariaLabel={t("companionToggle")}
+          >
+            <PaneErrorBoundary
+              key={item.key}
+              paneName="CompanionPane"
+              onDismiss={() => setCompanionOpen(false)}
+            >
+              <CompanionPane
+                item={item}
+                attachmentKey={activePdf?.key ?? null}
+                currentPage={pdfReady ? pdfState.currentPage : null}
+                width={isNarrowViewport ? null : effectiveCompanionWidth}
+                open={companion}
+                isDrawer
+                onClose={() => setCompanionOpen(false)}
+                onJumpPage={jumpPage}
+                onFocusAnnotation={focusAnnotation}
+              />
+            </PaneErrorBoundary>
+          </SlideOverDrawer>
+        ) : item ? (
           <PaneErrorBoundary
             key={item.key}
             paneName="CompanionPane"
-            className={isCompanionDrawer ? "companion-pane is-drawer" : "companion-pane"}
+            className="companion-pane"
             style={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
           >
             <CompanionPane
@@ -671,7 +692,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               currentPage={pdfReady ? pdfState.currentPage : null}
               width={isNarrowViewport ? null : effectiveCompanionWidth}
               open={companion}
-              isDrawer={isCompanionDrawer}
               onClose={() => setCompanionOpen(false)}
               onJumpPage={jumpPage}
               onFocusAnnotation={focusAnnotation}

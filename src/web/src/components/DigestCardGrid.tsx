@@ -35,9 +35,9 @@ import {
   browseScrollTop,
   clearDeskSelection,
   deskActiveKey,
-  deskInspectorOpen,
   enterStudio,
   hasDeskSelection,
+  isDeskInspectorVisible,
   openSearchHit,
   rangeSelectDesk,
   selectedItemKeySet,
@@ -245,7 +245,7 @@ function openPaperOrHit(item: LibraryItem, hit?: SearchHit, pageOverride?: numbe
   enterStudio(item.key)
 }
 
-function handleDeskItemClick(
+export function handleDeskItemClick(
   event: MouseEvent,
   item: LibraryItem,
   anySelected: boolean,
@@ -264,7 +264,7 @@ function handleDeskItemClick(
     rangeSelectDesk(item.key, orderedKeys)
     return
   }
-  if (deskInspectorOpen.value) {
+  if (isDeskInspectorVisible()) {
     if (anySelected) clearDeskSelection()
     deskActiveKey.value = item.key
     return
@@ -332,7 +332,7 @@ const PaperRow = memo(function PaperRow({
   const focusedSig = useMemo(
     () =>
       computed(() => {
-        if (!deskInspectorOpen.value) return false
+        if (!isDeskInspectorVisible()) return false
         if (activeKeyOverride !== undefined) return activeKeyOverride === item.key
         const active = deskActiveKey.value
         const resolved = active && (!itemByKey || itemByKey.has(active)) ? active : (firstItemKey ?? null)
@@ -953,7 +953,7 @@ const MinimalCard = memo(function MinimalCard({
   const focusedSig = useMemo(
     () =>
       computed(() => {
-        if (!deskInspectorOpen.value) return false
+        if (!isDeskInspectorVisible()) return false
         if (activeKeyOverride !== undefined) return activeKeyOverride === item.key
         const active = deskActiveKey.value
         const resolved = active && (!itemByKey || itemByKey.has(active)) ? active : (firstItemKey ?? null)

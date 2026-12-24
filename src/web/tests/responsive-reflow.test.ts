@@ -10,7 +10,11 @@ const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"
 const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
 const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
 const readerTsx = readFileSync(resolve(WEB_SRC, "components/Reader.tsx"), "utf8")
+const deskInspectorTsx = readFileSync(resolve(WEB_SRC, "components/DeskInspector.tsx"), "utf8")
 const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane.tsx"), "utf8")
+const digestCardGridTsx = readFileSync(resolve(WEB_SRC, "components/DigestCardGrid.tsx"), "utf8")
+const pdfViewTsx = readFileSync(resolve(WEB_SRC, "components/PdfView.tsx"), "utf8")
+const slideOverDrawerTsx = readFileSync(resolve(WEB_SRC, "components/SlideOverDrawer.tsx"), "utf8")
 
 function extractBlock(css: string, startMarker: string): string {
   const idx = css.indexOf(startMarker)
@@ -56,9 +60,11 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(deskInspectorResizer, /display:\s*none/)
 
   const deskInspector = extractBlock(narrowBlock, ".desk-inspector {")
+  assert.match(deskInspector, /position:\s*static/)
   assert.match(deskInspector, /width:\s*100%/)
   assert.match(deskInspector, /min-width:\s*0/)
   assert.match(deskInspector, /max-width:\s*100%/)
+  assert.match(deskInspector, /box-shadow:\s*none/)
 
   const studioTopbar = extractBlock(narrowBlock, ".studio-topbar {")
   assert.match(studioTopbar, /flex-wrap:\s*wrap/)
@@ -70,9 +76,18 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(companionResizer, /display:\s*none/)
 
   const companionPane = extractBlock(narrowBlock, ".companion-pane {")
+  assert.match(companionPane, /position:\s*static/)
   assert.match(companionPane, /width:\s*100%/)
   assert.match(companionPane, /min-width:\s*0/)
   assert.match(companionPane, /max-width:\s*100%/)
+  assert.match(companionPane, /box-shadow:\s*none/)
+})
+
+test("styles.css scopes 1060px desk drawer media query to (min-width: 641px) and (max-width: 1060px)", () => {
+  assert.doesNotMatch(stylesCss, /@media\s*\(max-width:\s*1060px\)/)
+  const drawerBand = extractBlock(stylesCss, "@media (min-width: 641px) and (max-width: 1060px)")
+  assert.match(drawerBand, /\.desk-inspector\s*\{[\s\S]*?position:\s*absolute/)
+  assert.match(drawerBand, /\.desk-inspector-resizer\s*\{[\s\S]*?display:\s*none/)
 })
 
 test("settings.css stacks settings modal into a single column with wrapping nav and headers below 640px", () => {
@@ -120,4 +135,36 @@ test("layout components suppress inline width overrides on narrow viewports", ()
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.match(companionPaneTsx, /style=\{width\s*!=\s*null\s*\?\s*\{\s*width:\s*`\$\{width\}px`\s*\}\s*:\s*undefined\}/)
+})
+
+test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDeskInspectorVisible, and PdfView occludes on companion drawer", () => {
+  // SlideOverDrawer uses useModalFocus and handleBackdropMouseDown
+  assert.match(slideOverDrawerTsx, /useModalFocus\(/)
+  assert.match(slideOverDrawerTsx, /handleBackdropMouseDown\(/)
+  assert.match(slideOverDrawerTsx, /role="dialog"/)
+  assert.match(slideOverDrawerTsx, /aria-modal="true"/)
+
+  // TopicDesk and Reader route drawers through SlideOverDrawer
+  assert.match(topicDeskTsx, /<SlideOverDrawer[\s\S]*?panelClassName="desk-inspector is-drawer"/)
+  assert.match(readerTsx, /<SlideOverDrawer[\s\S]*?panelClassName="companion-pane is-drawer"/)
+
+  // Docked/stacked DeskInspector and CompanionPane omit dialog ARIA attributes
+  assert.doesNotMatch(deskInspectorTsx, /role="dialog"|role=\{/)
+  assert.doesNotMatch(deskInspectorTsx, /aria-modal=/)
+  assert.doesNotMatch(companionPaneTsx, /role="dialog"|role=\{/)
+  assert.doesNotMatch(companionPaneTsx, /aria-modal=/)
+
+  // app.tsx delegates drawer Escape dismissal to modalStack
+  assert.doesNotMatch(appTsx, /companionDrawerMode\.value\s*&&\s*companionDrawerOpen\.value/)
+  assert.doesNotMatch(appTsx, /deskDrawerMode\.value\s*&&\s*deskDrawerOpen\.value/)
+
+  // DigestCardGrid uses isDeskInspectorVisible() instead of raw deskInspectorOpen.value
+  assert.doesNotMatch(digestCardGridTsx, /\bdeskInspectorOpen\b/)
+  assert.match(digestCardGridTsx, /isDeskInspectorVisible\(\)/)
+
+  // PdfView occludes native PDF view when companion drawer is open and tracks isCompanionVisible()
+  assert.match(pdfViewTsx, /isCompanionDrawerOpen\(\)/)
+  assert.match(pdfViewTsx, /isCompanionVisible\(\)/)
+  assert.match(pdfViewTsx, /const occluded =[\s\S]*?companionDrawer/)
+  assert.match(pdfViewTsx, /\[\s*phase,\s*occluded,\s*outlineOpen,\s*findOpen,\s*companion,\s*companionDrawer/)
 })

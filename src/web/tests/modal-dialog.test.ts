@@ -460,3 +460,90 @@ test("ModalDialog handoff transfers original trigger when lower modal unmounts u
   hAdd.unregister()
   assert.equal(doc.activeElement, triggerBtn)
 })
+
+test("SlideOverDrawer traps focus, marks workspace sibling inert, dismisses on Escape/backdrop only, and supports nested EditItemModal", () => {
+  const { doc, win, rootContainer, appEl, manager } = createHarness()
+
+  // Simulate Browse workspace (.desk-workspace) inside .app with .desk-main-col and a trigger button.
+  const workspace = appEl.appendChild(new FakeElement(doc, "div", "desk-workspace"))
+  const mainCol = workspace.appendChild(new FakeElement(doc, "div", "desk-main-col"))
+  const inspectorToggle = mainCol.appendChild(new FakeElement(doc, "button", "toggle-inspector"))
+  inspectorToggle.focus()
+
+  // Open SlideOverDrawer inside .desk-workspace (one root backdrop wrapping the dialog panel).
+  const drawerBackdrop = workspace.appendChild(new FakeElement(doc, "div", "desk-drawer-backdrop"))
+  const drawerPanel = drawerBackdrop.appendChild(new FakeElement(doc, "aside", "desk-inspector-drawer", { tabIndex: -1 }))
+  const openStudioBtn = drawerPanel.appendChild(new FakeElement(doc, "button", "open-studio"))
+  const editPaperBtn = drawerPanel.appendChild(new FakeElement(doc, "button", "edit-paper"))
+
+  let drawerCloseCount = 0
+  const hDrawer = manager.register({
+    rootEl: drawerBackdrop,
+    dialogEl: drawerPanel,
+    onClose: () => {
+      drawerCloseCount += 1
+    },
+  })
+
+  // Focus moves inside drawer; sibling .desk-main-col becomes inert.
+  assert.equal(doc.activeElement, openStudioBtn)
+  assert.equal(mainCol.inert, true)
+  assert.equal(drawerBackdrop.inert, undefined)
+
+  // Tab and Shift+Tab wrap inside the drawer.
+  win.dispatchKeyDown({ key: "Tab", shiftKey: true })
+  assert.equal(doc.activeElement, editPaperBtn)
+  win.dispatchKeyDown({ key: "Tab" })
+  assert.equal(doc.activeElement, openStudioBtn)
+
+  // Clicking inside the drawer panel does NOT dismiss it; clicking backdrop does.
+  hDrawer.handleBackdropMouseDown({ target: editPaperBtn, currentTarget: drawerBackdrop })
+  assert.equal(drawerCloseCount, 0)
+  hDrawer.handleBackdropMouseDown({ target: drawerBackdrop, currentTarget: drawerBackdrop })
+  assert.equal(drawerCloseCount, 1)
+
+  // Focus editPaperBtn inside the drawer and open a nested EditItemModal at rootContainer level.
+  editPaperBtn.focus()
+  const editBackdrop = rootContainer.appendChild(new FakeElement(doc, "div", "edit-modal-backdrop"))
+  const editDialog = editBackdrop.appendChild(new FakeElement(doc, "div", "edit-modal-dialog", { tabIndex: -1 }))
+  const titleInput = editDialog.appendChild(new FakeElement(doc, "input", "edit-title"))
+  const saveBtn = editDialog.appendChild(new FakeElement(doc, "button", "edit-save"))
+
+  let editCloseCount = 0
+  const hEdit = manager.register({
+    rootEl: editBackdrop,
+    dialogEl: editDialog,
+    initialFocusEl: titleInput,
+    onClose: () => {
+      editCloseCount += 1
+    },
+  })
+
+  // EditItemModal is topmost: .app is inert, Tab/Escape stay inside EditItemModal.
+  assert.equal(hEdit.isTopmost(), true)
+  assert.equal(hDrawer.isTopmost(), false)
+  assert.equal(appEl.inert, true)
+  assert.equal(doc.activeElement, titleInput)
+
+  win.dispatchKeyDown({ key: "Tab", shiftKey: true })
+  assert.equal(doc.activeElement, saveBtn)
+
+  win.dispatchKeyDown({ key: "Escape" })
+  assert.equal(editCloseCount, 1)
+  assert.equal(drawerCloseCount, 1)
+
+  // Closing EditItemModal un-inerts .app, re-inerts .desk-main-col, and restores focus to editPaperBtn inside the drawer.
+  hEdit.unregister()
+  assert.equal(hDrawer.isTopmost(), true)
+  assert.equal(appEl.inert, false)
+  assert.equal(mainCol.inert, true)
+  assert.equal(doc.activeElement, editPaperBtn)
+
+  // Escape now closes the drawer and restores focus to the inspector toggle trigger.
+  win.dispatchKeyDown({ key: "Escape" })
+  assert.equal(drawerCloseCount, 2)
+  hDrawer.unregister()
+  assert.equal(mainCol.inert, false)
+  assert.equal(doc.activeElement, inspectorToggle)
+  assert.equal(manager.getStackSize(), 0)
+})

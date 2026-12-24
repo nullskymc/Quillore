@@ -1915,7 +1915,7 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   box-shadow: var(--shadow-drawer);
   animation: drawerSlideIn var(--dur-moderate) var(--ease-enter-snappy);
 }
-@media (max-width: 1060px) {
+@media (min-width: 641px) and (max-width: 1060px) {
   .desk-inspector-resizer {
     display: none;
   }
@@ -3730,12 +3730,14 @@ html[data-platform="linux"] .sidebar-bar {
     display: none;
   }
   .desk-inspector {
+    position: static;
     width: 100%;
     min-width: 0;
     max-width: 100%;
     flex: none;
     border-left: 0;
     border-top: 0.5px solid var(--hairline);
+    box-shadow: none;
   }
   .desk-insp-topbar {
     height: auto;
@@ -3788,6 +3790,7 @@ html[data-platform="linux"] .sidebar-bar {
     display: none;
   }
   .companion-pane {
+    position: static;
     width: 100%;
     min-width: 0;
     max-width: 100%;
@@ -3795,6 +3798,7 @@ html[data-platform="linux"] .sidebar-bar {
     min-height: 260px;
     border-left: 0;
     border-top: 0.5px solid var(--hairline);
+    box-shadow: none;
   }
   .companion-tabs {
     flex-wrap: wrap;

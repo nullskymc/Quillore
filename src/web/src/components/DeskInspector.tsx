@@ -198,15 +198,8 @@ export function DeskInspector({
   }
 
 
-  return (
-    <aside
-      className={isDrawer ? "desk-inspector is-drawer" : "desk-inspector"}
-      style={style}
-      role={isDrawer ? "dialog" : undefined}
-      aria-modal={isDrawer ? true : undefined}
-      aria-label={item.title}
-      tabIndex={isDrawer ? -1 : undefined}
-    >
+  const content = (
+    <>
       <header className="desk-insp-topbar">
         {isTrashed ? (
           <Button
@@ -441,6 +434,14 @@ export function DeskInspector({
           )}
         </section>
       </div>
+    </>
+  )
+
+  if (isDrawer) return content
+
+  return (
+    <aside className="desk-inspector" style={style} aria-label={item.title}>
+      {content}
     </aside>
   )
 }
