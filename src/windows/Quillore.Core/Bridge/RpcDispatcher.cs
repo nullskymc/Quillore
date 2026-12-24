@@ -228,7 +228,14 @@ public sealed class RpcDispatcher : IDisposable
                     if (p.TryGetProperty("maxCacheGB", out var mc))
                         lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
-                        lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                    {
+                        var rawPath = lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
+                        LocalBlobSettings.SetPath(_credentials, lease.Db.VaultRoot, rawPath);
+                    }
+                    if (p.TryGetProperty("dismissLegacyLocalBlobPath", out var dismissLegacyLocal) && dismissLegacyLocal.ValueKind == JsonValueKind.True)
+                    {
+                        LocalBlobSettings.DismissLegacyPath(_credentials, lease.Db);
+                    }
                     string? activeEndpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
                     if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
                     {
@@ -1451,7 +1458,7 @@ public sealed class RpcDispatcher : IDisposable
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
             return string.IsNullOrWhiteSpace(localRoot) ? null : new LocalBlobStoreAdapter(_blobs, localRoot);
         }
 
@@ -1484,7 +1491,7 @@ public sealed class RpcDispatcher : IDisposable
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
             if (string.IsNullOrWhiteSpace(localRoot))
                 throw new RpcException("Local blob directory is not configured.", "vault");
             return new LocalBlobStoreAdapter(_blobs, localRoot);
@@ -1524,6 +1531,8 @@ public sealed class RpcDispatcher : IDisposable
     {
         var endpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, db);
         var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(_credentials, db);
+        var localBlobPath = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
+        var pendingLegacyLocalBlobPath = LocalBlobSettings.GetPendingLegacyPath(_credentials, db);
         var tokenSet = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(_credentials, endpoint));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
         double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
@@ -1532,7 +1541,8 @@ public sealed class RpcDispatcher : IDisposable
             activeBlobBackend = NullIfEmpty(db.GetSyncState("blob_backend")) ?? "none",
             cachePolicy = NullIfEmpty(db.GetSyncState("cache_policy")) ?? "on_demand",
             maxCacheGB = maxGb,
-            localBlobPath = NullIfEmpty(db.GetSyncState("local_blob_path")),
+            localBlobPath,
+            pendingLegacyLocalBlobPath,
             postgresSyncURL = endpoint,
             pendingLegacyPostgresSyncURL = pendingLegacy,
             postgresTokenConfigured = tokenSet,

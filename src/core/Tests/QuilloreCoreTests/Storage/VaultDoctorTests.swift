@@ -9,7 +9,8 @@ final class VaultDoctorTests: XCTestCase {
         let report = try VaultDoctor.run(
             vaultRoot: box.root,
             keychain: box.keychain,
-            modelDirectory: box.model
+            modelDirectory: box.model,
+            userConfigDirectory: box.userConfigDirectory
         )
         let bad = report.checks.filter { $0.status != .ok }
         XCTAssertEqual(bad.map(\.name), [], bad.map { "\($0.name) \($0.status.rawValue) \($0.message)" }.joined(separator: "\n"))
@@ -160,6 +161,7 @@ final class VaultDoctorTests: XCTestCase {
         var store: LibraryStore
         var keychain: InMemoryKeychain
         var model: URL
+        var userConfigDirectory: URL
     }
 
     private func healthy() throws -> Healthy {
@@ -181,14 +183,16 @@ final class VaultDoctorTests: XCTestCase {
             )
         }
         _ = try VaultProjector(vaultRoot: box.root).project(store: box.store)
-        var config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", maxCacheGB: 10, localBlobPath: box.blobs.path)
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", maxCacheGB: 10)
         try config.save(vaultRoot: box.root)
+        let userConfigDir = FileManager.default.temporaryDirectory.appendingPathComponent("quillore-usercfg-\(UUID().uuidString)", isDirectory: true)
+        try QuilloreUserConfigStore(directory: userConfigDir).setLocalBlobPath(box.blobs.path, forVaultRoot: box.root)
         let keychain = InMemoryKeychain()
         try keychain.setPassword(service: GoogleDriveBlobStore.keychainService, account: GoogleDriveKeychainAccount.refreshToken, value: "REFRESHSECRET")
         let model = FileManager.default.temporaryDirectory.appendingPathComponent("quillore-model-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: model.appendingPathComponent("qwen3-embedding-0.6b-s128-int8.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
         try Data("{}\n".utf8).write(to: model.appendingPathComponent("tokenizer.json"))
-        return Healthy(root: box.root, store: box.store, keychain: keychain, model: model)
+        return Healthy(root: box.root, store: box.store, keychain: keychain, model: model, userConfigDirectory: userConfigDir)
     }
 
     private func status(_ report: VaultDoctorReport, _ name: String) -> VaultDoctorStatus? {

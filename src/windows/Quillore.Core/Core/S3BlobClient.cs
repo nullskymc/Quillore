@@ -144,13 +144,94 @@ public sealed class S3BlobClient : IDisposable
         return Task.CompletedTask;
     }
 
-    private static string ResolveLocalBlobPath(string localRoot, string objectKey)
+    internal static string ValidateLocalRoot(string localRoot)
     {
         if (string.IsNullOrWhiteSpace(localRoot))
-            throw new ArgumentException("Local root is required.", nameof(localRoot));
+            throw new ArgumentException("Local blob directory is required.", nameof(localRoot));
+
+        var trimmed = localRoot.Trim();
+
+        // Reject UNC shares (\\server\share, //server/share) and Windows device paths (\\?\, \\.\, //?/, //./)
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Local blob directory cannot be a UNC or device path.", nameof(localRoot));
+        }
+
+        if (!Path.IsPathFullyQualified(trimmed))
+            throw new ArgumentException("Local blob directory must be an absolute path.", nameof(localRoot));
+
+        var fullPath = Path.GetFullPath(trimmed);
+        var normalized = TrimTrailingSeparatorsPreservingRoot(fullPath);
+
+        if (File.Exists(normalized))
+            throw new ArgumentException("Local blob directory cannot be a regular file.", nameof(localRoot));
+
+        RejectSymlinkPath(normalized, nameof(localRoot));
+        return normalized;
+    }
+
+    private static string TrimTrailingSeparatorsPreservingRoot(string fullPath)
+    {
+        var root = Path.GetPathRoot(fullPath) ?? string.Empty;
+        var trimmed = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(trimmed) || trimmed.Length < root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length)
+            return root;
+        // Preserve Windows drive root trailing separator (e.g. "C:\")
+        if (trimmed.Length == 2 && trimmed[1] == ':' && root.Length == 3)
+            return root;
+        return trimmed;
+    }
+
+    private static void RejectSymlinkPath(string normalizedPath, string paramName)
+    {
+        string? current = normalizedPath;
+        while (!string.IsNullOrEmpty(current))
+        {
+            var isTarget = string.Equals(current, normalizedPath, StringComparison.Ordinal);
+            var isSystemAliasAncestor = !isTarget
+                && !OperatingSystem.IsWindows()
+                && (string.Equals(current, "/var", StringComparison.Ordinal)
+                    || string.Equals(current, "/tmp", StringComparison.Ordinal));
+
+            if (!isSystemAliasAncestor)
+            {
+                try
+                {
+                    var dirInfo = new DirectoryInfo(current);
+                    if (dirInfo.LinkTarget is not null)
+                        throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
+
+                    if (dirInfo.Exists && (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                        throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
+                }
+                catch (ArgumentException)
+                {
+                    throw;
+                }
+                catch (IOException)
+                {
+                    // Non-existent intermediate directory; continue checking existing ancestors.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Unreadable ancestor directory; stop walking up.
+                    break;
+                }
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                break;
+            current = parent;
+        }
+    }
+
+    private static string ResolveLocalBlobPath(string localRoot, string objectKey)
+    {
+        var normalizedRoot = ValidateLocalRoot(localRoot);
         ValidateObjectKey(objectKey);
 
-        var normalizedRoot = Path.GetFullPath(localRoot);
         var rootSep = Path.EndsInDirectorySeparator(normalizedRoot)
             ? normalizedRoot
             : normalizedRoot + Path.DirectorySeparatorChar;

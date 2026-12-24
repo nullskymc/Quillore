@@ -3,6 +3,7 @@ import Foundation
 public enum BlobStoreFactoryError: Error, Equatable, Sendable, CustomStringConvertible {
     case googleDriveNotSignedIn
     case unknownBackend(String)
+    case invalidLocalBlobPath(String)
 
     public var description: String {
         switch self {
@@ -10,6 +11,8 @@ public enum BlobStoreFactoryError: Error, Equatable, Sendable, CustomStringConve
             return "未登录 Google Drive"
         case .unknownBackend(let name):
             return "Unknown blob backend: \(name)"
+        case .invalidLocalBlobPath(let reason):
+            return "Invalid local blob path: \(reason)"
         }
     }
 }
@@ -20,7 +23,8 @@ public enum BlobStoreFactory {
         vaultRoot: URL,
         config: VaultBlobConfig,
         transport: any HTTPTransport,
-        keychain: any KeychainStore
+        keychain: any KeychainStore,
+        userConfigDirectory: URL = QuilloreUserConfigStore.defaultDirectory()
     ) async throws -> (any BlobStore)? {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
@@ -30,14 +34,13 @@ public enum BlobStoreFactory {
         }
         switch backend {
         case "local":
-            // Without a mirror directory, "local" means the files live only in this vault.
-            guard let path = config.localBlobPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            // Never auto-adopt localBlobPath from untrusted vault config.json; require a
+            // user-approved path stored in user-local configuration for this vault.
+            let userConfig = QuilloreUserConfigStore(directory: userConfigDirectory)
+            guard let path = try userConfig.localBlobPath(forVaultRoot: vaultRoot) else {
                 return nil
             }
-            let directory = resolve(path, vaultRoot: vaultRoot)
-            if VaultGuard.isProductionVault(url: directory) {
-                throw BlobStoreError.refusedProductionVault(VaultGuard.productionVaultPath)
-            }
+            let directory = try resolve(path, vaultRoot: vaultRoot)
             return try LocalBlobStore(directory: directory)
         case "gdrive":
             return try await makeGoogleDrive(transport: transport, keychain: keychain)
@@ -65,11 +68,58 @@ public enum BlobStoreFactory {
         return try await authenticator.makeBlobStore(transport: transport)
     }
 
-    static func resolve(_ path: String, vaultRoot: URL) -> URL {
-        let expanded = (path as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") {
-            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+    public static func validateLocalBlobPath(_ path: String) throws -> URL {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BlobStoreFactoryError.invalidLocalBlobPath("Local blob path is required.")
         }
-        return vaultRoot.appendingPathComponent(expanded, isDirectory: true).standardizedFileURL
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("\\\\") {
+            throw BlobStoreFactoryError.invalidLocalBlobPath("UNC or network share paths are not allowed.")
+        }
+        guard trimmed.hasPrefix("/") else {
+            throw BlobStoreFactoryError.invalidLocalBlobPath("Local blob path must be an absolute path.")
+        }
+        if trimmed.split(separator: "/").contains("..") {
+            throw BlobStoreFactoryError.invalidLocalBlobPath("Local blob path cannot contain parent traversal ('..').")
+        }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+        if VaultGuard.isProductionVault(url: url) {
+            throw BlobStoreError.refusedProductionVault(VaultGuard.productionVaultPath)
+        }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+            throw BlobStoreError.notADirectory(url.path)
+        }
+        try rejectSymlinkPath(url)
+        return url
+    }
+
+    static func resolve(_ path: String, vaultRoot: URL) throws -> URL {
+        _ = vaultRoot
+        return try validateLocalBlobPath(path)
+    }
+
+    static func rejectSymlinkPath(_ url: URL) throws {
+        let standardized = url.standardizedFileURL
+        let targetPath = standardized.path
+        var current = standardized
+        while true {
+            let currentPath = current.path
+            let isTarget = currentPath == targetPath
+            let isSystemAliasAncestor = !isTarget && (currentPath == "/var" || currentPath == "/tmp")
+            if !isSystemAliasAncestor {
+                if (try? FileManager.default.destinationOfSymbolicLink(atPath: currentPath)) != nil {
+                    throw BlobStoreFactoryError.invalidLocalBlobPath("Local blob path cannot be or traverse a symbolic link.")
+                }
+            }
+            if currentPath == "/" {
+                break
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == currentPath {
+                break
+            }
+            current = parent
+        }
     }
 }

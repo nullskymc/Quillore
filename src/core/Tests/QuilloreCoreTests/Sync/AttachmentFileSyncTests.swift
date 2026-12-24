@@ -76,7 +76,7 @@ final class AttachmentFileSyncTests: XCTestCase {
             sha256: digest,
             writeFile: false
         )
-        var config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "on_demand", maxCacheGB: 10, localBlobPath: box.blobs.path)
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "on_demand", maxCacheGB: 10)
         try config.save(vaultRoot: box.root)
         let discovered = try await AttachmentFileSync.run(
             vaultRoot: box.root,
@@ -305,14 +305,112 @@ final class AttachmentFileSyncTests: XCTestCase {
         XCTAssertNil(loaded.activeBlobBackend)
         loaded.maxCacheGB = 4
         loaded.activeBlobBackend = "local"
-        loaded.localBlobPath = box.blobs.path
         try loaded.save(vaultRoot: box.root)
         let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
         XCTAssertEqual(saved?["nickname"] as? String, "ada")
         XCTAssertEqual(saved?["maxCacheGB"] as? Double, 4)
         XCTAssertEqual(saved?["activeBlobBackend"] as? String, "local")
+        XCTAssertNil(saved?["localBlobPath"])
         let again = try VaultBlobConfig.load(vaultRoot: box.root)
         XCTAssertEqual(again, loaded)
+    }
+
+    func testUntrustedVaultLocalBlobPathIsNeverAutoAdoptedAndSupportsLegacyPrompt() async throws {
+        let box = try BlobSyncFixture.make()
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-untrusted-blobs-\(UUID().uuidString)", isDirectory: true)
+        let userConfigDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-usercfg-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: outsideDir)
+            try? FileManager.default.removeItem(at: userConfigDir)
+        }
+
+        // Write an untrusted vault config.json containing localBlobPath pointing outside the vault.
+        let configURL = VaultLayout(root: box.root).configURL
+        try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let payload: [String: Any] = [
+            "activeBlobBackend": "local",
+            "cachePolicy": "on_demand",
+            "localBlobPath": outsideDir.path,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: configURL)
+
+        let config = try VaultBlobConfig.load(vaultRoot: box.root)
+        XCTAssertEqual(config.activeBlobBackend, "local")
+
+        // BlobStoreFactory must NOT auto-adopt localBlobPath or create outsideDir / index.json.
+        let store = try await BlobStoreFactory.make(
+            vaultRoot: box.root,
+            config: config,
+            transport: ExplodingTransport(),
+            keychain: InMemoryKeychain(),
+            userConfigDirectory: userConfigDir
+        )
+        XCTAssertNil(store)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outsideDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outsideDir.appendingPathComponent("index.json").path))
+
+        // Legacy path is surfaced for explicit user confirmation and can be dismissed or adopted.
+        let userConfig = QuilloreUserConfigStore(directory: userConfigDir)
+        XCTAssertNil(try userConfig.localBlobPath(forVaultRoot: box.root))
+        XCTAssertEqual(try userConfig.pendingLegacyLocalBlobPath(vaultRoot: box.root), outsideDir.path)
+
+        try userConfig.dismissLegacyLocalBlobPath(vaultRoot: box.root)
+        XCTAssertNil(try userConfig.pendingLegacyLocalBlobPath(vaultRoot: box.root))
+        XCTAssertNil(try userConfig.localBlobPath(forVaultRoot: box.root))
+
+        // Explicit user approval persists in user-local storage and enables BlobStoreFactory.make.
+        let approvedDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-approved-blobs-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: approvedDir) }
+        try userConfig.setLocalBlobPath(approvedDir.path, forVaultRoot: box.root)
+        let approvedStore = try await BlobStoreFactory.make(
+            vaultRoot: box.root,
+            config: config,
+            transport: ExplodingTransport(),
+            keychain: InMemoryKeychain(),
+            userConfigDirectory: userConfigDir
+        )
+        XCTAssertNotNil(approvedStore)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: approvedDir.appendingPathComponent("index.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outsideDir.path))
+    }
+
+    func testBlobStoreFactoryRejectsUnsafeAndSymlinkLocalPaths() throws {
+        let box = try BlobSyncFixture.make()
+        let unsafePaths = [
+            "",
+            "   ",
+            "../outside",
+            "relative/dir",
+            "~/Documents/blobs",
+            "//attacker.example/share",
+            "\\\\attacker.example\\share",
+            "/tmp/a/../b",
+        ]
+        for bad in unsafePaths {
+            XCTAssertThrowsError(try BlobStoreFactory.resolve(bad, vaultRoot: box.root), "Expected rejection for \(bad)") { error in
+                guard case BlobStoreFactoryError.invalidLocalBlobPath = error else {
+                    return XCTFail("Expected invalidLocalBlobPath for \(bad), got \(error)")
+                }
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-symlink-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let realTarget = tempRoot.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let symlinkDir = tempRoot.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realTarget)
+
+        XCTAssertThrowsError(try BlobStoreFactory.resolve(symlinkDir.path, vaultRoot: box.root))
+        XCTAssertThrowsError(try BlobStoreFactory.resolve(symlinkDir.appendingPathComponent("nested").path, vaultRoot: box.root))
+        XCTAssertThrowsError(try LocalBlobStore(directory: symlinkDir))
     }
 
     func testFactoryNilWithoutBackendAndGoogleDriveRequiresLogin() async throws {

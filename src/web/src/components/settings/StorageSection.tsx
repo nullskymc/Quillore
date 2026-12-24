@@ -51,10 +51,11 @@ export function StorageSection({
   const backend = normCurrent.activeBlobBackend
   const policy = normCurrent.cachePolicy
 
-  const [busy, setBusy] = useState<"save" | "pick" | null>(null)
+  const [busy, setBusy] = useState<"save" | "pick" | "adoptLegacy" | "ignoreLegacy" | null>(null)
   const [savedNotice, setSavedNotice] = useState(false)
   const savedTimerRef = useRef<number | null>(null)
   const errorId = useId()
+  const pendingLegacyLocalPath = saved.pendingLegacyLocalBlobPath?.trim() || ""
 
   const dirty =
     normCurrent.activeBlobBackend !== normSaved.activeBlobBackend ||
@@ -116,6 +117,48 @@ export function StorageSection({
   function discard() {
     onError("")
     onChange(saved)
+  }
+
+  async function adoptLegacyLocalPath() {
+    if (locked || busy || !pendingLegacyLocalPath) return
+    setBusy("adoptLegacy")
+    onError("")
+    try {
+      const result = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: "local",
+        cachePolicy: policy,
+        maxCacheGB: policy === "on_demand" ? settings.maxCacheGB ?? null : null,
+        localBlobPath: pendingLegacyLocalPath,
+        postgresSyncURL: settings.postgresSyncURL ?? null,
+      })) as BlobSettings
+      onSaved(result)
+      setSavedNotice(true)
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
+      savedTimerRef.current = window.setTimeout(() => setSavedNotice(false), 2500)
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function ignoreLegacyLocalPath() {
+    if (locked || busy || !pendingLegacyLocalPath) return
+    setBusy("ignoreLegacy")
+    onError("")
+    try {
+      const result = (await callBridge("settings.saveBlobConfig", {
+        activeBlobBackend: normSaved.activeBlobBackend,
+        cachePolicy: normSaved.cachePolicy,
+        maxCacheGB: normSaved.cachePolicy === "on_demand" ? saved.maxCacheGB ?? null : null,
+        dismissLegacyLocalBlobPath: true,
+      })) as BlobSettings
+      onSaved(result)
+    } catch (reason) {
+      onError(presentError(reason))
+    } finally {
+      setBusy(null)
+    }
   }
 
   const driveSignedIn = drive.state === "signedIn"
@@ -195,6 +238,33 @@ export function StorageSection({
             </button>
           </SettingRow>
         </div>
+      ) : null}
+
+      {pendingLegacyLocalPath ? (
+        <InlineBanner tone="warn">
+          <div>
+            <strong>{t("localBlobLegacyPromptTitle")}</strong>: <code className="mono">{pendingLegacyLocalPath}</code>
+            <p className="s-row-desc s-mt-xs s-mb-sm">{t("localBlobLegacyPromptDesc")}</p>
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void adoptLegacyLocalPath()}
+              >
+                {t("localBlobLegacyAdoptBtn")}
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={locked || busy !== null}
+                onClick={() => void ignoreLegacyLocalPath()}
+              >
+                {t("localBlobLegacyIgnoreBtn")}
+              </button>
+            </div>
+          </div>
+        </InlineBanner>
       ) : null}
 
       {backend === "local" ? (
