@@ -112,7 +112,15 @@ public sealed class RpcDispatcherContractTests : IDisposable
         _google = new GoogleDriveClient(_credentials);
         _host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
         _http = new HttpClient(_httpHandler);
-        _rpc = new RpcDispatcher(_vault, _credentials, _blobs, _search, _google, _host, _http);
+        _rpc = new RpcDispatcher(
+            _vault,
+            _credentials,
+            _blobs,
+            _search,
+            _google,
+            _host,
+            _http,
+            userConfigPath: Path.Combine(_tempRoot, "user-config", "config.json"));
     }
 
     public void Dispose()
@@ -742,7 +750,15 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         using var search = new OnnxSearchService();
         var google = new GoogleDriveClient(creds);
         var host = new FakeRpcHostAdapter(vaultDir);
-        var rpc = new RpcDispatcher(vault, creds, new S3BlobClient(), search, google, host, http);
+        var rpc = new RpcDispatcher(
+            vault,
+            creds,
+            new S3BlobClient(),
+            search,
+            google,
+            host,
+            http,
+            userConfigPath: Path.Combine(vaultDir, "..", "user-config", "config.json"));
 
         async Task<JsonElement> CallAsync(string method, object? parameters = null)
         {
