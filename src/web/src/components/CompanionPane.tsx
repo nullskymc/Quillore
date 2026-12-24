@@ -6,7 +6,7 @@ import { openEditItemModal, showEditToast, updateItemState } from "../edit-state
 import { t } from "../i18n"
 import { authorFull, primaryExternalEntry } from "../library"
 import { applyLibraryDelta } from "../load-library"
-import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, standaloneMode } from "../state"
+import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, focusedChildKey, standaloneMode } from "../state"
 import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { CopyableHeading } from "./a11y/CopyableHeading"
@@ -120,6 +120,9 @@ export function CompanionPane({
 }) {
   const isOpen = open ?? companionOpen.value
   const activeTab = companionTab.value
+  const focusedChild = focusedChildKey.value
+  const focusedNoteKey =
+    focusedChild && item.notes.some((note) => note.key === focusedChild) ? focusedChild : null
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
   const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
@@ -303,6 +306,7 @@ export function CompanionPane({
               attachmentKey={attachmentKey}
               currentPage={currentPage}
               paneWidth={width ?? COMPANION_WIDTH_DEFAULT}
+              focusedNoteKey={focusedNoteKey}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
               onWikiTooltip={(next, anchorEl) => {

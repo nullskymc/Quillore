@@ -576,7 +576,7 @@ export function applyDeepLink(payload: DeepLinkPayload): void {
       readerPage.value = payload.page ?? null
       focusedChildKey.value = payload.noteKey ?? null
       pendingAnnotationKey.value = payload.annotationKey ?? null
-      if (payload.tab === "notes") openCompanionTab("notes")
+      if (payload.tab === "notes" || (!payload.tab && payload.noteKey)) openCompanionTab("notes")
       else if (payload.tab === "overview") openCompanionTab("overview")
     })
     return
