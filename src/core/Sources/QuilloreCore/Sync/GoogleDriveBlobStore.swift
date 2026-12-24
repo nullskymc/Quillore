@@ -30,6 +30,9 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     private static let maxAppPropertyBytes = 124
     private static let objectKeyProperty = "quillore_object_key"
     private static let objectKeyHashProperty = "quillore_key_sha256"
+    private static let vaultIDProperty = "quillore_vault_id"
+    private static let listPageSize = 1000
+    private static let maxParentsPerQuery = 20
     public let backendKind = "gdrive"
     public let configuration: GoogleDriveConfiguration
     public let transfer: GoogleDriveTransferOptions
@@ -261,7 +264,12 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
             query.append(URLQueryItem(name: "removeParents", value: remove))
         }
         let patchURL = try filesURL(path: fileID, query: query)
-        let built = Self.fileMetadataProperties(objectKey: newKey, sha256: existing.sha256, clearOversizedObjectKey: true)
+        let built = Self.fileMetadataProperties(
+            objectKey: newKey,
+            sha256: existing.sha256,
+            rootFolderId: configuration.rootFolderId,
+            clearOversizedObjectKey: true
+        )
         var patchMetadata: [String: Any] = [
             "name": fileName,
             "appProperties": built.appProperties,
@@ -294,16 +302,97 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     }
 
     public func list(prefix: String) async throws -> [BlobDescriptor] {
+        if prefix == BlobMetadataSync.syncPrefix || prefix.hasPrefix(BlobMetadataSync.syncPrefix) {
+            return try await listSyncScoped(prefix: prefix)
+        }
+        if prefix.hasSuffix("/notes.md") || prefix == "notes.md" {
+            let query = "name = 'notes.md' and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+            let files = try await listFiles(query: query)
+            return try filterAndBuildDescriptors(from: files, prefix: prefix)
+        }
         let query = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
         let files = try await listFiles(query: query)
+        return try filterAndBuildDescriptors(from: files, prefix: prefix)
+    }
+
+    public func listNotes() async throws -> [BlobDescriptor] {
+        let query = "name = 'notes.md' and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+        let files = try await listFiles(query: query)
+        return try filterAndBuildDescriptors(from: files, prefix: "library/", suffix: "/notes.md")
+    }
+
+    private func listSyncScoped(prefix: String) async throws -> [BlobDescriptor] {
+        guard let syncFolderID = try await findFolder(named: "_sync", parentID: configuration.rootFolderId, relativePath: "_sync") else {
+            return []
+        }
+
+        if prefix.hasPrefix(BlobMetadataSync.opsPrefix) {
+            guard let opsFolderID = try await findFolder(named: "ops", parentID: syncFolderID, relativePath: "_sync/ops") else {
+                return []
+            }
+            let suffix = String(prefix.dropFirst(BlobMetadataSync.opsPrefix.count))
+            if let slash = suffix.firstIndex(of: "/") {
+                let deviceName = String(suffix[..<slash])
+                if !deviceName.isEmpty {
+                    guard let deviceFolderID = try await findFolder(
+                        named: deviceName,
+                        parentID: opsFolderID,
+                        relativePath: "_sync/ops/\(deviceName)"
+                    ) else {
+                        return []
+                    }
+                    let files = try await listDirectFiles(inFolderIDs: [deviceFolderID])
+                    return try filterAndBuildDescriptors(from: files, prefix: prefix)
+                }
+            }
+            let deviceFolders = try await listChildFolders(inParentID: opsFolderID)
+            for folder in deviceFolders {
+                if let name = folder.name, !name.isEmpty {
+                    storeFolder("_sync/ops/\(name)", id: folder.id)
+                }
+            }
+            let folderIDs = [opsFolderID] + deviceFolders.map(\.id)
+            let files = try await listDirectFiles(inFolderIDs: folderIDs)
+            return try filterAndBuildDescriptors(from: files, prefix: prefix)
+        }
+
+        var folderIDs = [syncFolderID]
+        if let opsFolderID = try await findFolder(named: "ops", parentID: syncFolderID, relativePath: "_sync/ops") {
+            folderIDs.append(opsFolderID)
+            let deviceFolders = try await listChildFolders(inParentID: opsFolderID)
+            for folder in deviceFolders {
+                if let name = folder.name, !name.isEmpty {
+                    storeFolder("_sync/ops/\(name)", id: folder.id)
+                }
+            }
+            folderIDs.append(contentsOf: deviceFolders.map(\.id))
+        }
+        let files = try await listDirectFiles(inFolderIDs: folderIDs)
+        return try filterAndBuildDescriptors(from: files, prefix: prefix)
+    }
+
+    private func filterAndBuildDescriptors(
+        from files: [DriveFile],
+        prefix: String,
+        suffix: String? = nil
+    ) throws -> [BlobDescriptor] {
+        let expectedVaultID = Self.vaultID(for: configuration.rootFolderId)
+        var seenIDs = Set<String>()
         var descriptors: [BlobDescriptor] = []
         for file in files {
+            guard seenIDs.insert(file.id).inserted else { continue }
             guard file.appProperties?[Self.objectKeyProperty] != nil
                 || file.appProperties?[Self.objectKeyHashProperty] != nil else {
                 continue
             }
+            if let fileVaultID = file.appProperties?[Self.vaultIDProperty],
+               !fileVaultID.isEmpty,
+               fileVaultID != expectedVaultID {
+                continue
+            }
             let key = file.appProperties?[Self.objectKeyProperty] ?? file.description
             guard let key, key.hasPrefix(prefix) else { continue }
+            if let suffix, !key.hasSuffix(suffix) { continue }
             descriptors.append(try descriptor(objectKey: key, file: file))
         }
         return descriptors.sorted { $0.objectKey < $1.objectKey }
@@ -349,7 +438,11 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         let existing = try await stat(objectKey: objectKey, providerId: nil)
         let parent = try await ensureParentFolder(objectKey: objectKey)
         let fileName = objectKey.split(separator: "/").last.map(String.init) ?? objectKey
-        let built = Self.fileMetadataProperties(objectKey: objectKey, sha256: sha256)
+        let built = Self.fileMetadataProperties(
+            objectKey: objectKey,
+            sha256: sha256,
+            rootFolderId: configuration.rootFolderId
+        )
         var metadata: [String: Any] = [
             "name": fileName,
             "appProperties": built.appProperties,
@@ -612,6 +705,46 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         return parent
     }
 
+    private func findFolder(named name: String, parentID: String, relativePath: String) async throws -> String? {
+        if let cached = cachedFolder(relativePath) {
+            return cached
+        }
+        let query = "name = '\(escapeQuery(name))' and mimeType = 'application/vnd.google-apps.folder' and '\(escapeQuery(parentID))' in parents and trashed = false"
+        let existing = try await listFiles(query: query)
+        guard let found = existing.first else {
+            return nil
+        }
+        storeFolder(relativePath, id: found.id)
+        return found.id
+    }
+
+    private func listChildFolders(inParentID parentID: String) async throws -> [DriveFile] {
+        let query = "'\(escapeQuery(parentID))' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        return try await listFiles(query: query)
+    }
+
+    private func listDirectFiles(inFolderIDs folderIDs: [String]) async throws -> [DriveFile] {
+        guard !folderIDs.isEmpty else { return [] }
+        var allFiles: [DriveFile] = []
+        var offset = 0
+        while offset < folderIDs.count {
+            let end = min(offset + Self.maxParentsPerQuery, folderIDs.count)
+            let batch = folderIDs[offset..<end]
+            let parentClause: String
+            if batch.count == 1, let only = batch.first {
+                parentClause = "'\(escapeQuery(only))' in parents"
+            } else {
+                let clauses = batch.map { "'\(escapeQuery($0))' in parents" }.joined(separator: " or ")
+                parentClause = "(\(clauses))"
+            }
+            let query = "\(parentClause) and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+            let files = try await listFiles(query: query)
+            allFiles.append(contentsOf: files)
+            offset = end
+        }
+        return allFiles
+    }
+
     private func listFiles(query: String) async throws -> [DriveFile] {
         var pageToken: String?
         var files: [DriveFile] = []
@@ -619,7 +752,7 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
             var queryItems = [
                 URLQueryItem(name: "q", value: query),
                 URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,size,md5Checksum,modifiedTime,appProperties,description)"),
-                URLQueryItem(name: "pageSize", value: "100"),
+                URLQueryItem(name: "pageSize", value: String(Self.listPageSize)),
                 URLQueryItem(name: "spaces", value: "drive"),
             ]
             if let pageToken {
@@ -738,16 +871,27 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         ContentHash.sha256Hex(data: Data(objectKey.utf8))
     }
 
+    static func vaultID(for rootFolderId: String) -> String {
+        ContentHash.sha256Hex(data: Data(rootFolderId.utf8))
+    }
+
     /// Google Drive limits each `appProperties` entry (`key + value`) to 124 UTF-8 bytes.
     /// Oversized object keys are indexed by `quillore_key_sha256` and stored verbatim in `description`.
     private static func fileMetadataProperties(
         objectKey: String,
         sha256: String?,
+        rootFolderId: String? = nil,
         clearOversizedObjectKey: Bool = false
     ) -> (appProperties: [String: Any], description: String?) {
         var properties: [String: Any] = [
             objectKeyHashProperty: objectKeyHash(objectKey),
         ]
+        if let rootFolderId, !rootFolderId.isEmpty {
+            let vaultTag = vaultID(for: rootFolderId)
+            if fitsAppProperty(key: vaultIDProperty, value: vaultTag) {
+                properties[vaultIDProperty] = vaultTag
+            }
+        }
         if let sha256, !sha256.isEmpty {
             properties["quillore_sha256"] = sha256
         }

@@ -29,6 +29,9 @@ struct SyncPipelineCommand: AsyncParsableCommand {
     @Flag(name: .customLong("dry-run"), help: "Print the plan. Do not write the library or upload files.")
     var dryRun: Bool = false
 
+    @Option(name: .long, help: "Override PostgreSQL/PostgREST sync endpoint URL for this run.")
+    var endpoint: String?
+
     @OptionGroup var library: LibraryGlobalOptions
 
     func run() async throws {
@@ -48,7 +51,8 @@ struct SyncPipelineCommand: AsyncParsableCommand {
                 metaOnly: metaOnly,
                 filesOnly: files,
                 reindex: reindex,
-                dryRun: dryRun
+                dryRun: dryRun,
+                postgresSyncURL: endpoint
             )
             let report = try await VaultSync.run(
                 vaultRoot: store.vaultRoot,
@@ -124,27 +128,20 @@ struct SyncPGConfigCommand: ParsableCommand {
         do {
             let store = try LibraryCLI.open(library.vault)
             let keychain = QuilloreCredentials.production()
-            var config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
 
             if clear {
-                config.postgresSyncURL = nil
-                try config.save(vaultRoot: store.vaultRoot)
-                try PostgresSyncCredentials.deleteToken(from: keychain)
+                let previousEndpoint = try userConfig.postgresSyncURL()
+                try userConfig.setPostgresSyncURL(nil)
+                try PostgresSyncCredentials.deleteToken(forEndpoint: previousEndpoint, from: keychain)
             } else {
-                if clearToken {
-                    try PostgresSyncCredentials.deleteToken(from: keychain)
-                }
+                var activeEndpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: store.vaultRoot)
                 if let url {
-                    let cleaned = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleaned.isEmpty,
-                          let parsed = URL(string: cleaned),
-                          let scheme = parsed.scheme?.lowercased(),
-                          scheme == "https" || scheme == "http",
-                          parsed.host != nil else {
-                        throw PostgresSyncError.invalidEndpoint(url)
-                    }
-                    config.postgresSyncURL = cleaned
-                    try config.save(vaultRoot: store.vaultRoot)
+                    activeEndpoint = try userConfig.setPostgresSyncURL(url)
+                }
+
+                if clearToken {
+                    try PostgresSyncCredentials.deleteToken(forEndpoint: activeEndpoint, from: keychain)
                 }
 
                 if let token, let tokenFile, !token.isEmpty, !tokenFile.isEmpty {
@@ -152,31 +149,38 @@ struct SyncPGConfigCommand: ParsableCommand {
                 }
 
                 if let tokenFile {
+                    guard let targetEndpoint = activeEndpoint, !targetEndpoint.isEmpty else {
+                        throw SyncCommandError.metadataSourceNotConfigured
+                    }
                     let path = (tokenFile as NSString).expandingTildeInPath
                     let raw = try String(contentsOfFile: path, encoding: .utf8)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !raw.isEmpty else {
                         throw PostgresSyncError.missingToken
                     }
-                    try PostgresSyncCredentials.saveToken(raw, to: keychain)
+                    try PostgresSyncCredentials.saveToken(raw, forEndpoint: targetEndpoint, to: keychain)
                 } else if let token {
+                    guard let targetEndpoint = activeEndpoint, !targetEndpoint.isEmpty else {
+                        throw SyncCommandError.metadataSourceNotConfigured
+                    }
                     let raw = token.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !raw.isEmpty else {
                         throw PostgresSyncError.missingToken
                     }
-                    try PostgresSyncCredentials.saveToken(raw, to: keychain)
+                    try PostgresSyncCredentials.saveToken(raw, forEndpoint: targetEndpoint, to: keychain)
                 }
             }
 
-            let tokenConfigured = (try PostgresSyncCredentials.loadToken(from: keychain)) != nil
+            let savedEndpoint = try userConfig.postgresSyncURL()
+            let tokenConfigured = (try PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: savedEndpoint)) != nil
             if library.json {
                 let obj: [String: Any] = [
-                    "endpoint": config.postgresSyncURL ?? NSNull(),
+                    "endpoint": savedEndpoint ?? NSNull(),
                     "tokenConfigured": tokenConfigured,
                 ]
                 try FileHandle.standardOutput.write(contentsOf: StableJSON.data(from: obj, pretty: true))
             } else {
-                print("endpoint: \(config.postgresSyncURL ?? "(none)")")
+                print("endpoint: \(savedEndpoint ?? "(none)")")
                 print("token_configured: \(tokenConfigured)")
             }
         } catch let code as ExitCode {
@@ -193,13 +197,23 @@ struct SyncPGStatusCommand: AsyncParsableCommand {
         abstract: "Check status of the configured PostgreSQL/PostgREST metadata sync server."
     )
 
+    @Option(name: .long, help: "Explicit PostgreSQL/PostgREST sync endpoint URL.")
+    var endpoint: String?
+
     @OptionGroup var library: LibraryGlobalOptions
 
     func run() async throws {
         do {
             let store = try LibraryCLI.open(library.vault)
-            let config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
-            guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            let explicit = self.endpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedEndpoint: String?
+            if let explicit, !explicit.isEmpty {
+                resolvedEndpoint = explicit
+            } else {
+                resolvedEndpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: store.vaultRoot)
+            }
+            guard let endpoint = resolvedEndpoint, !endpoint.isEmpty else {
                 throw SyncCommandError.metadataSourceNotConfigured
             }
             let keychain = QuilloreCredentials.production()
@@ -248,13 +262,23 @@ struct SyncPGMigrateCommand: AsyncParsableCommand {
     @Flag(name: .customLong("dry-run"), help: "Print the plan without pushing rows.")
     var dryRun: Bool = false
 
+    @Option(name: .long, help: "Explicit PostgreSQL/PostgREST sync endpoint URL.")
+    var endpoint: String?
+
     @OptionGroup var library: LibraryGlobalOptions
 
     func run() async throws {
         do {
             let store = try LibraryCLI.open(library.vault)
-            let config = try VaultBlobConfig.load(vaultRoot: store.vaultRoot)
-            guard let endpoint = config.postgresSyncURL, !endpoint.isEmpty else {
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            let explicit = self.endpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedEndpoint: String?
+            if let explicit, !explicit.isEmpty {
+                resolvedEndpoint = explicit
+            } else {
+                resolvedEndpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: store.vaultRoot)
+            }
+            guard let endpoint = resolvedEndpoint, !endpoint.isEmpty else {
                 throw SyncCommandError.metadataSourceNotConfigured
             }
             let keychain = QuilloreCredentials.production()

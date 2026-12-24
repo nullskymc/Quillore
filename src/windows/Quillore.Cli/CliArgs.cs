@@ -9,9 +9,17 @@ public sealed class CliArgs
     private static readonly HashSet<string> KnownFlags = new(StringComparer.OrdinalIgnoreCase)
     {
         "json", "quiet", "tree", "unfiled", "stdin", "to-note", "stdout",
-        "dry-run", "no-sync", "no-index", "offline", "rebuild", "local-only",
-        "meta-only", "files", "reindex", "fix", "skip-verify", "outline",
-        "notes", "annotations", "new-window", "help", "version",
+        "dry-run", "offline", "rebuild", "skip-verify", "outline",
+        "notes", "annotations", "help", "version",
+    };
+
+    private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "vault", "mode", "top", "col", "tag", "year", "recent", "max-chars",
+        "pages", "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
+        "note-key", "page", "text", "comment", "color", "title", "type",
+        "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
+        "parent", "tab", "note", "annotation",
     };
 
     private static readonly Dictionary<string, string> ShortAliases = new(StringComparer.Ordinal)
@@ -78,6 +86,19 @@ public sealed class CliArgs
                 if (KnownFlags.Contains(body) || (isOpenCmd && string.Equals(body, "url", StringComparison.OrdinalIgnoreCase)))
                 {
                     parsed._flags.Add(body);
+                    continue;
+                }
+
+                if (KnownOptions.Contains(body))
+                {
+                    if (i + 1 < rawArgs.Count)
+                    {
+                        parsed.AddOption(body, rawArgs[++i]);
+                    }
+                    else
+                    {
+                        parsed.AddOption(body, "");
+                    }
                     continue;
                 }
 
