@@ -80,12 +80,12 @@
 }
 
 .att-list .att-row:hover {
-  background: var(--hover, rgba(0, 0, 0, 0.035));
+  background: var(--hover);
 }
 
 .att-list .att-row.active {
   background: var(--accent-soft);
-  border-color: rgba(0, 0, 0, 0.06);
+  border-color: var(--attachment-active-border);
 }
 
 .att-list .att-row-main {

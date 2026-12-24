@@ -70,6 +70,8 @@ struct BlobSaveRequest: Sendable {
     var maxCacheGB: Double?
     var localBlobPath: String?
     var postgresSyncURL: String?
+    var postgresSyncURLProvided: Bool
+    var dismissLegacyPostgresSyncURL: Bool
     var postgresSyncToken: String?
     var clearPostgresToken: Bool
 
@@ -79,8 +81,10 @@ struct BlobSaveRequest: Sendable {
         maxCacheGB = Self.double(params["maxCacheGB"])
         let path = (params["localBlobPath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         localBlobPath = path.flatMap { $0.isEmpty ? nil : $0 }
+        postgresSyncURLProvided = params.keys.contains("postgresSyncURL")
         let pgURL = (params["postgresSyncURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         postgresSyncURL = pgURL.flatMap { $0.isEmpty ? nil : $0 }
+        dismissLegacyPostgresSyncURL = (params["dismissLegacyPostgresSyncURL"] as? Bool) ?? false
         let pgToken = (params["postgresSyncToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         postgresSyncToken = pgToken.flatMap { $0.isEmpty ? nil : $0 }
         clearPostgresToken = (params["clearPostgresToken"] as? Bool) ?? false
@@ -102,6 +106,7 @@ struct BlobSettingsReply: Encodable, Sendable {
     var maxCacheGB: Double
     var localBlobPath: String?
     var postgresSyncURL: String?
+    var pendingLegacyPostgresSyncURL: String?
     var postgresTokenConfigured: Bool
     var postgresAuthMode: String
 }
@@ -141,7 +146,7 @@ enum BlobSettingsBridge {
     static func load() -> SettingsReply {
         guard let root = vault() else { return .failure(AppSearchError.noVault) }
         do {
-            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root)))
+            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root), vaultRoot: root))
         } catch {
             return .failure(error)
         }
@@ -162,21 +167,31 @@ enum BlobSettingsBridge {
         }
         do {
             let keychain = QuilloreCredentials.production()
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            var activeEndpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: root)
+            if request.postgresSyncURLProvided {
+                activeEndpoint = try userConfig.setPostgresSyncURL(request.postgresSyncURL)
+            }
+            if request.dismissLegacyPostgresSyncURL {
+                try userConfig.dismissLegacyPostgresSyncURL(vaultRoot: root)
+            }
             if request.clearPostgresToken {
-                try PostgresSyncCredentials.deleteToken(from: keychain)
+                try PostgresSyncCredentials.deleteToken(forEndpoint: activeEndpoint, from: keychain)
             } else if let token = request.postgresSyncToken, !token.isEmpty {
-                try PostgresSyncCredentials.saveToken(token, to: keychain)
+                guard let targetEndpoint = activeEndpoint, !targetEndpoint.isEmpty else {
+                    return .failure(LocalizedBridgeError(message: "请先填写 PostgreSQL 同步地址", category: "invalidFormat"))
+                }
+                try PostgresSyncCredentials.saveToken(token, forEndpoint: targetEndpoint, to: keychain)
             }
             let current = try VaultBlobConfig.load(vaultRoot: root)
             let settings = VaultBlobConfig(
                 activeBlobBackend: backend == "none" ? nil : backend,
                 cachePolicy: policy,
                 maxCacheGB: request.maxCacheGB ?? current.maxCacheGB,
-                localBlobPath: backend == "local" ? request.localBlobPath : nil,
-                postgresSyncURL: request.postgresSyncURL
+                localBlobPath: backend == "local" ? request.localBlobPath : nil
             )
             try settings.save(vaultRoot: root)
-            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root)))
+            return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root), vaultRoot: root))
         } catch {
             return .failure(error)
         }
@@ -185,7 +200,13 @@ enum BlobSettingsBridge {
     static func testPostgres(_ request: PostgresSyncTestRequest) async -> SettingsReply {
         do {
             let keychain = QuilloreCredentials.production()
-            let savedURL = vault().flatMap { try? VaultBlobConfig.load(vaultRoot: $0).postgresSyncURL }
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            let savedURL: String?
+            if let root = vault() {
+                savedURL = try? userConfig.resolvePostgresSyncURL(vaultRoot: root)
+            } else {
+                savedURL = try? userConfig.postgresSyncURL()
+            }
             guard let endpoint = request.postgresSyncURL ?? savedURL, !endpoint.isEmpty else {
                 return .failure(LocalizedBridgeError(message: "请先填写 PostgreSQL 同步地址", category: "invalidFormat"))
             }
@@ -211,9 +232,12 @@ enum BlobSettingsBridge {
         }
     }
 
-    private static func reply(from config: VaultBlobConfig) throws -> BlobSettingsReply {
+    private static func reply(from config: VaultBlobConfig, vaultRoot: URL) throws -> BlobSettingsReply {
         let keychain = QuilloreCredentials.production()
-        let tokenSet = (try? PostgresSyncCredentials.loadToken(from: keychain)) != nil
+        let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+        let endpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: vaultRoot)
+        let pendingLegacy = try userConfig.pendingLegacyPostgresSyncURL(vaultRoot: vaultRoot)
+        let tokenSet = (try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: endpoint)) != nil
         let hasGoogleRefresh = ((try? keychain.copyPassword(
             service: GoogleDriveBlobStore.keychainService,
             account: GoogleDriveKeychainAccount.refreshToken
@@ -224,7 +248,8 @@ enum BlobSettingsBridge {
             cachePolicy: config.cachePolicy,
             maxCacheGB: config.maxCacheGB,
             localBlobPath: config.localBlobPath,
-            postgresSyncURL: config.postgresSyncURL,
+            postgresSyncURL: endpoint,
+            pendingLegacyPostgresSyncURL: pendingLegacy,
             postgresTokenConfigured: tokenSet,
             postgresAuthMode: authMode
         )
@@ -318,22 +343,18 @@ enum GoogleDriveSettingsBridge {
                 )
                 _ = await authenticator.fetchUserProfile()
             }
-            // Auto-enable default cloud metadata sync + Google Drive attachments when not yet configured
+            // Auto-enable default cloud metadata sync (user-level config) + Google Drive attachments when not yet configured
+            let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+            if ((try? userConfig.postgresSyncURL()) ?? nil) == nil {
+                try? userConfig.setPostgresSyncURL(PostgresSyncDefaults.defaultEndpoint)
+            }
             if let path = QuilloreVaultRoot.currentPath() {
                 let root = URL(fileURLWithPath: path, isDirectory: true)
                 let inspected = VaultInspector.inspect(path)
                 if inspected.isVault, var cfg = try? VaultBlobConfig.load(vaultRoot: root) {
-                    var changed = false
-                    if cfg.postgresSyncURL == nil || cfg.postgresSyncURL?.isEmpty == true {
-                        cfg.postgresSyncURL = PostgresSyncDefaults.defaultEndpoint
-                        changed = true
-                    }
                     if cfg.activeBlobBackend == nil || cfg.activeBlobBackend?.isEmpty == true {
                         cfg.activeBlobBackend = "gdrive"
                         cfg.cachePolicy = "on_demand"
-                        changed = true
-                    }
-                    if changed {
                         try? cfg.save(vaultRoot: root)
                     }
                 }
