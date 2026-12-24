@@ -22,6 +22,7 @@ import {
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { useHoverFocusTooltip } from "./a11y/useHoverFocusTooltip"
 import { computeAnchoredPosition, type AnchoredPositionResult } from "./anchored-position"
 import type { NotionNoteEditor as NotionNoteEditorComponent, WikiTooltipData } from "./NotionNoteEditor"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
@@ -37,7 +38,17 @@ type RefreshPreview = {
   changes: MetadataDiff[]
 }
 
-function WikiHoverCard({ tooltip }: { tooltip: WikiTooltipData }) {
+function WikiHoverCard({
+  tooltip,
+  id,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  tooltip: WikiTooltipData
+  id?: string
+  onMouseEnter?: () => void
+  onMouseLeave?: () => void
+}) {
   const cardRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<AnchoredPositionResult | null>(null)
 
@@ -68,6 +79,7 @@ function WikiHoverCard({ tooltip }: { tooltip: WikiTooltipData }) {
   return (
     <div
       ref={cardRef}
+      id={id}
       className="wiki-hover-card"
       data-side={pos?.side ?? "top"}
       style={
@@ -76,6 +88,8 @@ function WikiHoverCard({ tooltip }: { tooltip: WikiTooltipData }) {
           : { left: "0px", top: "0px", visibility: "hidden" }
       }
       role="tooltip"
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
     >
       <div className="wiki-hover-title">{tooltip.title}</div>
       {tooltip.excerpt ? <div className="wiki-hover-insight">{tooltip.excerpt}</div> : null}
@@ -109,7 +123,17 @@ export function CompanionPane({
   const [NoteEditorMod, setNoteEditorMod] = useState<typeof NotionNoteEditorComponent | null>(null)
   const [noteEditorLoadError, setNoteEditorLoadError] = useState<unknown | null>(null)
   const [noteEditorImportAttempt, setNoteEditorImportAttempt] = useState(0)
-  const [wikiTooltip, setWikiTooltip] = useState<WikiTooltipData | null>(null)
+  const {
+    tooltip: wikiTooltip,
+    tooltipId: wikiTooltipId,
+    open: openWikiTooltip,
+    scheduleClose: scheduleWikiTooltipClose,
+    cancelClose: cancelWikiTooltipClose,
+    dismiss: dismissWikiTooltip,
+  } = useHoverFocusTooltip<WikiTooltipData>({
+    id: "wiki-hover-tooltip",
+    closeDelayMs: 160,
+  })
 
   const [refreshing, setRefreshing] = useState(false)
   const [applying, setApplying] = useState(false)
@@ -145,10 +169,17 @@ export function CompanionPane({
     setApplying(false)
     setRefreshPreview(null)
     setRefreshNote(null)
+    dismissWikiTooltip()
     return () => {
       metadataRequestSeq.current += 1
     }
-  }, [item.key])
+  }, [item.key, dismissWikiTooltip])
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== "notes") {
+      dismissWikiTooltip()
+    }
+  }, [isOpen, activeTab, dismissWikiTooltip])
 
   if (!isOpen) return null
 
@@ -274,7 +305,13 @@ export function CompanionPane({
               paneWidth={width ?? COMPANION_WIDTH_DEFAULT}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
-              onWikiTooltip={setWikiTooltip}
+              onWikiTooltip={(next, anchorEl) => {
+                if (next) {
+                  openWikiTooltip(next, anchorEl)
+                } else {
+                  scheduleWikiTooltipClose(anchorEl)
+                }
+              }}
             />
           ) : (
             <div className="reader-loading">
@@ -389,7 +426,14 @@ export function CompanionPane({
         </div>
       )}
 
-      {wikiTooltip ? <WikiHoverCard tooltip={wikiTooltip} /> : null}
+      {wikiTooltip ? (
+        <WikiHoverCard
+          tooltip={wikiTooltip}
+          id={wikiTooltipId}
+          onMouseEnter={cancelWikiTooltipClose}
+          onMouseLeave={() => scheduleWikiTooltipClose()}
+        />
+      ) : null}
     </aside>
   )
 }
