@@ -45,13 +45,156 @@ public struct SyncConflictEntry: Codable, Equatable, Sendable {
 }
 
 public enum SyncConflictResolver {
-    public static func count(vaultRoot: URL) -> Int {
-        guard let list = try? list(vaultRoot: vaultRoot) else { return 0 }
-        return list.count
+    private static let backfilledKey = "note_conflicts_backfilled"
+
+    private struct NoteConflictKey: Hashable, Sendable {
+        var itemKey: String
+        var fileName: String
     }
 
-    public static func list(vaultRoot: URL) throws -> [SyncConflictEntry] {
+    public static func count(vaultRoot: URL) -> Int {
+        guard let store = try? LibraryStore.shared(vaultRoot: vaultRoot) else { return 0 }
+        return (try? store.database.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                SELECT
+                    (SELECT COUNT(*) FROM sync_outbox WHERE last_error LIKE 'conflict:%') +
+                    (SELECT COUNT(*) FROM (
+                        SELECT nc.item_key AS item_key
+                        FROM note_conflicts nc
+                        JOIN items i ON i.zotero_key = nc.item_key
+                        WHERE i.trashed_at IS NULL
+                        UNION
+                        SELECT n.parent_item_key AS item_key
+                        FROM notes n
+                        JOIN items i ON i.zotero_key = n.parent_item_key
+                        WHERE n.sync_state = 'conflict'
+                          AND i.trashed_at IS NULL
+                    ))
+                """
+            ) ?? 0
+        }) ?? 0
+    }
+
+    static func backfillIfNeeded(store: LibraryStore) throws {
+        let alreadyBackfilled = try store.database.read { db -> Bool in
+            let value = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM sync_state WHERE key = ?",
+                arguments: [backfilledKey]
+            )
+            return value == "1"
+        }
+        if alreadyBackfilled {
+            return
+        }
+
+        let discovered = try scanNoteConflictsOnDisk(store: store)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        try store.database.write { db in
+            for (conflictKey, updatedAt) in discovered {
+                try db.execute(
+                    sql: """
+                    INSERT INTO note_conflicts (item_key, file_name, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at
+                    """,
+                    arguments: [conflictKey.itemKey, conflictKey.fileName, updatedAt]
+                )
+            }
+            try db.execute(
+                sql: """
+                INSERT INTO sync_state (key, value, updated_at)
+                VALUES (?, '1', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+                """,
+                arguments: [backfilledKey, nowMs]
+            )
+        }
+    }
+
+    public static func reconcile(vaultRoot: URL) throws {
         let store = try LibraryStore.shared(vaultRoot: vaultRoot)
+        try reconcile(store: store)
+    }
+
+    static func reconcile(store: LibraryStore) throws {
+        let onDisk = try scanNoteConflictsOnDisk(store: store)
+        let existing: Set<NoteConflictKey> = try store.database.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT item_key, file_name FROM note_conflicts")
+            return Set(rows.map { NoteConflictKey(itemKey: $0["item_key"], fileName: $0["file_name"]) })
+        }
+
+        let toDelete = existing.subtracting(onDisk.keys)
+        let toUpsert = onDisk.filter { !existing.contains($0.key) }
+        if toDelete.isEmpty && toUpsert.isEmpty {
+            return
+        }
+
+        try store.database.write { db in
+            for conflictKey in toDelete {
+                try db.execute(
+                    sql: "DELETE FROM note_conflicts WHERE item_key = ? AND file_name = ?",
+                    arguments: [conflictKey.itemKey, conflictKey.fileName]
+                )
+            }
+            for (conflictKey, updatedAt) in toUpsert {
+                try db.execute(
+                    sql: """
+                    INSERT INTO note_conflicts (item_key, file_name, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at
+                    """,
+                    arguments: [conflictKey.itemKey, conflictKey.fileName, updatedAt]
+                )
+            }
+        }
+    }
+
+    private static func scanNoteConflictsOnDisk(store: LibraryStore) throws -> [NoteConflictKey: Int64] {
+        let items: [(key: String, folderRelPath: String)] = try store.database.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT zotero_key, folder_rel_path FROM items WHERE trashed_at IS NULL"
+            )
+            return rows.map { (key: $0["zotero_key"], folderRelPath: ($0["folder_rel_path"] as String?) ?? "") }
+        }
+
+        let layout = VaultLayout(root: store.vaultRoot)
+        let fm = FileManager.default
+        var discovered: [NoteConflictKey: Int64] = [:]
+        for item in items {
+            guard !item.folderRelPath.isEmpty,
+                  let folderURL = try? layout.url(relativePath: item.folderRelPath),
+                  let children = try? fm.contentsOfDirectory(
+                    at: folderURL,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                  ) else {
+                continue
+            }
+            for child in children where isConflictFileName(child.lastPathComponent) {
+                let attrs = try? fm.attributesOfItem(atPath: child.storagePath)
+                let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
+                discovered[NoteConflictKey(itemKey: item.key, fileName: child.lastPathComponent)] = mtime
+            }
+        }
+        return discovered
+    }
+
+    private static func isConflictFileName(_ fileName: String) -> Bool {
+        fileName.hasPrefix("notes.conflict-")
+            && fileName.hasSuffix(".md")
+            && !fileName.contains("/")
+            && !fileName.contains("\\")
+    }
+
+    public static func list(vaultRoot: URL, reconcile shouldReconcile: Bool = false) throws -> [SyncConflictEntry] {
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
+        if shouldReconcile {
+            try reconcile(store: store)
+        }
         let outbox = try SyncOutbox(database: store.database)
         let outboxConflicts = try outbox.conflicts()
         var entries: [SyncConflictEntry] = []
@@ -74,48 +217,111 @@ public enum SyncConflictResolver {
             ))
         }
 
-        let itemFolders: [(key: String, title: String, folderRelPath: String, hasConflictFlag: Bool)] = try store.database.read { db in
+        let (indexedByItem, candidateItems): ([String: [String]], [(key: String, title: String, folderRelPath: String, hasConflictFlag: Bool)]) = try store.database.read { db in
+            var indexed: [String: [String]] = [:]
+            let conflictRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT nc.item_key, nc.file_name
+                FROM note_conflicts nc
+                JOIN items i ON i.zotero_key = nc.item_key
+                WHERE i.trashed_at IS NULL
+                ORDER BY nc.item_key ASC, nc.file_name DESC
+                """
+            )
+            for row in conflictRows {
+                let itemKey: String = row["item_key"]
+                let fileName: String = row["file_name"]
+                indexed[itemKey, default: []].append(fileName)
+            }
+
             let rows = try Row.fetchAll(
                 db,
                 sql: """
+                WITH candidate_keys(item_key) AS (
+                    SELECT nc.item_key FROM note_conflicts nc
+                    UNION
+                    SELECT n.parent_item_key FROM notes n WHERE n.sync_state = 'conflict'
+                )
                 SELECT i.zotero_key, i.title, i.folder_rel_path,
                        EXISTS(SELECT 1 FROM notes n WHERE n.parent_item_key = i.zotero_key AND n.sync_state = 'conflict') AS has_flag
-                FROM items i
+                FROM candidate_keys ck
+                JOIN items i ON i.zotero_key = ck.item_key
                 WHERE i.trashed_at IS NULL
                 ORDER BY i.zotero_key
                 """
             )
-            return rows.map { row in
+            let candidates = rows.map { row in
                 (
-                    key: row["zotero_key"],
-                    title: row["title"],
-                    folderRelPath: row["folder_rel_path"],
+                    key: row["zotero_key"] as String,
+                    title: (row["title"] as String?) ?? "",
+                    folderRelPath: (row["folder_rel_path"] as String?) ?? "",
                     hasConflictFlag: ((row["has_flag"] as? Int) ?? 0) != 0
                 )
             }
+            return (indexed, candidates)
         }
 
         let layout = VaultLayout(root: store.vaultRoot)
         let fm = FileManager.default
-        for item in itemFolders {
-            guard !item.folderRelPath.isEmpty,
-                  let folderURL = try? layout.url(relativePath: item.folderRelPath),
-                  let children = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+        var staleRows: [NoteConflictKey] = []
+        var discoveredRows: [(key: NoteConflictKey, updatedAt: Int64)] = []
+
+        for item in candidateItems {
+            let folderURL: URL? = item.folderRelPath.isEmpty ? nil : (try? layout.url(relativePath: item.folderRelPath))
+
+            var existingFiles: [URL] = []
+            if let indexedFiles = indexedByItem[item.key] {
+                for fileName in indexedFiles {
+                    guard let folderURL, isConflictFileName(fileName) else {
+                        staleRows.append(NoteConflictKey(itemKey: item.key, fileName: fileName))
+                        continue
+                    }
+                    let fileURL = folderURL.appendingPathComponent(fileName)
+                    if fm.fileExists(atPath: fileURL.storagePath) {
+                        existingFiles.append(fileURL)
+                    } else {
+                        staleRows.append(NoteConflictKey(itemKey: item.key, fileName: fileName))
+                    }
+                }
+            }
+
+            if existingFiles.isEmpty && item.hasConflictFlag,
+               let folderURL,
+               let children = try? fm.contentsOfDirectory(
+                   at: folderURL,
+                   includingPropertiesForKeys: [.contentModificationDateKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                let found = children
+                    .filter { isConflictFileName($0.lastPathComponent) }
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                for file in found {
+                    existingFiles.append(file)
+                    let attrs = try? fm.attributesOfItem(atPath: file.storagePath)
+                    let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
+                    discoveredRows.append((NoteConflictKey(itemKey: item.key, fileName: file.lastPathComponent), mtime))
+                }
+            }
+
+            if existingFiles.isEmpty && !item.hasConflictFlag {
                 continue
             }
-            let conflictFiles = children
-                .filter { $0.lastPathComponent.hasPrefix("notes.conflict-") && $0.pathExtension == "md" }
-                .sorted { $0.lastPathComponent > $1.lastPathComponent }
 
-            if conflictFiles.isEmpty && !item.hasConflictFlag {
-                continue
+            let localMarkdown: String
+            if let folderURL {
+                localMarkdown = (try? loadLocalNotesText(database: store.database, itemKey: item.key, folderURL: folderURL)) ?? ""
+            } else {
+                localMarkdown = ""
             }
 
-            let localMarkdown = (try? loadLocalNotesText(database: store.database, itemKey: item.key, folderURL: folderURL)) ?? ""
-            if let file = conflictFiles.first {
-                let rawRemote = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            if let file = existingFiles.first {
+                guard let rawRemote = try? String(contentsOf: file, encoding: .utf8) else {
+                    staleRows.append(NoteConflictKey(itemKey: item.key, fileName: file.lastPathComponent))
+                    continue
+                }
                 let remoteMarkdown = stripConflictBanner(rawRemote)
-                let attrs = try? fm.attributesOfItem(atPath: file.path)
+                let attrs = try? fm.attributesOfItem(atPath: file.storagePath)
                 let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
                 entries.append(SyncConflictEntry(
                     id: "note:\(item.key):\(file.lastPathComponent)",
@@ -142,6 +348,29 @@ public enum SyncConflictResolver {
                     remoteContent: localMarkdown,
                     updatedAt: Int64(Date().timeIntervalSince1970)
                 ))
+            }
+        }
+
+        if !staleRows.isEmpty || !discoveredRows.isEmpty {
+            let staleToDelete = staleRows
+            let newlyDiscovered = discoveredRows
+            try? store.database.write { db in
+                for stale in staleToDelete {
+                    try db.execute(
+                        sql: "DELETE FROM note_conflicts WHERE item_key = ? AND file_name = ?",
+                        arguments: [stale.itemKey, stale.fileName]
+                    )
+                }
+                for discovered in newlyDiscovered {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO note_conflicts (item_key, file_name, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at
+                        """,
+                        arguments: [discovered.key.itemKey, discovered.key.fileName, discovered.updatedAt]
+                    )
+                }
             }
         }
 
@@ -246,6 +475,17 @@ public enum SyncConflictResolver {
                 try db.execute(
                     sql: "UPDATE notes SET sync_state = 'dirty', updated_at = ? WHERE parent_item_key = ?",
                     arguments: [now, itemKey]
+                )
+            }
+            if !fileName.isEmpty {
+                try db.execute(
+                    sql: "DELETE FROM note_conflicts WHERE item_key = ? AND file_name = ?",
+                    arguments: [itemKey, fileName]
+                )
+            } else {
+                try db.execute(
+                    sql: "DELETE FROM note_conflicts WHERE item_key = ?",
+                    arguments: [itemKey]
                 )
             }
             try LibraryStore.refreshSearchIndex(db, itemKey: itemKey)

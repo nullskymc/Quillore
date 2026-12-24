@@ -49,6 +49,7 @@ public final class LibraryStore: Sendable {
             .appendingPathComponent("library.sqlite")
         database = try DatabaseStore(path: databaseURL)
         try database.applySchema()
+        try SyncConflictResolver.backfillIfNeeded(store: self)
     }
 
     public func reproject() throws {

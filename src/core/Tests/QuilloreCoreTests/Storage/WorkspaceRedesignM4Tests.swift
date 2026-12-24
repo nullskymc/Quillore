@@ -331,6 +331,85 @@ struct WorkspaceRedesignM4Tests {
         try SyncConflictResolver.resolve(vaultRoot: root, id: "outbox:\(row.id)", strategy: .keepRemote)
         #expect(SyncConflictResolver.count(vaultRoot: root) == 0)
     }
+
+    @Test func syncConflictResolverCountDoesNotScanUnindexedFoldersAndReconcilesLazily() throws {
+        let (root, store) = try makeTempVault()
+        defer {
+            LibraryStore.evictCached(vaultRoot: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let itemKey = try store.createItem(CreateItemInput(
+            itemType: "journalArticle",
+            title: "Indexed Count Study",
+            authors: ["Grace Hopper"],
+            year: 2025,
+            collectionKeys: []
+        ))
+        let folderRelPath: String = try store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey]) ?? ""
+        }
+        let folderURL = try VaultLayout(root: root).url(relativePath: folderRelPath)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let conflictFile = "notes.conflict-20261218T100000Z.md"
+        try Data("<!-- quillore-conflict: remote -->\nExternal body".utf8)
+            .write(to: folderURL.appendingPathComponent(conflictFile), options: .atomic)
+
+        // Because backfill already ran on vault creation and the file was added externally,
+        // SQLite-only count() and non-reconciling list() must not scan the folder.
+        #expect(SyncConflictResolver.count(vaultRoot: root) == 0)
+        #expect(try SyncConflictResolver.list(vaultRoot: root, reconcile: false).isEmpty)
+
+        // Lazy reconciliation discovers and indexes the externally created conflict file.
+        let reconciled = try SyncConflictResolver.list(vaultRoot: root, reconcile: true)
+        #expect(reconciled.count == 1)
+        #expect(reconciled[0].id == "note:\(itemKey):\(conflictFile)")
+        #expect(SyncConflictResolver.count(vaultRoot: root) == 1)
+
+        // Deleting the file manually on disk prunes the stale note_conflicts row without crashing.
+        try FileManager.default.removeItem(at: folderURL.appendingPathComponent(conflictFile))
+        #expect(try SyncConflictResolver.list(vaultRoot: root, reconcile: false).isEmpty)
+        #expect(SyncConflictResolver.count(vaultRoot: root) == 0)
+    }
+
+    @Test func syncConflictResolverBackfillsPreExistingConflictFilesOnUpgrade() throws {
+        let (root, store) = try makeTempVault()
+        defer {
+            LibraryStore.evictCached(vaultRoot: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let itemKey = try store.createItem(CreateItemInput(
+            itemType: "journalArticle",
+            title: "Upgrade Backfill Study",
+            authors: ["Ada Lovelace"],
+            year: 2025,
+            collectionKeys: []
+        ))
+        let folderRelPath: String = try store.database.read { db in
+            try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey]) ?? ""
+        }
+        let folderURL = try VaultLayout(root: root).url(relativePath: folderRelPath)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let conflictFile = "notes.conflict-20261219T100000Z.md"
+        try Data("<!-- quillore-conflict: remote -->\nPre-upgrade body".utf8)
+            .write(to: folderURL.appendingPathComponent(conflictFile), options: .atomic)
+
+        // Simulate a pre-upgrade vault that has not run the one-time backfill yet.
+        try store.database.write { db in
+            try db.execute(sql: "DELETE FROM note_conflicts")
+            try db.execute(sql: "DELETE FROM sync_state WHERE key = 'note_conflicts_backfilled'")
+            try db.execute(sql: "PRAGMA user_version = 2")
+        }
+        LibraryStore.evictCached(vaultRoot: root)
+
+        // Opening via SyncConflictResolver.count triggers LibraryStore.init -> applySchema -> backfillIfNeeded.
+        #expect(SyncConflictResolver.count(vaultRoot: root) == 1)
+        let conflicts = try SyncConflictResolver.list(vaultRoot: root)
+        #expect(conflicts.count == 1)
+        #expect(conflicts[0].id == "note:\(itemKey):\(conflictFile)")
+        #expect(conflicts[0].remoteContent.contains("Pre-upgrade body"))
+    }
 }
 
 private struct MockBibCrossrefTransport: HTTPTransport {

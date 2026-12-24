@@ -335,7 +335,7 @@ public sealed class RpcDispatcher : IDisposable
                     return (object)new
                     {
                         state,
-                        conflicts = lease.Db.ListConflicts().Count,
+                        conflicts = lease.Db.CountConflicts(),
                         pending = lease.Db.CountPendingSyncChanges(),
                         localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                         lastSyncedAt,
@@ -353,7 +353,7 @@ public sealed class RpcDispatcher : IDisposable
                         BroadcastEvent("sync.status", new
                         {
                             state = "syncing",
-                            conflicts = lease.Db.ListConflicts().Count,
+                            conflicts = lease.Db.CountConflicts(),
                             pending = lease.Db.CountPendingSyncChanges(),
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                         });
@@ -403,7 +403,7 @@ public sealed class RpcDispatcher : IDisposable
                         BroadcastEvent("sync.status", new
                         {
                             state = "idle",
-                            conflicts = lease.Db.ListConflicts().Count,
+                            conflicts = lease.Db.CountConflicts(),
                             pending = lease.Db.CountPendingSyncChanges(),
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                             lastSyncedAt = syncedAt,
@@ -419,7 +419,7 @@ public sealed class RpcDispatcher : IDisposable
                         {
                             state = "error",
                             message = ex.Message,
-                            conflicts = lease.Db.ListConflicts().Count,
+                            conflicts = lease.Db.CountConflicts(),
                             pending = lease.Db.CountPendingSyncChanges(),
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                         });
@@ -432,7 +432,7 @@ public sealed class RpcDispatcher : IDisposable
                 }).ConfigureAwait(false);
 
             case "sync.listConflicts":
-                return await RunWithVaultAsync(lease => (object)new { conflicts = lease.Db.ListConflicts() }).ConfigureAwait(false);
+                return await RunWithVaultAsync(lease => (object)new { conflicts = lease.Db.ListConflicts(reconcile: true) }).ConfigureAwait(false);
 
             case "sync.resolveConflict":
             {
