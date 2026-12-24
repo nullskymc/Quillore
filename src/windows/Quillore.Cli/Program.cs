@@ -11,8 +11,6 @@ namespace Quillore.Cli;
 internal static class Program
 {
     private const string AppVersion = "0.9.2-win";
-    private const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
-    private const string PgService = "com.nullskymc.quillore.postgres-sync";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -702,12 +700,38 @@ internal static class Program
         var google = new GoogleDriveClient(creds);
         var pg = new PostgresSyncClient(db);
 
-        var url = db.GetSyncState("pg_sync_url");
-        if (string.IsNullOrWhiteSpace(url)) url = DefaultPgSyncUrl;
+        var explicitEndpoint = args.GetOption("endpoint");
+        string? url;
+        if (!string.IsNullOrWhiteSpace(explicitEndpoint))
+        {
+            try
+            {
+                url = GoogleDriveClient.ValidateSyncEndpoint(explicitEndpoint);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new CliErrorException(2, ex.Message);
+            }
+        }
+        else
+        {
+            url = PostgresSyncSettings.ResolveEndpoint(creds, db);
+        }
+
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(creds, db);
+            var hint = !string.IsNullOrEmpty(pendingLegacy)
+                ? $" Vault contains an untrusted legacy sync endpoint ({pendingLegacy}); pass --endpoint <url> or adopt it in Account & Sync settings."
+                : " Configure it in Account & Sync settings or pass --endpoint <url>.";
+            throw new CliErrorException(3, $"PostgreSQL sync endpoint is not configured.{hint}");
+        }
+
+        var savedStaticJwt = PostgresSyncSettings.GetStaticToken(creds, url);
 
         if (args.HasFlag("dry-run"))
         {
-            Emit(json, quiet, new { dry_run = true, vault_root = db.VaultRoot, endpoint = url, auth_mode = google.HasRefreshToken ? "google" : (creds.Get(PgService, "jwt") is not null ? "token" : "none") }, $"dry-run endpoint={url}");
+            Emit(json, quiet, new { dry_run = true, vault_root = db.VaultRoot, endpoint = url, auth_mode = google.HasRefreshToken ? "google" : (savedStaticJwt is not null ? "token" : "none") }, $"dry-run endpoint={url}");
             return 0;
         }
 
@@ -718,7 +742,7 @@ internal static class Program
             provider = force => google.ExchangeForSyncJwtAsync(url, force);
             isGoogle = true;
         }
-        else if (creds.Get(PgService, "jwt") is { Length: > 0 } savedJwt)
+        else if (savedStaticJwt is { Length: > 0 } savedJwt)
         {
             provider = _ => Task.FromResult(savedJwt.Trim());
         }

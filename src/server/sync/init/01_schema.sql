@@ -269,14 +269,21 @@ DECLARE
     v_payload JSONB;
     v_has_payload BOOLEAN;
     v_seq BIGINT;
-    v_applied JSONB := '[]'::jsonb;
-    v_conflicts JSONB := '[]'::jsonb;
+    v_applied JSONB[] := ARRAY[]::JSONB[];
+    v_conflicts JSONB[] := ARRAY[]::JSONB[];
 
-    v_col quillore.collections%ROWTYPE;
-    v_item quillore.items%ROWTYPE;
-    v_att quillore.attachments%ROWTYPE;
-    v_note quillore.notes%ROWTYPE;
-    v_ann quillore.annotations%ROWTYPE;
+    v_existing_seq BIGINT;
+    v_existing_updated_at BIGINT;
+    v_col_name TEXT;
+    v_item_type TEXT;
+    v_item_title TEXT;
+    v_item_folder_rel_path TEXT;
+    v_parent_item_key TEXT;
+    v_att_filename TEXT;
+    v_att_rel_path TEXT;
+    v_ann_attachment_key TEXT;
+    v_ann_type TEXT;
+    v_server_row JSONB;
     v_found BOOLEAN;
 BEGIN
     IF p_mutations IS NULL OR jsonb_typeof(p_mutations) <> 'array' THEN
@@ -303,11 +310,18 @@ BEGIN
 
         CASE v_entity
             WHEN 'collections' THEN
-                SELECT * INTO v_col FROM quillore.collections WHERE zotero_key = v_key FOR UPDATE;
+                SELECT seq, updated_at, name
+                INTO v_existing_seq, v_existing_updated_at, v_col_name
+                FROM quillore.collections
+                WHERE zotero_key = v_key
+                FOR UPDATE;
                 v_found := FOUND;
-                IF v_found AND v_col.seq > v_base_seq AND v_col.updated_at > v_updated_at THEN
-                    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', to_jsonb(v_col)
+                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
+                    SELECT to_jsonb(t) INTO v_server_row
+                    FROM quillore.collections t
+                    WHERE t.zotero_key = v_key;
+                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
+                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
                     ));
                     CONTINUE;
                 END IF;
@@ -321,7 +335,7 @@ BEGIN
                     VALUES (
                         v_key,
                         v_payload->>'parent_key',
-                        COALESCE(v_payload->>'name', CASE WHEN v_found THEN v_col.name ELSE '' END),
+                        COALESCE(v_payload->>'name', CASE WHEN v_found THEN v_col_name ELSE '' END),
                         v_updated_at,
                         v_deleted_at,
                         v_device,
@@ -337,11 +351,18 @@ BEGIN
                 END IF;
 
             WHEN 'items' THEN
-                SELECT * INTO v_item FROM quillore.items WHERE zotero_key = v_key FOR UPDATE;
+                SELECT seq, updated_at, item_type, title, folder_rel_path
+                INTO v_existing_seq, v_existing_updated_at, v_item_type, v_item_title, v_item_folder_rel_path
+                FROM quillore.items
+                WHERE zotero_key = v_key
+                FOR UPDATE;
                 v_found := FOUND;
-                IF v_found AND v_item.seq > v_base_seq AND v_item.updated_at > v_updated_at THEN
-                    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', to_jsonb(v_item)
+                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
+                    SELECT to_jsonb(t) INTO v_server_row
+                    FROM quillore.items t
+                    WHERE t.zotero_key = v_key;
+                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
+                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
                     ));
                     CONTINUE;
                 END IF;
@@ -359,8 +380,8 @@ BEGIN
                     )
                     VALUES (
                         v_key,
-                        COALESCE(v_payload->>'item_type', CASE WHEN v_found THEN v_item.item_type ELSE 'journalArticle' END),
-                        COALESCE(v_payload->>'title', CASE WHEN v_found THEN v_item.title ELSE '' END),
+                        COALESCE(v_payload->>'item_type', CASE WHEN v_found THEN v_item_type ELSE 'journalArticle' END),
+                        COALESCE(v_payload->>'title', CASE WHEN v_found THEN v_item_title ELSE '' END),
                         CASE WHEN jsonb_typeof(v_payload->'creators_json') = 'array' THEN v_payload->'creators_json' ELSE '[]'::jsonb END,
                         (v_payload->>'year')::int,
                         v_payload->>'date_raw',
@@ -370,7 +391,7 @@ BEGIN
                         v_payload->>'url',
                         v_payload->>'abstract',
                         v_payload->>'cite_key',
-                        COALESCE(v_payload->>'folder_rel_path', CASE WHEN v_found THEN v_item.folder_rel_path ELSE '' END),
+                        COALESCE(v_payload->>'folder_rel_path', CASE WHEN v_found THEN v_item_folder_rel_path ELSE '' END),
                         v_payload->>'extra',
                         CASE WHEN jsonb_typeof(v_payload->'raw_zotero_json') = 'object' THEN v_payload->'raw_zotero_json' ELSE '{}'::jsonb END,
                         COALESCE((v_payload->>'starred')::boolean, FALSE),
@@ -416,11 +437,18 @@ BEGIN
                 END IF;
 
             WHEN 'attachments' THEN
-                SELECT * INTO v_att FROM quillore.attachments WHERE zotero_key = v_key FOR UPDATE;
+                SELECT seq, updated_at, parent_item_key, filename, rel_path
+                INTO v_existing_seq, v_existing_updated_at, v_parent_item_key, v_att_filename, v_att_rel_path
+                FROM quillore.attachments
+                WHERE zotero_key = v_key
+                FOR UPDATE;
                 v_found := FOUND;
-                IF v_found AND v_att.seq > v_base_seq AND v_att.updated_at > v_updated_at THEN
-                    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', to_jsonb(v_att)
+                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
+                    SELECT to_jsonb(t) INTO v_server_row
+                    FROM quillore.attachments t
+                    WHERE t.zotero_key = v_key;
+                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
+                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
                     ));
                     CONTINUE;
                 END IF;
@@ -439,10 +467,10 @@ BEGIN
                     )
                     VALUES (
                         v_key,
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_att.parent_item_key ELSE '' END),
-                        COALESCE(v_payload->>'filename', CASE WHEN v_found THEN v_att.filename ELSE '' END),
+                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
+                        COALESCE(v_payload->>'filename', CASE WHEN v_found THEN v_att_filename ELSE '' END),
                         COALESCE(v_payload->>'content_type', 'application/pdf'),
-                        COALESCE(v_payload->>'rel_path', CASE WHEN v_found THEN v_att.rel_path ELSE '' END),
+                        COALESCE(v_payload->>'rel_path', CASE WHEN v_found THEN v_att_rel_path ELSE '' END),
                         v_payload->>'sha256',
                         (v_payload->>'size_bytes')::bigint,
                         (v_payload->>'page_count')::int,
@@ -492,11 +520,18 @@ BEGIN
                 END IF;
 
             WHEN 'notes' THEN
-                SELECT * INTO v_note FROM quillore.notes WHERE zotero_key = v_key FOR UPDATE;
+                SELECT seq, updated_at, parent_item_key
+                INTO v_existing_seq, v_existing_updated_at, v_parent_item_key
+                FROM quillore.notes
+                WHERE zotero_key = v_key
+                FOR UPDATE;
                 v_found := FOUND;
-                IF v_found AND v_note.seq > v_base_seq AND v_note.updated_at > v_updated_at THEN
-                    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', to_jsonb(v_note)
+                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
+                    SELECT to_jsonb(t) INTO v_server_row
+                    FROM quillore.notes t
+                    WHERE t.zotero_key = v_key;
+                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
+                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
                     ));
                     CONTINUE;
                 END IF;
@@ -512,7 +547,7 @@ BEGIN
                     )
                     VALUES (
                         v_key,
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_note.parent_item_key ELSE '' END),
+                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
                         v_payload->>'title',
                         COALESCE(v_payload->>'markdown', ''),
                         v_payload->>'html_raw',
@@ -533,11 +568,18 @@ BEGIN
                 END IF;
 
             WHEN 'annotations' THEN
-                SELECT * INTO v_ann FROM quillore.annotations WHERE zotero_key = v_key FOR UPDATE;
+                SELECT seq, updated_at, attachment_key, parent_item_key, annotation_type
+                INTO v_existing_seq, v_existing_updated_at, v_ann_attachment_key, v_parent_item_key, v_ann_type
+                FROM quillore.annotations
+                WHERE zotero_key = v_key
+                FOR UPDATE;
                 v_found := FOUND;
-                IF v_found AND v_ann.seq > v_base_seq AND v_ann.updated_at > v_updated_at THEN
-                    v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', to_jsonb(v_ann)
+                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
+                    SELECT to_jsonb(t) INTO v_server_row
+                    FROM quillore.annotations t
+                    WHERE t.zotero_key = v_key;
+                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
+                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
                     ));
                     CONTINUE;
                 END IF;
@@ -554,9 +596,9 @@ BEGIN
                     )
                     VALUES (
                         v_key,
-                        COALESCE(v_payload->>'attachment_key', CASE WHEN v_found THEN v_ann.attachment_key ELSE '' END),
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_ann.parent_item_key ELSE '' END),
-                        COALESCE(v_payload->>'annotation_type', CASE WHEN v_found THEN v_ann.annotation_type ELSE 'highlight' END),
+                        COALESCE(v_payload->>'attachment_key', CASE WHEN v_found THEN v_ann_attachment_key ELSE '' END),
+                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
+                        COALESCE(v_payload->>'annotation_type', CASE WHEN v_found THEN v_ann_type ELSE 'highlight' END),
                         COALESCE(v_payload->>'color', '#ffd400'),
                         COALESCE((v_payload->>'page_index')::int, 0),
                         v_payload->>'text',
@@ -588,7 +630,7 @@ BEGIN
                 RAISE EXCEPTION 'Unknown entity: %', v_entity USING ERRCODE = '22023';
         END CASE;
 
-        v_applied := v_applied || jsonb_build_array(jsonb_build_object(
+        v_applied := array_append(v_applied, jsonb_build_object(
             'entity', v_entity,
             'key', v_key,
             'seq', v_seq
@@ -598,8 +640,8 @@ BEGIN
     RETURN jsonb_build_object(
         'schemaVersion', 1,
         'serverSeq', quillore.current_sync_seq(),
-        'applied', v_applied,
-        'conflicts', v_conflicts
+        'applied', to_jsonb(v_applied),
+        'conflicts', to_jsonb(v_conflicts)
     );
 END;
 $$;

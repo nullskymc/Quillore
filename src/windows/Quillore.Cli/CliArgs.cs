@@ -18,7 +18,7 @@ public sealed class CliArgs
         "vault", "mode", "top", "col", "tag", "year", "recent", "max-chars",
         "pages", "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
         "note-key", "page", "text", "comment", "color", "title", "type",
-        "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key",
+        "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
         "parent", "tab", "note", "annotation",
     };
 
