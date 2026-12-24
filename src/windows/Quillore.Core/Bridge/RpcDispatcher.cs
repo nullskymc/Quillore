@@ -48,13 +48,13 @@ public sealed class RpcDispatcher
         _search = search;
         _google = google;
         _host = host;
-        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
-        _appHost = appHost;
         var savedProxy = _credentials.Get(ProxySettings.Service, ProxySettings.Account);
         if (!string.IsNullOrWhiteSpace(savedProxy))
         {
             try { ProxySettings.Configure(savedProxy); } catch { ProxySettings.Configure(""); }
         }
+        _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
+        _appHost = appHost;
     }
 
     /// <summary>
@@ -1088,6 +1088,12 @@ public sealed class RpcDispatcher
             return resolved;
         }).ConfigureAwait(false);
 
+        if (SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(fullPath))
+        {
+            var revealed = _host.RevealInFileManager(fullPath);
+            return new { opened = false, revealed, kind = "file" };
+        }
+
         var openedFile = _host.OpenLocalFile(fullPath);
         return new { opened = openedFile, kind = "file" };
     }
@@ -1185,7 +1191,7 @@ public sealed class RpcDispatcher
             pendingLegacyPostgresSyncURL = pendingLegacy,
             postgresTokenConfigured = tokenSet,
             postgresAuthMode = authMode,
-            proxyURL = _credentials.Get(ProxySettings.Service, ProxySettings.Account) ?? "",
+            proxyURL = ProxySettings.MaskCredentials(_credentials.Get(ProxySettings.Service, ProxySettings.Account)),
         };
     }
 

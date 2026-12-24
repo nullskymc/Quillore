@@ -3,7 +3,7 @@ import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
-import { CloudIcon, SyncIcon } from "../Icons"
+import { CloudIcon, EyeIcon, EyeSlashIcon, SyncIcon } from "../Icons"
 import {
   Disclosure,
   FactRow,
@@ -54,6 +54,8 @@ export function AccountSection({
   const [pgToken, setPgToken] = useState("")
   const [clearPgToken, setClearPgToken] = useState(false)
   const [proxyURL, setProxyURL] = useState(blob.proxyURL ?? "")
+  const [proxyDirty, setProxyDirty] = useState(false)
+  const [revealProxy, setRevealProxy] = useState(false)
   const [pgTestMsg, setPgTestMsg] = useState("")
 
   // Advanced custom OAuth client fields
@@ -66,6 +68,7 @@ export function AccountSection({
 
   useEffect(() => {
     setProxyURL(blob.proxyURL ?? "")
+    setProxyDirty(false)
   }, [blob.proxyURL])
 
   const signedIn = drive.state === "signedIn"
@@ -167,10 +170,12 @@ export function AccountSection({
         postgresSyncURL: pgURL.trim() || null,
         postgresSyncToken: pgToken.trim() || null,
         clearPostgresToken: clearPgToken,
-        ...(blob.proxyURL !== undefined ? { proxyURL: proxyURL.trim() } : {}),
+        ...(blob.proxyURL !== undefined && proxyDirty ? { proxyURL: proxyURL.trim() } : {}),
       })) as BlobSettings
       setPgToken("")
       setClearPgToken(false)
+      setProxyDirty(false)
+      setRevealProxy(false)
       onBlobReload(next)
       setPgTestMsg(t("configSynced"))
     } catch (reason) {
@@ -459,21 +464,37 @@ export function AccountSection({
         </div>
 
         {blob.proxyURL !== undefined ? (
-          <label className="s-field s-mt-md">
-            <span className="s-field-label">{t("proxyUrlLabel")}</span>
-            <input
-              className="s-input mono"
-              value={proxyURL}
-              placeholder={t("proxyUrlPlaceholder")}
-              disabled={locked || busy !== null}
-              spellcheck={false}
-              onInput={(event) => {
-                setPgTestMsg("")
-                setProxyURL((event.currentTarget as HTMLInputElement).value)
-              }}
-            />
+          <div className="s-field s-mt-md">
+            <label htmlFor="account-proxy-url" className="s-field-label">{t("proxyUrlLabel")}</label>
+            <div className="s-input-row">
+              <input
+                id="account-proxy-url"
+                type={revealProxy ? "text" : "password"}
+                className="s-input mono"
+                value={proxyURL}
+                autoComplete="off"
+                placeholder={t("proxyUrlPlaceholder")}
+                disabled={locked || busy !== null}
+                spellcheck={false}
+                onInput={(event) => {
+                  setPgTestMsg("")
+                  setProxyDirty(true)
+                  setProxyURL((event.currentTarget as HTMLInputElement).value)
+                }}
+              />
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={revealProxy ? t("hide") : t("show")}
+                title={revealProxy ? t("hide") : t("show")}
+                disabled={locked || busy !== null}
+                onClick={() => setRevealProxy((prev) => !prev)}
+              >
+                {revealProxy ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
+              </button>
+            </div>
             <span className="s-row-desc s-mt-xs">{t("proxyUrlHint")}</span>
-          </label>
+          </div>
         ) : null}
 
         <div className="settings-actions s-mt-md s-mb-xl">
