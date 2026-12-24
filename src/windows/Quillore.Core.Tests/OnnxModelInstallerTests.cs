@@ -441,6 +441,74 @@ public sealed class OnnxModelInstallerTests : IDisposable
         Assert.False(File.Exists(orphanedZip));
     }
 
+    [Fact]
+    public void RecoverOrphanedSwapDirectories_SkipsCleanupWhenNamedMutexHeldByAnotherOwner()
+    {
+        var parentDir = Path.GetDirectoryName(_modelDir)!;
+        WriteModelFiles(_modelDir, ValidModelBytes, ValidTokenizerBytes);
+
+        var activeStaging = Path.Combine(parentDir, $".qwen3_onnx.staging.{Guid.NewGuid():N}");
+        var activeZip = Path.Combine(parentDir, $".qwen3_onnx.{Guid.NewGuid():N}.zip");
+        var activeBackup = Path.Combine(parentDir, $".qwen3_onnx.old.{Guid.NewGuid():N}");
+
+        Directory.CreateDirectory(activeStaging);
+        File.WriteAllText(Path.Combine(activeStaging, "downloading.part"), "in-progress");
+        File.WriteAllText(activeZip, "active-zip");
+        WriteModelFiles(activeBackup, TamperedModelBytes, ValidTokenizerBytes);
+
+        var mutexName = OnnxModelInstaller.GetInstallMutexName(_modelDir);
+        using var mutexHeld = new ManualResetEventSlim(false);
+        using var releaseMutex = new ManualResetEventSlim(false);
+
+        var holderThread = new Thread(() =>
+        {
+            using var mutex = new Mutex(initiallyOwned: false, name: mutexName);
+            bool acquired = false;
+            try
+            {
+                try { acquired = mutex.WaitOne(); }
+                catch (AbandonedMutexException) { acquired = true; }
+
+                mutexHeld.Set();
+                releaseMutex.Wait(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                if (acquired) mutex.ReleaseMutex();
+            }
+        })
+        { IsBackground = true };
+
+        holderThread.Start();
+        Assert.True(mutexHeld.Wait(TimeSpan.FromSeconds(5)), "Background thread did not acquire install mutex.");
+
+        try
+        {
+            var installer = CreateInstaller();
+
+            // Must return immediately without blocking and without deleting active staging/temp files.
+            OnnxModelInstaller.RecoverOrphanedSwapDirectories(_modelDir);
+            Assert.True(installer.IsInstalled());
+            var status = installer.GetStatus();
+            Assert.True(status.installed);
+
+            Assert.True(Directory.Exists(activeStaging));
+            Assert.True(File.Exists(activeZip));
+            Assert.True(Directory.Exists(activeBackup));
+        }
+        finally
+        {
+            releaseMutex.Set();
+            holderThread.Join(TimeSpan.FromSeconds(5));
+        }
+
+        // Once the other owner releases the mutex, recovery cleans up the orphaned artifacts.
+        OnnxModelInstaller.RecoverOrphanedSwapDirectories(_modelDir);
+        Assert.False(Directory.Exists(activeStaging));
+        Assert.False(File.Exists(activeZip));
+        Assert.False(Directory.Exists(activeBackup));
+    }
+
     private static OnnxModelInstaller CreateInstaller(
         HttpMessageHandler? handler = null,
         int maxZipEntries = OnnxModelInstaller.DefaultMaxZipEntries,
