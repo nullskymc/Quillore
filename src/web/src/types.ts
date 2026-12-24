@@ -363,6 +363,7 @@ export type BlobSettings = {
   cachePolicy?: string | null
   maxCacheGB?: number | null
   localBlobPath?: string | null
+  pendingLegacyLocalBlobPath?: string | null
   postgresSyncURL?: string | null
   pendingLegacyPostgresSyncURL?: string | null
   postgresTokenConfigured?: boolean

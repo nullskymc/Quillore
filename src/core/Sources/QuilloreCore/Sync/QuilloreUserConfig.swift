@@ -117,6 +117,78 @@ public struct QuilloreUserConfigStore: Sendable {
         return (object["dismissedLegacyPostgresSyncURLs"] as? [String: String]) ?? [:]
     }
 
+    /// Reads the authoritative user-approved local blob mirror directory for `vaultRoot`.
+    /// Returns `nil` when unset or invalid. Never reads from untrusted vault files.
+    public func localBlobPath(forVaultRoot vaultRoot: URL) throws -> String? {
+        let object = try readObject()
+        guard let paths = object["localBlobPaths"] as? [String: String] else { return nil }
+        let key = Self.absolutePath(vaultRoot.path)
+        guard let raw = paths[key] else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return try? BlobStoreFactory.validateLocalBlobPath(trimmed).path
+    }
+
+    /// Validates and persists (or clears) the user-approved local blob mirror directory for `vaultRoot`.
+    @discardableResult
+    public func setLocalBlobPath(_ path: String?, forVaultRoot vaultRoot: URL) throws -> String? {
+        var object = try readObject()
+        var paths = (object["localBlobPaths"] as? [String: String]) ?? [:]
+        let key = Self.absolutePath(vaultRoot.path)
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            if paths.removeValue(forKey: key) != nil {
+                if paths.isEmpty {
+                    object.removeValue(forKey: "localBlobPaths")
+                } else {
+                    object["localBlobPaths"] = paths
+                }
+                try writeObject(object)
+            }
+            return nil
+        }
+        let validated = try BlobStoreFactory.validateLocalBlobPath(trimmed)
+        let normalized = validated.path
+        paths[key] = normalized
+        object["localBlobPaths"] = paths
+        try writeObject(object)
+        return normalized
+    }
+
+    /// Returns a legacy vault `localBlobPath` that has not been adopted or dismissed yet,
+    /// so the UI can prompt the user before trusting it.
+    public func pendingLegacyLocalBlobPath(vaultRoot: URL) throws -> String? {
+        if (try localBlobPath(forVaultRoot: vaultRoot)) != nil {
+            return nil
+        }
+        guard let legacy = VaultBlobConfig.legacyLocalBlobPath(vaultRoot: vaultRoot) else {
+            return nil
+        }
+        let dismissed = try dismissedLegacyLocalBlobPaths()
+        let key = Self.absolutePath(vaultRoot.path)
+        if dismissed[key] == legacy {
+            return nil
+        }
+        return legacy
+    }
+
+    /// Records that the user chose to ignore the legacy vault `localBlobPath` for `vaultRoot`.
+    public func dismissLegacyLocalBlobPath(vaultRoot: URL) throws {
+        guard let legacy = VaultBlobConfig.legacyLocalBlobPath(vaultRoot: vaultRoot) else {
+            return
+        }
+        var object = try readObject()
+        var dismissed = (object["dismissedLegacyLocalBlobPaths"] as? [String: String]) ?? [:]
+        dismissed[Self.absolutePath(vaultRoot.path)] = legacy
+        object["dismissedLegacyLocalBlobPaths"] = dismissed
+        try writeObject(object)
+    }
+
+    private func dismissedLegacyLocalBlobPaths() throws -> [String: String] {
+        let object = try readObject()
+        return (object["dismissedLegacyLocalBlobPaths"] as? [String: String]) ?? [:]
+    }
+
     public static func absolutePath(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         var standardized = URL(fileURLWithPath: expanded).standardized.path

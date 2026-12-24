@@ -97,7 +97,7 @@ final class VaultSyncTests: XCTestCase {
                 arguments: [oldDigest, EmbeddingContract.embedderID]
             )
         }
-        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", localBlobPath: box.blobs.path)
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full")
         try config.save(vaultRoot: box.root)
 
         final class Counter: @unchecked Sendable {
@@ -156,7 +156,7 @@ final class VaultSyncTests: XCTestCase {
 
     func testIdleVaultSyncListsSyncPrefixOnceAndSkipsDuplicatePushList() async throws {
         let box = try BlobSyncFixture.make()
-        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", localBlobPath: box.blobs.path)
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full")
         try config.save(vaultRoot: box.root)
 
         let recording = ListRecordingBlobStore(base: box.blobStore)
@@ -268,7 +268,7 @@ final class VaultSyncTests: XCTestCase {
         try box.store.database.write { db in
             try db.execute(sql: "UPDATE attachments SET sha256 = NULL WHERE zotero_key = 'ATTNEW01'")
         }
-        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full", localBlobPath: box.blobs.path)
+        let config = VaultBlobConfig(activeBlobBackend: "local", cachePolicy: "full")
         try config.save(vaultRoot: box.root)
         return box
     }

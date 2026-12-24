@@ -69,6 +69,8 @@ struct BlobSaveRequest: Sendable {
     var cachePolicy: String
     var maxCacheGB: Double?
     var localBlobPath: String?
+    var localBlobPathProvided: Bool
+    var dismissLegacyLocalBlobPath: Bool
     var postgresSyncURL: String?
     var postgresSyncURLProvided: Bool
     var dismissLegacyPostgresSyncURL: Bool
@@ -79,8 +81,10 @@ struct BlobSaveRequest: Sendable {
         activeBlobBackend = (params["activeBlobBackend"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "none"
         cachePolicy = (params["cachePolicy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "full"
         maxCacheGB = Self.double(params["maxCacheGB"])
+        localBlobPathProvided = params.keys.contains("localBlobPath")
         let path = (params["localBlobPath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         localBlobPath = path.flatMap { $0.isEmpty ? nil : $0 }
+        dismissLegacyLocalBlobPath = (params["dismissLegacyLocalBlobPath"] as? Bool) ?? false
         postgresSyncURLProvided = params.keys.contains("postgresSyncURL")
         let pgURL = (params["postgresSyncURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         postgresSyncURL = pgURL.flatMap { $0.isEmpty ? nil : $0 }
@@ -105,6 +109,7 @@ struct BlobSettingsReply: Encodable, Sendable {
     var cachePolicy: String
     var maxCacheGB: Double
     var localBlobPath: String?
+    var pendingLegacyLocalBlobPath: String?
     var postgresSyncURL: String?
     var pendingLegacyPostgresSyncURL: String?
     var postgresTokenConfigured: Bool
@@ -183,12 +188,17 @@ enum BlobSettingsBridge {
                 }
                 try PostgresSyncCredentials.saveToken(token, forEndpoint: targetEndpoint, to: keychain)
             }
+            if request.localBlobPathProvided {
+                _ = try userConfig.setLocalBlobPath(backend == "local" ? request.localBlobPath : nil, forVaultRoot: root)
+            }
+            if request.dismissLegacyLocalBlobPath {
+                try userConfig.dismissLegacyLocalBlobPath(vaultRoot: root)
+            }
             let current = try VaultBlobConfig.load(vaultRoot: root)
             let settings = VaultBlobConfig(
                 activeBlobBackend: backend == "none" ? nil : backend,
                 cachePolicy: policy,
-                maxCacheGB: request.maxCacheGB ?? current.maxCacheGB,
-                localBlobPath: backend == "local" ? request.localBlobPath : nil
+                maxCacheGB: request.maxCacheGB ?? current.maxCacheGB
             )
             try settings.save(vaultRoot: root)
             return .success(try reply(from: VaultBlobConfig.load(vaultRoot: root), vaultRoot: root))
@@ -237,6 +247,8 @@ enum BlobSettingsBridge {
         let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
         let endpoint = try userConfig.resolvePostgresSyncURL(vaultRoot: vaultRoot)
         let pendingLegacy = try userConfig.pendingLegacyPostgresSyncURL(vaultRoot: vaultRoot)
+        let localBlobPath = try userConfig.localBlobPath(forVaultRoot: vaultRoot)
+        let pendingLegacyLocalBlob = try userConfig.pendingLegacyLocalBlobPath(vaultRoot: vaultRoot)
         let tokenSet = (try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: endpoint)) != nil
         let hasGoogleRefresh = ((try? keychain.copyPassword(
             service: GoogleDriveBlobStore.keychainService,
@@ -247,7 +259,8 @@ enum BlobSettingsBridge {
             activeBlobBackend: config.activeBlobBackend,
             cachePolicy: config.cachePolicy,
             maxCacheGB: config.maxCacheGB,
-            localBlobPath: config.localBlobPath,
+            localBlobPath: localBlobPath,
+            pendingLegacyLocalBlobPath: pendingLegacyLocalBlob,
             postgresSyncURL: endpoint,
             pendingLegacyPostgresSyncURL: pendingLegacy,
             postgresTokenConfigured: tokenSet,

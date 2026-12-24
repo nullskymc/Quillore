@@ -117,17 +117,22 @@ if (typeof (globalThis as Record<string, unknown>).document === "undefined") {
 const { MockTransport, setBridgeTransport } = await import("../src/lib/transport.ts")
 await import("../src/bridge.ts")
 const { itemsSignal, libraryPhase } = await import("../src/library-data.ts")
-const { editToast, dismissEditToast } = await import("../src/edit-state.ts")
+const { editToast, dismissEditToast, resolveConfirm } = await import("../src/edit-state.ts")
 const {
   applyDeepLink,
+  clearPendingPdfExcerpts,
+  companionDrawerMode,
+  companionDrawerOpen,
   companionOpen,
   companionTab,
+  enqueuePdfExcerpt,
   focusedChildKey,
+  pendingPdfExcerpts,
   standaloneMode,
   studioItemKey,
 } = await import("../src/state.ts")
 const { createDraftTargetId, createNoteSaveQueue, noteSaveQueue } = await import("../src/lib/noteSaveQueue.ts")
-const { useNoteSession } = await import("../src/lib/useNoteSession.ts")
+const { useNoteSession, usePendingPdfExcerpts } = await import("../src/lib/useNoteSession.ts")
 
 type Deferred<T> = {
   promise: Promise<T>
@@ -645,6 +650,354 @@ test("focusedChildKey selects non-first note on mount, flushes on live deep-link
     focusedChildKey.value = null
     standaloneMode.value = false
     studioItemKey.value = null
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("load failure enters read-only error state, blocks all writes, preserves itemsSignal, and recovers on retryLoad or startNewNote", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  const lazyNote: Note = { key: "NOTE_LAZY", title: "Lazy Note", preview: "On disk", updatedAt: "2026-01-01" }
+  const item = makeItem({ key: "ITEM_LOAD_FAIL", notes: [lazyNote] })
+  itemsSignal.value = [item]
+
+  const getRequests: BridgeRequest[] = []
+  const saveRequests: BridgeRequest[] = []
+  const transport = createMockTransport((req) => {
+    if (req.method === "notes.get") getRequests.push(req)
+    if (req.method === "notes.save") saveRequests.push(req)
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const session = mountSession({ item })
+    await flushEffects()
+
+    // While loadNoteBody is pending, state is "loading" and writes are blocked.
+    assert.equal(session.current.noteLoadState, "loading")
+    assert.equal(session.current.noteLoading, true)
+    assert.equal(getRequests.length, 1)
+    session.current.scheduleSave("# Should be ignored while loading")
+    session.current.flushNoteNow()
+    const loadingExcerpt = await session.current.applyExcerptToActiveNote("> Ignored while loading")
+    assert.equal(loadingExcerpt, null)
+    assert.equal(saveRequests.length, 0)
+
+    // Reject notes.get -> enters "error" state with error message and leaves itemsSignal untouched.
+    transport.fail(getRequests[0]!.id, { message: "Vault read timeout" })
+    await flushEffects()
+
+    assert.equal(session.current.noteLoadState, "error")
+    assert.equal(session.current.noteLoading, false)
+    assert.equal(session.current.noteLoadError, "Vault read timeout")
+    assert.equal(editToast.value?.message, "Vault read timeout")
+    const untouchedNote = itemsSignal.value.find((i) => i.key === item.key)?.notes[0]
+    assert.equal(untouchedNote?.markdown, undefined)
+
+    // Typing, flushing, or excerpts while in "error" MUST NOT call notes.save on NOTE_LAZY.
+    session.current.scheduleSave("# Attempted overwrite")
+    session.current.flushNoteNow()
+    const errorExcerpt = await session.current.applyExcerptToActiveNote("> Attempted excerpt overwrite")
+    assert.equal(errorExcerpt, null)
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+    assert.equal(saveRequests.length, 0)
+    assert.equal(session.current.noteDraft, "")
+
+    // Retry reloads via notes.get and unlocks editing only after the body loads.
+    session.current.retryLoad()
+    await flushEffects()
+    assert.equal(session.current.noteLoadState, "loading")
+    assert.equal(getRequests.length, 2)
+
+    transport.respond(getRequests[1]!.id, {
+      key: "NOTE_LAZY",
+      title: "Lazy Note",
+      markdown: "# Lazy Note\n\nRecovered body",
+      updatedAt: "2026-01-01",
+    })
+    await flushEffects()
+
+    assert.equal(session.current.noteLoadState, "ready")
+    assert.equal(session.current.noteLoadError, null)
+    assert.equal(session.current.noteDraft, "# Lazy Note\n\nRecovered body")
+
+    // Editing now succeeds on NOTE_LAZY.
+    session.current.scheduleSave("# Lazy Note\n\nRecovered body + edit")
+    session.current.flushNoteNow()
+    await flushEffects()
+    assert.equal(saveRequests.length, 1)
+    assert.equal((saveRequests[0]?.params as Record<string, unknown>)?.noteKey, "NOTE_LAZY")
+    transport.respond(saveRequests[0]!.id, { noteKey: "NOTE_LAZY", updatedAt: "2026-12-24" })
+    await noteSaveQueue.waitForIdle()
+
+    // Verify startNewNote resets activeTargetRef to a new draft target (no noteKey).
+    session.current.startNewNote()
+    await flushEffects()
+    assert.equal(session.current.creatingNew, true)
+    assert.equal(session.current.activeNoteKey, null)
+    assert.equal(session.current.noteLoadState, "ready")
+    session.current.scheduleSave("# Fresh Draft\n\nNew content")
+    session.current.flushNoteNow()
+    await flushEffects()
+    assert.equal(saveRequests.length, 2)
+    assert.equal((saveRequests[1]?.params as Record<string, unknown>)?.noteKey, undefined)
+    transport.respond(saveRequests[1]!.id, { noteKey: "NOTE_FRESH", updatedAt: "2026-12-24" })
+    await noteSaveQueue.waitForIdle()
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("noteSaveQueue.cancelAndDrainTarget drops queued saves, suppresses patchNote on in-flight save, and does not block unrelated lanes", async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const patched: Array<{ itemKey: string; noteKey: string }> = []
+  const errors: unknown[] = []
+  const targetInFlight = deferred<{ noteKey: string }>()
+  const unrelatedInFlight = deferred<{ noteKey: string }>()
+
+  const queue = createNoteSaveQueue({
+    isBridgeAvailable: () => true,
+    saveNote: (params) => {
+      calls.push({ ...params })
+      if (params.itemKey === "ITEM_TARGET") return targetInFlight.promise
+      return unrelatedInFlight.promise
+    },
+    patchNote: (itemKey, note) => {
+      patched.push({ itemKey, noteKey: note.key })
+    },
+    reportError: (err) => errors.push(err),
+    fallbackTitle: () => "Note",
+    today: () => "2026-12-24",
+  })
+
+  const pTarget1 = queue.enqueue({ itemKey: "ITEM_TARGET", logicalId: "NOTE_DEL", noteKey: "NOTE_DEL", markdown: "v1" })
+  const pTarget2 = queue.enqueue({ itemKey: "ITEM_TARGET", logicalId: "NOTE_DEL", noteKey: "NOTE_DEL", markdown: "v2" })
+  const pOther = queue.enqueue({ itemKey: "ITEM_OTHER", logicalId: "NOTE_KEEP", noteKey: "NOTE_KEEP", markdown: "other" })
+
+  assert.equal(calls.length, 2)
+
+  let cancelResolved = false
+  const cancelPromise = queue
+    .cancelAndDrainTarget("ITEM_TARGET", { logicalId: "NOTE_DEL", noteKey: "NOTE_DEL" })
+    .then(() => {
+      cancelResolved = true
+    })
+
+  // Queued v2 is dropped immediately and never sent to saveNote.
+  const rTarget2 = await pTarget2
+  assert.equal(rTarget2.ok, true)
+  if (rTarget2.ok) assert.equal(rTarget2.skipped, true)
+  assert.equal(cancelResolved, false)
+
+  // Resolving target's in-flight save completes cancelAndDrainTarget WITHOUT waiting for ITEM_OTHER
+  // and WITHOUT calling patchNote.
+  targetInFlight.resolve({ noteKey: "NOTE_DEL" })
+  await cancelPromise
+  assert.equal(cancelResolved, true)
+  const rTarget1 = await pTarget1
+  assert.equal(rTarget1.ok, true)
+  if (rTarget1.ok) assert.equal(rTarget1.skipped, true)
+  assert.equal(calls.length, 2)
+  assert.equal(patched.length, 0)
+  assert.equal(errors.length, 0)
+
+  // Unrelated lane finishes independently and still patches.
+  unrelatedInFlight.resolve({ noteKey: "NOTE_KEEP" })
+  const rOther = await pOther
+  assert.equal(rOther.ok, true)
+  assert.deepEqual(patched, [{ itemKey: "ITEM_OTHER", noteKey: "NOTE_KEEP" }])
+})
+
+test("removeActiveNote cancels queued saves, awaits in-flight save drain before notes.delete, and deleted note never reappears", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  const item = makeItem({ key: "ITEM_DELETE_RACE" })
+  itemsSignal.value = [item]
+
+  const rpcOrder: string[] = []
+  const pendingSaves: BridgeRequest[] = []
+  const pendingDeletes: BridgeRequest[] = []
+  const transport = createMockTransport((req) => {
+    rpcOrder.push(req.method)
+    if (req.method === "notes.save") pendingSaves.push(req)
+    if (req.method === "notes.delete") pendingDeletes.push(req)
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const session = mountSession({ item })
+    await flushEffects()
+
+    // Trigger an in-flight save on NOTE1, plus a queued follow-up edit.
+    session.current.scheduleSave("# First Note\n\nIn-flight edit")
+    session.current.flushNoteNow()
+    session.current.scheduleSave("# First Note\n\nQueued edit after in-flight")
+    await flushEffects()
+    assert.equal(pendingSaves.length, 1)
+
+    // Delete NOTE1 while its save is still in flight.
+    const deletePromise = session.current.removeActiveNote()
+    await flushEffects()
+    resolveConfirm(true)
+    await flushEffects()
+
+    // notes.delete MUST NOT be dispatched until the in-flight notes.save drains.
+    assert.equal(pendingDeletes.length, 0)
+
+    // Complete the in-flight notes.save; patchNote must be suppressed and notes.delete dispatched next.
+    transport.respond(pendingSaves[0]!.id, { noteKey: "NOTE1", updatedAt: "2026-12-24" })
+    await flushEffects()
+
+    assert.equal(pendingSaves.length, 1)
+    assert.equal(pendingDeletes.length, 1)
+    assert.deepEqual(rpcOrder, ["notes.save", "notes.delete"])
+
+    transport.respond(pendingDeletes[0]!.id, { ok: true })
+    await deletePromise
+    await flushEffects()
+
+    // NOTE1 must not reappear in itemsSignal.
+    const updatedItem = itemsSignal.value.find((i) => i.key === item.key)
+    assert.equal(updatedItem?.notes.some((n) => n.key === "NOTE1"), false)
+    assert.equal(session.current.activeNoteKey, "NOTE2")
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("root excerpt buffer opens Notes across desktop and drawer modes and flushes FIFO once session is ready", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  clearPendingPdfExcerpts()
+  focusedChildKey.value = null
+
+  const lazyNote: Note = { key: "NOTE_TARGET", title: "Target", preview: "Body", updatedAt: "2026-01-01" }
+  const item = makeItem({ key: "ITEM_EXCERPT", notes: [lazyNote] })
+  itemsSignal.value = [item]
+
+  // 1. Desktop closed + Overview tab -> enqueuePdfExcerpt validates payload and opens Notes.
+  companionDrawerMode.value = false
+  companionOpen.value = false
+  companionTab.value = "overview"
+
+  assert.equal(enqueuePdfExcerpt({ text: "missing annotationKey" }), null)
+  assert.equal(pendingPdfExcerpts.value.length, 0)
+  assert.equal(companionOpen.value, false)
+
+  const first = enqueuePdfExcerpt({
+    annotationKey: "ANN_1",
+    attachmentKey: "ATT_PDF_1",
+    pageLabel: "3",
+    type: "highlight",
+    text: "First excerpt",
+    asFormula: false,
+  })
+  assert.ok(first)
+  assert.equal(companionTab.value, "notes")
+  assert.equal(companionOpen.value, true)
+
+  // 2. Narrow drawer mode collapsed -> enqueuePdfExcerpt opens companionDrawerOpen on Notes.
+  companionDrawerMode.value = true
+  companionDrawerOpen.value = false
+  companionTab.value = "overview"
+  const second = enqueuePdfExcerpt({
+    annotationKey: "ANN_2",
+    attachmentKey: "ATT_PDF_1",
+    pageLabel: "5",
+    type: "image",
+    text: "",
+    asFormula: false,
+  })
+  assert.ok(second)
+  assert.equal(companionTab.value, "notes")
+  assert.equal(companionDrawerOpen.value, true)
+  assert.equal(pendingPdfExcerpts.value.length, 2)
+
+  // 3. Mount session + excerpt drain hook on a lazy-loaded note.
+  const getRequests: BridgeRequest[] = []
+  const savePayloads: Array<Record<string, unknown>> = []
+  const transport = createMockTransport((req, t) => {
+    if (req.method === "notes.get") {
+      getRequests.push(req)
+      return
+    }
+    if (req.method === "notes.save") {
+      const params = (req.params ?? {}) as Record<string, unknown>
+      savePayloads.push(params)
+      t.respond(req.id, { noteKey: params.noteKey ?? "NOTE_TARGET", updatedAt: "2026-12-24" })
+    }
+  })
+  setBridgeTransport(transport)
+
+  const container = new MiniElement("div") as unknown as Element
+  let latestSession: SessionHandle | null = null
+  function ExcerptHarness(props: { item: Item }) {
+    const session = useNoteSession({ item: props.item, viewingAnnotations: false })
+    usePendingPdfExcerpts({
+      item: props.item,
+      noteLoadState: session.noteLoadState,
+      applyExcerptToActiveNote: session.applyExcerptToActiveNote,
+    })
+    latestSession = session
+    return h("div", null, session.noteLoadState)
+  }
+
+  try {
+    render(h(ExcerptHarness, { item }), container)
+    await flushEffects()
+
+    // While loading, excerpts stay buffered and notes.save is not called.
+    assert.equal(latestSession?.noteLoadState, "loading")
+    assert.equal(pendingPdfExcerpts.value.length, 2)
+    assert.equal(savePayloads.length, 0)
+
+    // If load fails, excerpts remain buffered and an error toast is shown.
+    transport.fail(getRequests[0]!.id, { message: "Disk unavailable" })
+    await flushEffects()
+    assert.equal(latestSession?.noteLoadState, "error")
+    assert.equal(pendingPdfExcerpts.value.length, 2)
+    assert.equal(savePayloads.length, 0)
+    assert.ok(editToast.value?.message)
+
+    // Retry and succeed -> excerpts drain in strict FIFO order.
+    latestSession?.retryLoad()
+    await flushEffects()
+    assert.equal(getRequests.length, 2)
+    transport.respond(getRequests[1]!.id, {
+      key: "NOTE_TARGET",
+      title: "Target",
+      markdown: "# Target\n\nExisting body",
+      updatedAt: "2026-01-01",
+    })
+    await flushEffects(8)
+
+    assert.equal(latestSession?.noteLoadState, "ready")
+    assert.equal(pendingPdfExcerpts.value.length, 0)
+    assert.equal(savePayloads.length, 2)
+    const finalMarkdown = String(savePayloads[1]?.markdown ?? "")
+    const idxBody = finalMarkdown.indexOf("Existing body")
+    const idxFirst = finalMarkdown.indexOf("First excerpt")
+    const idxSecond = finalMarkdown.indexOf("quillore://figure/ANN_2")
+    assert.ok(idxBody >= 0 && idxFirst > idxBody && idxSecond > idxFirst, `Expected FIFO order, got: ${finalMarkdown}`)
+
+    render(null, container)
+  } finally {
+    clearPendingPdfExcerpts()
+    companionDrawerMode.value = false
+    companionDrawerOpen.value = false
+    dismissEditToast()
     setBridgeTransport(null)
     noteSaveQueue.reset()
   }
