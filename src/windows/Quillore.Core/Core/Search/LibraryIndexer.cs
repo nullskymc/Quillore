@@ -278,7 +278,7 @@ WHERE i.trashed_at IS NULL
                     continue;
                 }
 
-                var pages = PdfTextExtractor.ExtractPages(candidate.FullPath);
+                var pages = PdfTextExtractor.ExtractPages(candidate.FullPath, ct);
                 var chunker = new TextChunker(
                     title: candidate.Title,
                     tokenCounter: embedder.TokenCount);

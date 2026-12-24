@@ -25,5 +25,36 @@
             x:Name="WebView"
             Grid.Row="1"
             DefaultBackgroundColor="Transparent" />
+
+        <StackPanel
+            x:Name="WebViewErrorPanel"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            MaxWidth="480"
+            Padding="24"
+            Spacing="12">
+            <TextBlock
+                Text="Quillore couldn't start WebView2"
+                FontSize="20"
+                FontWeight="SemiBold"
+                TextWrapping="Wrap" />
+            <TextBlock
+                Text="Quillore requires the Microsoft Edge WebView2 Runtime to display its interface. Install or repair the WebView2 Runtime, then select Retry."
+                FontSize="14"
+                Opacity="0.82"
+                TextWrapping="Wrap" />
+            <TextBlock
+                x:Name="WebViewErrorDetails"
+                FontSize="12"
+                Opacity="0.68"
+                TextWrapping="Wrap" />
+            <Button
+                x:Name="WebViewRetryButton"
+                Content="Retry"
+                Click="OnRetryWebViewClick"
+                Margin="0,4,0,0" />
+        </StackPanel>
     </Grid>
 </Window>

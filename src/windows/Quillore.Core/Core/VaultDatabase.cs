@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     last_read_zoom_mode TEXT,
     last_read_dest_y REAL,
     auto_crop INTEGER,
+    local_mtime INTEGER,
     version INTEGER NOT NULL DEFAULT 0,
     sync_state TEXT NOT NULL DEFAULT 'synced',
     last_accessed_at INTEGER,
@@ -337,8 +338,57 @@ UPDATE attachments SET local_state = 'present' WHERE local_state = 'local';
         }
     }
 
+    private static readonly (string Table, string Column, string Definition)[] AddedColumns =
+    {
+        ("attachments", "title", "TEXT"),
+        ("attachments", "url", "TEXT"),
+        ("attachments", "linked_path", "TEXT"),
+        ("items", "starred", "INTEGER NOT NULL DEFAULT 0"),
+        ("items", "read_status", "TEXT"),
+        ("items", "trashed_at", "INTEGER"),
+        ("items", "cover_annotation_key", "TEXT"),
+        ("items", "primary_attachment_key", "TEXT"),
+        ("attachments", "last_read_page", "INTEGER"),
+        ("attachments", "last_read_scale", "REAL"),
+        ("attachments", "last_read_zoom_mode", "TEXT"),
+        ("attachments", "last_read_dest_y", "REAL"),
+        ("attachments", "auto_crop", "INTEGER"),
+        ("attachments", "local_mtime", "INTEGER"),
+    };
+
     private void MigrateSchema()
     {
+        var tableColumns = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var table in AddedColumns.Select(c => c.Table).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using var infoCmd = _conn.CreateCommand();
+            infoCmd.CommandText = $"PRAGMA table_info({table});";
+            using var reader = infoCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                cols.Add(reader.GetString(1));
+            }
+            tableColumns[table] = cols;
+        }
+
+        var missingColumns = AddedColumns
+            .Where(c => tableColumns.TryGetValue(c.Table, out var cols) && !cols.Contains(c.Column))
+            .ToList();
+
+        if (missingColumns.Count > 0)
+        {
+            using var colTx = _conn.BeginTransaction();
+            foreach (var (table, column, definition) in missingColumns)
+            {
+                using var alterCmd = _conn.CreateCommand();
+                alterCmd.Transaction = colTx;
+                alterCmd.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
+                alterCmd.ExecuteNonQuery();
+            }
+            colTx.Commit();
+        }
+
         long version;
         using (var verCmd = _conn.CreateCommand())
         {
@@ -649,6 +699,29 @@ LIMIT 1";
         return cmd.ExecuteScalar() as string;
     }
 
+    public string? GetAttachmentParentItemKey(string attachmentKey)
+    {
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT parent_item_key FROM attachments WHERE zotero_key = $k LIMIT 1";
+        cmd.Parameters.AddWithValue("$k", attachmentKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public List<string> GetItemKeysWithTag(string tag)
+    {
+        var trimmed = tag.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return new List<string>();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT DISTINCT item_key FROM item_tags WHERE tag_name = $tag ORDER BY item_key";
+        cmd.Parameters.AddWithValue("$tag", trimmed);
+        var keys = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) keys.Add(r.GetString(0));
+        return keys;
+    }
+
     public object? GetCollection(string key)
     {
         using var conn = OpenReadConnection();
@@ -714,32 +787,101 @@ LIMIT 1";
         };
     }
 
-    private List<object> ReadLibraryItems(SqliteConnection conn, SqliteTransaction tx, IReadOnlyList<string>? filterKeys)
+    public object BuildItemsRemoveDelta(IEnumerable<string> itemKeys)
     {
-        string? inClause = null;
-        if (filterKeys is not null)
+        var distinctKeys = itemKeys
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return new
         {
-            if (filterKeys.Count == 0) return new List<object>();
-            inClause = string.Join(", ", Enumerable.Range(0, filterKeys.Count).Select(i => $"$k{i}"));
+            removeItemKeys = distinctKeys,
+        };
+    }
+
+    public object BuildCollectionUpsertDelta(string collectionKey)
+    {
+        var collection = GetCollection(collectionKey);
+        return new
+        {
+            upsertCollections = collection is not null ? new[] { collection } : Array.Empty<object>(),
+        };
+    }
+
+    public object BuildCollectionDeleteDelta(string collectionKey, IReadOnlyList<string>? previousChildKeys = null)
+    {
+        var reparented = new List<object>();
+        if (previousChildKeys is not null)
+        {
+            foreach (var childKey in previousChildKeys)
+            {
+                var col = GetCollection(childKey);
+                if (col is not null) reparented.Add(col);
+            }
         }
 
-        void BindFilterKeys(SqliteCommand cmd)
+        if (reparented.Count > 0)
         {
-            if (filterKeys is null) return;
-            for (int i = 0; i < filterKeys.Count; i++)
+            return new
             {
-                cmd.Parameters.AddWithValue($"$k{i}", filterKeys[i]);
+                removeCollectionKeys = new[] { collectionKey },
+                upsertCollections = reparented,
+            };
+        }
+
+        return new
+        {
+            removeCollectionKeys = new[] { collectionKey },
+        };
+    }
+
+    private const int FilterKeyBatchSize = 500;
+
+    private List<object> ReadLibraryItems(SqliteConnection conn, SqliteTransaction tx, IReadOnlyList<string>? filterKeys)
+    {
+        if (filterKeys is not null && filterKeys.Count == 0)
+        {
+            return new List<object>();
+        }
+
+        var batches = new List<IReadOnlyList<string>?>();
+        if (filterKeys is null)
+        {
+            batches.Add(null);
+        }
+        else
+        {
+            for (int offset = 0; offset < filterKeys.Count; offset += FilterKeyBatchSize)
+            {
+                var count = Math.Min(FilterKeyBatchSize, filterKeys.Count - offset);
+                var batch = new string[count];
+                for (int i = 0; i < count; i++) batch[i] = filterKeys[offset + i];
+                batches.Add(batch);
+            }
+        }
+
+        static string? BuildInClause(IReadOnlyList<string>? batch) =>
+            batch is null ? null : string.Join(", ", Enumerable.Range(0, batch.Count).Select(i => $"$k{i}"));
+
+        static void BindBatchKeys(SqliteCommand cmd, IReadOnlyList<string>? batch)
+        {
+            if (batch is null) return;
+            for (int i = 0; i < batch.Count; i++)
+            {
+                cmd.Parameters.AddWithValue($"$k{i}", batch[i]);
             }
         }
 
         var colMap = new Dictionary<string, List<string>>();
-        using (var cmd = conn.CreateCommand())
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = inClause is null
                 ? "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key"
                 : $"SELECT item_key, collection_key FROM collection_items WHERE item_key IN ({inClause}) ORDER BY item_key, collection_key";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -750,13 +892,15 @@ LIMIT 1";
         }
 
         var tagMap = new Dictionary<string, List<string>>();
-        using (var cmd = conn.CreateCommand())
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = inClause is null
                 ? "SELECT item_key, tag_name FROM item_tags ORDER BY item_key, tag_name"
                 : $"SELECT item_key, tag_name FROM item_tags WHERE item_key IN ({inClause}) ORDER BY item_key, tag_name";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -767,20 +911,24 @@ LIMIT 1";
         }
 
         var annCounts = new Dictionary<string, int>();
-        using (var cmd = conn.CreateCommand())
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = inClause is null
                 ? "SELECT attachment_key, COUNT(*) FROM annotations GROUP BY attachment_key"
                 : $"SELECT attachment_key, COUNT(*) FROM annotations WHERE parent_item_key IN ({inClause}) GROUP BY attachment_key";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read()) annCounts[r.GetString(0)] = r.GetInt32(1);
         }
 
         var attMap = new Dictionary<string, List<object>>();
-        using (var cmd = conn.CreateCommand())
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             var whereAtt = inClause is null ? "" : $"WHERE parent_item_key IN ({inClause}) ";
             cmd.CommandText = $@"
@@ -788,7 +936,7 @@ SELECT zotero_key, parent_item_key, title, filename, content_type, zotero_link_m
        local_state, remote_backend, url, size_bytes, page_count, last_read_page,
        last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop
 FROM attachments {whereAtt}ORDER BY parent_item_key, filename, zotero_key";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -819,12 +967,14 @@ FROM attachments {whereAtt}ORDER BY parent_item_key, filename, zotero_key";
         }
 
         var noteMap = new Dictionary<string, List<object>>();
-        using (var cmd = conn.CreateCommand())
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             var whereNote = inClause is null ? "" : $"WHERE parent_item_key IN ({inClause}) ";
             cmd.CommandText = $"SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes {whereNote}ORDER BY parent_item_key, updated_at, zotero_key";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -841,9 +991,11 @@ FROM attachments {whereAtt}ORDER BY parent_item_key, filename, zotero_key";
             }
         }
 
-        var items = new List<object>();
-        using (var cmd = conn.CreateCommand())
+        var itemRows = new List<(int? Year, string Title, string Key, object Item)>();
+        foreach (var batch in batches)
         {
+            var inClause = BuildInClause(batch);
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             var whereItem = inClause is null ? "" : $"WHERE zotero_key IN ({inClause}) ";
             cmd.CommandText = $@"
@@ -852,17 +1004,19 @@ SELECT zotero_key, item_type, title, creators_json, year, venue, doi, arxiv_id,
        cover_annotation_key, primary_attachment_key, created_at, updated_at
 FROM items
 {whereItem}ORDER BY CASE WHEN year IS NULL THEN 1 ELSE 0 END, year DESC, title ASC, zotero_key ASC";
-            BindFilterKeys(cmd);
+            BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
                 var key = r.GetString(0);
-                items.Add(new
+                var title = r.GetString(2);
+                int? rawYear = r.IsDBNull(4) ? null : r.GetInt32(4);
+                var item = new
                 {
                     key,
-                    title = r.GetString(2),
+                    title,
                     authors = ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3)),
-                    year = r.IsDBNull(4) ? 0 : r.GetInt32(4),
+                    year = rawYear ?? 0,
                     venue = r.IsDBNull(5) ? "" : r.GetString(5),
                     kind = r.GetString(1),
                     doi = r.IsDBNull(6) ? null : r.GetString(6),
@@ -880,11 +1034,23 @@ FROM items
                     tags = tagMap.GetValueOrDefault(key) ?? new List<string>(),
                     attachments = attMap.GetValueOrDefault(key) ?? new List<object>(),
                     notes = noteMap.GetValueOrDefault(key) ?? new List<object>(),
-                });
+                };
+                itemRows.Add((rawYear, title, key, item));
             }
         }
 
-        return items;
+        if (batches.Count > 1)
+        {
+            itemRows.Sort((a, b) =>
+            {
+                if (a.Year.HasValue != b.Year.HasValue) return a.Year.HasValue ? -1 : 1;
+                if (a.Year.HasValue && a.Year.Value != b.Year!.Value) return b.Year.Value.CompareTo(a.Year.Value);
+                var titleCmp = StringComparer.Ordinal.Compare(a.Title, b.Title);
+                return titleCmp != 0 ? titleCmp : StringComparer.Ordinal.Compare(a.Key, b.Key);
+            });
+        }
+
+        return itemRows.Select(x => x.Item).ToList();
     }
 
     public object GetLibrarySnapshot()
@@ -1006,7 +1172,12 @@ FROM annotations WHERE attachment_key = $ak ORDER BY page_index, sort_index, zot
         var text = p.TryGetProperty("text", out var tx) && tx.ValueKind == JsonValueKind.String ? tx.GetString() : null;
         var comment = p.TryGetProperty("comment", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString() : null;
         var rectsJson = p.TryGetProperty("rects", out var rv) ? rv.GetRawText() : "[]";
-        var posJson = JsonSerializer.Serialize(new { pageIndex, pageLabel, rects = JsonDocument.Parse(rectsJson).RootElement });
+        JsonElement rectsElement;
+        using (var rectsDoc = JsonDocument.Parse(rectsJson))
+        {
+            rectsElement = rectsDoc.RootElement.Clone();
+        }
+        var posJson = JsonSerializer.Serialize(new { pageIndex, pageLabel, rects = rectsElement });
         var now = NowMs();
         var sortIndex = $"{Math.Clamp(pageIndex, 0, 99999):D5}|000000|00000";
 
@@ -1035,7 +1206,7 @@ VALUES ($k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)";
             RefreshFtsItem(transaction, itemKey);
             transaction.Commit();
         }
-        return new { key, type, color, pageIndex, pageLabel, text = text ?? "", comment = comment ?? "", rects = JsonDocument.Parse(rectsJson).RootElement, sortIndex, syncState = "dirty", updatedAt = now };
+        return new { key, type, color, pageIndex, pageLabel, text = text ?? "", comment = comment ?? "", rects = rectsElement, sortIndex, syncState = "dirty", updatedAt = now };
     }
 
     public object SaveNote(JsonElement p)
@@ -1051,13 +1222,25 @@ VALUES ($k, $ak, $pk, $ty, $co, $pi, $tx, $cm, $po, $si, 0, 'dirty', $t)";
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
+            using (var check = _conn.CreateCommand())
+            {
+                check.Transaction = tx;
+                check.CommandText = "SELECT parent_item_key FROM notes WHERE zotero_key = $k";
+                check.Parameters.AddWithValue("$k", noteKey);
+                var existingParent = check.ExecuteScalar() as string;
+                if (existingParent is not null && !string.Equals(existingParent, itemKey, StringComparison.Ordinal))
+                {
+                    throw new RpcException($"Note {noteKey} belongs to a different item and cannot be updated under item {itemKey}.", "invalidFormat");
+                }
+            }
             using (var cmd = _conn.CreateCommand())
             {
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
 INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at)
 VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)
-ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = excluded.markdown, sync_state = 'dirty', updated_at = excluded.updated_at";
+ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = excluded.markdown, sync_state = 'dirty', updated_at = excluded.updated_at
+WHERE notes.parent_item_key = excluded.parent_item_key";
                 cmd.Parameters.AddWithValue("$k", noteKey);
                 cmd.Parameters.AddWithValue("$pk", itemKey);
                 cmd.Parameters.AddWithValue("$ti", title);
@@ -1079,6 +1262,33 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
             updatedAt = DateTimeOffset.FromUnixTimeMilliseconds(now).ToString("O"),
             delta = BuildItemUpsertDelta(itemKey),
         };
+    }
+
+    private List<string> QueryKeys(SqliteTransaction tx, string sql, string paramName, string paramValue)
+    {
+        var keys = new List<string>();
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue(paramName, paramValue);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            keys.Add(r.GetString(0));
+        }
+        return keys;
+    }
+
+    private void EnqueueOutboxDelete(SqliteTransaction tx, string entityType, string entityKey, long now)
+    {
+        using var ob = _conn.CreateCommand();
+        ob.Transaction = tx;
+        ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ($et, $ek, 'delete', $wt, $t)";
+        ob.Parameters.AddWithValue("$et", entityType);
+        ob.Parameters.AddWithValue("$ek", entityKey);
+        ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
+        ob.Parameters.AddWithValue("$t", now);
+        ob.ExecuteNonQuery();
     }
 
     public void DeleteEntity(string table, string outboxType, string key)
@@ -1108,6 +1318,24 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
                 parentItemKey = sel.ExecuteScalar() as string;
             }
 
+            List<string>? childAttachmentKeys = null;
+            List<string>? childNoteKeys = null;
+            List<string>? childAnnotationKeys = null;
+            if (table == "items")
+            {
+                childAttachmentKeys = QueryKeys(tx, "SELECT zotero_key FROM attachments WHERE parent_item_key = $k", "$k", key);
+                childNoteKeys = QueryKeys(tx, "SELECT zotero_key FROM notes WHERE parent_item_key = $k", "$k", key);
+                childAnnotationKeys = QueryKeys(
+                    tx,
+                    "SELECT DISTINCT zotero_key FROM annotations WHERE parent_item_key = $k OR attachment_key IN (SELECT zotero_key FROM attachments WHERE parent_item_key = $k)",
+                    "$k",
+                    key);
+            }
+            else if (table == "attachments")
+            {
+                childAnnotationKeys = QueryKeys(tx, "SELECT zotero_key FROM annotations WHERE attachment_key = $k", "$k", key);
+            }
+
             using (var cmd = _conn.CreateCommand())
             {
                 cmd.Transaction = tx;
@@ -1129,16 +1357,28 @@ ON CONFLICT(zotero_key) DO UPDATE SET title = excluded.title, markdown = exclude
                 RefreshFtsItem(tx, parentItemKey);
             }
 
-            using (var ob = _conn.CreateCommand())
+            if (childAnnotationKeys is not null)
             {
-                ob.Transaction = tx;
-                ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ($et, $ek, 'delete', $wt, $t)";
-                ob.Parameters.AddWithValue("$et", outboxType);
-                ob.Parameters.AddWithValue("$ek", key);
-                ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
-                ob.Parameters.AddWithValue("$t", now);
-                ob.ExecuteNonQuery();
+                foreach (var annKey in childAnnotationKeys)
+                {
+                    EnqueueOutboxDelete(tx, "annotation", annKey, now);
+                }
             }
+            if (childNoteKeys is not null)
+            {
+                foreach (var noteKey in childNoteKeys)
+                {
+                    EnqueueOutboxDelete(tx, "note", noteKey, now);
+                }
+            }
+            if (childAttachmentKeys is not null)
+            {
+                foreach (var attKey in childAttachmentKeys)
+                {
+                    EnqueueOutboxDelete(tx, "attachment", attKey, now);
+                }
+            }
+            EnqueueOutboxDelete(tx, outboxType, key, now);
             tx.Commit();
         }
     }
@@ -1521,6 +1761,14 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
             using var tx = _conn.BeginTransaction();
             foreach (var key in keys.Distinct(StringComparer.Ordinal))
             {
+                var childAttachmentKeys = QueryKeys(tx, "SELECT zotero_key FROM attachments WHERE parent_item_key = $k", "$k", key);
+                var childNoteKeys = QueryKeys(tx, "SELECT zotero_key FROM notes WHERE parent_item_key = $k", "$k", key);
+                var childAnnotationKeys = QueryKeys(
+                    tx,
+                    "SELECT DISTINCT zotero_key FROM annotations WHERE parent_item_key = $k OR attachment_key IN (SELECT zotero_key FROM attachments WHERE parent_item_key = $k)",
+                    "$k",
+                    key);
+
                 using (var fts = _conn.CreateCommand())
                 {
                     fts.Transaction = tx;
@@ -1535,15 +1783,19 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                     cmd.Parameters.AddWithValue("$k", key);
                     cmd.ExecuteNonQuery();
                 }
-                using (var ob = _conn.CreateCommand())
+                foreach (var annKey in childAnnotationKeys)
                 {
-                    ob.Transaction = tx;
-                    ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('item', $ek, 'delete', $wt, $t)";
-                    ob.Parameters.AddWithValue("$ek", key);
-                    ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
-                    ob.Parameters.AddWithValue("$t", now);
-                    ob.ExecuteNonQuery();
+                    EnqueueOutboxDelete(tx, "annotation", annKey, now);
                 }
+                foreach (var noteKey in childNoteKeys)
+                {
+                    EnqueueOutboxDelete(tx, "note", noteKey, now);
+                }
+                foreach (var attKey in childAttachmentKeys)
+                {
+                    EnqueueOutboxDelete(tx, "attachment", attKey, now);
+                }
+                EnqueueOutboxDelete(tx, "item", key, now);
             }
             tx.Commit();
         }
@@ -1648,7 +1900,13 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
             using var r = cmd.ExecuteReader();
             while (r.Read()) tags.Add(r.GetString(0));
         }
-        return new { itemKey, collectionKeys, tags };
+        return new
+        {
+            itemKey,
+            collectionKeys,
+            tags,
+            delta = BuildItemUpsertDelta(itemKey),
+        };
     }
 
     public void RenameTag(string from, string to)
@@ -1969,6 +2227,7 @@ VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dir
             }
 
             using var tx = _conn.BeginTransaction();
+            var childAnnotationKeys = QueryKeys(tx, "SELECT zotero_key FROM annotations WHERE attachment_key = $k", "$k", attachmentKey);
             if (!string.IsNullOrEmpty(parentItemKey))
             {
                 using var clr = _conn.CreateCommand();
@@ -1986,15 +2245,15 @@ VALUES ($k, $pk, '', 'text/html', '', 'present', 'linked_url', $ti, $ur, 0, 'dir
                 del.Parameters.AddWithValue("$k", attachmentKey);
                 del.ExecuteNonQuery();
             }
-            using (var ob = _conn.CreateCommand())
+            if (!string.IsNullOrEmpty(parentItemKey))
             {
-                ob.Transaction = tx;
-                ob.CommandText = "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('attachment', $ek, 'delete', $wt, $t)";
-                ob.Parameters.AddWithValue("$ek", attachmentKey);
-                ob.Parameters.AddWithValue("$wt", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
-                ob.Parameters.AddWithValue("$t", now);
-                ob.ExecuteNonQuery();
+                RefreshFtsItem(tx, parentItemKey);
             }
+            foreach (var annKey in childAnnotationKeys)
+            {
+                EnqueueOutboxDelete(tx, "annotation", annKey, now);
+            }
+            EnqueueOutboxDelete(tx, "attachment", attachmentKey, now);
             tx.Commit();
         }
 
@@ -2291,12 +2550,17 @@ ORDER BY i.zotero_key";
             using var tx = _conn.BeginTransaction();
             if (strategy != "keepLocal")
             {
+                var removedNoteKeys = QueryKeys(tx, "SELECT zotero_key FROM notes WHERE parent_item_key = $k", "$k", itemKey);
                 using (var del = _conn.CreateCommand())
                 {
                     del.Transaction = tx;
                     del.CommandText = "DELETE FROM notes WHERE parent_item_key = $k";
                     del.Parameters.AddWithValue("$k", itemKey);
                     del.ExecuteNonQuery();
+                }
+                foreach (var oldNoteKey in removedNoteKeys)
+                {
+                    EnqueueOutboxDelete(tx, "note", oldNoteKey, now);
                 }
                 if (!string.IsNullOrWhiteSpace(chosenText))
                 {
