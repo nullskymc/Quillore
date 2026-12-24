@@ -14,7 +14,7 @@ namespace Quillore.Windows.Core;
 /// Google Drive OAuth 2.0 (PKCE loopback) + /auth/google JWT exchange + Drive PDF download client.
 /// Reuses the exact built-in desktop OAuth client and stateless relay as macOS QuilloreCore.
 /// </summary>
-public sealed class GoogleDriveClient
+public sealed class GoogleDriveClient : IDisposable
 {
     public const string Service = "com.nullskymc.quillore.gdrive";
     public const string BuiltInClientId = "337142059975-ci82cnocq9vj7b4knk4lebjnv4368l9v.apps.googleusercontent.com";
@@ -47,9 +47,11 @@ public sealed class GoogleDriveClient
 
     private readonly ICredentialStore _credentials;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
     private readonly Action<string> _openBrowser;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private CancellationTokenSource? _loginCts;
+    private int _disposed;
 
     private readonly Dictionary<string, (string Jwt, DateTimeOffset Expiry)> _cachedSyncJwts = new(StringComparer.Ordinal);
 
@@ -64,8 +66,20 @@ public sealed class GoogleDriveClient
         Action<string>? openBrowser)
     {
         _credentials = credentials;
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
         _openBrowser = openBrowser ?? (static url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }));
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { CancelLogin(); } catch (ObjectDisposedException) { }
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
+        _tokenLock.Dispose();
     }
 
     public bool HasRefreshToken => !string.IsNullOrEmpty(_credentials.Get(Service, AccRefreshToken));

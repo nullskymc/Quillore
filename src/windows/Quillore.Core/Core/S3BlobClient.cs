@@ -6,13 +6,25 @@ namespace Quillore.Windows.Core;
 /// <summary>
 /// Minimal AWS SigV4 S3/R2 + local directory blob client for immutable PDF/figure downloads.
 /// </summary>
-public sealed class S3BlobClient
+public sealed class S3BlobClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
+    private int _disposed;
 
     public S3BlobClient(HttpClient? httpClient = null)
     {
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2));
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
     }
 
     public Task<byte[]> GetFromLocalAsync(string localRoot, string objectKey, CancellationToken ct = default)

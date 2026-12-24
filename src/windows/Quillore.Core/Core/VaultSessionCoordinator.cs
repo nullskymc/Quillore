@@ -83,13 +83,20 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try
             {
-                Db.Dispose();
+                Pg.Dispose();
             }
             finally
             {
-                Cts.Dispose();
-                SyncGate.Dispose();
-                _drained.TrySetResult();
+                try
+                {
+                    Db.Dispose();
+                }
+                finally
+                {
+                    Cts.Dispose();
+                    SyncGate.Dispose();
+                    _drained.TrySetResult();
+                }
             }
         }
     }
