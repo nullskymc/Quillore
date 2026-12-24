@@ -7,7 +7,7 @@ struct StoredCollection: Sendable {
     var name: String
 }
 
-struct StoredNote {
+struct StoredNote: Sendable {
     var key: String
     var parentItemKey: String
     var title: String?
@@ -375,6 +375,35 @@ public final class LibraryStore: Sendable {
         }
     }
 
+    func allStoredNotesByItemKey() throws -> [String: [StoredNote]] {
+        try database.read { db in
+            try Self.allStoredNotesByItemKey(db)
+        }
+    }
+
+    static func allStoredNotesByItemKey(_ db: Database) throws -> [String: [StoredNote]] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
+                   last_synced_json, updated_at
+            FROM notes
+            """
+        )
+        var grouped: [String: [StoredNote]] = [:]
+        for row in rows {
+            let note = storedNote(from: row)
+            grouped[note.parentItemKey, default: []].append(note)
+        }
+        for key in grouped.keys {
+            grouped[key]?.sort {
+                if $0.sortTime != $1.sortTime { return $0.sortTime < $1.sortTime }
+                return $0.key < $1.key
+            }
+        }
+        return grouped
+    }
+
     static func storedNotes(_ db: Database, itemKey: String) throws -> [StoredNote] {
         let rows = try Row.fetchAll(
             db,
@@ -385,26 +414,28 @@ public final class LibraryStore: Sendable {
             """,
             arguments: [itemKey]
         )
-        let notes = rows.map { row -> StoredNote in
-            let updated: Int64 = row["updated_at"]
-            let lastSynced: String? = row["last_synced_json"]
-            return StoredNote(
-                key: row["zotero_key"],
-                parentItemKey: row["parent_item_key"],
-                title: row["title"],
-                markdown: row["markdown"],
-                htmlRaw: row["html_raw"],
-                version: row["version"],
-                syncState: row["sync_state"],
-                lastSyncedJSON: lastSynced,
-                updatedAt: updated,
-                sortTime: noteSortTime(lastSyncedJSON: lastSynced, updatedAt: updated)
-            )
-        }
+        let notes = rows.map(storedNote(from:))
         return notes.sorted {
             if $0.sortTime != $1.sortTime { return $0.sortTime < $1.sortTime }
             return $0.key < $1.key
         }
+    }
+
+    private static func storedNote(from row: Row) -> StoredNote {
+        let updated: Int64 = row["updated_at"]
+        let lastSynced: String? = row["last_synced_json"]
+        return StoredNote(
+            key: row["zotero_key"],
+            parentItemKey: row["parent_item_key"],
+            title: row["title"],
+            markdown: row["markdown"],
+            htmlRaw: row["html_raw"],
+            version: row["version"],
+            syncState: row["sync_state"],
+            lastSyncedJSON: lastSynced,
+            updatedAt: updated,
+            sortTime: noteSortTime(lastSyncedJSON: lastSynced, updatedAt: updated)
+        )
     }
 
     static func noteSortTime(lastSyncedJSON: String?, updatedAt: Int64) -> Int64 {
