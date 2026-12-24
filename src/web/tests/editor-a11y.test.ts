@@ -186,16 +186,22 @@ test("CheckboxWidget derives task aria-label, supports Space/Enter/change/moused
 
   withMockDocument(() => {
     const dispatches: Array<{ from: number; to: number; insert: string }> = []
+    const posMap = new WeakMap<object, number>()
     const mockView = {
+      state: { doc: { length: 100 } },
+      posAtDOM(dom: object) {
+        return posMap.get(dom) ?? 0
+      },
       dispatch(spec: { changes: { from: number; to: number; insert: string } }) {
         dispatches.push(spec.changes)
       },
-      dom: { querySelector: () => null },
+      dom: { querySelector: () => null, querySelectorAll: () => [] },
     } as unknown as EditorView
 
-    // Space key toggles unchecked -> checked
-    const w1 = new CheckboxWidget(false, 10, "Verify ablations")
+    // Space key toggles unchecked -> checked (base pos 8 + bracketOffset 2 = 10)
+    const w1 = new CheckboxWidget(false, 2, "Verify ablations")
     const el1 = w1.toDOM(mockView) as unknown as MockElement
+    posMap.set(el1, 8)
     assert.equal(el1.getAttribute("aria-label"), "Verify ablations")
     assert.equal(el1.tabIndex, 0)
 
@@ -216,9 +222,10 @@ test("CheckboxWidget derives task aria-label, supports Space/Enter/change/moused
     el1.dispatch("change", {})
     assert.deepEqual(dispatches, [{ from: 10, to: 13, insert: "[x]" }])
 
-    // Enter key toggles checked -> unchecked
-    const w2 = new CheckboxWidget(true, 22, "Link papers")
+    // Enter key toggles checked -> unchecked (base pos 20 + bracketOffset 2 = 22)
+    const w2 = new CheckboxWidget(true, 2, "Link papers")
     const el2 = w2.toDOM(mockView) as unknown as MockElement
+    posMap.set(el2, 20)
     el2.dispatch("keydown", {
       key: "Enter",
       preventDefault: () => {},
@@ -226,9 +233,10 @@ test("CheckboxWidget derives task aria-label, supports Space/Enter/change/moused
     })
     assert.deepEqual(dispatches[1], { from: 22, to: 25, insert: "[ ]" })
 
-    // Change event toggles when triggered directly
-    const w3 = new CheckboxWidget(false, 30, "Direct change")
+    // Change event toggles when triggered directly (base pos 28 + bracketOffset 2 = 30)
+    const w3 = new CheckboxWidget(false, 2, "Direct change")
     const el3 = w3.toDOM(mockView) as unknown as MockElement
+    posMap.set(el3, 28)
     el3.dispatch("change", {})
     assert.deepEqual(dispatches[2], { from: 30, to: 33, insert: "[x]" })
 
@@ -251,7 +259,6 @@ test("LinkWidget triggers wiki hover callback on focus/blur as well as mouseente
       "Vaswani2017",
       "quillore://cite/Vaswani2017",
       "Vaswani2017",
-      0,
       () => () => {},
       () => (key) => events.push(key),
     )

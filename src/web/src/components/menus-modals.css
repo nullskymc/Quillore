@@ -422,6 +422,53 @@
   filter: brightness(1.06);
 }
 
+.modal-btn.danger {
+  background: var(--danger);
+  color: var(--on-danger);
+  font-weight: 600;
+}
+
+.modal-btn.danger:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.confirm-dialog-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-line;
+}
+
+.batch-tag-suggestions {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  border-radius: var(--radius-3);
+  background: var(--well);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+}
+
+.batch-tag-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--radius-2);
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.batch-tag-option:hover:not(:disabled),
+.batch-tag-option.active:not(:disabled) {
+  background: var(--hover);
+}
+
 .modal-btn:disabled {
   opacity: 0.45;
 }
@@ -445,7 +492,8 @@
   .modal-spinner {
     animation: none;
   }
-  .modal-btn.primary {
+  .modal-btn.primary,
+  .modal-btn.danger {
     filter: none;
   }
 }

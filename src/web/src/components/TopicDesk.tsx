@@ -1,11 +1,13 @@
 import { IconButton, SegmentedControl } from "@radix-ui/themes"
 import type { JSX } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
-import { openAddItemModal, purgeItems, restoreItems } from "../edit-state"
+import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
-import { collectionsSignal, itemsSignal } from "../library-data"
+import { useNarrowViewport } from "../lib/viewport"
+import { collectionsSignal, itemsSignal, libraryPhase } from "../library-data"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -13,6 +15,8 @@ import {
   DESK_INSPECTOR_RATIO_MAX,
   DESK_INSPECTOR_RATIO_MIN,
   deskActiveKey,
+  deskDrawerMode,
+  deskDrawerOpen,
   deskFilterText,
   deskInspectorOpen,
   deskInspectorRatio,
@@ -21,11 +25,12 @@ import {
   deskYearFilter,
   focusMode,
   groupBy,
+  pruneDeskSelection,
   resetDeskInspectorRatio,
   searchMode,
   selectedCollectionKey,
-  selectedItemKeys,
   selectedTags,
+  setDeskDrawerOpen,
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
@@ -35,17 +40,18 @@ import {
   toggleDeskInspector,
   toggleSortDir,
   toggleTagFilter,
+  visibleSelectedItemKeys,
   type GroupByMode,
   type SortBy,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
+import { FilterChip } from "./AriaPrimitives"
 import { BatchActionBar } from "./BatchActionBar"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
-  CloseIcon,
   GridIcon,
   ListCompactIcon,
   PanelRightIcon,
@@ -141,6 +147,7 @@ function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
 }
 
 export function TopicDesk(): JSX.Element {
+  const isNarrowViewport = useNarrowViewport()
   const collectionKey = selectedCollectionKey.value
   const activeTags = selectedTags.value
   const activeTagsKey = activeTags.join("\u0000")
@@ -153,6 +160,9 @@ export function TopicDesk(): JSX.Element {
   const currentSortBy = sortBy.value
   const currentSortDir = sortDir.value
   const inspectorOpen = deskInspectorOpen.value
+  const isDrawerMode = deskDrawerMode.value
+  const drawerOpen = deskDrawerOpen.value
+  const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const inspectorRatio = deskInspectorRatio.value
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -285,10 +295,18 @@ export function TopicDesk(): JSX.Element {
 
   const groups = useMemo(() => groupDeskItems(filteredItems, currentGroupBy), [filteredItems, currentGroupBy])
   const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((i) => i.key)), [groups])
+  const phase = libraryPhase.value
+  const hasMountedOrderedKeysRef = useRef(false)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     deskOrderedKeys.value = orderedKeys
-  }, [orderedKeys])
+    if (phase === "loading") return
+    if (!hasMountedOrderedKeysRef.current) {
+      hasMountedOrderedKeysRef.current = true
+      return
+    }
+    pruneDeskSelection(orderedKeys)
+  }, [orderedKeys, phase])
 
   const activePreviewItem = useMemo(() => {
     const activeKey = deskActiveKey.value
@@ -450,7 +468,7 @@ export function TopicDesk(): JSX.Element {
   }
 
   const sidebarCollapsed = focusMode.value
-  const hasBatchBar = selectedItemKeys.value.length > 0
+  const hasBatchBar = visibleSelectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
       ? t("deskFilterAllPlaceholder")
@@ -540,14 +558,15 @@ export function TopicDesk(): JSX.Element {
                 <PlusIcon size={14} />
               </IconButton>
 
-              {!inspectorOpen || filteredItems.length === 0 ? (
+              {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
                 <IconButton
                   type="button"
                   size="1"
-                  variant="ghost"
-                  color="gray"
-                  aria-pressed={false}
-                  title={`${t("toggleInspector")} (⌘I)`}
+                  variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
+                  color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
+                  aria-pressed={inspectorVisible}
+                  aria-expanded={inspectorVisible}
+                  title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
                   aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >
@@ -612,22 +631,29 @@ export function TopicDesk(): JSX.Element {
           {activeTags.length > 0 || yearFilter !== null ? (
             <div className="desk-active-tags">
               {yearFilter !== null ? (
-                <button
-                  type="button"
+                <FilterChip
                   className="desk-tag-chip"
+                  removeLabel={t("removeYearFilterAria", yearFilter)}
+                  title={t("removeYearFilterAria", yearFilter)}
+                  iconSize={10}
                   onClick={() => {
                     deskYearFilter.value = null
                   }}
                 >
                   <span>{yearFilter}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ) : null}
               {activeTags.map((tag) => (
-                <button key={tag} type="button" className="desk-tag-chip" onClick={() => toggleTagFilter(tag)}>
+                <FilterChip
+                  key={tag}
+                  className="desk-tag-chip"
+                  removeLabel={t("removeTagFilterAria", tag)}
+                  title={t("removeTagFilterAria", tag)}
+                  iconSize={10}
+                  onClick={() => toggleTagFilter(tag)}
+                >
                   <span>#{tag}</span>
-                  <CloseIcon size={10} />
-                </button>
+                </FilterChip>
               ))}
               <button
                 type="button"
@@ -658,12 +684,17 @@ export function TopicDesk(): JSX.Element {
                   type="button"
                   className="desk-pill-btn danger"
                   onClick={() => {
-                    if (window.confirm(t("confirmEmptyTrash", filteredItems.length))) {
-                      void purgeItems(
-                        filteredItems.map((i) => i.key),
-                        true,
-                      )
-                    }
+                    const keysToPurge = filteredItems.map((i) => i.key)
+                    void requestConfirm({
+                      title: t("emptyTrash"),
+                      message: t("confirmEmptyTrash", keysToPurge.length),
+                      confirmLabel: t("emptyTrash"),
+                      danger: true,
+                    }).then((confirmed) => {
+                      if (confirmed) {
+                        void purgeItems(keysToPurge, true)
+                      }
+                    })
                   }}
                 >
                   <TrashIcon size={13} />
@@ -713,28 +744,39 @@ export function TopicDesk(): JSX.Element {
           <BatchActionBar />
         </div>
 
-        {inspectorOpen && filteredItems.length > 0 ? (
-          <>
-            <PaneResizer
-              className="desk-inspector-resizer"
-              label={t("resizeInspector")}
-              title={t("resizeTitle")}
-              value={Math.round(inspectorRatio * 100)}
-              min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
-              max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
-              step={2}
-              largeStep={8}
-              invertHorizontal
-              valueText={`${Math.round(inspectorRatio * 100)}%`}
-              onChange={(pct) => setDeskInspectorRatio(pct / 100)}
-              onReset={resetDeskInspectorRatio}
-              onPointerDown={startInspectorResize}
-            />
-            <DeskInspector
-              item={activePreviewItem}
-              style={{ width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
-            />
-          </>
+        {inspectorVisible && filteredItems.length > 0 ? (
+          isDrawerMode ? (
+            <>
+              <div
+                className="drawer-backdrop desk-drawer-backdrop"
+                aria-hidden="true"
+                onClick={() => setDeskDrawerOpen(false)}
+              />
+              <DeskInspector item={activePreviewItem} isDrawer />
+            </>
+          ) : (
+            <>
+              <PaneResizer
+                className="desk-inspector-resizer"
+                label={t("resizeInspector")}
+                title={t("resizeTitle")}
+                value={Math.round(inspectorRatio * 100)}
+                min={Math.round(DESK_INSPECTOR_RATIO_MIN * 100)}
+                max={Math.round(DESK_INSPECTOR_RATIO_MAX * 100)}
+                step={2}
+                largeStep={8}
+                invertHorizontal
+                valueText={`${Math.round(inspectorRatio * 100)}%`}
+                onChange={(pct) => setDeskInspectorRatio(pct / 100)}
+                onReset={resetDeskInspectorRatio}
+                onPointerDown={startInspectorResize}
+              />
+              <DeskInspector
+                item={activePreviewItem}
+                style={isNarrowViewport ? undefined : { width: `${Math.round(inspectorRatio * 1000) / 10}%` }}
+              />
+            </>
+          )
         ) : null}
       </div>
     </main>

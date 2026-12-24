@@ -3,7 +3,7 @@ import { IconButton } from "@radix-ui/themes"
 import type { TargetedEvent } from "preact"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import {
   canDropOnCollection,
@@ -29,8 +29,10 @@ import {
   toggleIncludeSubcollections,
   trashedCount,
 } from "../library"
-import { libraryPhase, vaultName } from "../library-data"
-import { DisclosureButton } from "./AriaPrimitives"
+import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
+import { AnchoredPopover } from "./AnchoredPopover"
+import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
+import { DisclosureButton, FilterChip } from "./AriaPrimitives"
 import {
   accountStatus,
   clearTagFilters,
@@ -113,35 +115,104 @@ function syncedLabel(at: number | null | undefined): string {
   return t("minutesAgo", minutes)
 }
 
-function SyncStatusBlock({
+export interface SyncAnnouncement {
+  message: string
+  politeness: AnnouncePoliteness
+}
+
+export function collectSyncAnnouncements(
+  prev: SyncStatus | null,
+  next: SyncStatus,
+): SyncAnnouncement[] {
+  if (!prev) return []
+
+  const announcements: SyncAnnouncement[] = []
+  const prevMessage = prev.message?.trim() ?? ""
+  const nextMessage = next.message?.trim() ?? ""
+
+  if (next.state === "error") {
+    if (prev.state !== "error" || prevMessage !== nextMessage) {
+      announcements.push({
+        message: nextMessage || t("syncFailed"),
+        politeness: "assertive",
+      })
+    }
+  } else if (next.state === "syncing" && prev.state !== "syncing") {
+    announcements.push({
+      message: t("syncing"),
+      politeness: "polite",
+    })
+  } else if (next.state === "offline" && prev.state !== "offline") {
+    announcements.push({
+      message: t("offline"),
+      politeness: "polite",
+    })
+  } else if (next.state === "idle" && prev.state === "syncing") {
+    announcements.push({
+      message: t("syncedJustNow"),
+      politeness: "polite",
+    })
+  }
+
+  if (next.conflicts > 0 && next.conflicts > prev.conflicts) {
+    announcements.push({
+      message: t("conflictCount", next.conflicts),
+      politeness: "polite",
+    })
+  }
+
+  return announcements
+}
+
+export function SyncStatusBlock({
   phase,
   count,
   version,
 }: {
-  phase: string
+  phase: LibraryPhase | string
   count: number
   version: string | null
 }) {
   const status = syncStatus.value
+  const prevStatusRef = useRef<SyncStatus | null>(null)
+
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = status
+    const announcements = collectSyncAnnouncements(prev, status)
+    const polite = announcements.filter((a) => a.politeness === "polite").map((a) => a.message)
+    const assertive = announcements.filter((a) => a.politeness === "assertive").map((a) => a.message)
+    if (polite.length > 0) announcePolite(polite.join(" · "))
+    if (assertive.length > 0) announceAssertive(assertive.join(" · "))
+  }, [status.state, status.message, status.conflicts])
   const dot =
     status.state === "syncing"
       ? "sync-dot syncing"
       : status.conflicts > 0
         ? "sync-dot conflict"
-        : status.state === "error"
+        : status.state === "error" || phase === "error"
           ? "sync-dot bad"
           : status.state === "idle"
             ? "sync-dot live"
             : "sync-dot"
-  const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
+  const title =
+    phase === "ready"
+      ? vaultName.value || t("libraryDefaultName")
+      : phase === "loading"
+        ? t("loadingStatus")
+        : phase === "error"
+          ? vaultName.value || t("operationFailed")
+          : t("sampleData")
   const librarySub =
     phase === "ready"
       ? formatItemCount(count)
       : phase === "loading"
         ? t("libraryDefaultName")
-        : version
-          ? `Quillore ${version}`
-          : t("libraryNotConnected")
+        : phase === "error"
+          ? libraryError.value || t("operationFailed")
+          : version
+            ? `Quillore ${version}`
+            : t("libraryNotConnected")
   const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
   const when =
     status.state === "syncing"
@@ -327,13 +398,14 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
   )
 }
 
+const TAG_POPOVER_IGNORE_SELECTORS = [".ctx-menu"] as const
+
 function SidebarTagPanel() {
   const [open, setOpen] = useState(false)
   const [tagQuery, setTagQuery] = useState("")
   const [showIdTags, setShowIdTags] = useState(false)
-  const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null)
   const panelRef = useRef<HTMLElement>(null)
-  const popoverRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
 
   const activeTags = selectedTags.value
@@ -350,58 +422,13 @@ function SidebarTagPanel() {
   const filtered = needle ? baseList.filter((entry) => entry.tag.toLowerCase().includes(needle)) : baseList
   const hiddenIdCount = idTags.filter((entry) => !activeTags.includes(entry.tag)).length
 
-  useLayoutEffect(() => {
-    if (!open) {
-      setPopoverPos(null)
-      return
-    }
-    const updatePosition = () => {
-      const rect = panelRef.current?.getBoundingClientRect()
-      if (!rect) return
-      const width = 300
-      const canPlaceRight = rect.right + 8 + width <= window.innerWidth - 12
-      const left = canPlaceRight ? rect.right + 8 : Math.max(10, rect.left)
-      const bottom = canPlaceRight
-        ? Math.max(12, window.innerHeight - rect.bottom)
-        : Math.max(12, window.innerHeight - rect.top + 6)
-      setPopoverPos({ left, bottom })
-    }
-    updatePosition()
-    requestAnimationFrame(() => searchInputRef.current?.focus())
-    window.addEventListener("resize", updatePosition)
-    return () => window.removeEventListener("resize", updatePosition)
-  }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null
-      if (!target) return
-      if (panelRef.current?.contains(target) || popoverRef.current?.contains(target)) return
-      if (target.closest(".ctx-menu")) return
-      setOpen(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault()
-        event.stopPropagation()
-        setOpen(false)
-      }
-    }
-    window.addEventListener("pointerdown", onPointerDown, true)
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true)
-      window.removeEventListener("keydown", onKeyDown, true)
-    }
-  }, [open])
-
   if (combined.length === 0) return null
 
   return (
     <section ref={panelRef} className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
+          ref={triggerRef}
           type="button"
           className={open ? "tag-panel-toggle active" : "tag-panel-toggle"}
           aria-expanded={open}
@@ -428,92 +455,100 @@ function SidebarTagPanel() {
       {activeTags.length > 0 ? (
         <div className="tag-panel-active-row">
           {activeTags.map((tag) => (
-            <button
+            <FilterChip
               key={tag}
-              type="button"
               className="tag-filter active"
               style={{ "--tag-hue": tagHue(tag) }}
+              removeLabel={t("removeTagFilterAria", tag)}
+              title={t("removeTagFilterAria", tag)}
+              iconSize={9}
               onClick={() => toggleTagFilter(tag)}
-              title={tag}
             >
               <span className="tag-filter-name">{tag}</span>
-              <CloseIcon size={9} />
-            </button>
+            </FilterChip>
           ))}
         </div>
       ) : null}
 
-      {open ? (
-        <div
-          ref={popoverRef}
-          className="tag-popover"
-          role="dialog"
-          aria-label={t("tagFilterLabel")}
-          style={popoverPos ? { left: `${popoverPos.left}px`, bottom: `${popoverPos.bottom}px` } : { visibility: "hidden" }}
-        >
-          <label className="tag-search">
-            <SearchIcon size={12} />
-            <input
-              ref={searchInputRef}
-              type="search"
-              placeholder={t("filterTags")}
-              aria-label={t("filterTags")}
-              value={tagQuery}
-              spellcheck={false}
-              onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.stopPropagation()
-                  if (tagQuery) setTagQuery("")
-                  else setOpen(false)
-                }
-              }}
-            />
-          </label>
-          <div className="tag-cloud scroll">
-            {filtered.length === 0 ? (
-              <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
-            ) : (
-              filtered.map(({ tag, count }) => {
-                const active = activeTags.includes(tag)
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={active ? "tag-filter active" : "tag-filter"}
-                    style={{ "--tag-hue": tagHue(tag) }}
-                    aria-pressed={active}
-                    title={`${tag} (${formatItemCount(count)})`}
-                    onClick={() => toggleTagFilter(tag)}
-                    onContextMenu={(event) => {
-                      openContextMenu(event, [
-                        { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
-                        { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
-                        { type: "separator" },
-                        { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
-                      ])
-                    }}
-                  >
-                    <span className="tag-filter-name">{tag}</span>
-                    <span className="tag-filter-count">{count}</span>
-                  </button>
-                )
-              })
-            )}
-          </div>
-          {!needle && hiddenIdCount > 0 ? (
-            <div className="tag-popover-foot">
-              <button
-                type="button"
-                className="tag-id-toggle"
-                onClick={() => setShowIdTags((prev) => !prev)}
-              >
-                {showIdTags ? t("hideIdTags") : t("showIdTagsCount", hiddenIdCount)}
-              </button>
-            </div>
-          ) : null}
+      <AnchoredPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={panelRef}
+        triggerRef={triggerRef}
+        ignoreOutsideRefs={[panelRef]}
+        ignoreOutsideSelectors={TAG_POPOVER_IGNORE_SELECTORS}
+        side="right"
+        align="end"
+        offset={8}
+        padding={12}
+        initialFocusRef={searchInputRef}
+        className="tag-popover"
+        role="dialog"
+        ariaLabel={t("tagFilterLabel")}
+      >
+        <label className="tag-search">
+          <SearchIcon size={12} />
+          <input
+            ref={searchInputRef}
+            type="search"
+            placeholder={t("filterTags")}
+            aria-label={t("filterTags")}
+            value={tagQuery}
+            spellcheck={false}
+            onInput={(event: TargetedEvent<HTMLInputElement>) => setTagQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.isComposing) return
+              if (event.key === "Escape" && tagQuery) {
+                event.preventDefault()
+                event.stopPropagation()
+                setTagQuery("")
+              }
+            }}
+          />
+        </label>
+        <div className="tag-cloud scroll">
+          {filtered.length === 0 ? (
+            <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
+          ) : (
+            filtered.map(({ tag, count }) => {
+              const active = activeTags.includes(tag)
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  className={active ? "tag-filter active" : "tag-filter"}
+                  style={{ "--tag-hue": tagHue(tag) }}
+                  aria-pressed={active}
+                  title={`${tag} (${formatItemCount(count)})`}
+                  onClick={() => toggleTagFilter(tag)}
+                  onContextMenu={(event) => {
+                    openContextMenu(event, [
+                      { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
+                      { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
+                      { type: "separator" },
+                      { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
+                    ])
+                  }}
+                >
+                  <span className="tag-filter-name">{tag}</span>
+                  <span className="tag-filter-count">{count}</span>
+                </button>
+              )
+            })
+          )}
         </div>
-      ) : null}
+        {!needle && hiddenIdCount > 0 ? (
+          <div className="tag-popover-foot">
+            <button
+              type="button"
+              className="tag-id-toggle"
+              onClick={() => setShowIdTags((prev) => !prev)}
+            >
+              {showIdTags ? t("hideIdTags") : t("showIdTagsCount", hiddenIdCount)}
+            </button>
+          </div>
+        ) : null}
+      </AnchoredPopover>
     </section>
   )
 }

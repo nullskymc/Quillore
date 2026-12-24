@@ -1,12 +1,14 @@
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useId, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
+import { announcePolite } from "../../live-announcer"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
 import { CloudIcon, EyeIcon, EyeSlashIcon, SyncIcon } from "../Icons"
 import {
   Disclosure,
   FactRow,
+  FormField,
   InlineBanner,
   presentError,
   SettingRow,
@@ -61,6 +63,8 @@ export function AccountSection({
   // Advanced custom OAuth client fields
   const [clientId, setClientId] = useState("")
   const [clientSecret, setClientSecret] = useState("")
+  const [errorSource, setErrorSource] = useState<"pg" | "client" | null>(null)
+  const errorId = useId()
 
   useEffect(() => {
     setPgURL(blob.postgresSyncURL ?? "")
@@ -98,6 +102,7 @@ export function AccountSection({
     if (locked || busy) return
     setBusy("login")
     setWaiting(true)
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("sync.googleDriveLogin", {}, 0)) as GoogleDriveStatus
@@ -120,6 +125,7 @@ export function AccountSection({
   async function signOut() {
     if (locked || busy) return
     setBusy("logout")
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("sync.googleDriveLogout")) as GoogleDriveStatus
@@ -136,6 +142,7 @@ export function AccountSection({
   async function syncNow() {
     if (locked || busy || syncing) return
     setBusy("sync")
+    setErrorSource(null)
     onError("")
     syncStatus.value = { ...syncStatus.value, state: "syncing" }
     try {
@@ -160,6 +167,7 @@ export function AccountSection({
     if (locked || busy) return
     setBusy("savePg")
     setPgTestMsg("")
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("settings.saveBlobConfig", {
@@ -177,8 +185,11 @@ export function AccountSection({
       setProxyDirty(false)
       setRevealProxy(false)
       onBlobReload(next)
-      setPgTestMsg(t("configSynced"))
+      const savedMsg = t("configSynced")
+      setPgTestMsg(savedMsg)
+      announcePolite(savedMsg)
     } catch (reason) {
+      setErrorSource("pg")
       onError(presentError(reason))
     } finally {
       setBusy(null)
@@ -189,6 +200,7 @@ export function AccountSection({
     if (locked || busy) return
     setBusy("testPg")
     setPgTestMsg("")
+    setErrorSource(null)
     onError("")
     try {
       const result = (await callBridge("settings.testPostgresSync", {
@@ -197,8 +209,11 @@ export function AccountSection({
       })) as { schemaVersion?: number; latestSeq?: number; authMode?: string; userId?: string }
       const who = result.userId ? ` · ${result.userId}` : ""
       const mode = result.authMode ? ` (${result.authMode})` : ""
-      setPgTestMsg(`OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`)
+      const testMsg = `OK · v${result.schemaVersion ?? 2} · seq ${result.latestSeq ?? 0}${who}${mode}`
+      setPgTestMsg(testMsg)
+      announcePolite(testMsg)
     } catch (reason) {
+      setErrorSource("pg")
       onError(presentError(reason))
     } finally {
       setBusy(null)
@@ -250,6 +265,7 @@ export function AccountSection({
   async function saveCustomClient() {
     if (locked || busy || !clientId.trim()) return
     setBusy("saveClient")
+    setErrorSource(null)
     onError("")
     try {
       const next = (await callBridge("settings.saveGoogleDriveClient", {
@@ -261,6 +277,7 @@ export function AccountSection({
       onDriveChange(next)
       accountStatus.value = next
     } catch (reason) {
+      setErrorSource("client")
       onError(presentError(reason))
     } finally {
       setBusy(null)
@@ -363,7 +380,7 @@ export function AccountSection({
           </div>
         </InlineBanner>
       ) : null}
-      {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+      {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
 
       <SettingsGroup title={t("accountSyncOverviewTitle")}>
         <div className="s-card">
@@ -430,71 +447,90 @@ export function AccountSection({
         </p>
 
         <div className="s-form-grid-2">
-          <label className="s-field">
-            <span className="s-field-label">{t("pgSyncEndpoint")}</span>
-            <input
-              className="s-input mono"
-              value={pgURL}
-              placeholder={DEFAULT_PG_SYNC_URL}
-              disabled={locked || busy !== null}
-              spellcheck={false}
-              onInput={(event) => {
-                setPgTestMsg("")
-                setPgURL((event.currentTarget as HTMLInputElement).value)
-              }}
-            />
-          </label>
-          <label className="s-field">
-            <span className="s-field-label">{t("pgSyncTokenOptional")}</span>
-            <input
-              type="password"
-              className="s-input mono"
-              value={pgToken}
-              autoComplete="off"
-              spellcheck={false}
-              placeholder={blob.postgresTokenConfigured && !clearPgToken ? t("pgSyncTokenSaved") : t("pgSyncTokenOptionalPlaceholder")}
-              disabled={locked || busy !== null}
-              onInput={(event) => {
-                setClearPgToken(false)
-                setPgTestMsg("")
-                setPgToken((event.currentTarget as HTMLInputElement).value)
-              }}
-            />
-          </label>
-        </div>
-
-        {blob.proxyURL !== undefined ? (
-          <div className="s-field s-mt-md">
-            <label htmlFor="account-proxy-url" className="s-field-label">{t("proxyUrlLabel")}</label>
-            <div className="s-input-row">
+          <FormField
+            label={t("pgSyncEndpoint")}
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
+          >
+            {(controlProps) => (
               <input
-                id="account-proxy-url"
-                type={revealProxy ? "text" : "password"}
+                {...controlProps}
                 className="s-input mono"
-                value={proxyURL}
-                autoComplete="off"
-                placeholder={t("proxyUrlPlaceholder")}
+                value={pgURL}
+                placeholder={DEFAULT_PG_SYNC_URL}
                 disabled={locked || busy !== null}
                 spellcheck={false}
                 onInput={(event) => {
                   setPgTestMsg("")
-                  setProxyDirty(true)
-                  setProxyURL((event.currentTarget as HTMLInputElement).value)
+                  setPgURL((event.currentTarget as HTMLInputElement).value)
                 }}
               />
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={revealProxy ? t("hide") : t("show")}
-                title={revealProxy ? t("hide") : t("show")}
+            )}
+          </FormField>
+          <FormField
+            label={t("pgSyncTokenOptional")}
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="password"
+                className="s-input mono"
+                value={pgToken}
+                autoComplete="off"
+                spellcheck={false}
+                placeholder={blob.postgresTokenConfigured && !clearPgToken ? t("pgSyncTokenSaved") : t("pgSyncTokenOptionalPlaceholder")}
                 disabled={locked || busy !== null}
-                onClick={() => setRevealProxy((prev) => !prev)}
-              >
-                {revealProxy ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
-              </button>
-            </div>
-            <span className="s-row-desc s-mt-xs">{t("proxyUrlHint")}</span>
-          </div>
+                onInput={(event) => {
+                  setClearPgToken(false)
+                  setPgTestMsg("")
+                  setPgToken((event.currentTarget as HTMLInputElement).value)
+                }}
+              />
+            )}
+          </FormField>
+        </div>
+
+        {blob.proxyURL !== undefined ? (
+          <FormField
+            label={t("proxyUrlLabel")}
+            className="s-mt-md"
+            hint={t("proxyUrlHint")}
+            hintClassName="s-row-desc s-mt-xs"
+            invalid={Boolean(error) && errorSource === "pg"}
+            describedBy={error && errorSource === "pg" ? errorId : undefined}
+          >
+            {(controlProps) => (
+              <div className="s-input-row">
+                <input
+                  {...controlProps}
+                  type={revealProxy ? "text" : "password"}
+                  className="s-input mono"
+                  value={proxyURL}
+                  autoComplete="off"
+                  placeholder={t("proxyUrlPlaceholder")}
+                  disabled={locked || busy !== null}
+                  spellcheck={false}
+                  onInput={(event) => {
+                    setPgTestMsg("")
+                    setProxyDirty(true)
+                    setProxyURL((event.currentTarget as HTMLInputElement).value)
+                  }}
+                />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={revealProxy ? t("hide") : t("show")}
+                  title={revealProxy ? t("hide") : t("show")}
+                  disabled={locked || busy !== null}
+                  onClick={() => setRevealProxy((prev) => !prev)}
+                >
+                  {revealProxy ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
+                </button>
+              </div>
+            )}
+          </FormField>
         ) : null}
 
         <div className="settings-actions s-mt-md s-mb-xl">
@@ -526,31 +562,43 @@ export function AccountSection({
           {t("driveSecretNote")}
         </p>
         <div className="s-form-grid-2">
-          <label className="s-field">
-            <span className="s-field-label">Client ID</span>
-            <input
-              className="s-input mono"
-              value={clientId}
-              autoComplete="off"
-              spellcheck={false}
-              placeholder={drive.maskedClientId || "Desktop OAuth Client ID"}
-              disabled={locked || busy !== null}
-              onInput={(event) => setClientId((event.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
-          <label className="s-field">
-            <span className="s-field-label">Client Secret</span>
-            <input
-              type="password"
-              className="s-input mono"
-              value={clientSecret}
-              autoComplete="off"
-              spellcheck={false}
-              placeholder={drive.clientSecretSet ? t("clientSecretSetPlaceholder") : "Desktop client secret"}
-              disabled={locked || busy !== null}
-              onInput={(event) => setClientSecret((event.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
+          <FormField
+            label="Client ID"
+            invalid={Boolean(error) && errorSource === "client"}
+            describedBy={error && errorSource === "client" ? errorId : undefined}
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                className="s-input mono"
+                value={clientId}
+                autoComplete="off"
+                spellcheck={false}
+                placeholder={drive.maskedClientId || "Desktop OAuth Client ID"}
+                disabled={locked || busy !== null}
+                onInput={(event) => setClientId((event.currentTarget as HTMLInputElement).value)}
+              />
+            )}
+          </FormField>
+          <FormField
+            label="Client Secret"
+            invalid={Boolean(error) && errorSource === "client"}
+            describedBy={error && errorSource === "client" ? errorId : undefined}
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="password"
+                className="s-input mono"
+                value={clientSecret}
+                autoComplete="off"
+                spellcheck={false}
+                placeholder={drive.clientSecretSet ? t("clientSecretSetPlaceholder") : "Desktop client secret"}
+                disabled={locked || busy !== null}
+                onInput={(event) => setClientSecret((event.currentTarget as HTMLInputElement).value)}
+              />
+            )}
+          </FormField>
         </div>
         <div className="settings-actions s-mt-md">
           <button

@@ -5,7 +5,7 @@ import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
-import { appendExcerptToNote, deleteNote, showEditToast, updateItemState } from "../edit-state"
+import { appendExcerptToNote, deleteNote, requestConfirm, showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
 import { itemsSignal } from "../library-data"
@@ -17,6 +17,7 @@ import {
   enterStudio,
 } from "../state"
 import type { LibraryItem, Note } from "../types"
+import type { AnchorRectLike } from "./anchored-position"
 import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
@@ -47,12 +48,11 @@ type ActiveTrigger =
   | { kind: "slash"; query: string; start: number }
   | { kind: "wiki"; query: string; start: number }
 
-export type WikiTooltipData = {
+export interface WikiTooltipData {
   key: string
   title: string
   excerpt: string
-  x: number
-  y: number
+  anchorRect: AnchorRectLike
 }
 
 export function NotionNoteEditor({
@@ -765,9 +765,15 @@ export function NotionNoteEditor({
 
   async function removeActiveNote() {
     if (!activeNote) return
-    if (!window.confirm(t("confirmDeleteNotePrompt"))) return
-    window.clearTimeout(saveTimerRef.current)
     const deletedKey = activeNote.key
+    const confirmed = await requestConfirm({
+      title: t("deleteNoteTitle"),
+      message: t("confirmDeleteNotePrompt"),
+      confirmLabel: t("deleteNoteTitle"),
+      danger: true,
+    })
+    if (!confirmed) return
+    window.clearTimeout(saveTimerRef.current)
     await deleteNote(item.key, deletedKey)
     const remaining = item.notes.filter((n) => n.key !== deletedKey)
     const next = remaining[0] ?? null
@@ -871,8 +877,14 @@ export function NotionNoteEditor({
         key: rawKey,
         title: target.title,
         excerpt: target.abstract.slice(0, 140),
-        x: Math.max(12, Math.min(window.innerWidth - 300, rect.left)),
-        y: Math.max(12, rect.top - 8),
+        anchorRect: {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        },
       },
       anchorEl,
     )

@@ -158,6 +158,11 @@ export function LiveMarkdownEditor({
     })
 
     const controller = new LiveEditorController(view)
+    if (comboboxProps?.expanded) {
+      view.contentDOM.removeAttribute("aria-multiline")
+    } else {
+      view.contentDOM.setAttribute("aria-multiline", "true")
+    }
     viewRef.current = view
     controllerRef.current = controller
     return () => {
@@ -178,6 +183,11 @@ export function LiveMarkdownEditor({
         EditorView.contentAttributes.of(buildEditorContentAttributes(ariaLabel, comboboxProps)),
       ),
     })
+    if (comboboxProps?.expanded) {
+      view.contentDOM.removeAttribute("aria-multiline")
+    } else {
+      view.contentDOM.setAttribute("aria-multiline", "true")
+    }
   }, [
     ariaLabel,
     comboboxProps?.expanded,
