@@ -1,5 +1,7 @@
-import type { JSX } from "preact"
-import { useState } from "preact/hooks"
+import { computed } from "@preact/signals"
+import type { JSX, RefObject } from "preact"
+import { memo } from "preact/compat"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { buildCollectionMenuItems, openContextMenu } from "./ContextMenu"
@@ -13,30 +15,34 @@ import {
   trashItems,
   updateItemState,
 } from "../edit-state"
-import { formatItemCount, t } from "../i18n"
+import { formatItemCount, locale, t } from "../i18n"
+import { bibtex, citeKey, escapeRegExp, primaryPdf } from "../library"
+import { registerDeskScrollHandler } from "../lib/desk-navigation"
+import { getItemDerivations, type ItemDerivationLocale } from "../lib/item-derivations"
 import {
-  abbreviateVenue,
-  authorShort,
-  bibtex,
-  citeKey,
-  escapeRegExp,
-  primaryPdf,
-  splitPaperTitle,
-  tagHue,
-  visibleCardTags,
-} from "../library"
+  buildOffsets,
+  computeGridColumns,
+  computeScrollTargetForIndex,
+  computeVirtualWindow,
+  flattenGridEntries,
+  flattenListEntries,
+  updateOffsetsFrom,
+  type VirtualGridEntry,
+  type VirtualListEntry,
+} from "../lib/virtual-list"
 import { collectionsSignal } from "../library-data"
 import {
+  browseScrollTop,
   clearDeskSelection,
   deskActiveKey,
   deskInspectorOpen,
   enterStudio,
+  hasDeskSelection,
   openSearchHit,
   rangeSelectDesk,
-  selectedCollectionKey,
+  selectedItemKeySet,
   setSingleDeskSelection,
   toggleDeskSelection,
-  visibleSelectedItemKeys,
   toggleTagFilter,
 } from "../state"
 import type { LibraryItem, SearchHit } from "../types"
@@ -46,6 +52,48 @@ export type DeskGroup = {
   id: string
   label: string
   items: LibraryItem[]
+}
+
+const LIST_OVERSCAN = 6
+const GRID_OVERSCAN = 2
+const LIST_ROW_ESTIMATE = 36
+const LIST_ROW_HIT_ESTIMATE = 70
+const GROUP_HEADER_FIRST_ESTIMATE = 38
+const GROUP_HEADER_SPACED_ESTIMATE = 58
+const GRID_ROW_ESTIMATE = 168
+const GRID_ROW_COVER_ESTIMATE = 278
+const GRID_ROW_HIT_EXTRA = 38
+const DEFAULT_VIEWPORT_HEIGHT = 800
+
+let cachedDerivationLocaleKey = ""
+let cachedDerivationLocale: ItemDerivationLocale | null = null
+
+function getCurrentDerivationLocale(): ItemDerivationLocale {
+  const loc = locale.value
+  if (cachedDerivationLocale && cachedDerivationLocaleKey === loc) {
+    return cachedDerivationLocale
+  }
+  cachedDerivationLocaleKey = loc
+  cachedDerivationLocale = {
+    localeKey: loc,
+    preprintLabel: t("kindPreprint"),
+    anonymousLabel: t("anonymous"),
+    formatEtAl: (family) => t("authorsEtAl", family),
+  }
+  return cachedDerivationLocale
+}
+
+function escapePaperKey(key: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key
+}
+
+function focusPaperKeyInContainer(container: HTMLElement | null, itemKey: string): boolean {
+  const root = container ?? (typeof document !== "undefined" ? document : null)
+  if (!root) return false
+  const el = root.querySelector<HTMLElement>(`[data-paper-key="${escapePaperKey(itemKey)}"]`)
+  if (!el) return false
+  el.focus({ preventScroll: true })
+  return true
 }
 
 function renderHitSnippet(snippet: string, queryText: string) {
@@ -188,24 +236,6 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
   ])
 }
 
-function formatProgressLabel(item: LibraryItem): { text: string; done: boolean; ratio: number; visible: boolean } {
-  const pdf = primaryPdf(item)
-  const total = pdf?.pageCount ?? 0
-  const page = pdf?.lastReadPage ?? 0
-  if (total > 0 && page > 0) {
-    return {
-      text: `p.${page}/${total}`,
-      done: false,
-      ratio: Math.min(1, Math.max(0.05, page / total)),
-      visible: true,
-    }
-  }
-  if (page > 0) {
-    return { text: `p.${page}`, done: false, ratio: 0.2, visible: true }
-  }
-  return { text: "", done: false, ratio: 0, visible: false }
-}
-
 function openPaperOrHit(item: LibraryItem, hit?: SearchHit, pageOverride?: number | null): void {
   if (item.trashedAt != null) return
   if (hit) {
@@ -270,43 +300,81 @@ function handleDeskItemKeyDown(
   }
 }
 
-function PaperRow({
-  item,
-  selected,
-  focused,
-  anySelected,
-  orderedKeys,
-  hit,
-  searchQuery,
-}: {
+type PaperRowProps = {
   item: LibraryItem
-  selected: boolean
-  focused: boolean
-  anySelected: boolean
   orderedKeys: string[]
+  itemByKey?: Map<string, LibraryItem>
+  firstItemKey?: string | null
+  activeKeyOverride?: string | null
   hit?: SearchHit
   searchQuery?: string
-}): JSX.Element {
-  const parts = splitPaperTitle(item.title)
-  const badge = abbreviateVenue(item)
-  const pdf = primaryPdf(item)
-  const page = pdf?.lastReadPage ?? 0
-  const total = pdf?.pageCount ?? 0
+  hasDivider?: boolean
+  top: number
+  entryIndex: number
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
+}
+
+const PaperRow = memo(function PaperRow({
+  item,
+  orderedKeys,
+  itemByKey,
+  firstItemKey,
+  activeKeyOverride,
+  hit,
+  searchQuery,
+  hasDivider = false,
+  top,
+  entryIndex,
+  onMeasure,
+}: PaperRowProps): JSX.Element {
+  const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
+  const anySelectedSig = useMemo(() => computed(() => hasDeskSelection.value), [])
+  const focusedSig = useMemo(
+    () =>
+      computed(() => {
+        if (!deskInspectorOpen.value) return false
+        if (activeKeyOverride !== undefined) return activeKeyOverride === item.key
+        const active = deskActiveKey.value
+        const resolved = active && (!itemByKey || itemByKey.has(active)) ? active : (firstItemKey ?? null)
+        return resolved === item.key
+      }),
+    [item.key, activeKeyOverride, itemByKey, firstItemKey],
+  )
+
+  const selected = selectedSig.value
+  const anySelected = anySelectedSig.value
+  const focused = focusedSig.value
+
+  const derived = getItemDerivations(item, getCurrentDerivationLocale())
+  const parts = derived.titleParts
+  const badge = derived.venueBadge
+  const { page, total, ratio: progressRatio } = derived.progress
   const isTrashed = item.trashedAt != null
-  const firstAuthor = authorShort(item.authors)
+  const firstAuthor = derived.firstAuthor
   const showReadingProgress = !isTrashed && page > 0
-  const progressRatio = total > 0 ? Math.min(1, Math.max(0.05, page / total)) : 0.2
   const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
   const pages = hitPages(hit)
 
+  const rowRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
+
   return (
     <div
+      ref={rowRef}
       role="listitem"
       tabIndex={0}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
+      style={{ transform: `translateY(${top}px)` }}
       className={[
         "paper-row",
+        "virtual-list-row",
+        hasDivider ? "has-divider" : "",
         selected ? "selected" : "",
         focused ? "focused" : "",
         hasSnippet || pages.length > 0 ? "has-hit" : "",
@@ -455,92 +523,456 @@ function PaperRow({
       </div>
     </div>
   )
+})
+
+const VirtualGroupHeader = memo(function VirtualGroupHeader({
+  groupId,
+  label,
+  count,
+  isCollapsed,
+  isFirstGroup,
+  top,
+  entryIndex,
+  onToggle,
+  onMeasure,
+}: {
+  groupId: string
+  label: string
+  count: number
+  isCollapsed: boolean
+  isFirstGroup: boolean
+  top: number
+  entryIndex: number
+  onToggle: (groupId: string) => void
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
+}): JSX.Element {
+  const headerRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = headerRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
+  return (
+    <div
+      ref={headerRef}
+      role="presentation"
+      className={isFirstGroup ? "virtual-group-header-row" : "virtual-group-header-row spaced"}
+      style={{ transform: `translateY(${top}px)` }}
+    >
+      <button
+        type="button"
+        className="digest-group-header"
+        aria-expanded={!isCollapsed}
+        onClick={() => onToggle(groupId)}
+      >
+        <ChevronIcon open={!isCollapsed} size={12} />
+        <span className="digest-group-label">{label}</span>
+        <span className="digest-group-count">{formatItemCount(count)}</span>
+      </button>
+    </div>
+  )
+})
+
+function estimateListEntryHeight(
+  entry: VirtualListEntry<LibraryItem>,
+  hitByKey?: Map<string, SearchHit>,
+): number {
+  if (entry.type === "header") {
+    return entry.isFirstGroup ? GROUP_HEADER_FIRST_ESTIMATE : GROUP_HEADER_SPACED_ESTIMATE
+  }
+  const hit = hitByKey?.get(entry.item.key)
+  if (hit && ((hit.snippet && hit.snippet.trim() !== entry.item.title.trim()) || hitPages(hit).length > 0)) {
+    return LIST_ROW_HIT_ESTIMATE
+  }
+  return LIST_ROW_ESTIMATE
+}
+
+function listEntryMeasureKey(entry: VirtualListEntry<LibraryItem>, hitByKey?: Map<string, SearchHit>): string {
+  if (entry.type === "header") return entry.id
+  const hit = hitByKey?.get(entry.item.key)
+  const hasHit = Boolean(hit && ((hit.snippet && hit.snippet.trim() !== entry.item.title.trim()) || hitPages(hit).length > 0))
+  return `${entry.id}:${hasHit ? 1 : 0}`
 }
 
 export function PaperRowList({
   groups,
   orderedKeys,
-  activeKey = null,
+  activeKey,
+  itemByKey,
+  firstItemKey,
+  scrollRef,
   hitByKey,
   searchQuery,
 }: {
   groups: DeskGroup[]
   orderedKeys: string[]
   activeKey?: string | null
+  itemByKey?: Map<string, LibraryItem>
+  firstItemKey?: string | null
+  scrollRef?: RefObject<HTMLDivElement>
   hitByKey?: Map<string, SearchHit>
   searchQuery?: string
 }): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const selectedSet = new Set(visibleSelectedItemKeys.value)
-  const anySelected = selectedSet.size > 0
-  const inspectorActive = deskInspectorOpen.value
   const showGroupHeaders = groups.length > 1 || (groups.length === 1 && groups[0]!.id !== "all")
-  void selectedCollectionKey.value
+
+  const { entries, keyToEntryIndex, keyToGroupId } = useMemo(
+    () => flattenListEntries(groups, collapsed, showGroupHeaders),
+    [groups, collapsed, showGroupHeaders],
+  )
+
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const [layoutVersion, setLayoutVersion] = useState(0)
+
+  const layout = useMemo(() => {
+    const sizes = new Float64Array(entries.length)
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      const measured = measuredHeightsRef.current.get(listEntryMeasureKey(entry, hitByKey))
+      sizes[i] = measured ?? estimateListEntryHeight(entry, hitByKey)
+    }
+    const offsets = buildOffsets(sizes)
+    return { sizes, offsets }
+  }, [entries, hitByKey, layoutVersion])
+
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const entriesRef = useRef(entries)
+  entriesRef.current = entries
+  const hitByKeyRef = useRef(hitByKey)
+  hitByKeyRef.current = hitByKey
+
+  const viewportHeightRef = useRef<number>(
+    scrollRef?.current?.clientHeight && scrollRef.current.clientHeight > 0
+      ? scrollRef.current.clientHeight
+      : DEFAULT_VIEWPORT_HEIGHT,
+  )
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+
+  const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
+    const initial = computeVirtualWindow(
+      layout.offsets,
+      entries.length,
+      scrollTopRef.current,
+      viewportHeightRef.current,
+      LIST_OVERSCAN,
+    )
+    return { startIndex: initial.startIndex, endIndex: initial.endIndex }
+  })
+  const windowRangeRef = useRef(windowRange)
+  windowRangeRef.current = windowRange
+
+  const syncWindow = useCallback((nextScrollTop: number, nextViewportHeight: number) => {
+    scrollTopRef.current = nextScrollTop
+    viewportHeightRef.current = nextViewportHeight
+    const next = computeVirtualWindow(
+      layoutRef.current.offsets,
+      entriesRef.current.length,
+      nextScrollTop,
+      nextViewportHeight,
+      LIST_OVERSCAN,
+    )
+    if (
+      next.startIndex !== windowRangeRef.current.startIndex ||
+      next.endIndex !== windowRangeRef.current.endIndex
+    ) {
+      windowRangeRef.current = { startIndex: next.startIndex, endIndex: next.endIndex }
+      setWindowRange(windowRangeRef.current)
+    }
+  }, [])
+
+  // Keep window synchronized when entries or measured layout change.
+  useLayoutEffect(() => {
+    const el = scrollRef?.current
+    const top = el ? el.scrollTop : scrollTopRef.current
+    const height = el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current
+    syncWindow(top, height)
+  }, [entries.length, layout, scrollRef, syncWindow])
+
+  // Observe scroll and viewport height on .desk-body.
+  useEffect(() => {
+    const el = scrollRef?.current
+    if (!el) return
+
+    const onScroll = () => {
+      syncWindow(el.scrollTop, el.clientHeight > 0 ? el.clientHeight : DEFAULT_VIEWPORT_HEIGHT)
+    }
+    el.addEventListener("scroll", onScroll, { passive: true })
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        syncWindow(el.scrollTop, el.clientHeight > 0 ? el.clientHeight : DEFAULT_VIEWPORT_HEIGHT)
+      })
+      ro.observe(el)
+    }
+
+    onScroll()
+    return () => {
+      el.removeEventListener("scroll", onScroll)
+      ro?.disconnect()
+    }
+  }, [scrollRef, syncWindow])
+
+  // Dynamic row/header height measurement with a shared ResizeObserver.
+  const elToIndexRef = useRef<Map<HTMLElement, number>>(new Map())
+  const indexToElRef = useRef<Map<number, HTMLElement>>(new Map())
+  const measureRoRef = useRef<ResizeObserver | null>(null)
+
+  const applyMeasuredHeight = useCallback((index: number, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return
+    const entry = entriesRef.current[index]
+    if (!entry) return
+    const key = listEntryMeasureKey(entry, hitByKeyRef.current)
+    const prev = layoutRef.current.sizes[index] ?? 0
+    if (Math.abs(prev - height) < 0.5) return
+    measuredHeightsRef.current.set(key, height)
+    layoutRef.current.sizes[index] = height
+    updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, index)
+    setLayoutVersion((v) => v + 1)
+  }, [])
+
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver((roEntries) => {
+      let minChanged = -1
+      for (const roEntry of roEntries) {
+        const el = roEntry.target as HTMLElement
+        const idx = elToIndexRef.current.get(el)
+        if (idx === undefined) continue
+        const entry = entriesRef.current[idx]
+        if (!entry) continue
+        const measured =
+          roEntry.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height
+        if (!Number.isFinite(measured) || measured <= 0) continue
+        const prev = layoutRef.current.sizes[idx] ?? 0
+        if (Math.abs(prev - measured) < 0.5) continue
+        measuredHeightsRef.current.set(listEntryMeasureKey(entry, hitByKeyRef.current), measured)
+        layoutRef.current.sizes[idx] = measured
+        if (minChanged < 0 || idx < minChanged) minChanged = idx
+      }
+      if (minChanged >= 0) {
+        updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, minChanged)
+        setLayoutVersion((v) => v + 1)
+      }
+    })
+    measureRoRef.current = ro
+    for (const el of elToIndexRef.current.keys()) {
+      ro.observe(el)
+    }
+    return () => {
+      ro.disconnect()
+      measureRoRef.current = null
+    }
+  }, [])
+
+  const onMeasure = useCallback(
+    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
+      if (el === null) {
+        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
+        if (!targetEl) return
+        if (indexToElRef.current.get(entryIndex) === targetEl) {
+          indexToElRef.current.delete(entryIndex)
+        }
+        if (elToIndexRef.current.get(targetEl) === entryIndex) {
+          elToIndexRef.current.delete(targetEl)
+          measureRoRef.current?.unobserve(targetEl)
+        }
+        return
+      }
+      const prevIdxForEl = elToIndexRef.current.get(el)
+      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
+        indexToElRef.current.delete(prevIdxForEl)
+      }
+      const prevElForIdx = indexToElRef.current.get(entryIndex)
+      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
+        measureRoRef.current?.unobserve(prevElForIdx)
+        elToIndexRef.current.delete(prevElForIdx)
+      }
+      indexToElRef.current.set(entryIndex, el)
+      elToIndexRef.current.set(el, entryIndex)
+      measureRoRef.current?.observe(el)
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) {
+        applyMeasuredHeight(entryIndex, rectHeight)
+      }
+    },
+    [applyMeasuredHeight],
+  )
+
+  const toggleGroup = useCallback((groupId: string) => {
+    setCollapsed((prev) => ({ ...prev, [groupId]: prev[groupId] !== true }))
+  }, [])
+
+  // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
+  const pendingFocusKeyRef = useRef<string | null>(null)
+  const pendingExpandScrollRef = useRef<{ key: string; focus: boolean } | null>(null)
+  const keyToEntryIndexRef = useRef(keyToEntryIndex)
+  keyToEntryIndexRef.current = keyToEntryIndex
+  const keyToGroupIdRef = useRef(keyToGroupId)
+  keyToGroupIdRef.current = keyToGroupId
+
+  const scrollToKeyNow = useCallback(
+    (itemKey: string, focus: boolean) => {
+      const entryIndex = keyToEntryIndexRef.current.get(itemKey)
+      if (entryIndex === undefined) {
+        const groupId = keyToGroupIdRef.current.get(itemKey)
+        if (groupId) {
+          pendingExpandScrollRef.current = { key: itemKey, focus }
+          setCollapsed((prev) => (prev[groupId] ? { ...prev, [groupId]: false } : prev))
+        }
+        return
+      }
+      const el = scrollRef?.current ?? null
+      if (el) {
+        const paddingTop =
+          typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+        const targetTop = computeScrollTargetForIndex(
+          layoutRef.current.offsets,
+          entryIndex,
+          el.scrollTop,
+          el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
+          paddingTop,
+        )
+        if (targetTop !== null) {
+          el.scrollTop = targetTop
+          syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
+        }
+      }
+      if (focus) {
+        if (!focusPaperKeyInContainer(el, itemKey)) {
+          pendingFocusKeyRef.current = itemKey
+        } else {
+          pendingFocusKeyRef.current = null
+        }
+      }
+    },
+    [scrollRef, syncWindow],
+  )
+
+  useEffect(() => {
+    return registerDeskScrollHandler((itemKey, options) => {
+      scrollToKeyNow(itemKey, Boolean(options?.focus))
+    })
+  }, [scrollToKeyNow])
+
+  useLayoutEffect(() => {
+    const pendingExpand = pendingExpandScrollRef.current
+    if (pendingExpand && keyToEntryIndex.has(pendingExpand.key)) {
+      pendingExpandScrollRef.current = null
+      scrollToKeyNow(pendingExpand.key, pendingExpand.focus)
+    }
+    const pendingFocus = pendingFocusKeyRef.current
+    if (pendingFocus) {
+      if (focusPaperKeyInContainer(scrollRef?.current ?? null, pendingFocus)) {
+        pendingFocusKeyRef.current = null
+      }
+    }
+  }, [windowRange, entries, keyToEntryIndex, scrollRef, scrollToKeyNow])
+
+  const totalHeight = layout.offsets[entries.length] ?? 0
+  const start = Math.max(0, Math.min(windowRange.startIndex, entries.length - 1))
+  const end = Math.min(windowRange.endIndex, entries.length - 1)
+
+  const rendered: JSX.Element[] = []
+  if (entries.length > 0 && end >= start) {
+    for (let i = start; i <= end; i += 1) {
+      const entry = entries[i]!
+      const top = layout.offsets[i] ?? 0
+      if (entry.type === "header") {
+        rendered.push(
+          <VirtualGroupHeader
+            key={entry.id}
+            groupId={entry.groupId}
+            label={entry.label}
+            count={entry.count}
+            isCollapsed={entry.isCollapsed}
+            isFirstGroup={entry.isFirstGroup}
+            top={top}
+            entryIndex={i}
+            onToggle={toggleGroup}
+            onMeasure={onMeasure}
+          />,
+        )
+      } else {
+        rendered.push(
+          <PaperRow
+            key={entry.id}
+            item={entry.item}
+            orderedKeys={orderedKeys}
+            itemByKey={itemByKey}
+            firstItemKey={firstItemKey}
+            activeKeyOverride={activeKey}
+            hit={hitByKey?.get(entry.item.key)}
+            searchQuery={searchQuery}
+            hasDivider={entry.indexInGroup > 0}
+            top={top}
+            entryIndex={i}
+            onMeasure={onMeasure}
+          />,
+        )
+      }
+    }
+  }
 
   return (
     <div className="digest-grid-root">
-      {groups.map((group) => {
-        const isCollapsed = collapsed[group.id] === true
-        return (
-          <section key={group.id} className="digest-group">
-            {showGroupHeaders ? (
-              <button
-                type="button"
-                className="digest-group-header"
-                aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed((prev) => ({ ...prev, [group.id]: !isCollapsed }))}
-              >
-                <ChevronIcon open={!isCollapsed} size={12} />
-                <span className="digest-group-label">{group.label}</span>
-                <span className="digest-group-count">{formatItemCount(group.items.length)}</span>
-              </button>
-            ) : null}
-            {!isCollapsed ? (
-              <div className="paper-row-list" role="list">
-                {group.items.map((item) => (
-                  <PaperRow
-                    key={item.key}
-                    item={item}
-                    selected={selectedSet.has(item.key)}
-                    focused={inspectorActive && activeKey === item.key}
-                    anySelected={anySelected}
-                    orderedKeys={orderedKeys}
-                    hit={hitByKey?.get(item.key)}
-                    searchQuery={searchQuery}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </section>
-        )
-      })}
+      <div
+        className="paper-row-list virtual-list-canvas"
+        role="list"
+        style={{ height: `${totalHeight}px` }}
+      >
+        {rendered}
+      </div>
     </div>
   )
 }
 
-function MinimalCard({
-  item,
-  selected,
-  focused,
-  anySelected,
-  orderedKeys,
-  hit,
-  searchQuery,
-}: {
+type MinimalCardProps = {
   item: LibraryItem
-  selected: boolean
-  focused: boolean
-  anySelected: boolean
   orderedKeys: string[]
+  itemByKey?: Map<string, LibraryItem>
+  firstItemKey?: string | null
+  activeKeyOverride?: string | null
   hit?: SearchHit
   searchQuery?: string
-}): JSX.Element {
-  const parts = splitPaperTitle(item.title)
-  const badge = abbreviateVenue(item)
-  const progress = formatProgressLabel(item)
+}
+
+const MinimalCard = memo(function MinimalCard({
+  item,
+  orderedKeys,
+  itemByKey,
+  firstItemKey,
+  activeKeyOverride,
+  hit,
+  searchQuery,
+}: MinimalCardProps): JSX.Element {
+  const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
+  const anySelectedSig = useMemo(() => computed(() => hasDeskSelection.value), [])
+  const focusedSig = useMemo(
+    () =>
+      computed(() => {
+        if (!deskInspectorOpen.value) return false
+        if (activeKeyOverride !== undefined) return activeKeyOverride === item.key
+        const active = deskActiveKey.value
+        const resolved = active && (!itemByKey || itemByKey.has(active)) ? active : (firstItemKey ?? null)
+        return resolved === item.key
+      }),
+    [item.key, activeKeyOverride, itemByKey, firstItemKey],
+  )
+
+  const selected = selectedSig.value
+  const anySelected = anySelectedSig.value
+  const focused = focusedSig.value
+
+  const derived = getItemDerivations(item, getCurrentDerivationLocale())
+  const parts = derived.titleParts
+  const badge = derived.venueBadge
+  const progress = derived.progress
   const isTrashed = item.trashedAt != null
-  const firstAuthor = authorShort(item.authors)
-  const cardTags = visibleCardTags(item.tags, badge).slice(0, 2)
+  const firstAuthor = derived.firstAuthor
+  const cardTags = derived.cardTags
   const hasFooterContent = isTrashed || cardTags.length > 0 || progress.visible
   const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
   const pages = hitPages(hit)
@@ -678,12 +1110,12 @@ function MinimalCard({
       {hasFooterContent ? (
         <footer className="digest-card-foot">
           <div className="digest-tags">
-            {cardTags.map((tag) => (
+            {cardTags.map(({ tag, hue }) => (
               <button
                 key={tag}
                 type="button"
                 className="tag"
-                style={{ "--tag-hue": tagHue(tag) }}
+                style={{ "--tag-hue": hue }}
                 onClick={(event) => {
                   event.stopPropagation()
                   toggleTagFilter(tag)
@@ -721,65 +1153,454 @@ function MinimalCard({
       ) : null}
     </article>
   )
+})
+
+const VirtualGridCardRow = memo(function VirtualGridCardRow({
+  items,
+  columns,
+  isLastRowInGroup,
+  top,
+  entryIndex,
+  orderedKeys,
+  itemByKey,
+  firstItemKey,
+  activeKeyOverride,
+  hitByKey,
+  searchQuery,
+  onMeasure,
+}: {
+  items: LibraryItem[]
+  columns: number
+  isLastRowInGroup: boolean
+  top: number
+  entryIndex: number
+  orderedKeys: string[]
+  itemByKey?: Map<string, LibraryItem>
+  firstItemKey?: string | null
+  activeKeyOverride?: string | null
+  hitByKey?: Map<string, SearchHit>
+  searchQuery?: string
+  onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
+}): JSX.Element {
+  const rowRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!el || !onMeasure) return
+    onMeasure(entryIndex, el)
+    return () => onMeasure(entryIndex, null, el)
+  }, [onMeasure, entryIndex])
+  return (
+    <div
+      ref={rowRef}
+      className={isLastRowInGroup ? "virtual-grid-row last-in-group" : "virtual-grid-row"}
+      style={{ transform: `translateY(${top}px)` }}
+    >
+      <div
+        className="minimal-card-grid minimal-card-grid-row"
+        style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+      >
+        {items.map((item) => (
+          <MinimalCard
+            key={item.key}
+            item={item}
+            orderedKeys={orderedKeys}
+            itemByKey={itemByKey}
+            firstItemKey={firstItemKey}
+            activeKeyOverride={activeKeyOverride}
+            hit={hitByKey?.get(item.key)}
+            searchQuery={searchQuery}
+          />
+        ))}
+      </div>
+    </div>
+  )
+})
+
+function estimateGridEntryHeight(
+  entry: VirtualGridEntry<LibraryItem>,
+  hitByKey?: Map<string, SearchHit>,
+): number {
+  if (entry.type === "header") {
+    return entry.isFirstGroup ? GROUP_HEADER_FIRST_ESTIMATE : GROUP_HEADER_SPACED_ESTIMATE
+  }
+  let base = GRID_ROW_ESTIMATE
+  let hasHit = false
+  for (const item of entry.items) {
+    if (item.coverAnnotationKey) base = GRID_ROW_COVER_ESTIMATE
+    const hit = hitByKey?.get(item.key)
+    if (hit && ((hit.snippet && hit.snippet.trim() !== item.title.trim()) || hitPages(hit).length > 0)) {
+      hasHit = true
+    }
+  }
+  const gap = entry.isLastRowInGroup ? 0 : 14
+  return base + (hasHit ? GRID_ROW_HIT_EXTRA : 0) + gap
+}
+
+function gridEntryMeasureKey(
+  entry: VirtualGridEntry<LibraryItem>,
+  columns: number,
+  hitByKey?: Map<string, SearchHit>,
+): string {
+  if (entry.type === "header") return entry.id
+  const hasHit = entry.items.some((item) => {
+    const hit = hitByKey?.get(item.key)
+    return Boolean(hit && ((hit.snippet && hit.snippet.trim() !== item.title.trim()) || hitPages(hit).length > 0))
+  })
+  return `${entry.id}:c${columns}:h${hasHit ? 1 : 0}`
 }
 
 export function MinimalPaperGrid({
   groups,
   orderedKeys,
-  activeKey = null,
+  activeKey,
+  itemByKey,
+  firstItemKey,
+  scrollRef,
   hitByKey,
   searchQuery,
 }: {
   groups: DeskGroup[]
   orderedKeys: string[]
   activeKey?: string | null
+  itemByKey?: Map<string, LibraryItem>
+  firstItemKey?: string | null
+  scrollRef?: RefObject<HTMLDivElement>
   hitByKey?: Map<string, SearchHit>
   searchQuery?: string
 }): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const selectedSet = new Set(visibleSelectedItemKeys.value)
-  const anySelected = selectedSet.size > 0
-  const inspectorActive = deskInspectorOpen.value
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [columns, setColumns] = useState<number>(() => {
+    const initialWidth = rootRef.current?.clientWidth || scrollRef?.current?.clientWidth || 640
+    return computeGridColumns(initialWidth)
+  })
   const showGroupHeaders = groups.length > 1 || (groups.length === 1 && groups[0]!.id !== "all")
-  void selectedCollectionKey.value
+
+  // Observe container width to compute responsive column count matching minmax(300px, 1fr).
+  useEffect(() => {
+    const target = rootRef.current ?? scrollRef?.current
+    if (!target) return
+    const updateCols = () => {
+      const width = rootRef.current?.clientWidth || target.clientWidth
+      if (width <= 0) return
+      const nextCols = computeGridColumns(width)
+      setColumns((prev) => (prev === nextCols ? prev : nextCols))
+    }
+    updateCols()
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(updateCols)
+    ro.observe(target)
+    return () => ro.disconnect()
+  }, [scrollRef])
+
+  const { entries, keyToEntryIndex, keyToGroupId } = useMemo(
+    () => flattenGridEntries(groups, collapsed, showGroupHeaders, columns),
+    [groups, collapsed, showGroupHeaders, columns],
+  )
+
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const [layoutVersion, setLayoutVersion] = useState(0)
+
+  const layout = useMemo(() => {
+    const sizes = new Float64Array(entries.length)
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      const measured = measuredHeightsRef.current.get(gridEntryMeasureKey(entry, columns, hitByKey))
+      sizes[i] = measured ?? estimateGridEntryHeight(entry, hitByKey)
+    }
+    const offsets = buildOffsets(sizes)
+    return { sizes, offsets }
+  }, [entries, columns, hitByKey, layoutVersion])
+
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const entriesRef = useRef(entries)
+  entriesRef.current = entries
+  const columnsRef = useRef(columns)
+  columnsRef.current = columns
+  const hitByKeyRef = useRef(hitByKey)
+  hitByKeyRef.current = hitByKey
+
+  const viewportHeightRef = useRef<number>(
+    scrollRef?.current?.clientHeight && scrollRef.current.clientHeight > 0
+      ? scrollRef.current.clientHeight
+      : DEFAULT_VIEWPORT_HEIGHT,
+  )
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+
+  const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
+    const initial = computeVirtualWindow(
+      layout.offsets,
+      entries.length,
+      scrollTopRef.current,
+      viewportHeightRef.current,
+      GRID_OVERSCAN,
+    )
+    return { startIndex: initial.startIndex, endIndex: initial.endIndex }
+  })
+  const windowRangeRef = useRef(windowRange)
+  windowRangeRef.current = windowRange
+
+  const syncWindow = useCallback((nextScrollTop: number, nextViewportHeight: number) => {
+    scrollTopRef.current = nextScrollTop
+    viewportHeightRef.current = nextViewportHeight
+    const next = computeVirtualWindow(
+      layoutRef.current.offsets,
+      entriesRef.current.length,
+      nextScrollTop,
+      nextViewportHeight,
+      GRID_OVERSCAN,
+    )
+    if (
+      next.startIndex !== windowRangeRef.current.startIndex ||
+      next.endIndex !== windowRangeRef.current.endIndex
+    ) {
+      windowRangeRef.current = { startIndex: next.startIndex, endIndex: next.endIndex }
+      setWindowRange(windowRangeRef.current)
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const el = scrollRef?.current
+    const top = el ? el.scrollTop : scrollTopRef.current
+    const height = el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current
+    syncWindow(top, height)
+  }, [entries.length, layout, scrollRef, syncWindow])
+
+  useEffect(() => {
+    const el = scrollRef?.current
+    if (!el) return
+
+    const onScroll = () => {
+      syncWindow(el.scrollTop, el.clientHeight > 0 ? el.clientHeight : DEFAULT_VIEWPORT_HEIGHT)
+    }
+    el.addEventListener("scroll", onScroll, { passive: true })
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        syncWindow(el.scrollTop, el.clientHeight > 0 ? el.clientHeight : DEFAULT_VIEWPORT_HEIGHT)
+      })
+      ro.observe(el)
+    }
+
+    onScroll()
+    return () => {
+      el.removeEventListener("scroll", onScroll)
+      ro?.disconnect()
+    }
+  }, [scrollRef, syncWindow])
+
+  // Dynamic row/header height measurement with a shared ResizeObserver.
+  const elToIndexRef = useRef<Map<HTMLElement, number>>(new Map())
+  const indexToElRef = useRef<Map<number, HTMLElement>>(new Map())
+  const measureRoRef = useRef<ResizeObserver | null>(null)
+
+  const applyMeasuredHeight = useCallback((index: number, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return
+    const entry = entriesRef.current[index]
+    if (!entry) return
+    const key = gridEntryMeasureKey(entry, columnsRef.current, hitByKeyRef.current)
+    const prev = layoutRef.current.sizes[index] ?? 0
+    if (Math.abs(prev - height) < 0.5) return
+    measuredHeightsRef.current.set(key, height)
+    layoutRef.current.sizes[index] = height
+    updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, index)
+    setLayoutVersion((v) => v + 1)
+  }, [])
+
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver((roEntries) => {
+      let minChanged = -1
+      for (const roEntry of roEntries) {
+        const el = roEntry.target as HTMLElement
+        const idx = elToIndexRef.current.get(el)
+        if (idx === undefined) continue
+        const entry = entriesRef.current[idx]
+        if (!entry) continue
+        const measured =
+          roEntry.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height
+        if (!Number.isFinite(measured) || measured <= 0) continue
+        const prev = layoutRef.current.sizes[idx] ?? 0
+        if (Math.abs(prev - measured) < 0.5) continue
+        measuredHeightsRef.current.set(
+          gridEntryMeasureKey(entry, columnsRef.current, hitByKeyRef.current),
+          measured,
+        )
+        layoutRef.current.sizes[idx] = measured
+        if (minChanged < 0 || idx < minChanged) minChanged = idx
+      }
+      if (minChanged >= 0) {
+        updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, minChanged)
+        setLayoutVersion((v) => v + 1)
+      }
+    })
+    measureRoRef.current = ro
+    for (const el of elToIndexRef.current.keys()) {
+      ro.observe(el)
+    }
+    return () => {
+      ro.disconnect()
+      measureRoRef.current = null
+    }
+  }, [])
+
+  const onMeasure = useCallback(
+    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
+      if (el === null) {
+        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
+        if (!targetEl) return
+        if (indexToElRef.current.get(entryIndex) === targetEl) {
+          indexToElRef.current.delete(entryIndex)
+        }
+        if (elToIndexRef.current.get(targetEl) === entryIndex) {
+          elToIndexRef.current.delete(targetEl)
+          measureRoRef.current?.unobserve(targetEl)
+        }
+        return
+      }
+      const prevIdxForEl = elToIndexRef.current.get(el)
+      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
+        indexToElRef.current.delete(prevIdxForEl)
+      }
+      const prevElForIdx = indexToElRef.current.get(entryIndex)
+      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
+        measureRoRef.current?.unobserve(prevElForIdx)
+        elToIndexRef.current.delete(prevElForIdx)
+      }
+      indexToElRef.current.set(entryIndex, el)
+      elToIndexRef.current.set(el, entryIndex)
+      measureRoRef.current?.observe(el)
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) {
+        applyMeasuredHeight(entryIndex, rectHeight)
+      }
+    },
+    [applyMeasuredHeight],
+  )
+
+  const toggleGroup = useCallback((groupId: string) => {
+    setCollapsed((prev) => ({ ...prev, [groupId]: prev[groupId] !== true }))
+  }, [])
+
+  // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
+  const pendingFocusKeyRef = useRef<string | null>(null)
+  const pendingExpandScrollRef = useRef<{ key: string; focus: boolean } | null>(null)
+  const keyToEntryIndexRef = useRef(keyToEntryIndex)
+  keyToEntryIndexRef.current = keyToEntryIndex
+  const keyToGroupIdRef = useRef(keyToGroupId)
+  keyToGroupIdRef.current = keyToGroupId
+
+  const scrollToKeyNow = useCallback(
+    (itemKey: string, focus: boolean) => {
+      const entryIndex = keyToEntryIndexRef.current.get(itemKey)
+      if (entryIndex === undefined) {
+        const groupId = keyToGroupIdRef.current.get(itemKey)
+        if (groupId) {
+          pendingExpandScrollRef.current = { key: itemKey, focus }
+          setCollapsed((prev) => (prev[groupId] ? { ...prev, [groupId]: false } : prev))
+        }
+        return
+      }
+      const el = scrollRef?.current ?? null
+      if (el) {
+        const paddingTop =
+          typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+        const targetTop = computeScrollTargetForIndex(
+          layoutRef.current.offsets,
+          entryIndex,
+          el.scrollTop,
+          el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
+          paddingTop,
+        )
+        if (targetTop !== null) {
+          el.scrollTop = targetTop
+          syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
+        }
+      }
+      if (focus) {
+        if (!focusPaperKeyInContainer(el, itemKey)) {
+          pendingFocusKeyRef.current = itemKey
+        } else {
+          pendingFocusKeyRef.current = null
+        }
+      }
+    },
+    [scrollRef, syncWindow],
+  )
+
+  useEffect(() => {
+    return registerDeskScrollHandler((itemKey, options) => {
+      scrollToKeyNow(itemKey, Boolean(options?.focus))
+    })
+  }, [scrollToKeyNow])
+
+  useLayoutEffect(() => {
+    const pendingExpand = pendingExpandScrollRef.current
+    if (pendingExpand && keyToEntryIndex.has(pendingExpand.key)) {
+      pendingExpandScrollRef.current = null
+      scrollToKeyNow(pendingExpand.key, pendingExpand.focus)
+    }
+    const pendingFocus = pendingFocusKeyRef.current
+    if (pendingFocus) {
+      if (focusPaperKeyInContainer(scrollRef?.current ?? null, pendingFocus)) {
+        pendingFocusKeyRef.current = null
+      }
+    }
+  }, [windowRange, entries, keyToEntryIndex, scrollRef, scrollToKeyNow])
+
+  const totalHeight = layout.offsets[entries.length] ?? 0
+  const start = Math.max(0, Math.min(windowRange.startIndex, entries.length - 1))
+  const end = Math.min(windowRange.endIndex, entries.length - 1)
+
+  const rendered: JSX.Element[] = []
+  if (entries.length > 0 && end >= start) {
+    for (let i = start; i <= end; i += 1) {
+      const entry = entries[i]!
+      const top = layout.offsets[i] ?? 0
+      if (entry.type === "header") {
+        rendered.push(
+          <VirtualGroupHeader
+            key={entry.id}
+            groupId={entry.groupId}
+            label={entry.label}
+            count={entry.count}
+            isCollapsed={entry.isCollapsed}
+            isFirstGroup={entry.isFirstGroup}
+            top={top}
+            entryIndex={i}
+            onToggle={toggleGroup}
+            onMeasure={onMeasure}
+          />,
+        )
+      } else {
+        rendered.push(
+          <VirtualGridCardRow
+            key={entry.id}
+            items={entry.items}
+            columns={columns}
+            isLastRowInGroup={entry.isLastRowInGroup}
+            top={top}
+            entryIndex={i}
+            orderedKeys={orderedKeys}
+            itemByKey={itemByKey}
+            firstItemKey={firstItemKey}
+            activeKeyOverride={activeKey}
+            hitByKey={hitByKey}
+            searchQuery={searchQuery}
+            onMeasure={onMeasure}
+          />,
+        )
+      }
+    }
+  }
 
   return (
-    <div className="digest-grid-root">
-      {groups.map((group) => {
-        const isCollapsed = collapsed[group.id] === true
-        return (
-          <section key={group.id} className="digest-group">
-            {showGroupHeaders ? (
-              <button
-                type="button"
-                className="digest-group-header"
-                aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed((prev) => ({ ...prev, [group.id]: !isCollapsed }))}
-              >
-                <ChevronIcon open={!isCollapsed} size={12} />
-                <span className="digest-group-label">{group.label}</span>
-                <span className="digest-group-count">{formatItemCount(group.items.length)}</span>
-              </button>
-            ) : null}
-            {!isCollapsed ? (
-              <div className="minimal-card-grid">
-                {group.items.map((item) => (
-                  <MinimalCard
-                    key={item.key}
-                    item={item}
-                    selected={selectedSet.has(item.key)}
-                    focused={inspectorActive && activeKey === item.key}
-                    anySelected={anySelected}
-                    orderedKeys={orderedKeys}
-                    hit={hitByKey?.get(item.key)}
-                    searchQuery={searchQuery}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </section>
-        )
-      })}
+    <div ref={rootRef} className="digest-grid-root">
+      <div className="virtual-list-canvas" style={{ height: `${totalHeight}px` }}>
+        {rendered}
+      </div>
     </div>
   )
 }

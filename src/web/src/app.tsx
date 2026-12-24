@@ -1,5 +1,6 @@
-import type { ComponentChildren } from "preact"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { effect } from "@preact/signals"
+import type { ComponentChildren, RefObject } from "preact"
+import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
   callBridge,
@@ -30,8 +31,10 @@ import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
+import { scrollDeskToKey } from "./lib/desk-navigation"
 import { getPdfController, invokePdfController } from "./lib/pdfController"
 import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, useNarrowViewport } from "./lib/viewport"
+import { resolveNextKeyboardKey } from "./lib/virtual-list"
 import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
@@ -46,6 +49,7 @@ import {
   deskActiveKey,
   deskDrawerMode,
   deskDrawerOpen,
+  deskOrderedKeyIndex,
   deskOrderedKeys,
   enterStudio,
   externalDragActive,
@@ -249,34 +253,23 @@ function onKeyDown(event: KeyboardEvent): void {
         if (keys.length === 0) return
         event.preventDefault()
         const selected = visibleSelectedItemKeys.value
-        let anchorKey = deskActiveKey.value
-        if ((!anchorKey || !keys.includes(anchorKey)) && selected.length > 0) {
-          for (let i = selected.length - 1; i >= 0; i -= 1) {
-            const candidate = selected[i]
-            if (candidate && keys.includes(candidate)) {
-              anchorKey = candidate
-              break
-            }
-          }
-        }
-        const currentIdx = anchorKey ? keys.indexOf(anchorKey) : -1
-        let nextIdx: number
-        if (currentIdx < 0) {
-          nextIdx = event.key === "ArrowDown" ? 0 : keys.length - 1
-        } else {
-          nextIdx = event.key === "ArrowDown"
-            ? Math.min(keys.length - 1, currentIdx + 1)
-            : Math.max(0, currentIdx - 1)
-        }
-        const nextKey = keys[nextIdx]
+        const nextKey = resolveNextKeyboardKey(
+          keys,
+          deskOrderedKeyIndex.value,
+          deskActiveKey.value,
+          selected,
+          event.key === "ArrowDown" ? "down" : "up",
+        )
         if (nextKey) {
           if (selected.length > 0) clearDeskSelection()
           deskActiveKey.value = nextKey
-          const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(nextKey) : nextKey
-          const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
-          if (nextEl) {
-            nextEl.scrollIntoView({ block: "nearest" })
-            nextEl.focus({ preventScroll: true })
+          if (!scrollDeskToKey(nextKey, { focus: true })) {
+            const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(nextKey) : nextKey
+            const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
+            if (nextEl) {
+              nextEl.scrollIntoView({ block: "nearest" })
+              nextEl.focus({ preventScroll: true })
+            }
           }
         }
         return
@@ -292,7 +285,8 @@ function onKeyDown(event: KeyboardEvent): void {
         }
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
-        const targetKey = deskActiveKey.value && keys.includes(deskActiveKey.value) ? deskActiveKey.value : keys[0]
+        const active = deskActiveKey.value
+        const targetKey = active && deskOrderedKeyIndex.value.has(active) ? active : keys[0]
         const targetItem = targetKey ? findItem(targetKey) : null
         if (targetItem && targetItem.trashedAt == null) {
           event.preventDefault()
@@ -332,6 +326,44 @@ function onKeyDown(event: KeyboardEvent): void {
 function onboardingPreview(): string | null {
   const value = new URLSearchParams(window.location.search).get("onboarding")
   return value && value.trim() ? value : null
+}
+
+function SidebarResizer({
+  appRef,
+  onPointerDown,
+}: {
+  appRef: RefObject<HTMLDivElement>
+  onPointerDown: (event: PointerEvent) => void
+}) {
+  const currentSidebarWidth = sidebarWidth.value ?? SIDEBAR_WIDTH_DEFAULT
+  const getSidebarMax = () => getMaxSidebarWidth(window.innerWidth)
+
+  useEffect(() => {
+    return effect(() => {
+      const root = appRef.current
+      if (!root) return
+      const width = sidebarWidth.value
+      if (width === null) root.style.removeProperty("--sidebar-w")
+      else root.style.setProperty("--sidebar-w", `${width}px`)
+    })
+  }, [appRef])
+
+  return (
+    <PaneResizer
+      className="pane-resizer resizer-sidebar"
+      label={t("resizeSidebar")}
+      title={t("resizeTitle")}
+      value={currentSidebarWidth}
+      min={SIDEBAR_WIDTH_MIN}
+      max={getSidebarMax()}
+      getMax={getSidebarMax}
+      step={16}
+      largeStep={64}
+      onChange={(next) => setSidebarWidth(next)}
+      onReset={() => setSidebarWidth(null)}
+      onPointerDown={onPointerDown}
+    />
+  )
 }
 
 export function App() {
@@ -437,7 +469,6 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   )
-  const [resizingPane, setResizingPane] = useState<"sidebar" | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const [ReaderMod, setReaderMod] = useState<typeof ReaderComponent | null>(null)
   const [readerLoadError, setReaderLoadError] = useState<unknown | null>(null)
@@ -485,39 +516,68 @@ export function App() {
     }
   }, [ReaderMod, readerLoadError, readerImportAttempt])
 
-  function beginResize(event: PointerEvent): void {
+  const beginResize = useCallback((event: PointerEvent): void => {
     if (event.button !== 0 || focusMode.value) return
     event.preventDefault()
     dragCleanupRef.current?.()
     const root = appRef.current
+    const resizerEl = event.currentTarget as HTMLElement | null
     const startX = event.clientX
     const sidebarEl = root?.querySelector(".sidebar") as HTMLElement | null
     const startSidebar = sidebarEl
       ? Math.round(sidebarEl.getBoundingClientRect().width)
       : (clampSidebarWidth(sidebarWidth.value, viewportWidth) ?? SIDEBAR_WIDTH_DEFAULT)
-    setResizingPane("sidebar")
+    let latestWidth = startSidebar
+    let moved = false
+    let rafId = 0
+    root?.classList.add("resizing")
+    resizerEl?.classList.add("active")
     document.body.style.cursor = "col-resize"
+
+    const applyWidthStyle = (width: number) => {
+      root?.style.setProperty("--sidebar-w", `${width}px`)
+    }
 
     const onMove = (moveEvent: PointerEvent) => {
       const delta = moveEvent.clientX - startX
       const maxAllowed = getMaxSidebarWidth(window.innerWidth)
-      setSidebarWidth(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
+      latestWidth = Math.round(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
+      moved = true
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0
+          applyWidthStyle(latestWidth)
+        })
+      }
     }
 
-    const cleanup = () => {
+    const detach = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener("pointermove", onMove)
-      window.removeEventListener("pointerup", cleanup)
-      window.removeEventListener("pointercancel", cleanup)
+      window.removeEventListener("pointerup", onEnd)
+      window.removeEventListener("pointercancel", onEnd)
       document.body.style.cursor = ""
-      setResizingPane(null)
+      root?.classList.remove("resizing")
+      resizerEl?.classList.remove("active")
       dragCleanupRef.current = null
     }
 
-    dragCleanupRef.current = cleanup
+    const onEnd = () => {
+      detach()
+      if (moved) {
+        applyWidthStyle(latestWidth)
+        setSidebarWidth(latestWidth)
+      }
+    }
+
+    dragCleanupRef.current = detach
     window.addEventListener("pointermove", onMove)
-    window.addEventListener("pointerup", cleanup)
-    window.addEventListener("pointercancel", cleanup)
-  }
+    window.addEventListener("pointerup", onEnd)
+    window.addEventListener("pointercancel", onEnd)
+  }, [])
 
   let shell: ComponentChildren
   if (gate === "onboarding") {
@@ -559,7 +619,6 @@ export function App() {
       "app",
       "browse",
       focusMode.value ? "focus" : "",
-      resizingPane ? "resizing" : "",
     ]
       .filter(Boolean)
       .join(" ")
@@ -570,9 +629,6 @@ export function App() {
       appStyle["--sidebar-w"] = `${effectiveSidebarWidth}px`
     }
 
-    const currentSidebarWidth = effectiveSidebarWidth ?? (viewportWidth <= 1100 ? 208 : SIDEBAR_WIDTH_DEFAULT)
-    const getSidebarMax = () => getMaxSidebarWidth(window.innerWidth)
-
     shell = (
       <>
         <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
@@ -580,21 +636,7 @@ export function App() {
           <PaneErrorBoundary paneName="TopicDesk">
             <TopicDesk />
           </PaneErrorBoundary>
-          <PaneResizer
-            className="pane-resizer resizer-sidebar"
-            active={resizingPane === "sidebar"}
-            label={t("resizeSidebar")}
-            title={t("resizeTitle")}
-            value={currentSidebarWidth}
-            min={SIDEBAR_WIDTH_MIN}
-            max={getSidebarMax()}
-            getMax={getSidebarMax}
-            step={16}
-            largeStep={64}
-            onChange={(next) => setSidebarWidth(next)}
-            onReset={() => setSidebarWidth(null)}
-            onPointerDown={beginResize}
-          />
+          <SidebarResizer appRef={appRef} onPointerDown={beginResize} />
         </div>
         {settingsVisible ? (
           <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
