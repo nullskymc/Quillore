@@ -103,6 +103,7 @@ public sealed class OnnxSearchService : IDisposable
     private Action<IndexProgress>? _pendingOnProgress;
     private IDisposable? _pendingVaultLease;
     private int _activeLeaseCount;
+    private long _lastActivityUtcTicks;
     private int _disposed;
 
     private readonly record struct PendingIndexWork(
@@ -116,6 +117,18 @@ public sealed class OnnxSearchService : IDisposable
             isInstalled: null,
             embedderFactory: null,
             idleTimeout: null,
+            indexLibraryAsync: null,
+            indexSingleAttachmentAsync: null,
+            installModelAsync: null,
+            uninstallModel: null)
+    {
+    }
+
+    public OnnxSearchService(TimeSpan idleTimeout)
+        : this(
+            isInstalled: null,
+            embedderFactory: null,
+            idleTimeout: idleTimeout > TimeSpan.Zero ? idleTimeout : DefaultIdleTimeout,
             indexLibraryAsync: null,
             indexSingleAttachmentAsync: null,
             installModelAsync: null,
@@ -159,6 +172,19 @@ public sealed class OnnxSearchService : IDisposable
 
     public IndexStats GetIndexStatus(VaultDatabase db) =>
         LibraryIndexer.GetStats(db, IsIndexing);
+
+    public (bool ModelLoaded, bool MatrixLoaded, int IdleSeconds) GetServerStatus()
+    {
+        bool modelLoaded = Volatile.Read(ref _embedderHolder) is not null;
+        bool matrixLoaded = _matrixCache.HasValue;
+        long lastTicks = Interlocked.Read(ref _lastActivityUtcTicks);
+        int idleSeconds = lastTicks == 0
+            ? 0
+            : Math.Max(0, (int)(DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc)).TotalSeconds);
+        return (modelLoaded, matrixLoaded, idleSeconds);
+    }
+
+    public Task UnloadAsync() => InvalidateEmbedderAsync();
 
     public async Task<SearchResponseDto> QueryAsync(
         VaultDatabase db,
@@ -894,6 +920,7 @@ public sealed class OnnxSearchService : IDisposable
     private void TouchIdleTimer()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
+        Interlocked.Exchange(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
         lock (_indexCtsLock)
         {
             if (_isIndexing) return;

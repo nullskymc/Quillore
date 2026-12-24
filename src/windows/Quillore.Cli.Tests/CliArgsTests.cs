@@ -100,7 +100,6 @@ public sealed class CliArgsTests
     [InlineData("meta-only")]
     [InlineData("files")]
     [InlineData("reindex")]
-    [InlineData("new-window")]
     public void Parse_RemovedNoOpFlags_AreNotTreatedAsKnownFlags(string flag)
     {
         var args = CliArgs.Parse(new[] { "list", $"--{flag}", "value" });
@@ -108,5 +107,15 @@ public sealed class CliArgsTests
         Assert.False(args.HasFlag(flag));
         Assert.Equal("value", args.GetOption(flag));
         Assert.Equal(new[] { "list" }, args.Positionals);
+    }
+
+    [Fact]
+    public void Parse_OpenNewWindowFlag_IsKnownFlagAndDoesNotConsumePositional()
+    {
+        var args = CliArgs.Parse(new[] { "open", "--new-window", "ITEM1234", "--page", "12" });
+
+        Assert.True(args.HasFlag("new-window"));
+        Assert.Equal(new[] { "open", "ITEM1234" }, args.Positionals);
+        Assert.Equal(12, args.GetInt("page"));
     }
 }

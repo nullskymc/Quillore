@@ -10,13 +10,14 @@ public sealed class CliArgs
     {
         "json", "quiet", "tree", "unfiled", "stdin", "to-note", "stdout",
         "dry-run", "offline", "rebuild", "skip-verify", "outline",
-        "notes", "annotations", "help", "version",
+        "notes", "annotations", "new-window", "help", "version",
     };
 
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "vault", "mode", "top", "col", "tag", "year", "recent", "max-chars",
-        "pages", "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
+        "pages", "dpi", "out", "host", "port", "token", "idle-timeout",
+        "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
         "note-key", "page", "text", "comment", "color", "title", "type",
         "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
         "parent", "tab", "note", "annotation",
