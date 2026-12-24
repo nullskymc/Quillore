@@ -166,7 +166,7 @@ public actor AttachmentMaterializer {
             localMtime: downloaded.localMtime,
             now: now
         )
-        _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
+        _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library, itemKeys: [row.parentItemKey])
         VaultChangeNotifier.shared.vaultDidChange()
         return destination
     }

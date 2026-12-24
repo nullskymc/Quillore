@@ -41,6 +41,82 @@ public struct QuilloreUserConfigStore: Sendable {
         try writeObject(object)
     }
 
+    /// Reads the authoritative user-level PostgreSQL sync endpoint from user config.
+    /// Returns `nil` when unset or invalid. Never reads from untrusted vault files.
+    public func postgresSyncURL() throws -> String? {
+        let object = try readObject()
+        guard let value = object["postgresSyncURL"] as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return try? PostgresSyncClient.normalizedEndpointString(trimmed)
+    }
+
+    /// Validates and persists (or clears) the user-level PostgreSQL sync endpoint.
+    @discardableResult
+    public func setPostgresSyncURL(_ url: String?) throws -> String? {
+        var object = try readObject()
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            object.removeValue(forKey: "postgresSyncURL")
+            try writeObject(object)
+            return nil
+        }
+        let normalized = try PostgresSyncClient.normalizedEndpointString(trimmed)
+        object["postgresSyncURL"] = normalized
+        try writeObject(object)
+        return normalized
+    }
+
+    /// Resolves the authoritative user-level PostgreSQL sync endpoint.
+    /// If unset and `vaultRoot` has a legacy vault `postgresSyncURL` matching the built-in
+    /// default (`PostgresSyncDefaults.defaultEndpoint`), silently migrates it into user-level
+    /// config. Non-default legacy vault URLs are never auto-adopted.
+    public func resolvePostgresSyncURL(vaultRoot: URL) throws -> String? {
+        if let saved = try postgresSyncURL() {
+            return saved
+        }
+        if let legacy = VaultBlobConfig.legacyPostgresSyncURL(vaultRoot: vaultRoot),
+           PostgresSyncClient.isDefaultEndpoint(legacy) {
+            return try setPostgresSyncURL(PostgresSyncDefaults.defaultEndpoint)
+        }
+        return nil
+    }
+
+    /// Returns a non-default legacy vault `postgresSyncURL` that has not been adopted or dismissed
+    /// yet, so the UI can prompt the user before trusting it.
+    public func pendingLegacyPostgresSyncURL(vaultRoot: URL) throws -> String? {
+        if (try postgresSyncURL()) != nil {
+            return nil
+        }
+        guard let legacy = VaultBlobConfig.legacyPostgresSyncURL(vaultRoot: vaultRoot),
+              !PostgresSyncClient.isDefaultEndpoint(legacy) else {
+            return nil
+        }
+        let dismissed = try dismissedLegacyPostgresSyncURLs()
+        let key = Self.absolutePath(vaultRoot.path)
+        if dismissed[key] == legacy {
+            return nil
+        }
+        return legacy
+    }
+
+    /// Records that the user chose to ignore the legacy vault `postgresSyncURL` for `vaultRoot`.
+    public func dismissLegacyPostgresSyncURL(vaultRoot: URL) throws {
+        guard let legacy = VaultBlobConfig.legacyPostgresSyncURL(vaultRoot: vaultRoot) else {
+            return
+        }
+        var object = try readObject()
+        var dismissed = (object["dismissedLegacyPostgresSyncURLs"] as? [String: String]) ?? [:]
+        dismissed[Self.absolutePath(vaultRoot.path)] = legacy
+        object["dismissedLegacyPostgresSyncURLs"] = dismissed
+        try writeObject(object)
+    }
+
+    private func dismissedLegacyPostgresSyncURLs() throws -> [String: String] {
+        let object = try readObject()
+        return (object["dismissedLegacyPostgresSyncURLs"] as? [String: String]) ?? [:]
+    }
+
     public static func absolutePath(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         var standardized = URL(fileURLWithPath: expanded).standardized.path
