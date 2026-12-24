@@ -15,7 +15,7 @@ namespace Quillore.Cli.Launcher
 
         private static int Main()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string baseDir = AppContext.BaseDirectory;
             string rawCommandLine = Marshal.PtrToStringUni(GetCommandLineW()) ?? string.Empty;
             return LauncherRunner.Run(baseDir, rawCommandLine, Console.Error);
         }

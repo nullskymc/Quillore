@@ -169,4 +169,131 @@ public class CliPathInstallerTests : IDisposable
 
         Assert.Equal(Path.GetFullPath(otherExe), found);
     }
+
+    [Fact]
+    public void EvaluateStatus_MachinePathShadowingBundledUserEntry_ReportsOtherLink()
+    {
+        var machineBin = Path.Combine(_tempRoot, "ProgramFiles", "OldQuillore");
+        var bundledCliDir = Path.Combine(_tempRoot, "Users", "alice", "Quillore", "cli");
+        Directory.CreateDirectory(machineBin);
+        Directory.CreateDirectory(bundledCliDir);
+        var machineExe = Path.Combine(machineBin, "quillore.exe");
+        var bundledExe = Path.Combine(bundledCliDir, "quillore.exe");
+        File.WriteAllText(machineExe, "machine");
+        File.WriteAllText(bundledExe, "bundled");
+
+        var status = CliPathInstaller.EvaluateStatus(
+            cliDir: bundledCliDir,
+            bundledPath: bundledExe,
+            bundled: true,
+            rawMachinePath: machineBin,
+            rawUserPath: bundledCliDir);
+
+        Assert.Equal("otherLink", status.installed);
+        Assert.Equal(Path.GetFullPath(machineExe), status.target);
+        Assert.True(status.pathContainsBin);
+    }
+
+    [Fact]
+    public void EvaluateStatus_EarlierUserPathEntryShadowingBundledCliDir_ReportsOtherLink()
+    {
+        var earlierUserBin = Path.Combine(_tempRoot, "Users", "alice", "bin");
+        var bundledCliDir = Path.Combine(_tempRoot, "Users", "alice", "Quillore", "cli");
+        Directory.CreateDirectory(earlierUserBin);
+        Directory.CreateDirectory(bundledCliDir);
+        var earlierExe = Path.Combine(earlierUserBin, "quillore.exe");
+        var bundledExe = Path.Combine(bundledCliDir, "quillore.exe");
+        File.WriteAllText(earlierExe, "earlier");
+        File.WriteAllText(bundledExe, "bundled");
+
+        var status = CliPathInstaller.EvaluateStatus(
+            cliDir: bundledCliDir,
+            bundledPath: bundledExe,
+            bundled: true,
+            rawMachinePath: "",
+            rawUserPath: $"{earlierUserBin};{bundledCliDir}");
+
+        Assert.Equal("otherLink", status.installed);
+        Assert.Equal(Path.GetFullPath(earlierExe), status.target);
+        Assert.True(status.pathContainsBin);
+    }
+
+    [Fact]
+    public void EvaluateStatus_BundledCliDirPrecedingLaterUserShadow_ReportsLinked()
+    {
+        var laterUserBin = Path.Combine(_tempRoot, "Users", "alice", "bin");
+        var bundledCliDir = Path.Combine(_tempRoot, "Users", "alice", "Quillore", "cli");
+        Directory.CreateDirectory(laterUserBin);
+        Directory.CreateDirectory(bundledCliDir);
+        var laterExe = Path.Combine(laterUserBin, "quillore.exe");
+        var bundledExe = Path.Combine(bundledCliDir, "quillore.exe");
+        File.WriteAllText(laterExe, "later");
+        File.WriteAllText(bundledExe, "bundled");
+
+        var status = CliPathInstaller.EvaluateStatus(
+            cliDir: bundledCliDir,
+            bundledPath: bundledExe,
+            bundled: true,
+            rawMachinePath: "",
+            rawUserPath: $"{bundledCliDir};{laterUserBin}");
+
+        Assert.Equal("linked", status.installed);
+        Assert.Equal(bundledExe, status.target);
+        Assert.True(status.pathContainsBin);
+    }
+
+    [Fact]
+    public void ValidateAndBuildInstalledPath_RejectsMachinePathConflictForBothForceFalseAndForceTrue()
+    {
+        var machineBin = Path.Combine(_tempRoot, "ProgramFiles", "OldQuillore");
+        var bundledCliDir = Path.Combine(_tempRoot, "Users", "alice", "Quillore", "cli");
+        Directory.CreateDirectory(machineBin);
+        Directory.CreateDirectory(bundledCliDir);
+        var machineExe = Path.Combine(machineBin, "quillore.exe");
+        File.WriteAllText(machineExe, "machine");
+
+        var exFalse = Assert.Throws<InvalidOperationException>(() =>
+            CliPathInstaller.ValidateAndBuildInstalledPath(
+                rawMachinePath: machineBin,
+                rawUserPath: "",
+                cliDir: bundledCliDir,
+                force: false));
+        Assert.Contains("Machine PATH", exFalse.Message);
+        Assert.Contains(Path.GetFullPath(machineExe), exFalse.Message);
+
+        var exTrue = Assert.Throws<InvalidOperationException>(() =>
+            CliPathInstaller.ValidateAndBuildInstalledPath(
+                rawMachinePath: machineBin,
+                rawUserPath: "",
+                cliDir: bundledCliDir,
+                force: true));
+        Assert.Contains("Machine PATH", exTrue.Message);
+        Assert.Contains("cannot override Machine PATH", exTrue.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ValidateAndBuildInstalledPath_RejectsEarlierUserPathConflictWhenForceFalse_AndPrependsWhenForceTrue()
+    {
+        var earlierUserBin = Path.Combine(_tempRoot, "Users", "alice", "bin");
+        var bundledCliDir = Path.Combine(_tempRoot, "Users", "alice", "Quillore", "cli");
+        Directory.CreateDirectory(earlierUserBin);
+        Directory.CreateDirectory(bundledCliDir);
+        var earlierExe = Path.Combine(earlierUserBin, "quillore.exe");
+        File.WriteAllText(earlierExe, "earlier");
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            CliPathInstaller.ValidateAndBuildInstalledPath(
+                rawMachinePath: "",
+                rawUserPath: earlierUserBin,
+                cliDir: bundledCliDir,
+                force: false));
+        Assert.Contains(Path.GetFullPath(earlierExe), ex.Message);
+
+        var forced = CliPathInstaller.ValidateAndBuildInstalledPath(
+            rawMachinePath: "",
+            rawUserPath: earlierUserBin,
+            cliDir: bundledCliDir,
+            force: true);
+        Assert.Equal($"{bundledCliDir};{earlierUserBin}", forced);
+    }
 }
