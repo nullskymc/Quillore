@@ -1,6 +1,7 @@
 import type { ComponentChildren, JSX } from "preact"
 import { forwardRef } from "preact/compat"
 import { useRef } from "preact/hooks"
+import { CloseIcon } from "./Icons"
 
 export type RovingOrientation = "horizontal" | "vertical" | "both"
 
@@ -289,3 +290,34 @@ export const DisclosureButton = forwardRef<HTMLButtonElement, DisclosureButtonPr
     )
   },
 )
+
+export interface FilterChipProps
+  extends Omit<JSX.HTMLAttributes<HTMLButtonElement>, "type" | "aria-label" | "children"> {
+  /** Required localized remove action label for assistive technology (WCAG 4.1.2 / ARIA14). */
+  removeLabel: string
+  /** Compact visible label content (e.g., tag name or year). */
+  children: ComponentChildren
+  /** Size in pixels for the decorative close icon. Defaults to 10. */
+  iconSize?: number
+  disabled?: boolean
+}
+
+export function FilterChip({
+  removeLabel,
+  children,
+  iconSize = 10,
+  disabled,
+  ...rest
+}: FilterChipProps) {
+  return (
+    <button
+      {...rest}
+      type="button"
+      disabled={disabled}
+      aria-label={removeLabel}
+    >
+      {children}
+      <CloseIcon size={iconSize} />
+    </button>
+  )
+}

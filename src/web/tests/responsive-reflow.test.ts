@@ -1,0 +1,119 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
+const WEB_SRC = resolve(import.meta.dirname, "../src")
+const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
+const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
+const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
+const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
+const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
+const readerTsx = readFileSync(resolve(WEB_SRC, "components/Reader.tsx"), "utf8")
+const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane.tsx"), "utf8")
+
+function extractBlock(css: string, startMarker: string): string {
+  const idx = css.indexOf(startMarker)
+  assert.notEqual(idx, -1, `Expected to find block starting with ${startMarker}`)
+  const open = css.indexOf("{", idx)
+  let depth = 0
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === "{") depth++
+    else if (css[i] === "}") {
+      depth--
+      if (depth === 0) return css.slice(open + 1, i)
+    }
+  }
+  throw new Error(`Unclosed block for ${startMarker}`)
+}
+
+test("styles.css defines narrow-viewport reflow breakpoint below 640px for browse, desk, and studio", () => {
+  const narrowBlock = extractBlock(stylesCss, "@media (max-width: 640px)")
+
+  const appBrowse = extractBlock(narrowBlock, ".app.browse {")
+  assert.match(appBrowse, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+
+  const paneResizer = extractBlock(narrowBlock, ".pane-resizer {")
+  assert.match(paneResizer, /display:\s*none/)
+
+  const deskHeader = extractBlock(narrowBlock, ".desk-header {")
+  assert.match(deskHeader, /height:\s*auto/)
+  assert.match(deskHeader, /flex-wrap:\s*wrap/)
+  assert.match(deskHeader, /overflow:\s*visible/)
+
+  const deskControls = extractBlock(narrowBlock, ".desk-controls {")
+  assert.match(deskControls, /flex-wrap:\s*wrap/)
+  assert.match(deskControls, /min-width:\s*0/)
+
+  const deskSearch = extractBlock(narrowBlock, ".desk-search {")
+  assert.match(deskSearch, /min-width:\s*0/)
+
+  const deskWorkspace = extractBlock(narrowBlock, ".desk-workspace {")
+  assert.match(deskWorkspace, /flex-direction:\s*column/)
+  assert.match(deskWorkspace, /overflow-y:\s*auto/)
+
+  const deskInspectorResizer = extractBlock(narrowBlock, ".desk-inspector-resizer {")
+  assert.match(deskInspectorResizer, /display:\s*none/)
+
+  const deskInspector = extractBlock(narrowBlock, ".desk-inspector {")
+  assert.match(deskInspector, /width:\s*100%/)
+  assert.match(deskInspector, /min-width:\s*0/)
+  assert.match(deskInspector, /max-width:\s*100%/)
+
+  const studioTopbar = extractBlock(narrowBlock, ".studio-topbar {")
+  assert.match(studioTopbar, /flex-wrap:\s*wrap/)
+
+  const studioBody = extractBlock(narrowBlock, ".studio-body {")
+  assert.match(studioBody, /flex-direction:\s*column/)
+
+  const companionResizer = extractBlock(narrowBlock, ".companion-resizer {")
+  assert.match(companionResizer, /display:\s*none/)
+
+  const companionPane = extractBlock(narrowBlock, ".companion-pane {")
+  assert.match(companionPane, /width:\s*100%/)
+  assert.match(companionPane, /min-width:\s*0/)
+  assert.match(companionPane, /max-width:\s*100%/)
+})
+
+test("settings.css stacks settings modal into a single column with wrapping nav and headers below 640px", () => {
+  const narrowBlock = extractBlock(settingsCss, "@media (max-width: 640px)")
+
+  const backdrop = extractBlock(narrowBlock, ".settings-backdrop {")
+  assert.match(backdrop, /padding:\s*8px/)
+
+  const win = extractBlock(narrowBlock, ".settings-window {")
+  assert.match(win, /width:\s*100%/)
+  assert.match(win, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  assert.match(win, /grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)/)
+
+  const nav = extractBlock(narrowBlock, ".settings-nav {")
+  assert.match(nav, /flex-direction:\s*row/)
+  assert.match(nav, /flex-wrap:\s*wrap/)
+
+  const head = extractBlock(narrowBlock, ".settings-head {")
+  assert.match(head, /flex-wrap:\s*wrap/)
+
+  const content = extractBlock(narrowBlock, ".settings-content {")
+  assert.match(content, /padding:\s*12px/)
+})
+
+test("notion-note.css wraps note formatting toolbar below 640px", () => {
+  const narrowBlock = extractBlock(notionNoteCss, "@media (max-width: 640px)")
+  const toolbar = extractBlock(narrowBlock, ".notion-workspace .notion-toolbar {")
+  assert.match(toolbar, /flex-wrap:\s*wrap/)
+  assert.match(toolbar, /overflow-x:\s*visible/)
+})
+
+test("layout components suppress inline width overrides on narrow viewports", () => {
+  assert.match(appTsx, /useNarrowViewport\(\)/)
+  assert.match(appTsx, /!isNarrowViewport\s*&&\s*(?:sidebarWidth\.value|effectiveSidebarWidth)\s*!==\s*null/)
+
+  assert.match(topicDeskTsx, /useNarrowViewport\(\)/)
+  assert.match(topicDeskTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+
+  assert.match(readerTsx, /useNarrowViewport\(\)/)
+  assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+  assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
+
+  assert.match(companionPaneTsx, /style=\{width\s*!=\s*null\s*\?\s*\{\s*width:\s*`\$\{width\}px`\s*\}\s*:\s*undefined\}/)
+})

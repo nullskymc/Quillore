@@ -65,6 +65,7 @@ export interface ModalDialogProps {
   dialogClassName: string
   ariaLabel?: string
   ariaLabelledBy?: string
+  ariaDescribedBy?: string
   initialFocusRef?: RefObject<HTMLElement>
   dialogRef?: RefObject<HTMLDivElement>
   onDialogKeyDown?: (event: KeyboardEvent) => void
@@ -79,6 +80,7 @@ function ModalDialogSurface({
   dialogClassName,
   ariaLabel,
   ariaLabelledBy,
+  ariaDescribedBy,
   initialFocusRef,
   dialogRef,
   onDialogKeyDown,
@@ -113,6 +115,7 @@ function ModalDialogSurface({
         aria-modal="true"
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         tabIndex={-1}
         onKeyDown={onDialogKeyDown}
       >
@@ -128,10 +131,12 @@ export function ModalDialog({ open, ...rest }: ModalDialogProps): JSX.Element | 
 }
 
 export function ModalAlert({
+  id,
   as = "div",
   className = "modal-error",
   children,
 }: {
+  id?: string
   as?: "div" | "p"
   className?: string
   children: ComponentChildren
@@ -139,13 +144,13 @@ export function ModalAlert({
   if (!children) return null
   if (as === "p") {
     return (
-      <p className={className} role="alert">
+      <p id={id} className={className} role="alert">
         {children}
       </p>
     )
   }
   return (
-    <div className={className} role="alert">
+    <div id={id} className={className} role="alert">
       {children}
     </div>
   )

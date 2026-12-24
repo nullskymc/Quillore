@@ -97,15 +97,15 @@
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
 .edit-toast {
-  position: absolute;
-  z-index: var(--z-overlay);
+  position: fixed;
+  z-index: var(--z-popover);
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 12px;
-  max-width: min(440px, calc(100% - 32px));
+  gap: 10px;
+  max-width: min(440px, calc(100vw - 32px));
   padding: 8px 8px 8px 14px;
   border-radius: var(--radius-4);
   background: var(--raised);
@@ -113,5 +113,18 @@
   color: var(--text);
   font-size: 13px;
 }
-.edit-toast-text { white-space: nowrap; }
+.edit-toast-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .edit-toast .text-btn { flex: none; white-space: nowrap; }
+.edit-toast-close {
+  flex: none;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: 24px;
+  height: 24px;
+  color: var(--text-3);
+}
+.edit-toast-close:hover { color: var(--text); }

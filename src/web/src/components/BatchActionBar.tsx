@@ -1,20 +1,31 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
 import { buildCollectionMenuItems, openContextMenuAt } from "./ContextMenu"
-import { batchOrganizeItems, purgeItems, restoreItems, showEditToast, trashItems } from "../edit-state"
+import {
+  batchOrganizeItems,
+  openBatchTagModal,
+  purgeItems,
+  restoreItems,
+  showEditToast,
+  trashItems,
+} from "../edit-state"
 import { t } from "../i18n"
 import { bibtex, citeKey } from "../library"
 import { collectionsSignal, itemsSignal } from "../library-data"
-import { clearDeskSelection, selectedCollectionKey, selectedItemKeys } from "../state"
+import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
 import { CloseIcon, CopyIcon, FolderIcon, RestoreIcon, TrashIcon } from "./Icons"
 
 export function BatchActionBar(): JSX.Element | null {
-  const keys = selectedItemKeys.value
-  if (keys.length === 0) return null
+  const visibleKeys = visibleSelectedItemKeys.value
+  if (visibleKeys.length === 0) return null
 
-  const selectedSet = new Set(keys)
+  const selectedSet = new Set(visibleKeys)
   const selectedItems = itemsSignal.value.filter((item) => selectedSet.has(item.key))
-  const inTrash = selectedCollectionKey.value === "trash" || selectedItems.every((item) => item.trashedAt != null)
+  if (selectedItems.length === 0) return null
+  const keys = selectedItems.map((item) => item.key)
+  const inTrash =
+    selectedCollectionKey.value === "trash" ||
+    (selectedItems.length > 0 && selectedItems.every((item) => item.trashedAt != null))
 
   function openCollectionsMenu(event: MouseEvent): void {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
@@ -27,7 +38,7 @@ export function BatchActionBar(): JSX.Element | null {
     )
     const removeMenu = buildCollectionMenuItems(
       null,
-      (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("collectionFallback")),
+      (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("removedFromCollection", col.name)),
       (col) => t("removeDirectlyFromCollection", col.name),
     )
     openContextMenuAt(rect.left, rect.top - 8, [
@@ -51,13 +62,7 @@ export function BatchActionBar(): JSX.Element | null {
       {
         type: "item",
         label: t("batchAddTag"),
-        onSelect: () => {
-          const input = window.prompt(t("batchEnterTagPrompt"))
-          const tag = input?.trim()
-          if (tag) {
-            void batchOrganizeItems(keys, { addTags: [tag] }, t("tagRenamed"))
-          }
-        },
+        onSelect: () => openBatchTagModal(keys),
       },
       ...(presentTags.length > 0
         ? [
@@ -67,7 +72,7 @@ export function BatchActionBar(): JSX.Element | null {
               children: presentTags.map((tag) => ({
                 type: "item" as const,
                 label: tag,
-                onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("tagDeleted")),
+                onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("batchTagRemoved", tag)),
               })),
             },
           ]

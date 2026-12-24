@@ -463,3 +463,24 @@
   gap: 6px;
   padding: 2px 6px 4px;
 }
+
+@media (max-width: 640px) {
+  .notion-workspace .notion-header {
+    flex-wrap: wrap;
+    overflow: visible;
+    padding: 6px 10px;
+  }
+  .notion-workspace .notion-header-controls {
+    flex-wrap: wrap;
+  }
+  .notion-workspace .notion-toolbar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding: 5px 10px;
+    row-gap: 4px;
+  }
+  .notion-workspace .notion-outline-popover {
+    width: min(248px, calc(100vw - 24px));
+  }
+}
+

@@ -29,10 +29,10 @@ import {
   toggleIncludeSubcollections,
   trashedCount,
 } from "../library"
-import { libraryPhase, vaultName } from "../library-data"
+import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
 import { AnchoredPopover } from "./AnchoredPopover"
 import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
-import { DisclosureButton } from "./AriaPrimitives"
+import { DisclosureButton, FilterChip } from "./AriaPrimitives"
 import {
   accountStatus,
   clearTagFilters,
@@ -164,12 +164,12 @@ export function collectSyncAnnouncements(
   return announcements
 }
 
-function SyncStatusBlock({
+export function SyncStatusBlock({
   phase,
   count,
   version,
 }: {
-  phase: string
+  phase: LibraryPhase | string
   count: number
   version: string | null
 }) {
@@ -190,20 +190,29 @@ function SyncStatusBlock({
       ? "sync-dot syncing"
       : status.conflicts > 0
         ? "sync-dot conflict"
-        : status.state === "error"
+        : status.state === "error" || phase === "error"
           ? "sync-dot bad"
           : status.state === "idle"
             ? "sync-dot live"
             : "sync-dot"
-  const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
+  const title =
+    phase === "ready"
+      ? vaultName.value || t("libraryDefaultName")
+      : phase === "loading"
+        ? t("loadingStatus")
+        : phase === "error"
+          ? vaultName.value || t("operationFailed")
+          : t("sampleData")
   const librarySub =
     phase === "ready"
       ? formatItemCount(count)
       : phase === "loading"
         ? t("libraryDefaultName")
-        : version
-          ? `Quillore ${version}`
-          : t("libraryNotConnected")
+        : phase === "error"
+          ? libraryError.value || t("operationFailed")
+          : version
+            ? `Quillore ${version}`
+            : t("libraryNotConnected")
   const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
   const when =
     status.state === "syncing"
@@ -446,17 +455,17 @@ function SidebarTagPanel() {
       {activeTags.length > 0 ? (
         <div className="tag-panel-active-row">
           {activeTags.map((tag) => (
-            <button
+            <FilterChip
               key={tag}
-              type="button"
               className="tag-filter active"
               style={{ "--tag-hue": tagHue(tag) }}
+              removeLabel={t("removeTagFilterAria", tag)}
+              title={t("removeTagFilterAria", tag)}
+              iconSize={9}
               onClick={() => toggleTagFilter(tag)}
-              title={tag}
             >
               <span className="tag-filter-name">{tag}</span>
-              <CloseIcon size={9} />
-            </button>
+            </FilterChip>
           ))}
         </div>
       ) : null}

@@ -1,5 +1,5 @@
 import type { JSX } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import {
   addItemDefaultCollection,
   addItemModalOpen,
@@ -25,6 +25,7 @@ import { collectionsSignal } from "../library-data"
 import { TabList, TabPanel } from "./AriaPrimitives"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
+import { composeDescribedBy } from "./settings/SettingsPrimitives"
 import "./menus-modals.css"
 
 const ITEM_TYPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -147,6 +148,10 @@ export function AddItemModal(): JSX.Element | null {
 
   const sourceInputRef = useRef<HTMLInputElement>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
+  const identifierHintId = useId()
+  const identifierErrorId = useId()
+  const pdfErrorId = useId()
+  const manualErrorId = useId()
 
   useEffect(() => {
     if (!open) return
@@ -330,10 +335,12 @@ export function AddItemModal(): JSX.Element | null {
                   placeholder={t("identifierPlaceholder")}
                   value={source}
                   disabled={busy}
+                  aria-invalid={displayError ? "true" : undefined}
+                  aria-describedby={composeDescribedBy(identifierHintId, displayError ? identifierErrorId : null)}
                   onInput={(event) => setSource(event.currentTarget.value)}
                 />
               </label>
-              <p className="modal-hint">{t("identifierHint")}</p>
+              <p id={identifierHintId} className="modal-hint">{t("identifierHint")}</p>
               <div className="modal-examples">
                 <button
                   type="button"
@@ -353,7 +360,7 @@ export function AddItemModal(): JSX.Element | null {
                 </button>
               </div>
               {targetMetaFields}
-              <ModalAlert>{displayError}</ModalAlert>
+              <ModalAlert id={identifierErrorId}>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -378,6 +385,7 @@ export function AddItemModal(): JSX.Element | null {
                   type="button"
                   className="modal-btn primary"
                   disabled={busy}
+                  aria-describedby={displayError ? pdfErrorId : undefined}
                   onClick={() => void handlePdfImport()}
                 >
                   {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
@@ -385,7 +393,7 @@ export function AddItemModal(): JSX.Element | null {
                 </button>
               </div>
               {targetMetaFields}
-              <ModalAlert>{displayError}</ModalAlert>
+              <ModalAlert id={pdfErrorId}>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -408,6 +416,8 @@ export function AddItemModal(): JSX.Element | null {
                   placeholder={t("titlePlaceholder")}
                   value={title}
                   disabled={busy}
+                  aria-invalid={displayError ? "true" : undefined}
+                  aria-describedby={displayError ? manualErrorId : undefined}
                   onInput={(event) => setTitle(event.currentTarget.value)}
                 />
               </label>
@@ -531,7 +541,7 @@ export function AddItemModal(): JSX.Element | null {
                 />
               </label>
 
-              <ModalAlert>{displayError}</ModalAlert>
+              <ModalAlert id={manualErrorId}>{displayError}</ModalAlert>
             </div>
             <footer className="modal-foot">
               <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeAddItemModal}>
@@ -569,6 +579,7 @@ export function EditItemModal(): JSX.Element | null {
   const [abstractText, setAbstractText] = useState("")
 
   const titleRef = useRef<HTMLInputElement>(null)
+  const editErrorId = useId()
 
   useEffect(() => {
     if (!target) return
@@ -669,6 +680,8 @@ export function EditItemModal(): JSX.Element | null {
                 className="modal-input"
                 value={title}
                 disabled={busy}
+                aria-invalid={displayError ? "true" : undefined}
+                aria-describedby={displayError ? editErrorId : undefined}
                 onInput={(event) => setTitle(event.currentTarget.value)}
               />
             </label>
@@ -827,7 +840,7 @@ export function EditItemModal(): JSX.Element | null {
               />
             </label>
 
-            <ModalAlert>{displayError}</ModalAlert>
+            <ModalAlert id={editErrorId}>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeEditItemModal}>
@@ -849,6 +862,7 @@ export function CollectionModal(): JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
   const inputRef = useRef<HTMLInputElement>(null)
+  const collectionErrorId = useId()
 
   useEffect(() => {
     if (!state) return
@@ -914,10 +928,12 @@ export function CollectionModal(): JSX.Element | null {
                 placeholder={t("collectionNamePlaceholder")}
                 value={name}
                 disabled={busy}
+                aria-invalid={displayError ? "true" : undefined}
+                aria-describedby={displayError ? collectionErrorId : undefined}
                 onInput={(event) => setName(event.currentTarget.value)}
               />
             </label>
-            <ModalAlert>{displayError}</ModalAlert>
+            <ModalAlert id={collectionErrorId}>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeCollectionModal}>
@@ -939,6 +955,7 @@ export function TagModal(): JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
   const inputRef = useRef<HTMLInputElement>(null)
+  const tagErrorId = useId()
 
   useEffect(() => {
     if (!state) return
@@ -999,10 +1016,12 @@ export function TagModal(): JSX.Element | null {
                 placeholder={placeholder}
                 value={name}
                 disabled={busy}
+                aria-invalid={displayError ? "true" : undefined}
+                aria-describedby={displayError ? tagErrorId : undefined}
                 onInput={(event) => setName(event.currentTarget.value)}
               />
             </label>
-            <ModalAlert>{displayError}</ModalAlert>
+            <ModalAlert id={tagErrorId}>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
             <button type="button" className="modal-btn secondary" disabled={busy} onClick={closeTagModal}>

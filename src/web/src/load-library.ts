@@ -3,6 +3,7 @@ import { t } from "./i18n"
 import {
   collectionsSignal,
   itemsSignal,
+  libraryError,
   libraryPhase,
   parseCollection,
   parseItem,
@@ -11,28 +12,39 @@ import {
   vaultFolderName,
   vaultName,
 } from "./library-data"
+import { pruneDeskSelection } from "./state"
 import type { Collection, LibraryDelta, LibraryItem, Note } from "./types"
 
+let librarySnapshotSeq = 0
+
 export async function refreshLibrary(): Promise<void> {
+  const seq = ++librarySnapshotSeq
   try {
     const raw = bridgeAvailable()
       ? await callBridge("library.snapshot", undefined, 30000)
       : await fetchDevSnapshot()
+    if (seq !== librarySnapshotSeq) return
     const snapshot = parseLibrarySnapshot(raw)
     collectionsSignal.value = snapshot.collections
     itemsSignal.value = snapshot.items
+    pruneDeskSelection(snapshot.items.map((item) => item.key))
     vaultName.value = vaultFolderName(snapshot.vaultRoot)
+    libraryError.value = null
     libraryPhase.value = "ready"
   } catch (error) {
+    if (seq !== librarySnapshotSeq) return
     const vaultError = error instanceof BridgeCallError && error.category === "vault"
     if (vaultError || !bridgeAvailable()) {
       collectionsSignal.value = []
       itemsSignal.value = []
+      pruneDeskSelection([])
       vaultName.value = ""
+      libraryError.value = null
       libraryPhase.value = "unconfigured"
       return
     }
-    libraryPhase.value = "unconfigured"
+    libraryError.value = error instanceof Error && error.message ? error.message : t("operationFailed")
+    libraryPhase.value = "error"
   }
 }
 
@@ -103,6 +115,7 @@ export function parseLibraryDelta(value: unknown): LibraryDelta | null {
 export function applyLibraryDelta(rawDelta: unknown): boolean {
   const delta = parseLibraryDelta(rawDelta)
   if (!delta) return false
+  librarySnapshotSeq += 1
 
   const removedCollectionSet = new Set(delta.removeCollectionKeys ?? [])
   const upsertCols = delta.upsertCollections ?? []
@@ -148,6 +161,9 @@ export function applyLibraryDelta(rawDelta: unknown): boolean {
       if (!seen.has(item.key)) inserted.push(item)
     }
     itemsSignal.value = inserted.length > 0 ? [...inserted, ...nextItems] : nextItems
+    if (removedItemSet.size > 0) {
+      pruneDeskSelection(itemsSignal.value.map((item) => item.key))
+    }
   }
 
   return true

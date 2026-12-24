@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useId, useRef, useState } from "preact/hooks"
 import {
   BridgeCallError,
   callBridge,
@@ -29,10 +29,12 @@ import {
   SyncIcon,
 } from "../Icons"
 import {
+  composeDescribedBy,
   ConfirmBox,
   CopyIconButton,
   Disclosure,
   FactRow,
+  FormField,
   formatMiB,
   InlineBanner,
   presentError,
@@ -247,6 +249,7 @@ function LocalModelTab({
   const [customURL, setCustomURL] = useState("")
   const [skipVerify, setSkipVerify] = useState(false)
   const [error, setError] = useState("")
+  const errorId = useId()
 
   useEffect(() => {
     setModelProgressListener((payload) => {
@@ -408,22 +411,28 @@ function LocalModelTab({
           </div>
         </div>
 
-        {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+        {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
       </SettingsGroup>
 
       <Disclosure summary={t("modelMirrorSummary")} open={mirrorOpen} onToggle={setMirrorOpen}>
-        <label className="s-field">
-          <span className="s-field-label">{isWindows ? t("mirrorInputLabelOnnx") : t("mirrorInputLabel")}</span>
-          <input
-            type="text"
-            className="s-input mono"
-            value={customURL}
-            placeholder={view.downloadURL}
-            spellcheck={false}
-            onInput={(e) => setCustomURL((e.currentTarget as HTMLInputElement).value)}
-            disabled={busy !== null}
-          />
-        </label>
+        <FormField
+          label={isWindows ? t("mirrorInputLabelOnnx") : t("mirrorInputLabel")}
+          invalid={Boolean(error)}
+          describedBy={error ? errorId : undefined}
+        >
+          {(controlProps) => (
+            <input
+              {...controlProps}
+              type="text"
+              className="s-input mono"
+              value={customURL}
+              placeholder={view.downloadURL}
+              spellcheck={false}
+              onInput={(e) => setCustomURL((e.currentTarget as HTMLInputElement).value)}
+              disabled={busy !== null}
+            />
+          )}
+        </FormField>
         <div className="s-mt-md">
           <label className="s-check">
             <input
@@ -448,6 +457,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
   const [progress, setProgress] = useState<SearchIndexProgress | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const errorId = useId()
 
   async function refreshStatus() {
     if (!inApp) return
@@ -570,6 +580,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
               <button
                 type="button"
                 className="settings-primary"
+                aria-describedby={error ? errorId : undefined}
                 onClick={() => void runIndex(false)}
                 disabled={locked || (indexStatus?.totalLocalPdfs ?? 0) === 0}
               >
@@ -578,6 +589,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
               <button
                 type="button"
                 className="tool-btn"
+                aria-describedby={error ? errorId : undefined}
                 onClick={() => void runIndex(true)}
                 disabled={locked || (indexStatus?.totalLocalPdfs ?? 0) === 0}
               >
@@ -588,7 +600,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
         </div>
       </div>
 
-      {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+      {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
     </SettingsGroup>
   )
 }
@@ -616,6 +628,8 @@ function RemoteClientTab({
   const [testResult, setTestResult] = useState<RemoteSearchTestResult | null>(null)
   const [savedNotice, setSavedNotice] = useState(false)
   const savedTimerRef = useRef<number | null>(null)
+  const errorId = useId()
+  const testErrorId = useId()
 
   useEffect(() => {
     return () => {
@@ -703,6 +717,12 @@ function RemoteClientTab({
   }
 
   const showConfigFields = policy === "remote" || Boolean(savedUrl) || dirty
+  const hasTestError = Boolean(testResult && !testResult.ok)
+  const hasRemoteError = Boolean(error || hasTestError)
+  const remoteErrorDescribedBy = composeDescribedBy(
+    hasTestError ? testErrorId : null,
+    error ? errorId : null,
+  )
 
   return (
     <>
@@ -722,97 +742,111 @@ function RemoteClientTab({
 
           {showConfigFields ? (
             <div className="s-card-body s-hairline-top">
-              <label className="s-field">
-                <span className="s-field-label">{t("remoteUrlLabel")}</span>
-                <input
-                  type="text"
-                  className="s-input mono"
-                  value={url}
-                  placeholder="http://10.1.1.5:7420"
-                  spellcheck={false}
-                  disabled={locked || busy !== null}
-                  onInput={(e) => {
-                    setSavedNotice(false)
-                    setUrl((e.currentTarget as HTMLInputElement).value)
-                  }}
-                />
-                <span className="s-field-hint s-block">
-                  {t("remoteHostUrlHint")}
-                </span>
-              </label>
+              <FormField
+                label={t("remoteUrlLabel")}
+                hint={t("remoteHostUrlHint")}
+                invalid={hasRemoteError}
+                describedBy={remoteErrorDescribedBy}
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    type="text"
+                    className="s-input mono"
+                    value={url}
+                    placeholder="http://10.1.1.5:7420"
+                    spellcheck={false}
+                    disabled={locked || busy !== null}
+                    onInput={(e) => {
+                      setSavedNotice(false)
+                      setUrl((e.currentTarget as HTMLInputElement).value)
+                    }}
+                  />
+                )}
+              </FormField>
 
               <div className="s-form-grid-token s-mt-lg">
-                <div className="s-field">
-                  <label htmlFor="remote-search-token" className="s-field-label">
-                    {t("remoteTokenLabel")}
-                  </label>
-                  <div className="s-input-row">
-                    <input
-                      id="remote-search-token"
-                      type={revealToken ? "text" : "password"}
-                      className="s-input mono"
-                      value={tokenInput}
-                      autoComplete="off"
-                      spellcheck={false}
-                      placeholder={
-                        clearToken
-                          ? t("remoteTokenWillClear")
-                          : client.tokenConfigured && client.maskedToken
-                            ? t("remoteTokenConfiguredPlaceholder", client.maskedToken)
-                            : t("remoteTokenPlaceholder")
-                      }
-                      disabled={locked || busy !== null || clearToken}
-                      onInput={(e) => {
-                        setSavedNotice(false)
-                        setClearToken(false)
-                        setTokenInput((e.currentTarget as HTMLInputElement).value)
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={revealToken ? t("hide") : t("show")}
-                      title={revealToken ? t("hide") : t("show")}
-                      disabled={locked || clearToken}
-                      onClick={() => setRevealToken((prev) => !prev)}
-                    >
-                      {revealToken ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
-                    </button>
-                    {client.tokenConfigured && !clearToken ? (
+                <FormField
+                  id="remote-search-token"
+                  label={t("remoteTokenLabel")}
+                  invalid={hasRemoteError}
+                  describedBy={remoteErrorDescribedBy}
+                >
+                  {(controlProps) => (
+                    <div className="s-input-row">
+                      <input
+                        {...controlProps}
+                        type={revealToken ? "text" : "password"}
+                        className="s-input mono"
+                        value={tokenInput}
+                        autoComplete="off"
+                        spellcheck={false}
+                        placeholder={
+                          clearToken
+                            ? t("remoteTokenWillClear")
+                            : client.tokenConfigured && client.maskedToken
+                              ? t("remoteTokenConfiguredPlaceholder", client.maskedToken)
+                              : t("remoteTokenPlaceholder")
+                        }
+                        disabled={locked || busy !== null || clearToken}
+                        onInput={(e) => {
+                          setSavedNotice(false)
+                          setClearToken(false)
+                          setTokenInput((e.currentTarget as HTMLInputElement).value)
+                        }}
+                      />
                       <button
                         type="button"
-                        className="tool-btn"
-                        disabled={locked || busy !== null}
-                        onClick={() => {
-                          setTokenInput("")
-                          setClearToken(true)
-                        }}
+                        className="icon-btn"
+                        aria-label={revealToken ? t("hide") : t("show")}
+                        title={revealToken ? t("hide") : t("show")}
+                        disabled={locked || clearToken}
+                        onClick={() => setRevealToken((prev) => !prev)}
                       >
-                        {t("remoteClearToken")}
+                        {revealToken ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
                       </button>
-                    ) : null}
-                  </div>
-                </div>
+                      {client.tokenConfigured && !clearToken ? (
+                        <button
+                          type="button"
+                          className="tool-btn"
+                          disabled={locked || busy !== null}
+                          onClick={() => {
+                            setTokenInput("")
+                            setClearToken(true)
+                          }}
+                        >
+                          {t("remoteClearToken")}
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
+                </FormField>
 
-                <label className="s-field">
-                  <span className="s-field-label">{t("remoteTimeoutLabel")}</span>
-                  <div className="s-input-unit-wrap">
-                    <input
-                      type="number"
-                      min="0.5"
-                      max="60"
-                      step="0.5"
-                      className="s-input mono"
-                      value={timeoutSec}
-                      disabled={locked || busy !== null}
-                      onInput={(e) => {
-                        setSavedNotice(false)
-                        setTimeoutSec((e.currentTarget as HTMLInputElement).value)
-                      }}
-                    />
-                    <span className="s-input-unit">s</span>
-                  </div>
-                </label>
+                <FormField
+                  label={t("remoteTimeoutLabel")}
+                  invalid={hasRemoteError}
+                  describedBy={remoteErrorDescribedBy}
+                >
+                  {(controlProps) => (
+                    <div className="s-input-unit-wrap">
+                      <input
+                        {...controlProps}
+                        type="number"
+                        min="0.5"
+                        max="60"
+                        step="0.5"
+                        className="s-input mono"
+                        value={timeoutSec}
+                        disabled={locked || busy !== null}
+                        onInput={(e) => {
+                          setSavedNotice(false)
+                          setTimeoutSec((e.currentTarget as HTMLInputElement).value)
+                        }}
+                      />
+                      <span className="s-input-unit">s</span>
+                    </div>
+                  )}
+                </FormField>
               </div>
             </div>
           ) : null}
@@ -821,12 +855,12 @@ function RemoteClientTab({
         {!showConfigFields ? <InlineBanner tone="info">{t("remoteDisabledNote")}</InlineBanner> : null}
 
         {testResult ? (
-          <InlineBanner tone={testResult.ok ? "ok" : "error"}>
+          <InlineBanner id={testResult.ok ? undefined : testErrorId} tone={testResult.ok ? "ok" : "error"}>
             {testResult.message} ({testResult.latencyMs} ms)
           </InlineBanner>
         ) : null}
 
-        {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+        {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
       </SettingsGroup>
 
       {showConfigFields ? (
@@ -887,6 +921,7 @@ function HostServiceTab({
   const [copiedToken, setCopiedToken] = useState(false)
   const [confirmRotate, setConfirmRotate] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
+  const errorId = useId()
 
   useEffect(() => {
     return () => {
@@ -1036,46 +1071,64 @@ function HostServiceTab({
       <SettingsGroup title={t("remoteHostConfigTitle")}>
         <div className="s-card s-card-pad">
           <div className="s-form-grid-3">
-            <label className="s-field">
-              <span className="s-field-label">{t("remoteListenHostLabel")}</span>
-              <input
-                type="text"
-                className="s-input mono"
-                value={hostAddr}
-                placeholder="0.0.0.0"
-                spellcheck={false}
-                disabled={locked || busy !== null}
-                onInput={(e) => setHostAddr((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-            <label className="s-field">
-              <span className="s-field-label">{t("remotePortLabel")}</span>
-              <input
-                type="number"
-                min="1"
-                max="65535"
-                className="s-input mono"
-                value={hostPort}
-                disabled={locked || busy !== null}
-                onInput={(e) => setHostPort((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-            <label className="s-field">
-              <span className="s-field-label">{t("remoteIdleTimeoutLabel")}</span>
-              <div className="s-input-unit-wrap">
+            <FormField
+              label={t("remoteListenHostLabel")}
+              invalid={Boolean(error)}
+              describedBy={error ? errorId : undefined}
+            >
+              {(controlProps) => (
                 <input
-                  type="number"
-                  min="10"
-                  max="86400"
-                  step="60"
+                  {...controlProps}
+                  type="text"
                   className="s-input mono"
-                  value={idleSec}
+                  value={hostAddr}
+                  placeholder="0.0.0.0"
+                  spellcheck={false}
                   disabled={locked || busy !== null}
-                  onInput={(e) => setIdleSec((e.currentTarget as HTMLInputElement).value)}
+                  onInput={(e) => setHostAddr((e.currentTarget as HTMLInputElement).value)}
                 />
-                <span className="s-input-unit">s</span>
-              </div>
-            </label>
+              )}
+            </FormField>
+            <FormField
+              label={t("remotePortLabel")}
+              invalid={Boolean(error)}
+              describedBy={error ? errorId : undefined}
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  type="number"
+                  min="1"
+                  max="65535"
+                  className="s-input mono"
+                  value={hostPort}
+                  disabled={locked || busy !== null}
+                  onInput={(e) => setHostPort((e.currentTarget as HTMLInputElement).value)}
+                />
+              )}
+            </FormField>
+            <FormField
+              label={t("remoteIdleTimeoutLabel")}
+              invalid={Boolean(error)}
+              describedBy={error ? errorId : undefined}
+            >
+              {(controlProps) => (
+                <div className="s-input-unit-wrap">
+                  <input
+                    {...controlProps}
+                    type="number"
+                    min="10"
+                    max="86400"
+                    step="60"
+                    className="s-input mono"
+                    value={idleSec}
+                    disabled={locked || busy !== null}
+                    onInput={(e) => setIdleSec((e.currentTarget as HTMLInputElement).value)}
+                  />
+                  <span className="s-input-unit">s</span>
+                </div>
+              )}
+            </FormField>
           </div>
 
           <div className="settings-actions">
@@ -1154,7 +1207,7 @@ function HostServiceTab({
         </div>
 
         {tokenNotice ? <InlineBanner tone="ok">{tokenNotice}</InlineBanner> : null}
-        {error ? <InlineBanner tone="error">{error}</InlineBanner> : null}
+        {error ? <InlineBanner id={errorId} tone="error">{error}</InlineBanner> : null}
       </SettingsGroup>
     </>
   )
