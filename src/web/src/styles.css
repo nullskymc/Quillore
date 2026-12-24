@@ -2158,6 +2158,11 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .virtual-group-header-row.spaced {
   padding-top: 20px;
 }
+.virtual-group-header-cell {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
 .virtual-grid-row {
   position: absolute;
   top: 0;
@@ -2279,6 +2284,25 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.paper-row-title-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--radius-1);
+}
+.paper-row-title-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 .paper-row-snippet-line,
 .minimal-card-snippet {
   display: flex;
@@ -2331,6 +2355,11 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   align-items: center;
   gap: 6px;
 }
+.paper-row-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .paper-row-open-btn {
   display: none;
   flex: none;
@@ -2346,7 +2375,8 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 }
 .paper-row:hover .paper-row-open-btn,
 .paper-row:focus-within .paper-row-open-btn,
-.paper-row.focused .paper-row-open-btn {
+.paper-row.focused .paper-row-open-btn,
+.paper-row[data-grid-active-row="true"] .paper-row-open-btn {
   display: inline-flex;
   align-items: center;
 }
@@ -2378,7 +2408,8 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
   transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 .paper-row:hover .paper-row-star,
-.paper-row:focus-within .paper-row-star {
+.paper-row:focus-within .paper-row-star,
+.paper-row[data-grid-active-row="true"] .paper-row-star {
   display: inline-grid;
   opacity: 0.55;
 }
@@ -2476,6 +2507,24 @@ html[data-fullscreen="true"] .desk-header.traffic-pad {
 .minimal-card-title-wrap {
   flex: 1;
   min-width: 0;
+}
+.minimal-card-title-btn {
+  display: inline;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-1);
+}
+.minimal-card-title-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .minimal-card-subtitle {
   font-size: 12.5px;

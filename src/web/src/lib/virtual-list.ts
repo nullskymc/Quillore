@@ -232,6 +232,36 @@ export function computeVirtualWindow(
 }
 
 /**
+ * Returns the sorted, deduplicated list of entry indices to render: all indices in the
+ * visible overscan window plus at most one pinned focused entry index so scrolling away
+ * never unmounts the focused DOM node.
+ */
+export function computeRenderedIndices(
+  windowRange: { startIndex: number; endIndex: number },
+  totalCount: number,
+  pinnedIndex: number | null,
+): number[] {
+  if (totalCount <= 0) return []
+  const start = Math.max(0, Math.min(windowRange.startIndex, totalCount - 1))
+  const end = Math.min(windowRange.endIndex, totalCount - 1)
+  const indices: number[] = []
+  const hasValidPin = pinnedIndex !== null && pinnedIndex >= 0 && pinnedIndex < totalCount
+
+  if (hasValidPin && pinnedIndex < start) {
+    indices.push(pinnedIndex)
+  }
+  if (end >= start) {
+    for (let i = start; i <= end; i += 1) {
+      indices.push(i)
+    }
+  }
+  if (hasValidPin && (end < start || pinnedIndex > end)) {
+    indices.push(pinnedIndex)
+  }
+  return indices
+}
+
+/**
  * Computes the scrollTop needed to bring `index` into view ("nearest" block alignment).
  * Returns `null` if the entry is already fully visible.
  */
