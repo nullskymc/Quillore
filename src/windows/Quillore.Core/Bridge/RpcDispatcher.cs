@@ -34,6 +34,7 @@ public sealed class RpcDispatcher : IDisposable
     private readonly WindowEventHub? _eventHub;
     private readonly long? _subscriberId;
     private readonly string _appHost;
+    private readonly AutoExportBibStore _autoExportBibStore;
     private int _disposed;
 
     public RpcDispatcher(
@@ -46,7 +47,8 @@ public sealed class RpcDispatcher : IDisposable
         HttpClient? httpClient = null,
         string appHost = WebViewOriginPolicy.DefaultAppHost,
         WindowEventHub? eventHub = null,
-        long? subscriberId = null)
+        long? subscriberId = null,
+        string? userConfigPath = null)
     {
         _vault = vault;
         _credentials = credentials;
@@ -64,6 +66,7 @@ public sealed class RpcDispatcher : IDisposable
         _appHost = appHost;
         _eventHub = eventHub;
         _subscriberId = subscriberId;
+        _autoExportBibStore = new AutoExportBibStore(userConfigPath);
     }
 
     public void Dispose()
@@ -184,7 +187,7 @@ public sealed class RpcDispatcher : IDisposable
                         cachePolicy = NullIfEmpty(lease.Db.GetSyncState("cache_policy", "on_demand")),
                         activeBlobBackend = NullIfEmpty(lease.Db.GetSyncState("blob_backend")),
                     },
-                    autoExportBib = lease.Db.GetAutoExportBibRules(),
+                    autoExportBib = _autoExportBibStore.GetRules(lease.Db.VaultRoot),
                 }).ConfigureAwait(false);
 
             case "settings.getLanguage":
@@ -231,7 +234,14 @@ public sealed class RpcDispatcher : IDisposable
                     if (p.TryGetProperty("maxCacheGB", out var mc))
                         lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
-                        lease.Db.SetSyncState("local_blob_path", lp.ValueKind == JsonValueKind.String ? lp.GetString() ?? "" : "");
+                    {
+                        var rawPath = lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
+                        LocalBlobSettings.SetPath(_credentials, lease.Db.VaultRoot, rawPath);
+                    }
+                    if (p.TryGetProperty("dismissLegacyLocalBlobPath", out var dismissLegacyLocal) && dismissLegacyLocal.ValueKind == JsonValueKind.True)
+                    {
+                        LocalBlobSettings.DismissLegacyPath(_credentials, lease.Db);
+                    }
                     string? activeEndpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, lease.Db);
                     if (p.TryGetProperty("postgresSyncURL", out var pgUrl))
                     {
@@ -367,7 +377,8 @@ public sealed class RpcDispatcher : IDisposable
                             _google,
                             _blobs,
                             new VaultSyncOptions(RunIndexing: false),
-                            ct: lease.Token).ConfigureAwait(false);
+                            ct: lease.Token,
+                            autoExportBibStore: _autoExportBibStore).ConfigureAwait(false);
 
                         var res = new
                         {
@@ -795,7 +806,10 @@ public sealed class RpcDispatcher : IDisposable
             {
                 var key = RequireString(p, "attachmentKey", "Missing attachmentKey.");
                 var localState = await RunWithVaultAsync(async lease =>
-                    await EnsureAttachmentDownloadedAsync(lease.Db, key).ConfigureAwait(false)).ConfigureAwait(false);
+                {
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                    return await EnsureAttachmentDownloadedAsync(lease.Db, key, linkedCts.Token).ConfigureAwait(false);
+                }).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(key);
                 NotifyVaultChanged();
                 return new { attachmentKey = key, localState };
@@ -909,7 +923,7 @@ public sealed class RpcDispatcher : IDisposable
             }
 
             case "attachments.open":
-                return await HandleOpenAttachmentAsync(p).ConfigureAwait(false);
+                return await HandleOpenAttachmentAsync(p, ct).ConfigureAwait(false);
 
             case "attachments.reveal":
                 return await HandleRevealAttachmentAsync(p).ConfigureAwait(false);
@@ -1010,9 +1024,15 @@ public sealed class RpcDispatcher : IDisposable
             }
         }
 
+        string? validatedOutputPath = null;
+        if (enabled)
+        {
+            validatedOutputPath = AutoExportBibStore.ValidateOutputPath(outputPath);
+        }
+
         var result = await RunWithVaultAsync(lease =>
         {
-            var (rule, rules) = lease.Db.SetAutoExportBibRule(collectionKey, outputPath, enabled);
+            var (rule, rules) = _autoExportBibStore.SetRule(lease.Db.VaultRoot, collectionKey, validatedOutputPath, enabled);
             if (rule is not null)
             {
                 TryExportAutoExportBibRule(lease.Db, rule);
@@ -1023,10 +1043,10 @@ public sealed class RpcDispatcher : IDisposable
         return result;
     }
 
-    private static void RunAutoExportBibSafe(VaultDatabase db) =>
-        VaultSyncService.RunAutoExportBibSafe(db);
+    private void RunAutoExportBibSafe(VaultDatabase db) =>
+        VaultSyncService.RunAutoExportBibSafe(db, _autoExportBibStore);
 
-    private static void TryExportAutoExportBibRule(VaultDatabase db, VaultDatabase.AutoExportBibRule rule) =>
+    private static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule) =>
         VaultSyncService.TryExportAutoExportBibRule(db, rule);
 
     private async Task<object> HandleIngestAsync(JsonElement p, CancellationToken ct)
@@ -1037,6 +1057,7 @@ public sealed class RpcDispatcher : IDisposable
 
         var result = await RunWithVaultAsync(async lease =>
         {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
             var rawResult = await LibraryCliService.IngestAsync(
                 lease.Db,
                 source,
@@ -1045,7 +1066,7 @@ public sealed class RpcDispatcher : IDisposable
                 offline: false,
                 dryRun: false,
                 http: _http,
-                ct: ct).ConfigureAwait(false);
+                ct: linkedCts.Token).ConfigureAwait(false);
 
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
             var root = doc.RootElement;
@@ -1246,7 +1267,7 @@ public sealed class RpcDispatcher : IDisposable
         return new { ok = true, revealed };
     }
 
-    private async Task<object> HandleOpenAttachmentAsync(JsonElement p)
+    private async Task<object> HandleOpenAttachmentAsync(JsonElement p, CancellationToken ct)
     {
         var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
         var target = await RunWithVaultAsync(lease => lease.Db.GetAttachmentTarget(attachmentKey)).ConfigureAwait(false)
@@ -1272,7 +1293,8 @@ public sealed class RpcDispatcher : IDisposable
             var resolved = lease.Db.ResolveSafePath(target.RelPath);
             if (!File.Exists(resolved))
             {
-                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey).ConfigureAwait(false);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey, linkedCts.Token).ConfigureAwait(false);
             }
             if (!File.Exists(resolved))
             {
@@ -1381,6 +1403,8 @@ public sealed class RpcDispatcher : IDisposable
     {
         var endpoint = PostgresSyncSettings.ResolveEndpoint(_credentials, db);
         var pendingLegacy = PostgresSyncSettings.GetPendingLegacyEndpoint(_credentials, db);
+        var localBlobPath = LocalBlobSettings.GetPath(_credentials, db.VaultRoot);
+        var pendingLegacyLocalBlobPath = LocalBlobSettings.GetPendingLegacyPath(_credentials, db);
         var tokenSet = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(_credentials, endpoint));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
         double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
@@ -1389,7 +1413,8 @@ public sealed class RpcDispatcher : IDisposable
             activeBlobBackend = NullIfEmpty(db.GetSyncState("blob_backend")) ?? "none",
             cachePolicy = NullIfEmpty(db.GetSyncState("cache_policy")) ?? "on_demand",
             maxCacheGB = maxGb,
-            localBlobPath = NullIfEmpty(db.GetSyncState("local_blob_path")),
+            localBlobPath,
+            pendingLegacyLocalBlobPath,
             postgresSyncURL = endpoint,
             pendingLegacyPostgresSyncURL = pendingLegacy,
             postgresTokenConfigured = tokenSet,

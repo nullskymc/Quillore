@@ -87,7 +87,7 @@ public static class VaultSyncService
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(credentials, db.VaultRoot);
             return string.IsNullOrWhiteSpace(localRoot) ? null : new LocalBlobStoreAdapter(blobs, localRoot);
         }
 
@@ -124,7 +124,7 @@ public static class VaultSyncService
 
         if (string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase))
         {
-            var localRoot = db.GetSyncState("local_blob_path");
+            var localRoot = LocalBlobSettings.GetPath(credentials, db.VaultRoot);
             if (string.IsNullOrWhiteSpace(localRoot))
                 throw new RpcException("Local blob directory is not configured.", "vault");
             return new LocalBlobStoreAdapter(blobs, localRoot);
@@ -194,12 +194,13 @@ public static class VaultSyncService
         return PostgresSyncSettings.ResolveEndpoint(credentials, db);
     }
 
-    public static void RunAutoExportBibSafe(VaultDatabase db)
+    public static void RunAutoExportBibSafe(VaultDatabase db, AutoExportBibStore? autoExportBibStore = null)
     {
-        List<VaultDatabase.AutoExportBibRule> rules;
+        var store = autoExportBibStore ?? new AutoExportBibStore();
+        List<AutoExportBibRule> rules;
         try
         {
-            rules = db.GetAutoExportBibRules();
+            rules = store.GetRules(db.VaultRoot);
         }
         catch
         {
@@ -213,9 +214,13 @@ public static class VaultSyncService
         }
     }
 
-    public static void TryExportAutoExportBibRule(VaultDatabase db, VaultDatabase.AutoExportBibRule rule)
+    public static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule)
     {
-        if (string.IsNullOrWhiteSpace(rule.outputPath)) return;
+        if (!AutoExportBibStore.TryValidateOutputPath(rule.outputPath, out var destPath, out _))
+        {
+            return;
+        }
+
         string? tempPath = null;
         try
         {
@@ -227,11 +232,16 @@ public static class VaultSyncService
             var entries = LibraryCliService.ExportBibTeX(db, normalizedCollection, null);
             var body = string.Join("\n", entries.Select(e => e.Bibtex));
 
-            var destPath = rule.outputPath.Trim();
             var dir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
+            }
+
+            // Re-validate immediately before moving in case a symlink/reparse point appeared.
+            if (!AutoExportBibStore.TryValidateOutputPath(destPath, out _, out _))
+            {
+                return;
             }
 
             var tempDir = string.IsNullOrEmpty(dir) ? "." : dir;
@@ -259,7 +269,8 @@ public static class VaultSyncService
         OnnxSearchService? searchService = null,
         IBlobStore? blobStoreOverride = null,
         Action<VaultSyncProgress>? onProgress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        AutoExportBibStore? autoExportBibStore = null)
     {
         var opts = options ?? new VaultSyncOptions();
         if (opts.MetaOnly && opts.FilesOnly)
@@ -373,7 +384,7 @@ public static class VaultSyncService
             onProgress?.Invoke(new VaultSyncProgress("push", 1, 1, $"pushed {pushed} mutations"));
         }
 
-        RunAutoExportBibSafe(db);
+        RunAutoExportBibSafe(db, autoExportBibStore);
 
         IndexSummary? indexSummary = null;
         bool shouldIndex = opts.RunIndexing

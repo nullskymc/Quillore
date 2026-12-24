@@ -113,4 +113,110 @@ public sealed class VaultSessionCoordinatorTests : IDisposable
         Assert.Empty(errors);
         coordinator.Dispose();
     }
+
+    [Fact]
+    public async Task BeginClose_CalledTwiceWhileLeaseHeld_BothReturnIncompleteTaskUntilLeaseDisposed()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "vaultDoubleClose");
+        await using var coordinator = new VaultSessionCoordinator(vaultDir);
+
+        var lease = coordinator.AcquireLease();
+        var closeTask1 = coordinator.BeginClose();
+        var closeTask2 = coordinator.BeginClose();
+
+        Assert.Same(closeTask1, closeTask2);
+        Assert.False(closeTask1.IsCompleted);
+        Assert.False(closeTask2.IsCompleted);
+        Assert.True(lease.Token.IsCancellationRequested);
+
+        lease.Dispose();
+        await Task.WhenAll(closeTask1, closeTask2).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(closeTask1.IsCompletedSuccessfully);
+        Assert.True(closeTask2.IsCompletedSuccessfully);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Dispose_WhileSwitchBlockedDrainingOldSession_CompletesWithoutObjectDisposedException(bool useAsyncDispose)
+    {
+        var vaultA = Path.Combine(_tempRoot, $"vaultA-drain-{useAsyncDispose}");
+        var vaultB = Path.Combine(_tempRoot, $"vaultB-drain-{useAsyncDispose}");
+        var coordinator = new VaultSessionCoordinator(vaultA);
+
+        var oldLease = coordinator.AcquireLease();
+        var switchTask = coordinator.SwitchVaultAsync(vaultB);
+
+        // Wait until SwitchVaultAsync has swapped in Vault B and cancelled Vault A.
+        Assert.True(oldLease.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)));
+        Assert.False(switchTask.IsCompleted);
+
+        // Start DisposeAsync / Dispose while SwitchVaultAsync still holds _switchGate awaiting oldSession.DrainedTask.
+        var disposeTask = useAsyncDispose
+            ? coordinator.DisposeAsync().AsTask()
+            : Task.Run(() => coordinator.Dispose());
+
+        // Dispose must not complete until the old session finishes draining and SwitchVaultAsync releases _switchGate.
+        await Task.Delay(50);
+        Assert.False(disposeTask.IsCompleted);
+
+        oldLease.Dispose();
+
+        // Both SwitchVaultAsync and Dispose/DisposeAsync must complete cleanly with zero ObjectDisposedException.
+        var switchedPath = await switchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(string.IsNullOrEmpty(switchedPath));
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Repeated dispose must also be idempotent and safe.
+        await coordinator.DisposeAsync();
+        coordinator.Dispose();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Dispose_WhileSwitchBlockedOpeningNewDatabase_DisposesNewDatabaseAndCompletesCleanly(bool useAsyncDispose)
+    {
+        var vaultA = Path.Combine(_tempRoot, $"vaultA-open-{useAsyncDispose}");
+        var vaultB = Path.Combine(_tempRoot, $"vaultB-open-{useAsyncDispose}");
+        using var openingNewDb = new ManualResetEventSlim(false);
+        using var allowFinishOpen = new ManualResetEventSlim(false);
+        VaultDatabase? createdNewDb = null;
+
+        var coordinator = new VaultSessionCoordinator(
+            vaultA,
+            httpClient: null,
+            databaseFactory: dir =>
+            {
+                var db = new VaultDatabase(dir);
+                if (string.Equals(Path.GetFullPath(dir), Path.GetFullPath(vaultB), StringComparison.OrdinalIgnoreCase))
+                {
+                    createdNewDb = db;
+                    openingNewDb.Set();
+                    allowFinishOpen.Wait(TimeSpan.FromSeconds(5));
+                }
+                return db;
+            });
+
+        var switchTask = coordinator.SwitchVaultAsync(vaultB);
+        Assert.True(openingNewDb.Wait(TimeSpan.FromSeconds(5)));
+
+        // Start DisposeAsync / Dispose while SwitchVaultAsync is blocked inside Task.Run opening Vault B.
+        var disposeTask = useAsyncDispose
+            ? coordinator.DisposeAsync().AsTask()
+            : Task.Run(() => coordinator.Dispose());
+
+        await Task.Delay(50);
+        Assert.False(disposeTask.IsCompleted);
+
+        allowFinishOpen.Set();
+
+        // SwitchVaultAsync should fail with ObjectDisposedException because the coordinator closed,
+        // NOT leak createdNewDb, and NOT throw from _switchGate.Release().
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => switchTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.NotNull(createdNewDb);
+        Assert.Throws<ObjectDisposedException>(() => createdNewDb!.OpenReadConnection());
+    }
 }

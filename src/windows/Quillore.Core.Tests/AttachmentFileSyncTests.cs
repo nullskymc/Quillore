@@ -1101,6 +1101,173 @@ INSERT INTO attachments (
         }
     }
 
+    [Fact]
+    public async Task RpcDispatcher_UntrustedVaultLocalBlobPath_BlocksReadWriteAndDeleteWithoutUserApproval()
+    {
+        var outsideDir = Path.Combine(_tempRoot, "outside-untrusted-target");
+        Directory.CreateDirectory(outsideDir);
+        var readCanaryPath = Path.Combine(outsideDir, "read_canary.txt");
+        var deleteCanaryPath = Path.Combine(outsideDir, "delete_canary.txt");
+        var readCanaryBytes = Encoding.UTF8.GetBytes("TOP_SECRET_READ_CANARY");
+        var readCanarySha = Convert.ToHexString(SHA256.HashData(readCanaryBytes)).ToLowerInvariant();
+        await File.WriteAllBytesAsync(readCanaryPath, readCanaryBytes);
+        await File.WriteAllTextAsync(deleteCanaryPath, "DO_NOT_DELETE_CANARY");
+
+        using var vault = new VaultSessionCoordinator(_vaultDir);
+        var credentials = new InMemoryCredentialStore();
+        using var http = new HttpClient(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var blobs = new S3BlobClient(http);
+        var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(credentials, http);
+        var host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        var rpc = new RpcDispatcher(vault, credentials, blobs, search, google, host, http);
+
+        // Simulate an untrusted vault with pre-populated sync_state['blob_backend'] and sync_state['local_blob_path']
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "local");
+            lease.Db.SetSyncState("local_blob_path", outsideDir);
+
+            var now = VaultDatabase.NowMs();
+            lock (lease.Db.SyncRoot)
+            {
+                using var cmd = lease.Db.Connection.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, folder_rel_path, sync_state, created_at, updated_at)
+VALUES ('ITEM0001', 'journalArticle', 'Untrusted Read', 'library/ITEM0001', 'synced', $t, $t),
+       ('ITEM0002', 'journalArticle', 'Untrusted Purge', 'library/ITEM0002', 'synced', $t, $t);
+INSERT INTO pending_blob_deletes (attachment_key, remote_backend, remote_object_key, created_at)
+VALUES ('ATTDEL01', 'local', 'delete_canary.txt', $t);";
+                cmd.Parameters.AddWithValue("$t", now);
+                cmd.ExecuteNonQuery();
+            }
+
+            InsertAttachmentRow(lease.Db, "ATTREAD1", "ITEM0001", "read_canary.txt", "library/ITEM0001/read_canary.txt", "missing",
+                remoteBackend: "local", remoteObjectKey: "read_canary.txt", sha256: readCanarySha);
+        }
+
+        // 1. attachments.materialize must NOT read from untrusted outsideDir
+        var matReply = await rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+        {
+            id = "req-materialize",
+            method = "attachments.materialize",
+            @params = new { attachmentKey = "ATTREAD1" },
+        }));
+        Assert.False(matReply.response.ok);
+        Assert.Equal("vault", matReply.response.error?.category);
+        using (var lease = vault.AcquireLease())
+        {
+            var vaultCopy = lease.Db.ResolveSafePath("library/ITEM0001/read_canary.txt");
+            Assert.False(File.Exists(vaultCopy));
+        }
+
+        // 2. items.purge must NOT drain pending_blob_deletes against untrusted outsideDir
+        var purgeReply = await rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+        {
+            id = "req-purge",
+            method = "items.purge",
+            @params = new { itemKeys = new[] { "ITEM0002" } },
+        }));
+        Assert.True(purgeReply.response.ok);
+        Assert.True(File.Exists(deleteCanaryPath));
+
+        // 3. settings.blobConfig must NOT auto-adopt localBlobPath, and should surface pendingLegacyLocalBlobPath
+        var cfg1 = await CallRpcOkAsync(rpc, "settings.blobConfig");
+        Assert.Equal(JsonValueKind.Null, cfg1.GetProperty("localBlobPath").ValueKind);
+        Assert.Equal(outsideDir, cfg1.GetProperty("pendingLegacyLocalBlobPath").GetString());
+        Assert.Null(LocalBlobSettings.GetPath(credentials, _vaultDir));
+
+        // 4. Dismiss hides the legacy prompt without adopting
+        var dismissed = await CallRpcOkAsync(rpc, "settings.saveBlobConfig", new { dismissLegacyLocalBlobPath = true });
+        Assert.Equal(JsonValueKind.Null, dismissed.GetProperty("localBlobPath").ValueKind);
+        Assert.Equal(JsonValueKind.Null, dismissed.GetProperty("pendingLegacyLocalBlobPath").ValueKind);
+        Assert.Null(LocalBlobSettings.GetPath(credentials, _vaultDir));
+
+        // 5. Explicit user approval saves to user-local ICredentialStore (never overwriting vault sync_state)
+        var approvedDir = Path.Combine(_tempRoot, "user-approved-blobs");
+        Directory.CreateDirectory(approvedDir);
+        var saved = await CallRpcOkAsync(rpc, "settings.saveBlobConfig", new
+        {
+            activeBlobBackend = "local",
+            localBlobPath = approvedDir,
+        });
+        Assert.Equal(Path.GetFullPath(approvedDir), saved.GetProperty("localBlobPath").GetString());
+        Assert.Equal(JsonValueKind.Null, saved.GetProperty("pendingLegacyLocalBlobPath").ValueKind);
+        Assert.Equal(Path.GetFullPath(approvedDir), LocalBlobSettings.GetPath(credentials, _vaultDir));
+        using (var lease = vault.AcquireLease())
+        {
+            // Vault DB still has untouched legacy value; authoritative config lives in ICredentialStore
+            Assert.Equal(outsideDir, lease.Db.GetSyncState("local_blob_path"));
+        }
+    }
+
+    [Fact]
+    public async Task S3BlobClient_ValidateLocalRoot_RejectsUncDeviceRelativeTraversalAndSymlinks()
+    {
+        var unsafePaths = new[]
+        {
+            "",
+            "   ",
+            @"\\attacker.example\share",
+            "//attacker.example/share",
+            @"\\?\C:\Windows\System32",
+            @"\\.\pipe\quillore",
+            "relative/path",
+            "../outside",
+        };
+
+        using var http = new HttpClient(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var blobs = new S3BlobClient(http);
+
+        foreach (var bad in unsafePaths)
+        {
+            Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(bad));
+            Assert.Throws<ArgumentException>(() => new LocalBlobStoreAdapter(blobs, bad));
+            await Assert.ThrowsAsync<ArgumentException>(() => blobs.StatLocalAsync(bad, "a/b.pdf"));
+        }
+
+        // Regular file is rejected
+        var regularFile = Path.Combine(_tempRoot, "not-a-dir.txt");
+        await File.WriteAllTextAsync(regularFile, "hello");
+        Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(regularFile));
+
+        // Symlink target and symlink ancestor are rejected
+        var realTarget = Path.Combine(_tempRoot, "real-target");
+        Directory.CreateDirectory(realTarget);
+        var symlinkDir = Path.Combine(_tempRoot, "symlink-blobs");
+        Directory.CreateSymbolicLink(symlinkDir, realTarget);
+        Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(symlinkDir));
+        Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(Path.Combine(symlinkDir, "nested")));
+
+        // RpcDispatcher settings.saveBlobConfig rejects unsafe paths with invalidFormat
+        using var vault = new VaultSessionCoordinator(_vaultDir);
+        var credentials = new InMemoryCredentialStore();
+        var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(credentials, http);
+        var host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        var rpc = new RpcDispatcher(vault, credentials, blobs, search, google, host, http);
+
+        var uncReply = await rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+        {
+            id = "bad-unc",
+            method = "settings.saveBlobConfig",
+            @params = new { activeBlobBackend = "local", localBlobPath = @"\\attacker\share" },
+        }));
+        Assert.False(uncReply.response.ok);
+        Assert.Equal("invalidFormat", uncReply.response.error?.category);
+
+        var symlinkReply = await rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+        {
+            id = "bad-sym",
+            method = "settings.saveBlobConfig",
+            @params = new { activeBlobBackend = "local", localBlobPath = symlinkDir },
+        }));
+        Assert.False(symlinkReply.response.ok);
+        Assert.Equal("invalidFormat", symlinkReply.response.error?.category);
+    }
+
     private static async Task<JsonElement> CallRpcOkAsync(RpcDispatcher rpc, string method, object? @params = null)
     {
         var reqJson = JsonSerializer.Serialize(new

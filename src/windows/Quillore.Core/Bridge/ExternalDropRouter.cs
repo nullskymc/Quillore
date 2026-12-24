@@ -228,8 +228,11 @@ public sealed class ExternalDropRouter
                 await Task.Run(() =>
                 {
                     using var lease = vault.AcquireLease();
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                    var token = linkedCts.Token;
                     foreach (var path in decision.FilePaths)
                     {
+                        token.ThrowIfCancellationRequested();
                         addedAttachmentKeys.Add(lease.Db.ImportLocalFile(itemKey, path));
                     }
                 }, ct).ConfigureAwait(false);
@@ -241,8 +244,11 @@ public sealed class ExternalDropRouter
                 await Task.Run(async () =>
                 {
                     using var lease = vault.AcquireLease();
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                    var token = linkedCts.Token;
                     foreach (var path in decision.FilePaths)
                     {
+                        token.ThrowIfCancellationRequested();
                         var rawResult = await LibraryCliService.IngestAsync(
                             lease.Db,
                             path,
@@ -251,7 +257,7 @@ public sealed class ExternalDropRouter
                             offline: false,
                             dryRun: false,
                             http: httpClient,
-                            ct: ct).ConfigureAwait(false);
+                            ct: token).ConfigureAwait(false);
 
                         using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
                         if (doc.RootElement.TryGetProperty("attachment_key", out var attEl)
@@ -279,6 +285,10 @@ public sealed class ExternalDropRouter
 
             eventHub.Broadcast("vaultDidChange", new { });
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
         }
         catch (Exception ex)
         {

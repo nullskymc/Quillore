@@ -434,13 +434,30 @@
 
 .pdf-js-text-layer {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
   overflow: hidden;
   line-height: 1;
   text-size-adjust: none;
   forced-color-adjust: none;
   transform-origin: 0 0;
   user-select: text;
+  --scale-factor: 1;
+  --total-scale-factor: 1;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+.pdf-js-text-layer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.pdf-js-text-layer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.pdf-js-text-layer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
 }
 
 .pdf-js-text-layer span,
@@ -450,6 +467,11 @@
   white-space: pre;
   cursor: text;
   transform-origin: 0% 0%;
+  --font-height: 0;
+  font-size: calc(var(--total-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x));
 }
 
 .pdf-js-text-layer ::selection {

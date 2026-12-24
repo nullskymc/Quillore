@@ -1392,7 +1392,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         {
             xml = await http.GetStringAsync($"https://export.arxiv.org/api/query?id_list={Uri.EscapeDataString(arxivId)}", ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             throw new CliErrorException(5, $"Failed to reach arXiv API: {ex.Message}", ex);
         }
@@ -1422,7 +1422,7 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         {
             json = await http.GetStringAsync($"https://api.crossref.org/works/{Uri.EscapeDataString(doi)}", ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             throw new CliErrorException(5, $"Failed to reach Crossref API: {ex.Message}", ex);
         }

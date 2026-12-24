@@ -373,6 +373,7 @@ const zh = {
 
   // Conflicts
   syncConflicts: "同步冲突",
+  syncConflictsList: "同步冲突列表",
   keepLocal: "保留本地",
 
   // Settings
@@ -497,6 +498,10 @@ const zh = {
   pgSyncLegacyPromptDesc: "此文献库包含自定义同步地址，出于安全考虑不会自动信任。仅在确认该地址可信时才将其保存到本机配置。",
   pgSyncLegacyAdoptBtn: "信任并保存",
   pgSyncLegacyIgnoreBtn: "忽略",
+  localBlobLegacyPromptTitle: "检测到文献库中的旧本地镜像目录",
+  localBlobLegacyPromptDesc: "此文献库包含旧版记录的本地附件目录，出于安全考虑不会自动启用。仅在确认该目录属于本机且可信时才保存到本机配置。",
+  localBlobLegacyAdoptBtn: "信任并保存",
+  localBlobLegacyIgnoreBtn: "忽略",
   proxyUrlLabel: "网络代理（可选）",
   proxyUrlPlaceholder: "留空跟随系统代理，如 http://127.0.0.1:7890",
   proxyUrlHint: "支持 http://、https://、socks5://，或填 direct 直连；保存后立即生效。",
@@ -881,6 +886,20 @@ const zh = {
   fmtCitePaper: "引用库内文献",
   fmtCitePaperTitle: "引用库内文献 [[CiteKey]]",
   fmtInsertPageLink: "插入第 {0} 页跳转链接",
+  paperListGridAria: "文献列表",
+  paperGridAria: "文献卡片网格",
+  gridNavInstructions: "使用方向键在文献与操作间导航，Home 和 End 跳至首尾，PageUp 和 PageDown 翻页。",
+  selectPaperLabel: "选择「{0}」",
+  deselectPaperLabel: "取消选择「{0}」",
+  readPaperLabel: "阅读「{0}」",
+  starPaperLabel: "星标「{0}」",
+  unstarPaperLabel: "取消星标「{0}」",
+  restorePaperLabel: "从回收站恢复「{0}」",
+  openPaperHitPageLabel: "打开「{0}」第 {1} 页",
+  groupCollapsedAnnouncement: "已折叠分组「{0}」，包含 {1} 篇文献",
+  groupExpandedAnnouncement: "已展开分组「{0}」，包含 {1} 篇文献",
+  selectionCountAnnouncement: "已选择 {0} 篇文献",
+  selectionClearedAnnouncement: "已取消所有选择",
 } as const
 
 type MessageValue = string | (() => string)
@@ -1176,6 +1195,7 @@ const en: Record<MessageKey, MessageValue> = {
 
   // Conflicts
   syncConflicts: "Sync Conflicts",
+  syncConflictsList: "Sync conflicts list",
   keepLocal: "Keep Local",
 
   // Settings
@@ -1300,6 +1320,10 @@ const en: Record<MessageKey, MessageValue> = {
   pgSyncLegacyPromptDesc: "This vault contains a custom sync endpoint that is not trusted automatically. Adopt it into your local settings only if you trust this host.",
   pgSyncLegacyAdoptBtn: "Adopt Endpoint",
   pgSyncLegacyIgnoreBtn: "Ignore",
+  localBlobLegacyPromptTitle: "Legacy local blob directory found in vault",
+  localBlobLegacyPromptDesc: "This vault contains a legacy local blob directory path that is not trusted automatically. Adopt it into your local settings only if you trust this directory.",
+  localBlobLegacyAdoptBtn: "Adopt Directory",
+  localBlobLegacyIgnoreBtn: "Ignore",
   proxyUrlLabel: "Network Proxy (optional)",
   proxyUrlPlaceholder: "Blank = system proxy, e.g. http://127.0.0.1:7890",
   proxyUrlHint: "Supports http://, https://, socks5://, or 'direct'. Applies immediately after saving.",
@@ -1684,6 +1708,21 @@ const en: Record<MessageKey, MessageValue> = {
   fmtCitePaper: "Cite paper",
   fmtCitePaperTitle: "Cite paper [[CiteKey]]",
   fmtInsertPageLink: "Insert link to PDF page {0}",
+  paperListGridAria: "Papers list",
+  paperGridAria: "Papers grid",
+  gridNavInstructions:
+    "Use arrow keys to navigate papers and actions, Home and End to jump to the first or last row, and Page Up or Page Down to move by page.",
+  selectPaperLabel: "Select {0}",
+  deselectPaperLabel: "Deselect {0}",
+  readPaperLabel: "Read {0}",
+  starPaperLabel: "Star {0}",
+  unstarPaperLabel: "Unstar {0}",
+  restorePaperLabel: "Restore {0} from Trash",
+  openPaperHitPageLabel: "Open {0} at page {1}",
+  groupCollapsedAnnouncement: "Collapsed group {0}, {1} papers",
+  groupExpandedAnnouncement: "Expanded group {0}, {1} papers",
+  selectionCountAnnouncement: "{0} selected",
+  selectionClearedAnnouncement: "Selection cleared",
 }
 
 export function t(key: MessageKey, ...args: (string | number)[]): string {
@@ -1703,4 +1742,24 @@ export function intlLocale(): string {
 export function formatItemCount(count: number): string {
   if (locale.value === "zh") return t("itemCount", count)
   return count === 1 ? t("itemCountOne") : t("itemCount", count)
+}
+
+export function selectPaperAriaLabel(title: string, selected: boolean): string {
+  return selected ? t("deselectPaperLabel", title) : t("selectPaperLabel", title)
+}
+
+export function readPaperAriaLabel(title: string): string {
+  return t("readPaperLabel", title)
+}
+
+export function starPaperAriaLabel(title: string, starred: boolean): string {
+  return starred ? t("unstarPaperLabel", title) : t("starPaperLabel", title)
+}
+
+export function restorePaperAriaLabel(title: string): string {
+  return t("restorePaperLabel", title)
+}
+
+export function hitPageAriaLabel(title: string, page: number): string {
+  return t("openPaperHitPageLabel", title, page)
 }

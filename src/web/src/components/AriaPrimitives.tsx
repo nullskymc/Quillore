@@ -8,10 +8,14 @@ export type RovingOrientation = "horizontal" | "vertical" | "both"
 export interface RovingIndexOptions {
   disabled?: ReadonlyArray<boolean>
   orientation?: RovingOrientation
+  /** Whether arrow navigation wraps around at boundaries. Defaults to true. */
+  loop?: boolean
+  /** Step size for PageUp / PageDown keys when provided. */
+  pageSize?: number
 }
 
 /**
- * Computes the next focusable index for roving-tabindex widgets (tabs, radio groups, menus).
+ * Computes the next focusable index for roving-tabindex widgets (tabs, radio groups, menus, grids).
  * Returns `null` when the key is not a navigation key for the given orientation or when no
  * enabled target exists.
  */
@@ -22,15 +26,33 @@ export function computeRovingIndex(
   options: RovingIndexOptions = {},
 ): number | null {
   if (count <= 0) return null
-  const { disabled, orientation = "both" } = options
+  const { disabled, orientation = "both", loop = true, pageSize } = options
   const isDisabled = (idx: number) => Boolean(disabled?.[idx])
 
   const allowHorizontal = orientation === "horizontal" || orientation === "both"
   const allowVertical = orientation === "vertical" || orientation === "both"
 
   const findNextEnabled = (start: number, step: 1 | -1): number | null => {
-    for (let offset = 1; offset <= count; offset += 1) {
-      const candidate = (start + step * offset + count * 2) % count
+    if (loop) {
+      for (let offset = 1; offset <= count; offset += 1) {
+        const candidate = (start + step * offset + count * 2) % count
+        if (!isDisabled(candidate)) return candidate
+      }
+      return null
+    }
+    for (let candidate = start + step; candidate >= 0 && candidate < count; candidate += step) {
+      if (!isDisabled(candidate)) return candidate
+    }
+    return !isDisabled(start) ? start : null
+  }
+
+  const findNearestEnabled = (target: number, fallbackStep: 1 | -1): number | null => {
+    const clamped = Math.max(0, Math.min(count - 1, target))
+    if (!isDisabled(clamped)) return clamped
+    for (let candidate = clamped + fallbackStep; candidate >= 0 && candidate < count; candidate += fallbackStep) {
+      if (!isDisabled(candidate)) return candidate
+    }
+    for (let candidate = clamped - fallbackStep; candidate >= 0 && candidate < count; candidate -= fallbackStep) {
       if (!isDisabled(candidate)) return candidate
     }
     return null
@@ -51,6 +73,15 @@ export function computeRovingIndex(
   }
   if ((allowHorizontal && key === "ArrowLeft") || (allowVertical && key === "ArrowUp")) {
     return findNextEnabled(safeCurrent, -1)
+  }
+  if (allowVertical && pageSize !== undefined && pageSize > 0) {
+    const step = Math.max(1, Math.floor(pageSize))
+    if (key === "PageDown") {
+      return findNearestEnabled(safeCurrent + step, 1)
+    }
+    if (key === "PageUp") {
+      return findNearestEnabled(safeCurrent - step, -1)
+    }
   }
   if (key === "Home") {
     return findEdgeEnabled(false)

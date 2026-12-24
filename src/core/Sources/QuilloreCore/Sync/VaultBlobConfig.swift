@@ -7,20 +7,17 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
     public var activeBlobBackend: String?
     public var cachePolicy: String
     public var maxCacheGB: Double
-    public var localBlobPath: String?
 
     private var additional: [String: VaultJSONValue]
 
     public init(
         activeBlobBackend: String? = nil,
         cachePolicy: String = "full",
-        maxCacheGB: Double = 10,
-        localBlobPath: String? = nil
+        maxCacheGB: Double = 10
     ) {
         self.activeBlobBackend = Self.normalizedBackend(activeBlobBackend)
         self.cachePolicy = cachePolicy.isEmpty ? "full" : cachePolicy
         self.maxCacheGB = maxCacheGB
-        self.localBlobPath = localBlobPath
         self.additional = [:]
     }
 
@@ -69,11 +66,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         }
         object["cachePolicy"] = cachePolicy
         object["maxCacheGB"] = maxCacheGB
-        if let localBlobPath {
-            object["localBlobPath"] = localBlobPath
-        } else {
-            object.removeValue(forKey: "localBlobPath")
-        }
         var data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         data.append(0x0A)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".config.\(UUID().uuidString).json")
@@ -105,8 +97,23 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Read-only inspection of a legacy `localBlobPath` entry in `<vault>/.quillore/config.json`.
+    /// This value is untrusted and must only be used for one-time migration checks, never as an
+    /// authoritative local mirror path without user approval.
+    public static func legacyLocalBlobPath(vaultRoot: URL) -> String? {
+        let url = VaultLayout(root: vaultRoot).configURL
+        guard FileManager.default.fileExists(atPath: url.storagePath),
+              let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = object["localBlobPath"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private static let managedKeys: Set<String> = [
-        "activeBlobBackend", "cachePolicy", "maxCacheGB", "localBlobPath",
+        "activeBlobBackend", "cachePolicy", "maxCacheGB",
     ]
 
     private static func decode(_ object: [String: Any]) throws -> VaultBlobConfig {
@@ -121,12 +128,10 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         } else {
             cache = 10
         }
-        let local = try optionalString(object["localBlobPath"], key: "localBlobPath")
         var config = VaultBlobConfig(
             activeBlobBackend: backend,
             cachePolicy: policy.isEmpty ? "full" : policy,
-            maxCacheGB: cache,
-            localBlobPath: local
+            maxCacheGB: cache
         )
         var extra: [String: VaultJSONValue] = [:]
         for (key, value) in object where !managedKeys.contains(key) {
@@ -155,7 +160,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         case activeBlobBackend
         case cachePolicy
         case maxCacheGB
-        case localBlobPath
     }
 
     public init(from decoder: Decoder) throws {
@@ -163,8 +167,7 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         let backend = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("activeBlobBackend"))
         let policy = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("cachePolicy")) ?? "full"
         let cache = try container.decodeIfPresent(Double.self, forKey: VaultConfigCodingKey("maxCacheGB")) ?? 10
-        let local = try container.decodeIfPresent(String.self, forKey: VaultConfigCodingKey("localBlobPath"))
-        self.init(activeBlobBackend: backend, cachePolicy: policy, maxCacheGB: cache, localBlobPath: local)
+        self.init(activeBlobBackend: backend, cachePolicy: policy, maxCacheGB: cache)
         var extra: [String: VaultJSONValue] = [:]
         for key in container.allKeys where !Self.managedKeys.contains(key.stringValue) {
             extra[key.stringValue] = try container.decode(VaultJSONValue.self, forKey: key)
@@ -177,7 +180,6 @@ public struct VaultBlobConfig: Codable, Equatable, Sendable {
         try container.encodeIfPresent(activeBlobBackend, forKey: VaultConfigCodingKey("activeBlobBackend"))
         try container.encode(cachePolicy, forKey: VaultConfigCodingKey("cachePolicy"))
         try container.encode(maxCacheGB, forKey: VaultConfigCodingKey("maxCacheGB"))
-        try container.encodeIfPresent(localBlobPath, forKey: VaultConfigCodingKey("localBlobPath"))
         for (key, value) in additional where !Self.managedKeys.contains(key) {
             try container.encode(value, forKey: VaultConfigCodingKey(key))
         }

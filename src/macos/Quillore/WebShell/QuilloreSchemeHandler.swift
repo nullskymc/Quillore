@@ -143,10 +143,12 @@ actor AttachmentMaterializerCache {
 
     func materializer(for vaultRoot: URL) async throws -> AttachmentMaterializer? {
         let config = try VaultBlobConfig.load(vaultRoot: vaultRoot)
+        let userConfig = QuilloreUserConfigStore(directory: QuilloreUserConfigStore.defaultDirectory())
+        let localBlobPath = (try? userConfig.localBlobPath(forVaultRoot: vaultRoot)) ?? ""
         let next = [
             vaultRoot.standardizedFileURL.path,
             config.activeBlobBackend ?? "",
-            config.localBlobPath ?? "",
+            localBlobPath,
             config.cachePolicy,
             String(config.maxCacheGB),
         ].joined(separator: "\n")

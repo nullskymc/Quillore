@@ -36,6 +36,8 @@ public sealed class OnnxModelInstaller
     private static readonly TimeSpan ProgressThrottle = TimeSpan.FromMilliseconds(150);
 
     private static readonly Lazy<bool> CachedDirectMlAvailable = new(ProbeDirectMlAvailable);
+    private static int s_directMlCircuitBroken;
+    internal static Func<bool>? DirectMlProbeOverride { get; set; }
     private static readonly ConcurrentDictionary<string, byte> ActiveSwapPaths = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly HttpClient _http;
@@ -43,6 +45,7 @@ public sealed class OnnxModelInstaller
     private readonly string _expectedTokenizerSha256;
     private readonly int _maxZipEntries;
     private readonly long _maxZipUncompressedBytes;
+    internal Action<string>? OnBeforeDirectoryMutation { get; set; }
 
     public OnnxModelInstaller(HttpClient? httpClient = null)
         : this(
@@ -72,11 +75,20 @@ public sealed class OnnxModelInstaller
         _maxZipUncompressedBytes = maxZipUncompressedBytes;
     }
 
+    public static bool IsDirectMlCircuitBroken => Volatile.Read(ref s_directMlCircuitBroken) != 0;
+
+    internal static void TripDirectMlCircuitBreaker() =>
+        Interlocked.Exchange(ref s_directMlCircuitBroken, 1);
+
+    internal static void ResetDirectMlCircuitBreakerForTests() =>
+        Interlocked.Exchange(ref s_directMlCircuitBroken, 0);
+
     public static bool IsDirectMlAvailable()
     {
+        if (IsDirectMlCircuitBroken) return false;
         var forceCpu = Environment.GetEnvironmentVariable("QUILLORE_ONNX_CPU")?.Trim();
         if (forceCpu is "1" or "true" or "TRUE") return false;
-        return CachedDirectMlAvailable.Value;
+        return DirectMlProbeOverride?.Invoke() ?? CachedDirectMlAvailable.Value;
     }
 
     public bool IsInstalled()
@@ -123,11 +135,19 @@ public sealed class OnnxModelInstaller
             expectedSHA256: OnnxEmbeddingContract.ExpectedModelSha256);
     }
 
-    public async Task<ModelStatusDto> InstallAsync(
+    public Task<ModelStatusDto> InstallAsync(
         string? customUrl,
         bool skipVerify,
         Action<string, long, long> onProgress,
-        CancellationToken ct)
+        CancellationToken ct) =>
+        InstallAsync(customUrl, skipVerify, onProgress, ct, acquireSwapGateAsync: null);
+
+    internal async Task<ModelStatusDto> InstallAsync(
+        string? customUrl,
+        bool skipVerify,
+        Action<string, long, long> onProgress,
+        CancellationToken ct,
+        Func<CancellationToken, Task<IDisposable>>? acquireSwapGateAsync)
     {
         var targetDir = NormalizeDirectoryPath(OnnxEmbeddingContract.ResolvedModelDirectory());
         var parentDir = Path.GetDirectoryName(targetDir)
@@ -223,7 +243,19 @@ public sealed class OnnxModelInstaller
                     VerifyPayloadSha256(payloadDir);
                 }
 
-                ReplaceDirectoryAtomically(payloadDir, targetDir);
+                if (acquireSwapGateAsync is not null)
+                {
+                    using (await acquireSwapGateAsync(ct).ConfigureAwait(false))
+                    {
+                        OnBeforeDirectoryMutation?.Invoke("move");
+                        ReplaceDirectoryAtomically(payloadDir, targetDir);
+                    }
+                }
+                else
+                {
+                    OnBeforeDirectoryMutation?.Invoke("move");
+                    ReplaceDirectoryAtomically(payloadDir, targetDir);
+                }
                 onProgress("done", 1, 1);
             }
             finally
@@ -246,6 +278,7 @@ public sealed class OnnxModelInstaller
             RecoverOrphanedSwapDirectoriesCore(targetDir);
             if (Directory.Exists(targetDir))
             {
+                OnBeforeDirectoryMutation?.Invoke("delete");
                 Directory.Delete(targetDir, recursive: true);
             }
         });
@@ -702,13 +735,28 @@ public sealed class OnnxModelInstaller
                 {
                     if (ct.CanBeCanceled)
                     {
-                        int signaled = WaitHandle.WaitAny(new[] { mutex, ct.WaitHandle });
-                        if (signaled == 1)
+                        if (OperatingSystem.IsWindows())
                         {
-                            acquiredTcs.TrySetCanceled(ct);
-                            return;
+                            int signaled = WaitHandle.WaitAny(new[] { mutex, ct.WaitHandle });
+                            if (signaled == 1)
+                            {
+                                acquiredTcs.TrySetCanceled(ct);
+                                return;
+                            }
+                            acquired = signaled == 0;
                         }
-                        acquired = signaled == 0;
+                        else
+                        {
+                            while (!acquired)
+                            {
+                                if (ct.IsCancellationRequested)
+                                {
+                                    acquiredTcs.TrySetCanceled(ct);
+                                    return;
+                                }
+                                acquired = mutex.WaitOne(25);
+                            }
+                        }
                     }
                     else
                     {

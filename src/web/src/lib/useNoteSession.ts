@@ -1,13 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
 import { appendExcerptToNote, deleteNote, requestConfirm, showEditToast } from "../edit-state"
-import { t } from "../i18n"
+import { locale, t } from "../i18n"
+import { itemsSignal } from "../library-data"
 import { loadNoteBody } from "../load-library"
-import { focusedChildKey } from "../state"
+import { unicodeMathToLatex } from "../markdown/unicode-math"
+import {
+  focusedChildKey,
+  pendingPdfExcerpts,
+  shiftPendingPdfExcerpt,
+  type PdfExcerptPayload,
+} from "../state"
 import type { LibraryItem, Note } from "../types"
 import { createDraftTargetId, noteSaveQueue, type NoteSaveQueue } from "./noteSaveQueue"
 
 export type AutoSaveState = "idle" | "saving" | "saved"
+export type NoteLoadState = "ready" | "loading" | "error"
 
 export type NoteSessionTarget = {
   itemKey: string
@@ -18,6 +26,101 @@ export type NoteSessionTarget = {
 export function resolveFocusedNote(notes: Note[], key: string | null | undefined): Note | null {
   if (!key) return null
   return notes.find((note) => note.key === key) ?? null
+}
+
+export function formatPdfExcerptSnippet(itemKey: string, payload: PdfExcerptPayload): string {
+  const link = `quillore://open?item=${itemKey}&page=${encodeURIComponent(payload.pageLabel)}&annotation=${payload.annotationKey}`
+  if (payload.type === "image") {
+    return `![Figure p.${payload.pageLabel}](quillore://figure/${payload.annotationKey}) ([p.${payload.pageLabel}](${link}))`
+  }
+  if (payload.asFormula) {
+    return `$$\n${unicodeMathToLatex(payload.text)}\n$$\n\n*— [p.${payload.pageLabel}](${link})*`
+  }
+  return `> “${payload.text}” ([p.${payload.pageLabel}](${link}))`
+}
+
+export type UsePendingPdfExcerptsOptions = {
+  item: LibraryItem
+  noteLoadState: NoteLoadState
+  applyExcerptToActiveNote: (snippet: string) => Promise<Note | null>
+  onBeforeApply?: () => void
+}
+
+/**
+ * Drains buffered `pdf.excerptToNote` payloads in FIFO order once the note
+ * editor is mounted and `useNoteSession` reaches `"ready"`. Surfaces a toast
+ * if the target note failed to load while keeping excerpts buffered for retry
+ * or a new note.
+ */
+export function usePendingPdfExcerpts({
+  item,
+  noteLoadState,
+  applyExcerptToActiveNote,
+  onBeforeApply,
+}: UsePendingPdfExcerptsOptions): void {
+  const queued = pendingPdfExcerpts.value
+  const itemRef = useRef(item)
+  itemRef.current = item
+  const loadStateRef = useRef(noteLoadState)
+  loadStateRef.current = noteLoadState
+  const applyRef = useRef(applyExcerptToActiveNote)
+  applyRef.current = applyExcerptToActiveNote
+  const onBeforeApplyRef = useRef(onBeforeApply)
+  onBeforeApplyRef.current = onBeforeApply
+  const drainingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const lastErrorToastCountRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const matchesItem = (entry: PdfExcerptPayload): boolean =>
+      !entry.attachmentKey || itemRef.current.attachments.some((a) => a.key === entry.attachmentKey)
+    const matchingCount = queued.filter(matchesItem).length
+
+    if (noteLoadState !== "error") {
+      lastErrorToastCountRef.current = 0
+    }
+
+    if (matchingCount === 0) return
+
+    if (noteLoadState === "error") {
+      if (lastErrorToastCountRef.current !== matchingCount) {
+        lastErrorToastCountRef.current = matchingCount
+        const isZh = locale.value === "zh"
+        showEditToast(
+          isZh
+            ? "笔记加载失败，摘录未能写入，请重试或新建笔记"
+            : "Couldn't append excerpt because the target note failed to load. Retry or start a new note.",
+          undefined,
+          3600,
+        )
+      }
+      return
+    }
+
+    if (noteLoadState !== "ready" || drainingRef.current) return
+
+    drainingRef.current = true
+    void (async () => {
+      try {
+        while (mountedRef.current && loadStateRef.current === "ready") {
+          const next = shiftPendingPdfExcerpt(matchesItem)
+          if (!next) break
+          onBeforeApplyRef.current?.()
+          const snippet = formatPdfExcerptSnippet(itemRef.current.key, next)
+          await applyRef.current(snippet)
+        }
+      } finally {
+        drainingRef.current = false
+      }
+    })()
+  }, [queued, noteLoadState, item.key, item.attachments])
 }
 
 export type UseNoteSessionOptions = {
@@ -61,18 +164,21 @@ export function useNoteSession({
   }, [item.notes, activeNoteKey, creatingNew])
 
   const [noteDraft, setNoteDraft] = useState(() => activeNote?.markdown ?? "")
-  const [noteLoading, setNoteLoading] = useState(
-    () => Boolean(bridgeAvailable() && activeNote && activeNote.markdown === undefined),
+  const [noteLoadState, setNoteLoadState] = useState<NoteLoadState>(() =>
+    bridgeAvailable() && activeNote && activeNote.markdown === undefined ? "loading" : "ready",
   )
+  const [noteLoadError, setNoteLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [autoSaveState, setAutoSaveState] = useState<AutoSaveState>("idle")
 
   const draftRef = useRef(noteDraft)
   draftRef.current = noteDraft
-  const noteLoadingRef = useRef(noteLoading)
-  noteLoadingRef.current = noteLoading
-  function setLoadingSync(next: boolean): void {
-    noteLoadingRef.current = next
-    setNoteLoading(next)
+  const noteLoadStateRef = useRef<NoteLoadState>(noteLoadState)
+  noteLoadStateRef.current = noteLoadState
+  function setLoadStateSync(next: NoteLoadState, errorMessage: string | null = null): void {
+    noteLoadStateRef.current = next
+    setNoteLoadState(next)
+    setNoteLoadError(next === "error" ? errorMessage : null)
   }
   const noteLoadSeqRef = useRef(0)
   const saveTimerRef = useRef<number>(0)
@@ -116,6 +222,12 @@ export function useNoteSession({
       .then((outcome) => {
         if (!isTargetActive(targetItemKey, logicalId)) return
         if (outcome.ok) {
+          if (outcome.skipped) {
+            if (!queue.hasPending(targetItemKey, logicalId)) {
+              setAutoSaveState("idle")
+            }
+            return
+          }
           if (outcome.savedKey) {
             activeTargetRef.current = {
               itemKey: targetItemKey,
@@ -141,7 +253,7 @@ export function useNoteSession({
 
   function flushCurrentTarget(): void {
     window.clearTimeout(saveTimerRef.current)
-    if (noteLoadingRef.current) return
+    if (noteLoadStateRef.current !== "ready") return
     const draft = draftRef.current
     if (draft === lastCommittedRef.current) return
     const { itemKey: targetItemKey, noteKey: targetNoteKey, logicalId } = activeTargetRef.current
@@ -149,7 +261,7 @@ export function useNoteSession({
   }
 
   function scheduleSave(nextMarkdown: string): void {
-    if (noteLoadingRef.current) return
+    if (noteLoadStateRef.current !== "ready") return
     draftRef.current = nextMarkdown
     setNoteDraft(nextMarkdown)
     window.clearTimeout(saveTimerRef.current)
@@ -169,12 +281,12 @@ export function useNoteSession({
       lastCommittedRef.current = note.markdown
       draftRef.current = note.markdown
       setNoteDraft(note.markdown)
-      setLoadingSync(false)
+      setLoadStateSync("ready")
     } else {
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setLoadingSync(bridgeAvailable())
+      setLoadStateSync(bridgeAvailable() ? "loading" : "ready")
     }
     setAutoSaveState("idle")
     onResetTransientUi?.()
@@ -187,6 +299,7 @@ export function useNoteSession({
 
   function startNewNote(): void {
     flushCurrentTarget()
+    noteLoadSeqRef.current += 1
     onStartNewNoteUi?.()
     setCreatingNew(true)
     setActiveNoteKey(null)
@@ -194,12 +307,28 @@ export function useNoteSession({
     lastCommittedRef.current = ""
     draftRef.current = ""
     setNoteDraft("")
+    setLoadStateSync("ready")
     setAutoSaveState("idle")
     onResetTransientUi?.()
   }
 
+  function retryLoad(): void {
+    if (creatingNew || !activeNote?.key) return
+    if (noteLoadStateRef.current === "loading") return
+    if (typeof activeNote.markdown === "string") {
+      lastCommittedRef.current = activeNote.markdown
+      draftRef.current = activeNote.markdown
+      setNoteDraft(activeNote.markdown)
+      setLoadStateSync("ready")
+      return
+    }
+    setLoadStateSync("loading")
+    setLoadAttempt((attempt) => attempt + 1)
+  }
+
   async function applyExcerptToActiveNote(snippet: string): Promise<Note | null> {
-    const baseForAppend = noteLoadingRef.current ? undefined : draftRef.current
+    if (noteLoadStateRef.current !== "ready") return null
+    const baseForAppend = draftRef.current
     const snapTarget = { ...activeTargetRef.current }
     const targetNoteKey = queue.resolveNoteKey(snapTarget.itemKey, snapTarget.logicalId) ?? snapTarget.noteKey
     const saved = await appendExcerptToNote(snapTarget.itemKey, targetNoteKey, snippet, baseForAppend)
@@ -216,7 +345,7 @@ export function useNoteSession({
       lastCommittedRef.current = savedMarkdown
       draftRef.current = savedMarkdown
       setNoteDraft(savedMarkdown)
-      setLoadingSync(false)
+      setLoadStateSync("ready")
       setAutoSaveState("saved")
     }
     return saved
@@ -224,6 +353,12 @@ export function useNoteSession({
 
   async function removeActiveNote(): Promise<void> {
     if (!activeNote) return
+    const deletedKey = activeNote.key
+    const deletedItemKey = item.key
+    const deletedLogicalId =
+      activeTargetRef.current.itemKey === deletedItemKey && activeTargetRef.current.noteKey === deletedKey
+        ? activeTargetRef.current.logicalId
+        : deletedKey
     const confirmed = await requestConfirm({
       title: t("deleteNoteTitle"),
       message: t("confirmDeleteNotePrompt"),
@@ -232,15 +367,19 @@ export function useNoteSession({
     })
     if (!confirmed) return
     window.clearTimeout(saveTimerRef.current)
-    const deletedKey = activeNote.key
-    await deleteNote(item.key, deletedKey)
-    if (!mountedRef.current || activeTargetRef.current.itemKey !== item.key) return
-    const remaining = item.notes.filter((n) => n.key !== deletedKey)
+    await queue.cancelAndDrainTarget(deletedItemKey, {
+      logicalId: deletedLogicalId,
+      noteKey: deletedKey,
+    })
+    await deleteNote(deletedItemKey, deletedKey)
+    if (!mountedRef.current || activeTargetRef.current.itemKey !== deletedItemKey) return
+    const freshItem = itemsSignal.value.find((entry) => entry.key === deletedItemKey)
+    const remaining = (freshItem?.notes ?? item.notes).filter((n) => n.key !== deletedKey)
     const next = remaining[0] ?? null
     setCreatingNew(false)
     setActiveNoteKey(next?.key ?? null)
     activeTargetRef.current = {
-      itemKey: item.key,
+      itemKey: deletedItemKey,
       noteKey: next?.key ?? null,
       logicalId: next?.key ?? createDraftTargetId(),
     }
@@ -248,12 +387,12 @@ export function useNoteSession({
       lastCommittedRef.current = next.markdown
       draftRef.current = next.markdown
       setNoteDraft(next.markdown)
-      setLoadingSync(false)
+      setLoadStateSync("ready")
     } else {
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setLoadingSync(Boolean(next && bridgeAvailable()))
+      setLoadStateSync(next && bridgeAvailable() ? "loading" : "ready")
     }
     setAutoSaveState("idle")
     onResetTransientUi?.()
@@ -279,7 +418,7 @@ export function useNoteSession({
     lastCommittedRef.current = initialBody
     draftRef.current = initialBody
     setNoteDraft(initialBody)
-    setLoadingSync(Boolean(bridgeAvailable() && nextNote && nextNote.markdown === undefined))
+    setLoadStateSync(bridgeAvailable() && nextNote && nextNote.markdown === undefined ? "loading" : "ready")
     setAutoSaveState("idle")
     onResetTransientUi?.()
   }, [item.key])
@@ -307,12 +446,12 @@ export function useNoteSession({
   // Sync when switching notes or external sync updates markdown; lazy-load body via notes.get when omitted
   useEffect(() => {
     if (creatingNew) {
-      setLoadingSync(false)
+      setLoadStateSync("ready")
       return
     }
     const resolvedKey = activeNote?.key ?? null
     if (!resolvedKey) {
-      setLoadingSync(false)
+      setLoadStateSync("ready")
       return
     }
     const hasLoadedMarkdown = typeof activeNote?.markdown === "string"
@@ -322,29 +461,37 @@ export function useNoteSession({
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
-      setLoadingSync(true)
+      setLoadStateSync("loading")
       setAutoSaveState("idle")
       onResetTransientUi?.()
       void loadNoteBody(item.key, resolvedKey)
         .then((loaded) => {
           if (!mountedRef.current || noteLoadSeqRef.current !== seq) return
           if (activeTargetRef.current.itemKey !== item.key || activeTargetRef.current.noteKey !== resolvedKey) return
-          const fullBody = loaded?.markdown ?? ""
+          if (!loaded || typeof loaded.markdown !== "string") {
+            const message = t("operationFailed")
+            setLoadStateSync("error", message)
+            showEditToast(message, undefined, 3200)
+            return
+          }
+          const fullBody = loaded.markdown
           lastCommittedRef.current = fullBody
           draftRef.current = fullBody
           setNoteDraft(fullBody)
-          setLoadingSync(false)
+          setLoadStateSync("ready")
         })
         .catch((error) => {
           if (!mountedRef.current || noteLoadSeqRef.current !== seq) return
-          setLoadingSync(false)
-          showEditToast(error instanceof Error ? error.message : t("operationFailed"), undefined, 3200)
+          if (activeTargetRef.current.itemKey !== item.key || activeTargetRef.current.noteKey !== resolvedKey) return
+          const message = error instanceof Error && error.message.trim() ? error.message : t("operationFailed")
+          setLoadStateSync("error", message)
+          showEditToast(message, undefined, 3200)
         })
       return
     }
 
     const incoming = activeNote?.markdown ?? ""
-    setLoadingSync(false)
+    setLoadStateSync("ready")
     if (activeTargetRef.current.itemKey === item.key && activeTargetRef.current.noteKey !== resolvedKey) {
       if (queue.resolveNoteKey(item.key, activeTargetRef.current.logicalId) === resolvedKey) {
         activeTargetRef.current = {
@@ -367,7 +514,7 @@ export function useNoteSession({
       draftRef.current = incoming
       setNoteDraft(incoming)
     }
-  }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew])
+  }, [item.key, activeNote?.key, activeNote?.markdown, creatingNew, loadAttempt])
 
   // Flush dirty draft before unmounting
   useEffect(() => {
@@ -385,12 +532,15 @@ export function useNoteSession({
     setCreatingNew,
     activeNote,
     noteDraft,
-    noteLoading,
+    noteLoadState,
+    noteLoadError,
+    noteLoading: noteLoadState === "loading",
     autoSaveState,
     scheduleSave,
     flushNoteNow: flushCurrentTarget,
     selectNotePill,
     startNewNote,
+    retryLoad,
     applyExcerptToActiveNote,
     removeActiveNote,
   }

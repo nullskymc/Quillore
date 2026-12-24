@@ -7,6 +7,7 @@ import {
   setDeepLinkListener,
   setExternalFileDragListener,
   setIngestProgressListener,
+  setPdfExcerptToNoteListener,
   setPdfShortcutListener,
   vaultRevision,
 } from "./bridge"
@@ -50,6 +51,7 @@ import {
   deskDrawerOpen,
   deskOrderedKeyIndex,
   deskOrderedKeys,
+  enqueuePdfExcerpt,
   enterStudio,
   externalDragActive,
   flushPendingDeepLink,
@@ -262,6 +264,11 @@ export function onKeyDown(event: KeyboardEvent): void {
       return
     }
     if (!mod && !event.shiftKey && !event.altKey && !commandPaletteOpen.value && !conflictsModalOpen.value) {
+      if (event.defaultPrevented) return
+      const keyTarget = event.target as HTMLElement | null
+      if (keyTarget?.closest?.('[role="grid"]')) {
+        return
+      }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
@@ -282,7 +289,8 @@ export function onKeyDown(event: KeyboardEvent): void {
             const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
             if (nextEl) {
               nextEl.scrollIntoView({ block: "nearest" })
-              nextEl.focus({ preventScroll: true })
+              const focusTarget = nextEl.querySelector<HTMLElement>('[data-grid-primary="true"], button') ?? nextEl
+              focusTarget.focus({ preventScroll: true })
             }
           }
         }
@@ -389,6 +397,9 @@ export function App() {
       const key = (payload as { key?: unknown }).key
       if (typeof key === "string") triggerShortcutKey(key.toLowerCase())
     })
+    setPdfExcerptToNoteListener((payload) => {
+      enqueuePdfExcerpt(payload)
+    })
     setDeepLinkListener((payload) => {
       const parsed = parseDeepLinkPayload(payload)
       if (parsed) applyDeepLink(parsed)
@@ -447,6 +458,7 @@ export function App() {
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       setPdfShortcutListener(() => {})
+      setPdfExcerptToNoteListener(() => {})
       setDeepLinkListener(() => {})
       setIngestProgressListener(() => {})
       setExternalFileDragListener(() => {})

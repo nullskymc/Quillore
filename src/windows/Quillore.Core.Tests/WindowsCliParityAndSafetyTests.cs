@@ -176,15 +176,16 @@ public sealed class WindowsCliParityAndSafetyTests : IDisposable
         Directory.CreateDirectory(blobDir);
         CreateSamplePdf(pdfPath, new[] { "Synced paper body text." });
 
+        var creds = new MemoryCredentialStore();
+        var autoExportBibStore = new AutoExportBibStore(Path.Combine(_tempDir, "user-config.json"));
         using var db = new VaultDatabase(vaultRoot);
         db.SetSyncState("blob_backend", "local");
-        db.SetSyncState("local_blob_path", blobDir);
-        db.SetAutoExportBibRule("all", autoBibPath, enabled: true);
+        LocalBlobSettings.SetPath(creds, vaultRoot, blobDir);
+        autoExportBibStore.SetRule(vaultRoot, "all", autoBibPath, enabled: true);
 
         var item = CreateTestItem(db, "Synced Paper");
         var attKey = db.ImportLocalPdf(item.item_key, pdfPath);
 
-        var creds = new MemoryCredentialStore();
         PostgresSyncSettings.SetEndpoint(creds, "https://sync.example.test");
         PostgresSyncSettings.SetStaticToken(creds, "https://sync.example.test", "test-jwt");
 
@@ -197,7 +198,8 @@ public sealed class WindowsCliParityAndSafetyTests : IDisposable
         // 1. Dry-run: makes no HTTP calls and writes no blobs or bib
         var dryRes = await VaultSyncService.RunAsync(
             db, pg, creds, google, blobs,
-            new VaultSyncOptions(DryRun: true));
+            new VaultSyncOptions(DryRun: true),
+            autoExportBibStore: autoExportBibStore);
         Assert.True(dryRes.DryRun);
         Assert.Empty(rpcCalls);
         Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
@@ -206,7 +208,8 @@ public sealed class WindowsCliParityAndSafetyTests : IDisposable
         // 2. --meta-only: pull -> push, skips blob upload
         var metaRes = await VaultSyncService.RunAsync(
             db, pg, creds, google, blobs,
-            new VaultSyncOptions(MetaOnly: true));
+            new VaultSyncOptions(MetaOnly: true),
+            autoExportBibStore: autoExportBibStore);
         Assert.Null(metaRes.Files);
         Assert.Equal(new[] { "rpc/sync_pull", "rpc/sync_push" }, rpcCalls);
         Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
@@ -216,7 +219,8 @@ public sealed class WindowsCliParityAndSafetyTests : IDisposable
         rpcCalls.Clear();
         var filesRes = await VaultSyncService.RunAsync(
             db, pg, creds, google, blobs,
-            new VaultSyncOptions(FilesOnly: true));
+            new VaultSyncOptions(FilesOnly: true),
+            autoExportBibStore: autoExportBibStore);
         Assert.NotNull(filesRes.Files);
         Assert.Equal(1, filesRes.Files!.Uploaded);
         Assert.Empty(rpcCalls);
@@ -231,7 +235,8 @@ public sealed class WindowsCliParityAndSafetyTests : IDisposable
 
         var fullRes = await VaultSyncService.RunAsync(
             db, pg, creds, google, blobs,
-            new VaultSyncOptions());
+            new VaultSyncOptions(),
+            autoExportBibStore: autoExportBibStore);
         Assert.True(fullRes.Ok);
         Assert.NotNull(fullRes.Files);
         Assert.Equal(1, fullRes.Files!.Uploaded);

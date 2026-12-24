@@ -602,10 +602,11 @@ public sealed class CliProgramTests : IDisposable
 
         string attKey;
         string localPdfPath;
+        var creds = new InMemoryCredentialStore();
         using (var db = new VaultDatabase(_vaultRoot))
         {
             db.SetSyncState("blob_backend", "local");
-            db.SetSyncState("local_blob_path", blobDir);
+            LocalBlobSettings.SetPath(creds, _vaultRoot, blobDir);
             var item = LibraryCliService.CreateItemFull(
                 db, "Attach Delete Test", "journalArticle", new List<string> { "Author" },
                 2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>());
@@ -623,13 +624,17 @@ public sealed class CliProgramTests : IDisposable
         Assert.True(File.Exists(localPdfPath));
         Assert.NotEmpty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
 
-        var exitCode = await Program.RunAsync(new[] { "attach", "delete", attKey, "--vault", _vaultRoot, "--json" });
+        var exitCode = await Program.RunAsync(
+            new[] { "attach", "delete", attKey, "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
         Assert.Equal(0, exitCode);
         Assert.False(File.Exists(localPdfPath));
         Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
 
         // Deleting an unknown attachment key returns exit code 4
-        var missingExit = await Program.RunAsync(new[] { "attach", "delete", "NO_SUCH_KEY", "--vault", _vaultRoot, "--json" });
+        var missingExit = await Program.RunAsync(
+            new[] { "attach", "delete", "NO_SUCH_KEY", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
         Assert.Equal(4, missingExit);
     }
 
