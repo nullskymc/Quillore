@@ -373,6 +373,7 @@ const zh = {
 
   // Conflicts
   syncConflicts: "同步冲突",
+  syncConflictsList: "同步冲突列表",
   keepLocal: "保留本地",
 
   // Settings
@@ -881,7 +882,6 @@ const zh = {
   fmtCitePaper: "引用库内文献",
   fmtCitePaperTitle: "引用库内文献 [[CiteKey]]",
   fmtInsertPageLink: "插入第 {0} 页跳转链接",
-
   // Note editor UI & slash commands
   noteOutline: "笔记目录",
   noteTableOfContents: "笔记目录",
@@ -942,6 +942,21 @@ const zh = {
   noteSlashCiteDesc: "插入 [[CiteKey]] 双向链接",
   noteSlashPageTitle: "链接到当前页 (p.{0})",
   noteSlashPageDesc: "点击可一键跳回当前阅读页",
+
+  paperListGridAria: "文献列表",
+  paperGridAria: "文献卡片网格",
+  gridNavInstructions: "使用方向键在文献与操作间导航，Home 和 End 跳至首尾，PageUp 和 PageDown 翻页。",
+  selectPaperLabel: "选择「{0}」",
+  deselectPaperLabel: "取消选择「{0}」",
+  readPaperLabel: "阅读「{0}」",
+  starPaperLabel: "星标「{0}」",
+  unstarPaperLabel: "取消星标「{0}」",
+  restorePaperLabel: "从回收站恢复「{0}」",
+  openPaperHitPageLabel: "打开「{0}」第 {1} 页",
+  groupCollapsedAnnouncement: "已折叠分组「{0}」，包含 {1} 篇文献",
+  groupExpandedAnnouncement: "已展开分组「{0}」，包含 {1} 篇文献",
+  selectionCountAnnouncement: "已选择 {0} 篇文献",
+  selectionClearedAnnouncement: "已取消所有选择",
 } as const
 
 type MessageValue = string | (() => string)
@@ -1237,6 +1252,7 @@ const en: Record<MessageKey, MessageValue> = {
 
   // Conflicts
   syncConflicts: "Sync Conflicts",
+  syncConflictsList: "Sync conflicts list",
   keepLocal: "Keep Local",
 
   // Settings
@@ -1745,7 +1761,6 @@ const en: Record<MessageKey, MessageValue> = {
   fmtCitePaper: "Cite paper",
   fmtCitePaperTitle: "Cite paper [[CiteKey]]",
   fmtInsertPageLink: "Insert link to PDF page {0}",
-
   // Note editor UI & slash commands
   noteOutline: "Note Outline",
   noteTableOfContents: "Table of Contents",
@@ -1806,6 +1821,22 @@ const en: Record<MessageKey, MessageValue> = {
   noteSlashCiteDesc: "Insert [[CiteKey]] wiki-link",
   noteSlashPageTitle: "Link current PDF page (p.{0})",
   noteSlashPageDesc: "Jump directly back to this PDF page",
+
+  paperListGridAria: "Papers list",
+  paperGridAria: "Papers grid",
+  gridNavInstructions:
+    "Use arrow keys to navigate papers and actions, Home and End to jump to the first or last row, and Page Up or Page Down to move by page.",
+  selectPaperLabel: "Select {0}",
+  deselectPaperLabel: "Deselect {0}",
+  readPaperLabel: "Read {0}",
+  starPaperLabel: "Star {0}",
+  unstarPaperLabel: "Unstar {0}",
+  restorePaperLabel: "Restore {0} from Trash",
+  openPaperHitPageLabel: "Open {0} at page {1}",
+  groupCollapsedAnnouncement: "Collapsed group {0}, {1} papers",
+  groupExpandedAnnouncement: "Expanded group {0}, {1} papers",
+  selectionCountAnnouncement: "{0} selected",
+  selectionClearedAnnouncement: "Selection cleared",
 }
 
 export function t(key: MessageKey, ...args: (string | number)[]): string {
@@ -1825,4 +1856,24 @@ export function intlLocale(): string {
 export function formatItemCount(count: number): string {
   if (locale.value === "zh") return t("itemCount", count)
   return count === 1 ? t("itemCountOne") : t("itemCount", count)
+}
+
+export function selectPaperAriaLabel(title: string, selected: boolean): string {
+  return selected ? t("deselectPaperLabel", title) : t("selectPaperLabel", title)
+}
+
+export function readPaperAriaLabel(title: string): string {
+  return t("readPaperLabel", title)
+}
+
+export function starPaperAriaLabel(title: string, starred: boolean): string {
+  return starred ? t("unstarPaperLabel", title) : t("starPaperLabel", title)
+}
+
+export function restorePaperAriaLabel(title: string): string {
+  return t("restorePaperLabel", title)
+}
+
+export function hitPageAriaLabel(title: string, page: number): string {
+  return t("openPaperHitPageLabel", title, page)
 }

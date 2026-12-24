@@ -1,82 +1,21 @@
 import type { ComponentChildren } from "preact"
-import { useEffect, useId, useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import { t } from "../../i18n"
+import {
+  composeDescribedBy,
+  FormField,
+  type FormFieldControlProps,
+  type FormFieldProps,
+  type FormFieldVariant,
+} from "../FormField"
 import { CheckIcon, ChevronRightIcon, CopyIcon } from "../Icons"
 
-export function composeDescribedBy(...ids: Array<string | null | undefined | false>): string | undefined {
-  const tokens = ids
-    .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-    .map((id) => id.trim())
-  return tokens.length > 0 ? tokens.join(" ") : undefined
-}
-
-export interface FormFieldControlProps {
-  id: string
-  "aria-describedby"?: string
-  "aria-invalid"?: "true"
-}
-
-export interface FormFieldProps {
-  label: ComponentChildren
-  id?: string
-  className?: string
-  hint?: ComponentChildren
-  hintClassName?: string
-  error?: ComponentChildren
-  invalid?: boolean
-  describedBy?: string
-  children: (controlProps: FormFieldControlProps) => ComponentChildren
-}
-
-export function FormField({
-  label,
-  id,
-  className,
-  hint,
-  hintClassName,
-  error,
-  invalid = false,
-  describedBy,
-  children,
-}: FormFieldProps) {
-  const generatedId = useId()
-  const inputId = id ?? `${generatedId}-input`
-  const hintId = `${inputId}-hint`
-  const errorId = `${inputId}-error`
-
-  const hasHint = Boolean(hint)
-  const hasInlineError = Boolean(error)
-  const hasError = Boolean(invalid || hasInlineError)
-  const ariaDescribedBy = composeDescribedBy(
-    hasHint ? hintId : null,
-    hasInlineError ? errorId : null,
-    describedBy,
-  )
-
-  const controlProps: FormFieldControlProps = {
-    id: inputId,
-    "aria-describedby": ariaDescribedBy,
-    "aria-invalid": hasError ? "true" : undefined,
-  }
-
-  return (
-    <div className={className ? `s-field ${className}` : "s-field"}>
-      <label htmlFor={inputId} className="s-field-label">
-        {label}
-      </label>
-      {children(controlProps)}
-      {hasHint ? (
-        <div id={hintId} className={hintClassName ?? "s-field-hint"}>
-          {hint}
-        </div>
-      ) : null}
-      {hasInlineError ? (
-        <div id={errorId} className="s-field-error" role="alert">
-          {error}
-        </div>
-      ) : null}
-    </div>
-  )
+export {
+  composeDescribedBy,
+  FormField,
+  type FormFieldControlProps,
+  type FormFieldProps,
+  type FormFieldVariant,
 }
 
 export function presentError(error: unknown): string {

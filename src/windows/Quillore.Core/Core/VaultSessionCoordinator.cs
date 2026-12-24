@@ -135,13 +135,26 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
     private readonly SemaphoreSlim _switchGate = new(1, 1);
     private readonly object _currentLock = new();
     private readonly HttpClient? _httpClient;
+    private readonly Func<string, VaultDatabase> _databaseFactory;
     private Session? _current;
-    private bool _closed;
+    private volatile bool _closed;
+    private Task? _closeTask;
+    private TaskCompletionSource? _activeSwitchTcs;
+    private TaskCompletionSource? _gateDisposeTcs;
 
     public VaultSessionCoordinator(string initialVaultDir, HttpClient? httpClient = null)
+        : this(initialVaultDir, httpClient, databaseFactory: null)
+    {
+    }
+
+    internal VaultSessionCoordinator(
+        string initialVaultDir,
+        HttpClient? httpClient,
+        Func<string, VaultDatabase>? databaseFactory)
     {
         _httpClient = httpClient;
-        _current = new Session(new VaultDatabase(initialVaultDir), _httpClient);
+        _databaseFactory = databaseFactory ?? (dir => new VaultDatabase(dir));
+        _current = new Session(_databaseFactory(initialVaultDir), _httpClient);
     }
 
     public string CurrentVaultRoot
@@ -181,26 +194,54 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
     /// </summary>
     public async Task<string> SwitchVaultAsync(string newVaultDir, Action? onBeforeSwitch = null)
     {
+        if (_closed)
+        {
+            throw new ObjectDisposedException(nameof(VaultSessionCoordinator));
+        }
+
         await _switchGate.WaitAsync().ConfigureAwait(false);
+        TaskCompletionSource? switchTcs = null;
         try
         {
-            if (_closed) throw new ObjectDisposedException(nameof(VaultSessionCoordinator));
-
-            onBeforeSwitch?.Invoke();
-
-            var newDb = await Task.Run(() => new VaultDatabase(newVaultDir)).ConfigureAwait(false);
-            var nextSession = new Session(newDb, _httpClient);
-            Session? oldSession;
-
             lock (_currentLock)
             {
                 if (_closed)
                 {
-                    nextSession.ReleaseRef();
                     throw new ObjectDisposedException(nameof(VaultSessionCoordinator));
                 }
-                oldSession = _current;
-                _current = nextSession;
+                switchTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _activeSwitchTcs = switchTcs;
+            }
+
+            onBeforeSwitch?.Invoke();
+
+            VaultDatabase? newDb = null;
+            Session? nextSession = null;
+            Session? oldSession = null;
+            string nextDbPath;
+            try
+            {
+                newDb = await Task.Run(() => _databaseFactory(newVaultDir)).ConfigureAwait(false);
+                nextSession = new Session(newDb, _httpClient);
+                newDb = null;
+                nextDbPath = nextSession.Db.DbPath;
+
+                lock (_currentLock)
+                {
+                    if (_closed)
+                    {
+                        throw new ObjectDisposedException(nameof(VaultSessionCoordinator));
+                    }
+                    oldSession = _current;
+                    _current = nextSession;
+                    nextSession = null;
+                }
+            }
+            catch
+            {
+                nextSession?.ReleaseRef();
+                newDb?.Dispose();
+                throw;
             }
 
             if (oldSession is not null)
@@ -210,51 +251,169 @@ public sealed class VaultSessionCoordinator : IAsyncDisposable, IDisposable
                 await oldSession.DrainedTask.ConfigureAwait(false);
             }
 
-            return nextSession.Db.DbPath;
+            return nextDbPath;
         }
         finally
         {
+            if (switchTcs is not null)
+            {
+                lock (_currentLock)
+                {
+                    if (ReferenceEquals(_activeSwitchTcs, switchTcs))
+                    {
+                        _activeSwitchTcs = null;
+                    }
+                }
+            }
+
             _switchGate.Release();
+            switchTcs?.TrySetResult();
         }
     }
 
     /// <summary>
     /// Initiates non-blocking shutdown (suitable for UI window Closed handlers):
     /// cancels the active session and releases coordinator ownership so the underlying
-    /// <see cref="VaultDatabase"/> is disposed as soon as any in-flight leases finish.
+    /// <see cref="VaultDatabase"/> is disposed as soon as any in-flight leases and
+    /// active vault switch finish.
     /// </summary>
     public Task BeginClose(Action? onBeforeClose = null)
     {
         Session? oldSession;
+        Task? activeSwitchTask;
+        TaskCompletionSource closeTcs;
         lock (_currentLock)
         {
-            if (_closed) return Task.CompletedTask;
+            if (_closed)
+            {
+                return _closeTask ?? Task.CompletedTask;
+            }
             _closed = true;
             oldSession = _current;
             _current = null;
+            activeSwitchTask = _activeSwitchTcs?.Task;
+            closeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _closeTask = closeTcs.Task;
         }
 
-        onBeforeClose?.Invoke();
-
-        if (oldSession is not null)
+        try
         {
-            oldSession.RequestCancel();
-            oldSession.ReleaseRef();
-            return oldSession.DrainedTask;
+            onBeforeClose?.Invoke();
+        }
+        finally
+        {
+            if (oldSession is not null)
+            {
+                oldSession.RequestCancel();
+                oldSession.ReleaseRef();
+            }
+
+            var drainTask = oldSession?.DrainedTask;
+            if (drainTask is null && activeSwitchTask is null)
+            {
+                closeTcs.TrySetResult();
+            }
+            else if (activeSwitchTask is null)
+            {
+                _ = drainTask!.ContinueWith(
+                    static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                    closeTcs,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+            else if (drainTask is null)
+            {
+                _ = activeSwitchTask.ContinueWith(
+                    static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                    closeTcs,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+            else
+            {
+                _ = Task.WhenAll(drainTask, activeSwitchTask).ContinueWith(
+                    static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                    closeTcs,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
 
-        return Task.CompletedTask;
+        return closeTcs.Task;
     }
 
     public async ValueTask DisposeAsync()
     {
         await BeginClose().ConfigureAwait(false);
-        _switchGate.Dispose();
+
+        TaskCompletionSource? ownedTcs = null;
+        Task? existingTask = null;
+        lock (_currentLock)
+        {
+            if (_gateDisposeTcs is not null)
+            {
+                existingTask = _gateDisposeTcs.Task;
+            }
+            else
+            {
+                ownedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _gateDisposeTcs = ownedTcs;
+            }
+        }
+
+        if (existingTask is not null)
+        {
+            await existingTask.ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await _switchGate.WaitAsync().ConfigureAwait(false);
+            _switchGate.Dispose();
+        }
+        finally
+        {
+            ownedTcs!.TrySetResult();
+        }
     }
 
     public void Dispose()
     {
         BeginClose().GetAwaiter().GetResult();
-        _switchGate.Dispose();
+
+        TaskCompletionSource? ownedTcs = null;
+        Task? existingTask = null;
+        lock (_currentLock)
+        {
+            if (_gateDisposeTcs is not null)
+            {
+                existingTask = _gateDisposeTcs.Task;
+            }
+            else
+            {
+                ownedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _gateDisposeTcs = ownedTcs;
+            }
+        }
+
+        if (existingTask is not null)
+        {
+            existingTask.GetAwaiter().GetResult();
+            return;
+        }
+
+        try
+        {
+            _switchGate.Wait();
+            _switchGate.Dispose();
+        }
+        finally
+        {
+            ownedTcs!.TrySetResult();
+        }
     }
 }

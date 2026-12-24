@@ -34,8 +34,10 @@ import {
 import type { LibraryItem } from "../types"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { CompanionPane } from "./CompanionPane"
+import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
+import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
-import { openContextMenuAt } from "./ContextMenu"
+import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import {
   ChevronIcon,
   ChevronLeftIcon,
@@ -51,6 +53,10 @@ import {
 } from "./Icons"
 import { PdfView } from "./PdfView"
 import { PaneErrorBoundary } from "./PaneErrorBoundary"
+
+const READER_ATTACHMENT_MENU_ID = "reader-attachment-menu"
+const READER_VIEW_PAPER_MENU_ID = "reader-view-paper-menu"
+const READER_CITE_MENU_ID = "reader-cite-menu"
 
 function NoPdfStudioStage({ item }: { item: LibraryItem }) {
   return (
@@ -166,9 +172,15 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
 
+  const attachmentMenu = getContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
+  const viewAndPaperMenu = getContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
+  const citeMenu = getContextMenuTriggerState(READER_CITE_MENU_ID)
+  const zoomPercentLabel = pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"
+
   function openViewAndPaperMenu(event: MouseEvent) {
     if (!pdfReady) return
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     openContextMenuAt(
       rect.left,
       rect.bottom + 4,
@@ -266,12 +278,18 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             void invokePdfController("setViewOptions", (ctrl) => ctrl.setViewOptions({ rotateDelta: 90 })),
         },
       ],
+      {
+        triggerId: READER_VIEW_PAPER_MENU_ID,
+        menuId: READER_VIEW_PAPER_MENU_ID,
+        triggerElement,
+      },
     )
   }
 
   function openAttachmentPicker(event: MouseEvent) {
     if (!item || pdfAttachments.length <= 1) return
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     openContextMenuAt(
       rect.left,
       rect.bottom + 4,
@@ -281,6 +299,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         checked: activePdf?.key === att.key,
         onSelect: () => focusChild(att.key),
       })),
+      {
+        triggerId: READER_ATTACHMENT_MENU_ID,
+        menuId: READER_ATTACHMENT_MENU_ID,
+        triggerElement,
+      },
     )
   }
 
@@ -294,12 +317,16 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
   function openCiteMenu(event: MouseEvent) {
     if (!item) return
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const key = citeKey(item)
     const extUrl =
       safeExternalUrl(item.url) ??
       (item.doi ? `https://doi.org/${item.doi}` : item.arxiv ? `https://arxiv.org/abs/${item.arxiv}` : null)
-    openContextMenuAt(rect.left, rect.bottom + 4, [
+    openContextMenuAt(
+      rect.left,
+      rect.bottom + 4,
+      [
       {
         type: "item",
         label: t("copyCiteKey"),
@@ -362,7 +389,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         label: t("editItemInfoDots"),
         onSelect: () => openEditItemModal(item),
       },
-    ])
+      ],
+      {
+        triggerId: READER_CITE_MENU_ID,
+        menuId: READER_CITE_MENU_ID,
+        triggerElement,
+      },
+    )
   }
 
   return (
@@ -385,11 +418,18 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           ) : null}
 
           {pdfAttachments.length > 1 && activePdf ? (
-            <Button type="button" size="1" variant="soft" color="gray" onClick={openAttachmentPicker}>
+            <MenuTriggerButton
+              size="1"
+              variant="soft"
+              color="gray"
+              expanded={attachmentMenu.expanded}
+              controls={attachmentMenu.controls}
+              onClick={openAttachmentPicker}
+            >
               <DocIcon size={12} />
               <span>{activePdf.title || activePdf.filename || "PDF"}</span>
               <ChevronIcon open={false} size={10} />
-            </Button>
+            </MenuTriggerButton>
           ) : null}
         </div>
 
@@ -460,18 +500,20 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             </Button>
           )}
 
-          <Button
-            type="button"
+          <MenuTriggerButton
             size="1"
             variant="soft"
             color="gray"
             disabled={!pdfReady}
             title={t("viewAndPaperMenu")}
+            aria-label={`${t("viewAndPaperMenu")} (${zoomPercentLabel})`}
+            expanded={viewAndPaperMenu.expanded}
+            controls={viewAndPaperMenu.controls}
             onClick={openViewAndPaperMenu}
           >
-            <span>{pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"}</span>
+            <span>{zoomPercentLabel}</span>
             <ChevronIcon open={false} size={10} />
-          </Button>
+          </MenuTriggerButton>
         </div>
 
         <div className="studio-top-right">
@@ -524,11 +566,12 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
           {item ? (
             <>
-              <Button
-                type="button"
+              <MenuTriggerButton
                 size="1"
                 variant="soft"
                 color="gray"
+                expanded={citeMenu.expanded}
+                controls={citeMenu.controls}
                 title={t("copyCitation")}
                 aria-label={t("quickCite")}
                 onClick={openCiteMenu}
@@ -536,7 +579,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 <CopyIcon size={12} />
                 <span>{t("quickCite")}</span>
                 <ChevronIcon open={false} size={10} />
-              </Button>
+              </MenuTriggerButton>
               <AccessibleIconButton
                 size="1"
                 variant={companion && activeCompTab === "overview" ? "soft" : "ghost"}
@@ -556,17 +599,16 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             </>
           ) : null}
 
-          <AccessibleIconButton
+          <DisclosureIconButton
             size="1"
             variant={companion && isCompanionDrawer ? "soft" : "ghost"}
             color={companion && isCompanionDrawer ? "indigo" : "gray"}
-            aria-pressed={companion}
-            aria-expanded={companion}
+            expanded={companion}
             label={t("companionToggle")}
             onClick={toggleCompanionPane}
           >
             <PanelRightIcon size={15} />
-          </AccessibleIconButton>
+          </DisclosureIconButton>
         </div>
       </header>
 

@@ -18,11 +18,14 @@ import type { LibraryItem } from "../types"
 import { copyToClipboard } from "./Annotations"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { CopyableHeading } from "./a11y/CopyableHeading"
+import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { compactNoteLabel } from "./note-label"
-import { openContextMenuAt } from "./ContextMenu"
+import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { ChevronIcon, CloseIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
+
+const INSPECTOR_CITE_MENU_ID = "inspector-cite-menu"
 
 function noteSnippet(markdown: string): string {
   return markdown
@@ -88,11 +91,17 @@ export function DeskInspector({
     .filter(Boolean)
     .join(" · ")
 
+  const citeMenu = getContextMenuTriggerState(INSPECTOR_CITE_MENU_ID)
+
   function openCiteMenu(event: MouseEvent): void {
     if (!item) return
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const key = citeKey(item)
-    openContextMenuAt(rect.left, rect.bottom + 4, [
+    openContextMenuAt(
+      rect.left,
+      rect.bottom + 4,
+      [
       {
         type: "item",
         label: t("copyCiteKey"),
@@ -140,7 +149,13 @@ export function DeskInspector({
         label: t("editItemInfoDots"),
         onSelect: () => openEditItemModal(item),
       },
-    ])
+      ],
+      {
+        triggerId: INSPECTOR_CITE_MENU_ID,
+        menuId: INSPECTOR_CITE_MENU_ID,
+        triggerElement,
+      },
+    )
   }
 
   async function checkPublishedMetadata(): Promise<void> {
@@ -231,18 +246,19 @@ export function DeskInspector({
         )}
 
         <div className="desk-insp-top-actions">
-          <Button
-            type="button"
+          <MenuTriggerButton
             size="1"
             variant="soft"
             color="gray"
+            expanded={citeMenu.expanded}
+            controls={citeMenu.controls}
             title={t("copyCitation")}
             onClick={openCiteMenu}
           >
             <CopyIcon size={12} />
             <span>{t("quickCite")}</span>
             <ChevronIcon open={false} size={10} />
-          </Button>
+          </MenuTriggerButton>
           {!isTrashed ? (
             <AccessibleIconButton
               size="1"

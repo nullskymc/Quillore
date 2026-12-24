@@ -52,8 +52,10 @@ import {
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { FilterChip } from "./AriaPrimitives"
 import { BatchActionBar } from "./BatchActionBar"
+import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
-import { openContextMenuAt } from "./ContextMenu"
+import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
@@ -69,6 +71,7 @@ import {
 } from "./Icons"
 
 const deskFilterInput = { current: null as HTMLInputElement | null }
+const DESK_FILTER_MENU_ID = "desk-filter-menu"
 
 const DESK_SEARCH_MODES: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "hybrid", labelKey: "modeHybrid" },
@@ -505,8 +508,11 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const hasActiveDeskFilter = yearFilter !== null || currentGroupBy !== "none"
   const filterTooltip = `${t("sortButtonPrefix", sortLabel)} · ${yearLabel} · ${groupLabel}`
 
+  const filterMenu = getContextMenuTriggerState(DESK_FILTER_MENU_ID)
+
   function openFilterMenu(event: MouseEvent): void {
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const fields: { id: SortBy; label: string }[] = [
       { id: "added", label: t("sortAdded") },
       { id: "year", label: t("sortYear") },
@@ -518,7 +524,10 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
       { id: "year", label: t("groupByYear") },
       { id: "tag", label: t("groupByTag") },
     ]
-    openContextMenuAt(rect.left, rect.bottom + 4, [
+    openContextMenuAt(
+      rect.left,
+      rect.bottom + 4,
+      [
       {
         type: "item",
         label: `${t("sortButtonPrefix", sortLabel)} (${currentSortDir === "asc" ? "↑" : "↓"})`,
@@ -594,7 +603,13 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             },
           ]
         : []),
-    ])
+      ],
+      {
+        triggerId: DESK_FILTER_MENU_ID,
+        menuId: DESK_FILTER_MENU_ID,
+        triggerElement,
+      },
+    )
   }
 
   const sidebarCollapsed = focusMode.value
@@ -650,16 +665,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 />
               </label>
 
-              <AccessibleIconButton
+              <MenuTriggerIconButton
                 size="1"
                 variant={hasActiveDeskFilter ? "soft" : "ghost"}
                 color={hasActiveDeskFilter ? "indigo" : "gray"}
                 label={filterTooltip}
-                aria-haspopup="menu"
+                title={filterTooltip}
+                expanded={filterMenu.expanded}
+                controls={filterMenu.controls}
                 onClick={openFilterMenu}
               >
                 <SlidersIcon size={14} />
-              </AccessibleIconButton>
+              </MenuTriggerIconButton>
 
               <SegmentedControl.Root
                 size="1"
@@ -684,18 +701,17 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
               </AccessibleIconButton>
 
               {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
-                <AccessibleIconButton
+                <DisclosureIconButton
                   size="1"
                   variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
                   color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
-                  aria-pressed={inspectorVisible}
-                  aria-expanded={inspectorVisible}
-                  title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
+                  expanded={inspectorVisible}
                   label={t("toggleInspector")}
+                  title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
                   onClick={toggleDeskInspector}
                 >
                   <PanelRightIcon size={15} />
-                </AccessibleIconButton>
+                </DisclosureIconButton>
               ) : null}
             </div>
           </header>

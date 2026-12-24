@@ -119,22 +119,29 @@ public sealed class VaultDatabase : IDisposable
             || relPath.StartsWith("//", StringComparison.Ordinal)
             || (relPath.Length >= 2 && relPath[1] == ':' && char.IsAsciiLetter(relPath[0])))
         {
-            throw new UnauthorizedAccessException($"Absolute path escapes vault root: {relPath}");
+            throw new UnauthorizedAccessException($"Absolute path escapes library root: {relPath}");
         }
 
         var normalized = relPath
             .Replace('\\', Path.DirectorySeparatorChar)
             .Replace('/', Path.DirectorySeparatorChar)
             .TrimStart(Path.DirectorySeparatorChar);
-        var full = Path.GetFullPath(Path.Combine(VaultRoot, normalized));
-        var rootWithSep = Path.EndsInDirectorySeparator(VaultRoot)
-            ? VaultRoot
-            : VaultRoot + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+
+        var rawLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, "library"));
+        var rawLibraryRootWithSep = WebViewAssetPolicy.EnsureTrailingSeparator(rawLibraryRoot);
+        var lexicalFull = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, normalized));
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!lexicalFull.StartsWith(rawLibraryRootWithSep, pathComparison))
         {
-            throw new UnauthorizedAccessException($"Path escapes vault root: {relPath}");
+            throw new UnauthorizedAccessException($"Path escapes library root: {relPath}");
         }
-        return full;
+
+        var relativeUnderLibrary = Path.GetRelativePath(rawLibraryRoot, lexicalFull);
+        var canonicalLibraryRoot = WebViewAssetPolicy.ResolveCanonicalPath(rawLibraryRoot);
+        return WebViewAssetPolicy.ResolveConfinedSubpath(canonicalLibraryRoot, relativeUnderLibrary, relPath);
     }
 
     public string ResolveSafeFigurePath(string? annKey) =>
@@ -1159,7 +1166,7 @@ FROM attachments {whereAtt}ORDER BY parent_item_key, filename, zotero_key";
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             var whereNote = inClause is null ? "" : $"WHERE parent_item_key IN ({inClause}) ";
-            cmd.CommandText = $"SELECT parent_item_key, zotero_key, title, markdown, updated_at FROM notes {whereNote}ORDER BY parent_item_key, updated_at, zotero_key";
+            cmd.CommandText = $"SELECT parent_item_key, zotero_key, title, substr(markdown, 1, 1024), updated_at FROM notes {whereNote}ORDER BY parent_item_key, updated_at, zotero_key";
             BindBatchKeys(cmd, batch);
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -1207,7 +1214,6 @@ FROM items
                     kind = r.GetString(1),
                     doi = r.IsDBNull(6) ? null : r.GetString(6),
                     arxiv = r.IsDBNull(7) ? null : r.GetString(7),
-                    abstractText = r.IsDBNull(8) ? "" : r.GetString(8),
                     @abstract = r.IsDBNull(8) ? "" : r.GetString(8),
                     url = r.IsDBNull(9) ? null : r.GetString(9),
                     dateRaw = r.IsDBNull(10) ? null : r.GetString(10),
@@ -2606,19 +2612,34 @@ WHERE zotero_key = $k";
         }
     }
 
-    public void MarkAttachmentMoved(string attachmentKey, BlobDescriptor descriptor, long nowMs)
+    public void MarkAttachmentMoved(string attachmentKey, BlobDescriptor descriptor, long nowMs) =>
+        MarkAttachmentMoved(attachmentKey, null, descriptor, nowMs);
+
+    public void MarkAttachmentMoved(string attachmentKey, string? backend, BlobDescriptor descriptor, long nowMs)
     {
         lock (_lock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = @"
+            cmd.CommandText = backend is null
+                ? @"
 UPDATE attachments SET
     remote_object_key = $rk,
     remote_provider_id = COALESCE($rp, remote_provider_id),
     remote_etag = COALESCE($re, remote_etag),
     sync_state = 'dirty',
     updated_at = $t
+WHERE zotero_key = $k"
+                : @"
+UPDATE attachments SET
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = CASE WHEN LOWER(COALESCE(remote_backend, '')) = LOWER($rb) THEN COALESCE($rp, remote_provider_id) ELSE $rp END,
+    remote_etag = COALESCE($re, remote_etag),
+    sync_state = 'dirty',
+    updated_at = $t
 WHERE zotero_key = $k";
+            if (backend is not null)
+                cmd.Parameters.AddWithValue("$rb", backend);
             cmd.Parameters.AddWithValue("$rk", descriptor.ObjectKey);
             cmd.Parameters.AddWithValue("$rp", (object?)descriptor.ProviderId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$re", (object?)descriptor.Etag ?? DBNull.Value);
@@ -2675,9 +2696,9 @@ WHERE zotero_key = $k";
             cmd.CommandText = @"
 UPDATE attachments SET
     local_state = 'present',
-    remote_backend = COALESCE(remote_backend, $rb),
-    remote_object_key = COALESCE(remote_object_key, $rk),
-    remote_provider_id = COALESCE(remote_provider_id, $rp),
+    remote_backend = $rb,
+    remote_object_key = $rk,
+    remote_provider_id = $rp,
     remote_etag = COALESCE($re, remote_etag),
     sha256 = $sh,
     size_bytes = $sz,

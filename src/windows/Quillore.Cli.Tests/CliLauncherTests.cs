@@ -48,6 +48,14 @@ public sealed class CliLauncherTests : IDisposable
     }
 
     [Fact]
+    public void ChildProcessJob_DefaultLimitFlags_IncludesKillOnCloseAndBreakawayFlags()
+    {
+        Assert.True((ChildProcessJob.DefaultLimitFlags & ChildProcessJob.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0);
+        Assert.True((ChildProcessJob.DefaultLimitFlags & ChildProcessJob.JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0);
+        Assert.True((ChildProcessJob.DefaultLimitFlags & ChildProcessJob.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0);
+    }
+
+    [Fact]
     public void ChildProcessJob_OnWindows_TerminatesAssignedChildWhenJobCloses()
     {
         if (!OperatingSystem.IsWindows())
@@ -69,7 +77,8 @@ public sealed class CliLauncherTests : IDisposable
             using (var job = ChildProcessJob.TryCreate())
             {
                 Assert.NotNull(job);
-                Assert.True(job!.TryAssign(child!));
+                Assert.Equal(ChildProcessJob.DefaultLimitFlags, job!.LimitFlags);
+                Assert.True(job.TryAssign(child!));
                 Assert.False(child!.HasExited);
             }
 

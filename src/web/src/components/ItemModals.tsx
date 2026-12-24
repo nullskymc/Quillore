@@ -23,9 +23,9 @@ import { locale, t, type MessageKey } from "../i18n"
 import { collectionPath } from "../library"
 import { collectionsSignal } from "../library-data"
 import { TabList, TabPanel } from "./AriaPrimitives"
+import { FormField } from "./FormField"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
-import { composeDescribedBy } from "./settings/SettingsPrimitives"
 import "./menus-modals.css"
 
 const ITEM_TYPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -148,7 +148,6 @@ export function AddItemModal(): JSX.Element | null {
 
   const sourceInputRef = useRef<HTMLInputElement>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
-  const identifierHintId = useId()
   const identifierErrorId = useId()
   const pdfErrorId = useId()
   const manualErrorId = useId()
@@ -322,25 +321,29 @@ export function AddItemModal(): JSX.Element | null {
         </div>
 
         <TabPanel idPrefix="add-item" tabId="identifier" active={tab === "identifier"} className="modal-form">
-          <form className="modal-form" onSubmit={(e) => void handleIngestSubmit(e)}>
+          <form className="modal-form" noValidate onSubmit={(e) => void handleIngestSubmit(e)}>
             <div className="modal-body">
-              <label className="modal-field">
-                <span className="modal-label">
-                  {t("identifierFieldLabel")}<span className="modal-label-req">*</span>
-                </span>
-                <input
-                  ref={sourceInputRef}
-                  type="text"
-                  className="modal-input mono"
-                  placeholder={t("identifierPlaceholder")}
-                  value={source}
-                  disabled={busy}
-                  aria-invalid={displayError ? "true" : undefined}
-                  aria-describedby={composeDescribedBy(identifierHintId, displayError ? identifierErrorId : null)}
-                  onInput={(event) => setSource(event.currentTarget.value)}
-                />
-              </label>
-              <p id={identifierHintId} className="modal-hint">{t("identifierHint")}</p>
+              <FormField
+                variant="modal"
+                required
+                label={t("identifierFieldLabel")}
+                hint={t("identifierHint")}
+                invalid={Boolean(displayError)}
+                describedBy={displayError ? identifierErrorId : undefined}
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    ref={sourceInputRef}
+                    type="text"
+                    className="modal-input mono"
+                    placeholder={t("identifierPlaceholder")}
+                    value={source}
+                    disabled={busy}
+                    onInput={(event) => setSource(event.currentTarget.value)}
+                  />
+                )}
+              </FormField>
               <div className="modal-examples">
                 <button
                   type="button"
@@ -403,24 +406,28 @@ export function AddItemModal(): JSX.Element | null {
         </TabPanel>
 
         <TabPanel idPrefix="add-item" tabId="manual" active={tab === "manual"} className="modal-form">
-          <form className="modal-form" onSubmit={(e) => void handleManualSubmit(e)}>
+          <form className="modal-form" noValidate onSubmit={(e) => void handleManualSubmit(e)}>
             <div className="modal-body">
-              <label className="modal-field">
-                <span className="modal-label">
-                  {t("fieldTitle")}<span className="modal-label-req">*</span>
-                </span>
-                <input
-                  ref={titleInputRef}
-                  type="text"
-                  className="modal-input"
-                  placeholder={t("titlePlaceholder")}
-                  value={title}
-                  disabled={busy}
-                  aria-invalid={displayError ? "true" : undefined}
-                  aria-describedby={displayError ? manualErrorId : undefined}
-                  onInput={(event) => setTitle(event.currentTarget.value)}
-                />
-              </label>
+              <FormField
+                variant="modal"
+                required
+                label={t("fieldTitle")}
+                invalid={Boolean(displayError)}
+                describedBy={displayError ? manualErrorId : undefined}
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    ref={titleInputRef}
+                    type="text"
+                    className="modal-input"
+                    placeholder={t("titlePlaceholder")}
+                    value={title}
+                    disabled={busy}
+                    onInput={(event) => setTitle(event.currentTarget.value)}
+                  />
+                )}
+              </FormField>
 
               <div className="modal-grid modal-grid-2">
                 <label className="modal-field">
@@ -668,23 +675,27 @@ export function EditItemModal(): JSX.Element | null {
       onClose={closeEditItemModal}
     >
         <ModalHeader title={t("editItemInfo")} titleId="edit-item-title" onClose={closeEditItemModal} disabled={busy} />
-        <form className="modal-form" onSubmit={(e) => void handleSave(e)}>
+        <form className="modal-form" noValidate onSubmit={(e) => void handleSave(e)}>
           <div className="modal-body">
-            <label className="modal-field">
-              <span className="modal-label">
-                {t("fieldTitle")}<span className="modal-label-req">*</span>
-              </span>
-              <input
-                ref={titleRef}
-                type="text"
-                className="modal-input"
-                value={title}
-                disabled={busy}
-                aria-invalid={displayError ? "true" : undefined}
-                aria-describedby={displayError ? editErrorId : undefined}
-                onInput={(event) => setTitle(event.currentTarget.value)}
-              />
-            </label>
+            <FormField
+              variant="modal"
+              required
+              label={t("fieldTitle")}
+              invalid={Boolean(displayError)}
+              describedBy={displayError ? editErrorId : undefined}
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  ref={titleRef}
+                  type="text"
+                  className="modal-input"
+                  value={title}
+                  disabled={busy}
+                  onInput={(event) => setTitle(event.currentTarget.value)}
+                />
+              )}
+            </FormField>
 
             <div className="modal-grid modal-grid-2">
               <label className="modal-field">
@@ -914,25 +925,29 @@ export function CollectionModal(): JSX.Element | null {
       onClose={closeCollectionModal}
     >
         <ModalHeader title={title} titleId="collection-modal-title" onClose={closeCollectionModal} disabled={busy} />
-        <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="modal-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
             {parentLabel ? <div className="modal-parent-pill">{t("parentCollectionLabel", parentLabel)}</div> : null}
-            <label className="modal-field">
-              <span className="modal-label">
-                {t("collectionNameField")}<span className="modal-label-req">*</span>
-              </span>
-              <input
-                ref={inputRef}
-                type="text"
-                className="modal-input"
-                placeholder={t("collectionNamePlaceholder")}
-                value={name}
-                disabled={busy}
-                aria-invalid={displayError ? "true" : undefined}
-                aria-describedby={displayError ? collectionErrorId : undefined}
-                onInput={(event) => setName(event.currentTarget.value)}
-              />
-            </label>
+            <FormField
+              variant="modal"
+              required
+              label={t("collectionNameField")}
+              invalid={Boolean(displayError)}
+              describedBy={displayError ? collectionErrorId : undefined}
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  ref={inputRef}
+                  type="text"
+                  className="modal-input"
+                  placeholder={t("collectionNamePlaceholder")}
+                  value={name}
+                  disabled={busy}
+                  onInput={(event) => setName(event.currentTarget.value)}
+                />
+              )}
+            </FormField>
             <ModalAlert id={collectionErrorId}>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">
@@ -1002,25 +1017,29 @@ export function TagModal(): JSX.Element | null {
       onClose={closeTagModal}
     >
         <ModalHeader title={title} titleId="tag-modal-title" onClose={closeTagModal} disabled={busy} />
-        <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="modal-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
             <div className="modal-parent-pill">#{state.tag}</div>
-            <label className="modal-field">
-              <span className="modal-label">
-                {title}<span className="modal-label-req">*</span>
-              </span>
-              <input
-                ref={inputRef}
-                type="text"
-                className="modal-input"
-                placeholder={placeholder}
-                value={name}
-                disabled={busy}
-                aria-invalid={displayError ? "true" : undefined}
-                aria-describedby={displayError ? tagErrorId : undefined}
-                onInput={(event) => setName(event.currentTarget.value)}
-              />
-            </label>
+            <FormField
+              variant="modal"
+              required
+              label={title}
+              invalid={Boolean(displayError)}
+              describedBy={displayError ? tagErrorId : undefined}
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  ref={inputRef}
+                  type="text"
+                  className="modal-input"
+                  placeholder={placeholder}
+                  value={name}
+                  disabled={busy}
+                  onInput={(event) => setName(event.currentTarget.value)}
+                />
+              )}
+            </FormField>
             <ModalAlert id={tagErrorId}>{displayError}</ModalAlert>
           </div>
           <footer className="modal-foot">

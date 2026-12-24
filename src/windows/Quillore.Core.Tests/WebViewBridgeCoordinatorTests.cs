@@ -410,4 +410,50 @@ public class WebViewBridgeCoordinatorTests
         Assert.False(firstResult);
         Assert.False(coordinator.IsReady);
     }
+
+    [Fact]
+    public async Task MarkClosing_CancelsClosingTokenAndSuppressesCancellationErrorInHandleWebMessageAsync()
+    {
+        var errors = new List<(string Op, Exception Ex)>();
+        var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var coordinator = new WebViewBridgeCoordinator(
+            enqueueOnUiThread: action =>
+            {
+                action();
+                return true;
+            },
+            getMessageTarget: () => new FakeWebViewTarget(),
+            onError: (op, ex) => errors.Add((op, ex)));
+
+        coordinator.MarkReady();
+        Assert.False(coordinator.ClosingToken.IsCancellationRequested);
+
+        var handleTask = coordinator.HandleWebMessageAsync(
+            source: "https://quillore.local/index.html",
+            getMessageJson: () => """{"id":"1","method":"items.ingest"}""",
+            handleMessageAsync: async _ =>
+            {
+                handlerStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), coordinator.ClosingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    observedCancel.TrySetResult();
+                    throw;
+                }
+                return new RpcReplyEnvelope("reply", new RpcResponsePayload("1", true, null, null));
+            });
+
+        await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.MarkClosing();
+
+        Assert.True(coordinator.ClosingToken.IsCancellationRequested);
+        await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await handleTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(errors);
+    }
 }
