@@ -10,6 +10,7 @@ public partial class App : Application
     private readonly HashSet<MainWindow> _childWindows = new();
     private VaultServices? _services;
     private MainWindow? _primaryWindow;
+    private SingleInstanceDeepLinkChannel? _deepLinkChannel;
 
     public App()
     {
@@ -18,15 +19,82 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var launchArgs = CollectLaunchArguments(args);
+        bool hasInitialDeepLink = QuilloreDeepLink.TryParseFromCommandLineArgs(launchArgs, out var initialDeepLink);
+
+        _deepLinkChannel = SingleInstanceDeepLinkChannel.TryAcquirePrimary();
+        if (_deepLinkChannel is null && hasInitialDeepLink && initialDeepLink is not null)
+        {
+            if (SingleInstanceDeepLinkChannel.TryForwardUri(initialDeepLink.RawUri))
+            {
+                Environment.Exit(0);
+                return;
+            }
+        }
+
+        CliPathInstaller.TryRegisterProtocol();
+
         var vaultDir = VaultConfigStore.ResolveVaultRoot(null);
         _services = new VaultServices(vaultDir);
         _services.EventHub.VaultSwitched += _ => CloseAllChildWindows();
 
+        _deepLinkChannel?.StartListening(rawUri =>
+        {
+            if (QuilloreDeepLink.TryParse(rawUri, out var incoming) && incoming is not null)
+            {
+                HandleDeepLink(incoming);
+            }
+        });
+
         var primary = new MainWindow(this, _services, isPrimary: true);
         primary.Activate();
+
+        if (hasInitialDeepLink && initialDeepLink is not null)
+        {
+            HandleDeepLink(initialDeepLink);
+        }
     }
 
-    internal IDisposable RegisterWindow(MainWindow window, bool isPrimary)
+    internal void HandleDeepLink(QuilloreDeepLink deepLink)
+    {
+        var services = _services;
+        if (services is null || services.IsDisposing) return;
+
+        MainWindow? primary;
+        lock (_windowsLock)
+        {
+            primary = _primaryWindow;
+        }
+
+        if (primary is null) return;
+
+        primary.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (string.Equals(deepLink.Action, "open", StringComparison.Ordinal) && deepLink.NewWindow)
+            {
+                OpenReaderWindow(deepLink.ToStandaloneReaderQuery());
+                return;
+            }
+
+            primary.FocusAndDeliverDeepLink(deepLink);
+        });
+    }
+
+    private static IEnumerable<string> CollectLaunchArguments(LaunchActivatedEventArgs args)
+    {
+        var cmdArgs = Environment.GetCommandLineArgs();
+        for (int i = 1; i < cmdArgs.Length; i++)
+        {
+            yield return cmdArgs[i];
+        }
+
+        if (!string.IsNullOrWhiteSpace(args.Arguments))
+        {
+            yield return args.Arguments;
+        }
+    }
+
+    internal WindowEventSubscription RegisterWindow(MainWindow window, bool isPrimary)
     {
         var services = _services ?? throw new InvalidOperationException("VaultServices has not been initialized.");
         lock (_windowsLock)
@@ -85,6 +153,8 @@ public partial class App : Application
 
         if (shouldDisposeServices)
         {
+            _deepLinkChannel?.Dispose();
+            _deepLinkChannel = null;
             _services?.BeginDispose();
         }
     }

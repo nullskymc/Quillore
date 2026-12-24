@@ -13,6 +13,11 @@ namespace Quillore.Windows.Core;
 public sealed class PostgresSyncClient : IDisposable
 {
     public const int DefaultPushBatchSize = 200;
+    internal const int DefaultPullStageSpillThreshold = 2000;
+
+    internal int PullStageSpillThreshold { get; set; } = DefaultPullStageSpillThreshold;
+    internal bool LastPullSpilledToDisk { get; private set; }
+    internal string? LastPullSpillPath { get; private set; }
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
@@ -84,50 +89,51 @@ public sealed class PostgresSyncClient : IDisposable
     {
         long initialCursor = ReadLastSeq();
         long pageCursor = initialCursor;
-        long persistedSeq = initialCursor;
-        long? overallMinSkippedSeq = null;
-        int total = 0;
+        long finalSeq = initialCursor;
 
-        while (true)
+        LastPullSpilledToDisk = false;
+        LastPullSpillPath = null;
+
+        using var stage = new PullStageStore(PullStageSpillThreshold);
+        try
         {
-            var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_pull", new { p_since_seq = pageCursor, p_limit = 500 }, ct);
-            var nextSeq = res.GetProperty("nextSeq").GetInt64();
-            var hasMore = res.GetProperty("hasMore").GetBoolean();
-            var changes = res.GetProperty("changes");
-
-            var effectiveSeq = Math.Max(pageCursor, nextSeq);
-            var (pageCount, pageMinSkippedSeq) = ApplyChanges(changes, effectiveSeq, initialCursor, overallMinSkippedSeq);
-            total += pageCount;
-            if (pageMinSkippedSeq.HasValue)
+            while (true)
             {
-                overallMinSkippedSeq = overallMinSkippedSeq.HasValue
-                    ? Math.Min(overallMinSkippedSeq.Value, pageMinSkippedSeq.Value)
-                    : pageMinSkippedSeq.Value;
+                ct.ThrowIfCancellationRequested();
+                var res = await PostRpcAsync(endpoint, tokenProvider, allowRetryOn401, "rpc/sync_pull", new { p_since_seq = pageCursor, p_limit = 500 }, ct);
+                var nextSeq = res.GetProperty("nextSeq").GetInt64();
+                var hasMore = res.GetProperty("hasMore").GetBoolean();
+                var changes = res.GetProperty("changes");
+
+                stage.StagePage(changes);
+                finalSeq = Math.Max(finalSeq, nextSeq);
+
+                if (nextSeq <= pageCursor) break;
+                pageCursor = nextSeq;
+                if (!hasMore) break;
             }
 
-            persistedSeq = overallMinSkippedSeq.HasValue
-                ? Math.Max(initialCursor, overallMinSkippedSeq.Value - 1)
-                : Math.Max(initialCursor, effectiveSeq);
-
-            if (nextSeq <= pageCursor) break;
-            pageCursor = nextSeq;
-            if (!hasMore) break;
+            ct.ThrowIfCancellationRequested();
+            return ApplyStagedChanges(stage, finalSeq, initialCursor);
         }
-        return (total, persistedSeq);
+        finally
+        {
+            LastPullSpilledToDisk = stage.HasSpilledToDisk;
+            LastPullSpillPath = stage.SpillFilePath;
+        }
     }
 
-    private (int count, long? minSkippedSeq) ApplyChanges(JsonElement changes, long nextSeq, long initialCursor, long? priorMinSkippedSeq)
+    private (int count, long persistedSeq) ApplyStagedChanges(PullStageStore stage, long finalSeq, long initialCursor)
     {
         int count = 0;
-        long? minSkippedSeq = priorMinSkippedSeq;
-        var dirtyFts = new HashSet<string>();
+        long? minSkippedSeq = null;
+        var dirtyFts = new HashSet<string>(StringComparer.Ordinal);
 
+        // Keep local attachment file presence checks outside the DB write lock so disk I/O does not block database access.
         var attachmentExistsByRelPath = new Dictionary<string, bool>(StringComparer.Ordinal);
-        foreach (var att in changes.GetProperty("attachments").EnumerateArray())
+        foreach (var rel in stage.GetNonDeletedAttachmentRelPaths())
         {
-            if (IsDeleted(att)) continue;
-            var rel = Str(att, "rel_path") ?? "";
-            if (string.IsNullOrEmpty(rel) || attachmentExistsByRelPath.ContainsKey(rel)) continue;
+            if (attachmentExistsByRelPath.ContainsKey(rel)) continue;
             var existsLocally = false;
             try { existsLocally = File.Exists(_db.ResolveSafePath(rel)); } catch { }
             attachmentExistsByRelPath[rel] = existsLocally;
@@ -142,41 +148,26 @@ public sealed class PostgresSyncClient : IDisposable
             }
         }
 
+        long safeSeq;
         lock (_db.SyncRoot)
         {
             using var tx = _db.Connection.BeginTransaction();
             Exec(tx, "PRAGMA defer_foreign_keys = ON;");
 
-            var collectionUpserts = new List<JsonElement>();
-            var collectionDeletes = new List<JsonElement>();
-            foreach (var col in changes.GetProperty("collections").EnumerateArray())
+            // 1. Upserts in parent-first dependency order:
+            //    collections (parents before children) -> items (+ memberships/tags) -> attachments -> notes -> annotations
+            stage.ForEachCollectionUpsertParentFirst(col =>
             {
                 count++;
-                if (IsDeleted(col)) collectionDeletes.Add(col);
-                else collectionUpserts.Add(col);
-            }
-
-            foreach (var col in OrderCollectionsParentFirst(collectionUpserts))
-            {
                 var key = col.GetProperty("zotero_key").GetString()!;
                 var affected = ApplyCollectionRow(tx, col, forceOverwrite: false);
                 if (affected == 0 && IsRowGuarded(tx, "collections", key))
                 {
                     RecordSkipped(ref minSkippedSeq, col);
                 }
-            }
+            });
 
-            foreach (var col in collectionDeletes)
-            {
-                var key = col.GetProperty("zotero_key").GetString()!;
-                var affected = ApplyCollectionRow(tx, col, forceOverwrite: false);
-                if (affected == 0 && IsRowGuarded(tx, "collections", key))
-                {
-                    RecordSkipped(ref minSkippedSeq, col);
-                }
-            }
-
-            foreach (var item in changes.GetProperty("items").EnumerateArray())
+            stage.ForEachEntity("items", isDeleted: false, item =>
             {
                 count++;
                 var key = item.GetProperty("zotero_key").GetString()!;
@@ -185,9 +176,9 @@ public sealed class PostgresSyncClient : IDisposable
                 {
                     RecordSkipped(ref minSkippedSeq, item);
                 }
-            }
+            });
 
-            foreach (var att in changes.GetProperty("attachments").EnumerateArray())
+            stage.ForEachEntity("attachments", isDeleted: false, att =>
             {
                 count++;
                 var key = att.GetProperty("zotero_key").GetString()!;
@@ -196,9 +187,9 @@ public sealed class PostgresSyncClient : IDisposable
                 {
                     RecordSkipped(ref minSkippedSeq, att);
                 }
-            }
+            });
 
-            foreach (var note in changes.GetProperty("notes").EnumerateArray())
+            stage.ForEachEntity("notes", isDeleted: false, note =>
             {
                 count++;
                 var key = note.GetProperty("zotero_key").GetString()!;
@@ -207,9 +198,9 @@ public sealed class PostgresSyncClient : IDisposable
                 {
                     RecordSkipped(ref minSkippedSeq, note);
                 }
-            }
+            });
 
-            foreach (var ann in changes.GetProperty("annotations").EnumerateArray())
+            stage.ForEachEntity("annotations", isDeleted: false, ann =>
             {
                 count++;
                 var key = ann.GetProperty("zotero_key").GetString()!;
@@ -218,13 +209,69 @@ public sealed class PostgresSyncClient : IDisposable
                 {
                     RecordSkipped(ref minSkippedSeq, ann);
                 }
-            }
+            });
+
+            // 2. Deletes in reverse dependency order (children before parents)
+            stage.ForEachEntity("annotations", isDeleted: true, ann =>
+            {
+                count++;
+                var key = ann.GetProperty("zotero_key").GetString()!;
+                var affected = ApplyAnnotationRow(tx, ann, forceOverwrite: false, dirtyFts);
+                if (affected == 0 && IsRowGuarded(tx, "annotations", key))
+                {
+                    RecordSkipped(ref minSkippedSeq, ann);
+                }
+            });
+
+            stage.ForEachEntity("notes", isDeleted: true, note =>
+            {
+                count++;
+                var key = note.GetProperty("zotero_key").GetString()!;
+                var affected = ApplyNoteRow(tx, note, forceOverwrite: false, dirtyFts);
+                if (affected == 0 && IsRowGuarded(tx, "notes", key))
+                {
+                    RecordSkipped(ref minSkippedSeq, note);
+                }
+            });
+
+            stage.ForEachEntity("attachments", isDeleted: true, att =>
+            {
+                count++;
+                var key = att.GetProperty("zotero_key").GetString()!;
+                var affected = ApplyAttachmentRow(_db, tx, att, forceOverwrite: false, attachmentExistsByRelPath);
+                if (affected == 0 && IsRowGuarded(tx, "attachments", key))
+                {
+                    RecordSkipped(ref minSkippedSeq, att);
+                }
+            });
+
+            stage.ForEachEntity("items", isDeleted: true, item =>
+            {
+                count++;
+                var key = item.GetProperty("zotero_key").GetString()!;
+                var affected = ApplyItemRow(tx, item, forceOverwrite: false, dirtyFts);
+                if (affected == 0 && IsRowGuarded(tx, "items", key))
+                {
+                    RecordSkipped(ref minSkippedSeq, item);
+                }
+            });
+
+            stage.ForEachEntity("collections", isDeleted: true, col =>
+            {
+                count++;
+                var key = col.GetProperty("zotero_key").GetString()!;
+                var affected = ApplyCollectionRow(tx, col, forceOverwrite: false);
+                if (affected == 0 && IsRowGuarded(tx, "collections", key))
+                {
+                    RecordSkipped(ref minSkippedSeq, col);
+                }
+            });
 
             _db.RefreshFtsItems(tx, dirtyFts);
 
-            var safeSeq = minSkippedSeq.HasValue
+            safeSeq = minSkippedSeq.HasValue
                 ? Math.Max(initialCursor, minSkippedSeq.Value - 1)
-                : Math.Max(initialCursor, nextSeq);
+                : Math.Max(initialCursor, finalSeq);
 
             Exec(tx, @"
 INSERT INTO sync_state (key, value, updated_at) VALUES ('pg_last_seq', $v, $t)
@@ -233,46 +280,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 
             tx.Commit();
         }
-        return (count, minSkippedSeq);
-    }
-
-    private static List<JsonElement> OrderCollectionsParentFirst(List<JsonElement> upserts)
-    {
-        if (upserts.Count <= 1) return upserts;
-
-        var byKey = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var col in upserts)
-        {
-            var key = col.GetProperty("zotero_key").GetString();
-            if (!string.IsNullOrEmpty(key)) byKey[key] = col;
-        }
-
-        var ordered = new List<JsonElement>(upserts.Count);
-        var visited = new HashSet<string>(StringComparer.Ordinal);
-        var visiting = new HashSet<string>(StringComparer.Ordinal);
-
-        void Visit(string key)
-        {
-            if (visited.Contains(key) || visiting.Contains(key)) return;
-            if (!byKey.TryGetValue(key, out var col)) return;
-            visiting.Add(key);
-            var parentKey = Str(col, "parent_key");
-            if (!string.IsNullOrEmpty(parentKey) && byKey.ContainsKey(parentKey))
-            {
-                Visit(parentKey);
-            }
-            visiting.Remove(key);
-            visited.Add(key);
-            ordered.Add(col);
-        }
-
-        foreach (var col in upserts)
-        {
-            var key = col.GetProperty("zotero_key").GetString();
-            if (!string.IsNullOrEmpty(key)) Visit(key);
-        }
-
-        return ordered;
+        return (count, safeSeq);
     }
 
     internal static bool ApplyServerRow(VaultDatabase db, SqliteTransaction tx, string singularEntityType, JsonElement serverRow, HashSet<string> dirtyFts)

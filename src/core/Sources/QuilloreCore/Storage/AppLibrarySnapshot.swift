@@ -290,7 +290,7 @@ extension LibraryStore {
         for row in try Row.fetchAll(
             db,
             sql: """
-            SELECT parent_item_key, zotero_key, title, markdown, updated_at
+            SELECT parent_item_key, zotero_key, title, COALESCE(substr(markdown, 1, 1024), '') AS markdown_prefix, updated_at
             FROM notes
             ORDER BY parent_item_key, updated_at, zotero_key
             """
@@ -298,12 +298,12 @@ extension LibraryStore {
             let parent: String = row["parent_item_key"]
             let updated: Int64 = row["updated_at"]
             let storedTitle: String? = row["title"]
-            let markdown: String = row["markdown"]
+            let markdownPrefix: String = row["markdown_prefix"]
             notes[parent, default: []].append(AppNote(
                 key: row["zotero_key"],
                 title: nonEmpty(storedTitle) ?? "笔记",
                 markdown: nil,
-                preview: notePreviewSnippet(markdown),
+                preview: notePreviewSnippet(markdownPrefix),
                 updatedAt: isoDate(updated)
             ))
         }
@@ -507,7 +507,7 @@ extension LibraryStore {
         for row in try Row.fetchAll(
             db,
             sql: """
-            SELECT parent_item_key, zotero_key, title, markdown, updated_at
+            SELECT parent_item_key, zotero_key, title, COALESCE(substr(markdown, 1, 1024), '') AS markdown_prefix, updated_at
             FROM notes
             WHERE parent_item_key IN (\(placeholders))
             ORDER BY parent_item_key, updated_at, zotero_key
@@ -517,12 +517,12 @@ extension LibraryStore {
             let parent: String = row["parent_item_key"]
             let updated: Int64 = row["updated_at"]
             let storedTitle: String? = row["title"]
-            let markdown: String = row["markdown"]
+            let markdownPrefix: String = row["markdown_prefix"]
             notes[parent, default: []].append(AppNote(
                 key: row["zotero_key"],
                 title: nonEmpty(storedTitle) ?? "笔记",
                 markdown: nil,
-                preview: notePreviewSnippet(markdown),
+                preview: notePreviewSnippet(markdownPrefix),
                 updatedAt: isoDate(updated)
             ))
         }

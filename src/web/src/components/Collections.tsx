@@ -30,6 +30,7 @@ import {
   trashedCount,
 } from "../library"
 import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
+import { refreshLibrary } from "../load-library"
 import { AnchoredPopover } from "./AnchoredPopover"
 import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { DisclosureButton, FilterChip } from "./AriaPrimitives"
@@ -175,6 +176,25 @@ export function SyncStatusBlock({
 }) {
   const status = syncStatus.value
   const prevStatusRef = useRef<SyncStatus | null>(null)
+  const [retrying, setRetrying] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const handleRetry = async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      await refreshLibrary()
+    } finally {
+      if (mountedRef.current) setRetrying(false)
+    }
+  }
 
   useEffect(() => {
     const prev = prevStatusRef.current
@@ -229,7 +249,17 @@ export function SyncStatusBlock({
       <span className={dot} aria-hidden="true" />
       <span className="sync-copy">
         <span className="sync-title">{title}</span>
-        <span className="sync-sub">{librarySub}</span>
+        <span className="sync-sub" title={librarySub}>{librarySub}</span>
+        {phase === "error" || libraryError.value ? (
+          <button
+            type="button"
+            className="sync-link"
+            disabled={retrying}
+            onClick={() => void handleRetry()}
+          >
+            {retrying ? t("retrying") : t("retry")}
+          </button>
+        ) : null}
         <span className="sync-sub">{pending ? `${when} · ${pending}` : when}</span>
         {status.conflicts > 0 ? (
           <button

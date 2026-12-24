@@ -1,5 +1,6 @@
-import { dismissEditToast, editToast, pauseEditToast, resumeEditToast } from "../edit-state"
+import { dismissEditToast, editToast, pauseEditToast, resumeEditToast, triggerEditToastUndo } from "../edit-state"
 import { t } from "../i18n"
+import { formatShortcut } from "../lib/platform"
 import { CloseIcon, UndoIcon } from "./Icons"
 import "./editing.css"
 
@@ -44,15 +45,18 @@ export function EditToast() {
       {toast.undo ? (
         <button
           type="button"
-          className="text-btn"
+          className="text-btn edit-toast-undo"
+          aria-keyshortcuts="Control+Z Meta+Z"
+          title={t("undoShortcut")}
           onClick={() => {
-            const undo = toast.undo
-            dismissEditToast()
-            undo?.()
+            triggerEditToastUndo()
           }}
         >
           <UndoIcon size={13} />
-          {t("undo")}
+          <span>{t("undo")}</span>
+          <kbd className="edit-toast-kbd" aria-hidden="true">
+            {formatShortcut(["mod", "Z"])}
+          </kbd>
         </button>
       ) : null}
       <button

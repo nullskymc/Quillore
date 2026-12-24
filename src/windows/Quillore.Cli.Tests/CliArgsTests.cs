@@ -97,7 +97,6 @@ public sealed class CliArgsTests
     [InlineData("no-sync")]
     [InlineData("no-index")]
     [InlineData("local-only")]
-    [InlineData("new-window")]
     public void Parse_RemovedNoOpFlags_AreNotTreatedAsKnownFlags(string flag)
     {
         var args = CliArgs.Parse(new[] { "list", $"--{flag}", "value" });
@@ -147,5 +146,15 @@ public sealed class CliArgsTests
         var unknownFlagArgs = CliArgs.Parse(new[] { "sync", "--bogus-flag" });
         Assert.Throws<ArgumentException>(() =>
             unknownFlagArgs.ValidateAllowedArgs(new[] { "json" }, new[] { "vault" }));
+    }
+
+    [Fact]
+    public void Parse_OpenNewWindowFlag_IsKnownFlagAndDoesNotConsumePositional()
+    {
+        var args = CliArgs.Parse(new[] { "open", "--new-window", "ITEM1234", "--page", "12" });
+
+        Assert.True(args.HasFlag("new-window"));
+        Assert.Equal(new[] { "open", "ITEM1234" }, args.Positionals);
+        Assert.Equal(12, args.GetInt("page"));
     }
 }

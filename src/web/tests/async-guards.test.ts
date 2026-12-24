@@ -68,10 +68,42 @@ class MiniElement extends MiniNode {
   nodeName: string
   namespaceURI = "http://www.w3.org/1999/xhtml"
   onclick: unknown = null
+  disabled = false
+  scrollTop = 0
   attributes = new Map<string, string>()
-  style: Record<string, string> = {}
+  style: Record<string, unknown> = {
+    setProperty(name: string, value: string) {
+      this[name] = value
+    },
+    removeProperty(name: string) {
+      delete this[name]
+    },
+  }
   dataset: Record<string, string> = {}
   private listeners = new Map<string, Set<(event: unknown) => void>>()
+
+  get classList() {
+    return {
+      contains: (name: string) => this.className.split(/\s+/).includes(name),
+      add: (...names: string[]) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean))
+        for (const n of names) set.add(n)
+        this.className = [...set].join(" ")
+      },
+      remove: (...names: string[]) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean))
+        for (const n of names) set.delete(n)
+        this.className = [...set].join(" ")
+      },
+      toggle: (name: string, force?: boolean) => {
+        const has = this.className.split(/\s+/).includes(name)
+        const next = force === undefined ? !has : force
+        if (next) this.classList.add(name)
+        else this.classList.remove(name)
+        return next
+      },
+    }
+  }
 
   constructor(tagName: string) {
     super(1)
@@ -237,14 +269,24 @@ if (typeof (globalThis as Record<string, unknown>).requestAnimationFrame === "un
 
 const { MockTransport, setBridgeTransport } = await import("../src/lib/transport.ts")
 const { annotations, loadAnnotations } = await import("../src/annotations-state.ts")
-const { collectionsSignal, itemsSignal, libraryError, libraryPhase, vaultName } = await import("../src/library-data.ts")
+const { collectionsSignal, itemsSignal, libraryError, libraryPhase, parseItem, vaultName } = await import("../src/library-data.ts")
 const { applyLibraryDelta, refreshLibrary } = await import("../src/load-library.ts")
 const { languagePref, t } = await import("../src/i18n.ts")
-const { companionOpen, companionTab, deskInspectorTab, syncStatus } = await import("../src/state.ts")
+const {
+  companionOpen,
+  companionTab,
+  deskFilterText,
+  deskInspectorTab,
+  deskYearFilter,
+  selectedCollectionKey,
+  selectedTags,
+  syncStatus,
+} = await import("../src/state.ts")
 const { SyncStatusBlock } = await import("../src/components/Collections.tsx")
 const { resolveBootGate } = await import("../src/app.tsx")
 const { CompanionPane } = await import("../src/components/CompanionPane.tsx")
 const { DeskInspector } = await import("../src/components/DeskInspector.tsx")
+const { TopicDesk } = await import("../src/components/TopicDesk.tsx")
 const { executeCreateHighlight } = await import("../src/components/PdfJsStage.tsx")
 
 languagePref.value = "en"
@@ -502,7 +544,187 @@ test("SyncStatusBlock renders transient error label instead of sampleData/librar
   assert.equal(dots.length, 1)
   assert.ok(dots[0].className.includes("bad"))
 
+  const errorSub = container.querySelectorAll(
+    (el) => el.className.includes("sync-sub") && el.getAttribute("title") === "Snapshot timed out",
+  )
+  assert.equal(errorSub.length, 1)
+
   render(null, container as unknown as Element)
+})
+
+test("SyncStatusBlock Retry button calls refreshLibrary, disables while pending, and clears error on recovery", async () => {
+  const transport = new MockTransport()
+  const pendingIds: number[] = []
+  transport.onRequest = (req) => {
+    if (req.method === "library.snapshot") {
+      pendingIds.push(req.id)
+    }
+  }
+  setBridgeTransport(transport)
+
+  const container = miniDocument.createElement("div")
+  vaultName.value = "MyVault"
+  libraryPhase.value = "error"
+  libraryError.value = "Bridge snapshot failed"
+  syncStatus.value = { state: "idle", pending: 0, conflicts: 0, lastSyncedAt: Date.now() }
+
+  try {
+    render(h(SyncStatusBlock, { phase: "error", count: 0, version: null }), container as unknown as Element)
+    const retryButtons = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.className.includes("sync-link") && el.textContent === t("retry"),
+    )
+    assert.equal(retryButtons.length, 1)
+    assert.equal(retryButtons[0].disabled, false)
+
+    retryButtons[0].click()
+    await flushMicrotasks()
+    assert.equal(pendingIds.length, 1)
+    assert.equal(retryButtons[0].disabled, true)
+    assert.equal(retryButtons[0].textContent, t("retrying"))
+
+    transport.respond(pendingIds[0], {
+      vaultRoot: "/Users/test/MyVault",
+      collections: [],
+      items: [makeRawItem({ key: "ITEM-REC1", title: "Recovered Paper" })],
+    })
+    await flushMicrotasks()
+
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(libraryError.value, null)
+
+    render(h(SyncStatusBlock, { phase: libraryPhase.value, count: itemsSignal.value.length, version: null }), container as unknown as Element)
+    const retryAfter = container.querySelectorAll(
+      (el) => el.tagName === "BUTTON" && el.className.includes("sync-link"),
+    )
+    assert.equal(retryAfter.length, 0)
+  } finally {
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("TopicDesk in error phase with zero items renders role=alert with libraryError and Retry calls library.snapshot", async () => {
+  const transport = new MockTransport()
+  const pendingIds: number[] = []
+  transport.onRequest = (req) => {
+    if (req.method === "library.snapshot") {
+      pendingIds.push(req.id)
+    }
+  }
+  setBridgeTransport(transport)
+
+  const container = miniDocument.createElement("div")
+  collectionsSignal.value = []
+  itemsSignal.value = []
+  selectedCollectionKey.value = "all"
+  selectedTags.value = []
+  deskFilterText.value = ""
+  deskYearFilter.value = null
+  libraryPhase.value = "error"
+  libraryError.value = "SQLite database is locked"
+
+  try {
+    render(h(TopicDesk, {}), container as unknown as Element)
+    await flushMicrotasks()
+
+    const alerts = container.querySelectorAll((el) => el.getAttribute("role") === "alert")
+    assert.equal(alerts.length, 1)
+    assert.ok(alerts[0].className.includes("desk-empty-error"))
+    assert.ok(alerts[0].textContent.includes(t("libraryLoadFailed")))
+    assert.ok(alerts[0].textContent.includes("SQLite database is locked"))
+    assert.ok(!container.textContent.includes(t("noMatchingItems")))
+
+    const retryButtons = alerts[0].querySelectorAll((el) => el.tagName === "BUTTON")
+    assert.equal(retryButtons.length, 1)
+    assert.equal(retryButtons[0].textContent, t("retry"))
+    assert.equal(retryButtons[0].disabled, false)
+
+    retryButtons[0].click()
+    await flushMicrotasks()
+    assert.equal(pendingIds.length, 1)
+    assert.equal(retryButtons[0].disabled, true)
+    assert.equal(retryButtons[0].textContent, t("retrying"))
+
+    transport.respond(pendingIds[0], {
+      vaultRoot: "/Users/test/MyVault",
+      collections: [],
+      items: [makeRawItem({ key: "ITEM-OK1", title: "Loaded After Retry" })],
+    })
+    await flushMicrotasks()
+
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(libraryError.value, null)
+    const alertsAfter = container.querySelectorAll((el) => el.getAttribute("role") === "alert")
+    assert.equal(alertsAfter.length, 0)
+    assert.ok(container.textContent.includes("Loaded After Retry"))
+  } finally {
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("TopicDesk in error phase with preserved items renders non-blocking alert banner while keeping papers and filter empty state", async () => {
+  const transport = new MockTransport()
+  const pendingIds: number[] = []
+  transport.onRequest = (req) => {
+    if (req.method === "library.snapshot") {
+      pendingIds.push(req.id)
+    }
+  }
+  setBridgeTransport(transport)
+
+  const container = miniDocument.createElement("div")
+  collectionsSignal.value = []
+  const cachedItem = parseItem(makeRawItem({ key: "ITEM-CACHED1", title: "Cached Paper Title", tags: ["systems"] }))
+  assert.ok(cachedItem)
+  itemsSignal.value = [cachedItem]
+  selectedCollectionKey.value = "all"
+  selectedTags.value = []
+  deskFilterText.value = ""
+  deskYearFilter.value = null
+  libraryPhase.value = "error"
+  libraryError.value = "IPC request timed out"
+
+  try {
+    render(h(TopicDesk, {}), container as unknown as Element)
+    await flushMicrotasks()
+
+    const banners = container.querySelectorAll(
+      (el) => el.getAttribute("role") === "alert" && el.className.includes("desk-error-banner"),
+    )
+    assert.equal(banners.length, 1)
+    assert.ok(banners[0].textContent.includes(t("libraryLoadFailed")))
+    assert.ok(banners[0].textContent.includes("IPC request timed out"))
+    assert.ok(container.textContent.includes("Cached Paper Title"))
+
+    // Active tag filter producing zero filteredItems keeps the top error banner and shows normal empty filter state
+    selectedTags.value = ["nonexistent-tag"]
+    await flushMicrotasks()
+    const bannersFiltered = container.querySelectorAll(
+      (el) => el.getAttribute("role") === "alert" && el.className.includes("desk-error-banner"),
+    )
+    assert.equal(bannersFiltered.length, 1)
+    assert.ok(container.textContent.includes(t("noMatchingItems")))
+
+    const retryButtons = bannersFiltered[0].querySelectorAll((el) => el.tagName === "BUTTON")
+    assert.equal(retryButtons.length, 1)
+    retryButtons[0].click()
+    await flushMicrotasks()
+    assert.equal(pendingIds.length, 1)
+
+    transport.respond(pendingIds[0], {
+      vaultRoot: "/Users/test/MyVault",
+      collections: [],
+      items: [makeRawItem({ key: "ITEM-CACHED1", title: "Cached Paper Title" })],
+    })
+    await flushMicrotasks()
+    assert.equal(libraryPhase.value, "ready")
+    assert.equal(container.querySelectorAll((el) => el.getAttribute("role") === "alert").length, 0)
+  } finally {
+    selectedTags.value = []
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
 })
 
 test("CompanionPane applies applied.delta and ignores stale metadata preview responses after item switch", async () => {

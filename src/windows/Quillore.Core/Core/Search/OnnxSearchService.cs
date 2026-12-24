@@ -90,20 +90,45 @@ public sealed class OnnxSearchService : IDisposable
     private readonly Func<ModelStatusDto> _uninstallModel;
     private readonly TimeSpan _idleTimeout;
 
+    private readonly Queue<string> _pendingAttachmentKeys = new();
+    private readonly HashSet<string> _pendingAttachmentKeySet = new(StringComparer.Ordinal);
     private RefCountedEmbedder? _embedderHolder;
     private (string VaultRoot, long DataVersion, VectorMatrix Matrix)? _matrixCache;
     private Timer? _idleTimer;
     private CancellationTokenSource? _installCts;
     private CancellationTokenSource? _indexCts;
     private bool _isIndexing;
+    private bool _pendingFullLibraryIndex;
+    private VaultDatabase? _pendingDb;
+    private Action<IndexProgress>? _pendingOnProgress;
+    private IDisposable? _pendingVaultLease;
     private int _activeLeaseCount;
+    private long _lastActivityUtcTicks;
     private int _disposed;
+
+    private readonly record struct PendingIndexWork(
+        VaultDatabase Db,
+        string? SingleAttachmentKey,
+        Action<IndexProgress>? OnProgress,
+        IDisposable? VaultLease);
 
     public OnnxSearchService()
         : this(
             isInstalled: null,
             embedderFactory: null,
             idleTimeout: null,
+            indexLibraryAsync: null,
+            indexSingleAttachmentAsync: null,
+            installModelAsync: null,
+            uninstallModel: null)
+    {
+    }
+
+    public OnnxSearchService(TimeSpan idleTimeout)
+        : this(
+            isInstalled: null,
+            embedderFactory: null,
+            idleTimeout: idleTimeout > TimeSpan.Zero ? idleTimeout : DefaultIdleTimeout,
             indexLibraryAsync: null,
             indexSingleAttachmentAsync: null,
             installModelAsync: null,
@@ -147,6 +172,19 @@ public sealed class OnnxSearchService : IDisposable
 
     public IndexStats GetIndexStatus(VaultDatabase db) =>
         LibraryIndexer.GetStats(db, IsIndexing);
+
+    public (bool ModelLoaded, bool MatrixLoaded, int IdleSeconds) GetServerStatus()
+    {
+        bool modelLoaded = Volatile.Read(ref _embedderHolder) is not null;
+        bool matrixLoaded = _matrixCache.HasValue;
+        long lastTicks = Interlocked.Read(ref _lastActivityUtcTicks);
+        int idleSeconds = lastTicks == 0
+            ? 0
+            : Math.Max(0, (int)(DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc)).TotalSeconds);
+        return (modelLoaded, matrixLoaded, idleSeconds);
+    }
+
+    public Task UnloadAsync() => InvalidateEmbedderAsync();
 
     public async Task<SearchResponseDto> QueryAsync(
         VaultDatabase db,
@@ -301,6 +339,7 @@ public sealed class OnnxSearchService : IDisposable
 
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        IDisposable? supersededPendingLease = null;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_indexCtsLock)
         {
@@ -312,10 +351,13 @@ public sealed class OnnxSearchService : IDisposable
             var prev = _indexCts;
             _indexCts = cts;
             _isIndexing = true;
+            supersededPendingLease = ClearPendingWorkLocked();
             SafeCancel(prev);
         }
+        supersededPendingLease?.Dispose();
 
         bool gateAcquired = false;
+        bool completedNormally = false;
         try
         {
             await _indexGate.WaitAsync(cts.Token);
@@ -326,6 +368,7 @@ public sealed class OnnxSearchService : IDisposable
             StopIdleTimer();
             var summary = await _indexLibraryAsync(db, lease.Embedder, rebuild, onProgress, cts.Token);
             await InvalidateMatrixOnlyAsync();
+            completedNormally = true;
             return summary;
         }
         finally
@@ -334,16 +377,41 @@ public sealed class OnnxSearchService : IDisposable
             {
                 SafeReleaseSemaphore(_indexGate);
             }
+            PendingIndexWork? followUpWork = null;
+            CancellationTokenSource? followUpCts = null;
+            IDisposable? pendingLeaseToDispose = null;
             lock (_indexCtsLock)
             {
                 if (ReferenceEquals(_indexCts, cts))
                 {
-                    _indexCts = null;
-                    _isIndexing = false;
+                    if (completedNormally
+                        && Volatile.Read(ref _disposed) == 0
+                        && !cts.IsCancellationRequested
+                        && TryDequeuePendingWorkLocked(out var nextDb, out var nextKey, out var nextOnProgress, out var nextLease))
+                    {
+                        followUpCts = new CancellationTokenSource();
+                        _indexCts = followUpCts;
+                        _isIndexing = true;
+                        followUpWork = new PendingIndexWork(nextDb, nextKey, nextOnProgress, nextLease);
+                    }
+                    else
+                    {
+                        _indexCts = null;
+                        _isIndexing = false;
+                        pendingLeaseToDispose = ClearPendingWorkLocked();
+                    }
                 }
             }
             cts.Dispose();
-            TouchIdleTimer();
+            pendingLeaseToDispose?.Dispose();
+            if (followUpWork is { } work && followUpCts is not null)
+            {
+                StartBackgroundWorkerTask(followUpCts, work.Db, work.SingleAttachmentKey, work.OnProgress, work.VaultLease);
+            }
+            else
+            {
+                TouchIdleTimer();
+            }
         }
     }
 
@@ -359,22 +427,48 @@ public sealed class OnnxSearchService : IDisposable
             return;
         }
 
-        CancellationTokenSource cts;
+        CancellationTokenSource? cts = null;
+        IDisposable? leaseToDispose = null;
         lock (_indexCtsLock)
         {
-            if (Volatile.Read(ref _disposed) != 0 || _isIndexing)
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                vaultLease?.Dispose();
-                return;
+                leaseToDispose = vaultLease;
             }
-            cts = new CancellationTokenSource();
-            _indexCts = cts;
-            _isIndexing = true;
+            else if (_isIndexing)
+            {
+                leaseToDispose = EnqueuePendingWorkLocked(db, singleAttachmentKey, onProgress, vaultLease);
+            }
+            else
+            {
+                cts = new CancellationTokenSource();
+                _indexCts = cts;
+                _isIndexing = true;
+            }
         }
 
+        leaseToDispose?.Dispose();
+        if (cts is not null)
+        {
+            StartBackgroundWorkerTask(cts, db, singleAttachmentKey, onProgress, vaultLease);
+        }
+    }
+
+    private void StartBackgroundWorkerTask(
+        CancellationTokenSource cts,
+        VaultDatabase initialDb,
+        string? initialSingleAttachmentKey,
+        Action<IndexProgress>? initialOnProgress,
+        IDisposable? initialVaultLease)
+    {
         _ = Task.Run(async () =>
         {
             bool gateAcquired = false;
+            bool completedNormally = false;
+            var currentDb = initialDb;
+            var currentKey = initialSingleAttachmentKey;
+            var currentOnProgress = initialOnProgress;
+            var activeLease = initialVaultLease;
             try
             {
                 await _indexGate.WaitAsync(cts.Token);
@@ -383,15 +477,66 @@ public sealed class OnnxSearchService : IDisposable
 
                 using var lease = await EnsureEmbedderAsync(cts.Token);
                 StopIdleTimer();
-                if (!string.IsNullOrEmpty(singleAttachmentKey))
+
+                while (true)
                 {
-                    await _indexSingleAttachmentAsync(db, lease.Embedder, singleAttachmentKey, onProgress, cts.Token);
+                    cts.Token.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref _disposed) != 0) break;
+
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(currentKey))
+                        {
+                            await _indexSingleAttachmentAsync(currentDb, lease.Embedder, currentKey, currentOnProgress, cts.Token);
+                        }
+                        else
+                        {
+                            await _indexLibraryAsync(currentDb, lease.Embedder, false, currentOnProgress, cts.Token);
+                        }
+                        await InvalidateMatrixOnlyAsync();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Background indexing is best-effort; continue draining queued items.
+                    }
+
+                    IDisposable? leaseToDispose = null;
+                    bool hasNext = false;
+                    lock (_indexCtsLock)
+                    {
+                        if (Volatile.Read(ref _disposed) == 0
+                            && !cts.IsCancellationRequested
+                            && ReferenceEquals(_indexCts, cts)
+                            && TryDequeuePendingWorkLocked(out var nextDb, out var nextKey, out var nextOnProgress, out var nextLease))
+                        {
+                            hasNext = true;
+                            bool sameDb = ReferenceEquals(currentDb, nextDb);
+                            currentDb = nextDb;
+                            currentKey = nextKey;
+                            currentOnProgress = nextOnProgress;
+                            if (!sameDb || nextLease is not null)
+                            {
+                                leaseToDispose = activeLease;
+                                activeLease = nextLease;
+                            }
+                        }
+                    }
+
+                    leaseToDispose?.Dispose();
+                    if (!hasNext)
+                    {
+                        completedNormally = true;
+                        break;
+                    }
                 }
-                else
-                {
-                    await _indexLibraryAsync(db, lease.Embedder, false, onProgress, cts.Token);
-                }
-                await InvalidateMatrixOnlyAsync();
             }
             catch
             {
@@ -403,27 +548,163 @@ public sealed class OnnxSearchService : IDisposable
                 {
                     SafeReleaseSemaphore(_indexGate);
                 }
+                PendingIndexWork? followUpWork = null;
+                CancellationTokenSource? followUpCts = null;
+                IDisposable? pendingLeaseToDispose = null;
                 lock (_indexCtsLock)
                 {
                     if (ReferenceEquals(_indexCts, cts))
                     {
-                        _indexCts = null;
-                        _isIndexing = false;
+                        if (completedNormally
+                            && Volatile.Read(ref _disposed) == 0
+                            && !cts.IsCancellationRequested
+                            && TryDequeuePendingWorkLocked(out var nextDb, out var nextKey, out var nextOnProgress, out var nextLease))
+                        {
+                            followUpCts = new CancellationTokenSource();
+                            _indexCts = followUpCts;
+                            _isIndexing = true;
+                            followUpWork = new PendingIndexWork(nextDb, nextKey, nextOnProgress, nextLease);
+                        }
+                        else
+                        {
+                            _indexCts = null;
+                            _isIndexing = false;
+                            pendingLeaseToDispose = ClearPendingWorkLocked();
+                        }
                     }
                 }
                 cts.Dispose();
-                vaultLease?.Dispose();
-                TouchIdleTimer();
+                activeLease?.Dispose();
+                pendingLeaseToDispose?.Dispose();
+                if (followUpWork is { } work && followUpCts is not null)
+                {
+                    StartBackgroundWorkerTask(followUpCts, work.Db, work.SingleAttachmentKey, work.OnProgress, work.VaultLease);
+                }
+                else
+                {
+                    TouchIdleTimer();
+                }
             }
         });
     }
 
+    private IDisposable? EnqueuePendingWorkLocked(
+        VaultDatabase db,
+        string? singleAttachmentKey,
+        Action<IndexProgress>? onProgress,
+        IDisposable? vaultLease)
+    {
+        IDisposable? leaseToDispose = null;
+        bool sameDb = ReferenceEquals(_pendingDb, db);
+        if (!sameDb)
+        {
+            leaseToDispose = _pendingVaultLease;
+            _pendingVaultLease = vaultLease;
+            _pendingDb = db;
+            _pendingOnProgress = onProgress;
+        }
+        else
+        {
+            if (vaultLease is not null)
+            {
+                leaseToDispose = _pendingVaultLease;
+                _pendingVaultLease = vaultLease;
+            }
+            if (onProgress is not null)
+            {
+                _pendingOnProgress = onProgress;
+            }
+        }
+
+        if (string.IsNullOrEmpty(singleAttachmentKey))
+        {
+            _pendingFullLibraryIndex = true;
+            _pendingAttachmentKeys.Clear();
+            _pendingAttachmentKeySet.Clear();
+        }
+        else if (!_pendingFullLibraryIndex && _pendingAttachmentKeySet.Add(singleAttachmentKey))
+        {
+            _pendingAttachmentKeys.Enqueue(singleAttachmentKey);
+        }
+
+        return leaseToDispose;
+    }
+
+    private bool TryDequeuePendingWorkLocked(
+        out VaultDatabase db,
+        out string? singleAttachmentKey,
+        out Action<IndexProgress>? onProgress,
+        out IDisposable? vaultLease)
+    {
+        if (_pendingDb is null)
+        {
+            db = null!;
+            singleAttachmentKey = null;
+            onProgress = null;
+            vaultLease = null;
+            return false;
+        }
+
+        if (_pendingFullLibraryIndex)
+        {
+            db = _pendingDb;
+            singleAttachmentKey = null;
+            onProgress = _pendingOnProgress;
+            vaultLease = _pendingVaultLease;
+            _pendingFullLibraryIndex = false;
+            _pendingAttachmentKeys.Clear();
+            _pendingAttachmentKeySet.Clear();
+            _pendingDb = null;
+            _pendingOnProgress = null;
+            _pendingVaultLease = null;
+            return true;
+        }
+
+        if (_pendingAttachmentKeys.Count > 0)
+        {
+            var key = _pendingAttachmentKeys.Dequeue();
+            _pendingAttachmentKeySet.Remove(key);
+            db = _pendingDb;
+            singleAttachmentKey = key;
+            onProgress = _pendingOnProgress;
+            vaultLease = _pendingVaultLease;
+            _pendingVaultLease = null;
+            if (_pendingAttachmentKeys.Count == 0)
+            {
+                _pendingDb = null;
+                _pendingOnProgress = null;
+            }
+            return true;
+        }
+
+        db = null!;
+        singleAttachmentKey = null;
+        onProgress = null;
+        vaultLease = null;
+        return false;
+    }
+
+    private IDisposable? ClearPendingWorkLocked()
+    {
+        _pendingAttachmentKeys.Clear();
+        _pendingAttachmentKeySet.Clear();
+        _pendingFullLibraryIndex = false;
+        _pendingDb = null;
+        _pendingOnProgress = null;
+        var lease = _pendingVaultLease;
+        _pendingVaultLease = null;
+        return lease;
+    }
+
     public void CancelIndexing()
     {
+        IDisposable? pendingLeaseToDispose;
         lock (_indexCtsLock)
         {
+            pendingLeaseToDispose = ClearPendingWorkLocked();
             SafeCancel(_indexCts);
         }
+        pendingLeaseToDispose?.Dispose();
     }
 
     public void InvalidateVault()
@@ -639,6 +920,7 @@ public sealed class OnnxSearchService : IDisposable
     private void TouchIdleTimer()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
+        Interlocked.Exchange(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
         lock (_indexCtsLock)
         {
             if (_isIndexing) return;
