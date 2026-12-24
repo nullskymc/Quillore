@@ -28,7 +28,7 @@ public actor AttachmentMaterializer {
             }
             return try await existing.task.value
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         if let local = try await cachedFile(library: library, key: attachmentKey) {
             return local
         }
@@ -64,7 +64,7 @@ public actor AttachmentMaterializer {
     }
 
     private func onDiskFile(_ key: String) -> URL? {
-        guard let library = try? LibraryStore(vaultRoot: vaultRoot),
+        guard let library = try? LibraryStore.shared(vaultRoot: vaultRoot),
               let row = try? AttachmentCatalog.fetch(library, key: key),
               let file = try? VaultLayout(root: vaultRoot).url(relativePath: row.relPath),
               FileManager.default.fileExists(atPath: file.storagePath),
@@ -105,7 +105,7 @@ public actor AttachmentMaterializer {
     }
 
     private func transfer(_ key: String, progress: ProgressFan) async throws -> URL {
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         if let local = try await cachedFile(library: library, key: key) {
             return local
         }
@@ -166,7 +166,7 @@ public actor AttachmentMaterializer {
             localMtime: downloaded.localMtime,
             now: now
         )
-        _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library)
+        _ = try VaultProjector(vaultRoot: vaultRoot).project(store: library, itemKeys: [row.parentItemKey])
         VaultChangeNotifier.shared.vaultDidChange()
         return destination
     }

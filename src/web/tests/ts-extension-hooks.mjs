@@ -7,8 +7,14 @@ export async function resolve(specifier, context, next) {
   if (specifier === "react" || specifier === "react-dom") {
     return next("preact/compat", context)
   }
+  if (specifier === "react/jsx-runtime") {
+    return next("preact/jsx-runtime", context)
+  }
   if (specifier.endsWith(".css")) {
     return { url: "data:text/javascript,export%20default%20%7B%7D", shortCircuit: true }
+  }
+  if (specifier.endsWith("?url")) {
+    return { url: "data:text/javascript,export%20default%20%22%22", shortCircuit: true }
   }
   try {
     return await next(specifier, context)

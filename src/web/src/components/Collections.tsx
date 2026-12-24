@@ -29,7 +29,8 @@ import {
   toggleIncludeSubcollections,
   trashedCount,
 } from "../library"
-import { libraryPhase, vaultName } from "../library-data"
+import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
+import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { DisclosureButton } from "./AriaPrimitives"
 import {
   accountStatus,
@@ -46,6 +47,7 @@ import {
 import type { Collection, GoogleDriveStatus, SyncStatus } from "../types"
 import { isIdentifierTag } from "../venue-tags"
 import { openContextMenu } from "./ContextMenu"
+import { usePopoverFocusRestore } from "./popover-focus"
 import {
   BookOpenIcon,
   BooksIcon,
@@ -113,35 +115,104 @@ function syncedLabel(at: number | null | undefined): string {
   return t("minutesAgo", minutes)
 }
 
-function SyncStatusBlock({
+export interface SyncAnnouncement {
+  message: string
+  politeness: AnnouncePoliteness
+}
+
+export function collectSyncAnnouncements(
+  prev: SyncStatus | null,
+  next: SyncStatus,
+): SyncAnnouncement[] {
+  if (!prev) return []
+
+  const announcements: SyncAnnouncement[] = []
+  const prevMessage = prev.message?.trim() ?? ""
+  const nextMessage = next.message?.trim() ?? ""
+
+  if (next.state === "error") {
+    if (prev.state !== "error" || prevMessage !== nextMessage) {
+      announcements.push({
+        message: nextMessage || t("syncFailed"),
+        politeness: "assertive",
+      })
+    }
+  } else if (next.state === "syncing" && prev.state !== "syncing") {
+    announcements.push({
+      message: t("syncing"),
+      politeness: "polite",
+    })
+  } else if (next.state === "offline" && prev.state !== "offline") {
+    announcements.push({
+      message: t("offline"),
+      politeness: "polite",
+    })
+  } else if (next.state === "idle" && prev.state === "syncing") {
+    announcements.push({
+      message: t("syncedJustNow"),
+      politeness: "polite",
+    })
+  }
+
+  if (next.conflicts > 0 && next.conflicts > prev.conflicts) {
+    announcements.push({
+      message: t("conflictCount", next.conflicts),
+      politeness: "polite",
+    })
+  }
+
+  return announcements
+}
+
+export function SyncStatusBlock({
   phase,
   count,
   version,
 }: {
-  phase: string
+  phase: LibraryPhase | string
   count: number
   version: string | null
 }) {
   const status = syncStatus.value
+  const prevStatusRef = useRef<SyncStatus | null>(null)
+
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = status
+    const announcements = collectSyncAnnouncements(prev, status)
+    const polite = announcements.filter((a) => a.politeness === "polite").map((a) => a.message)
+    const assertive = announcements.filter((a) => a.politeness === "assertive").map((a) => a.message)
+    if (polite.length > 0) announcePolite(polite.join(" · "))
+    if (assertive.length > 0) announceAssertive(assertive.join(" · "))
+  }, [status.state, status.message, status.conflicts])
   const dot =
     status.state === "syncing"
       ? "sync-dot syncing"
       : status.conflicts > 0
         ? "sync-dot conflict"
-        : status.state === "error"
+        : status.state === "error" || phase === "error"
           ? "sync-dot bad"
           : status.state === "idle"
             ? "sync-dot live"
             : "sync-dot"
-  const title = phase === "ready" ? vaultName.value || t("libraryDefaultName") : phase === "loading" ? t("loadingStatus") : t("sampleData")
+  const title =
+    phase === "ready"
+      ? vaultName.value || t("libraryDefaultName")
+      : phase === "loading"
+        ? t("loadingStatus")
+        : phase === "error"
+          ? vaultName.value || t("operationFailed")
+          : t("sampleData")
   const librarySub =
     phase === "ready"
       ? formatItemCount(count)
       : phase === "loading"
         ? t("libraryDefaultName")
-        : version
-          ? `Quillore ${version}`
-          : t("libraryNotConnected")
+        : phase === "error"
+          ? libraryError.value || t("operationFailed")
+          : version
+            ? `Quillore ${version}`
+            : t("libraryNotConnected")
   const pending = status.pending > 0 ? t("pendingPush", status.pending) : null
   const when =
     status.state === "syncing"
@@ -333,8 +404,10 @@ function SidebarTagPanel() {
   const [showIdTags, setShowIdTags] = useState(false)
   const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null)
   const panelRef = useRef<HTMLElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const { suppressNextRestore } = usePopoverFocusRestore({ open, triggerRef })
 
   const activeTags = selectedTags.value
   const scoped = tagsInScope(selectedCollectionKey.value)
@@ -367,9 +440,12 @@ function SidebarTagPanel() {
       setPopoverPos({ left, bottom })
     }
     updatePosition()
-    requestAnimationFrame(() => searchInputRef.current?.focus())
+    const focusFrame = requestAnimationFrame(() => searchInputRef.current?.focus())
     window.addEventListener("resize", updatePosition)
-    return () => window.removeEventListener("resize", updatePosition)
+    return () => {
+      cancelAnimationFrame(focusFrame)
+      window.removeEventListener("resize", updatePosition)
+    }
   }, [open])
 
   useEffect(() => {
@@ -379,6 +455,7 @@ function SidebarTagPanel() {
       if (!target) return
       if (panelRef.current?.contains(target) || popoverRef.current?.contains(target)) return
       if (target.closest(".ctx-menu")) return
+      suppressNextRestore()
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -394,7 +471,7 @@ function SidebarTagPanel() {
       window.removeEventListener("pointerdown", onPointerDown, true)
       window.removeEventListener("keydown", onKeyDown, true)
     }
-  }, [open])
+  }, [open, suppressNextRestore])
 
   if (combined.length === 0) return null
 
@@ -402,6 +479,7 @@ function SidebarTagPanel() {
     <section ref={panelRef} className="tag-panel" aria-label={t("tagFilterLabel")}>
       <div className="tag-panel-head">
         <button
+          ref={triggerRef}
           type="button"
           className={open ? "tag-panel-toggle active" : "tag-panel-toggle"}
           aria-expanded={open}
