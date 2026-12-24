@@ -138,4 +138,10 @@ test("initPlatformAttributes sets data-platform and preserves existing attribute
   initPlatformAttributes(preset, { platform: "Win32" })
   assert.equal(preset.dataset.platform, "linux")
   assert.equal(preset.dataset.nativeVibrancy, "true")
+
+  const overlayHost = fakeRoot({ titlebarOverlay: "true" })
+  initPlatformAttributes(overlayHost, { platform: "Win32" })
+  assert.equal(overlayHost.dataset.platform, "windows")
+  assert.equal(overlayHost.dataset.nativeVibrancy, "false")
+  assert.equal(overlayHost.dataset.titlebarOverlay, "true")
 })

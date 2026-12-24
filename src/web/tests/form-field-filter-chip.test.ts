@@ -310,6 +310,58 @@ test("FormField generates distinct IDs across multiple instances", () => {
   })
 })
 
+test("FormField required prop hides decorative asterisk and exposes required and aria-required", () => {
+  withMiniDocument((root) => {
+    render(
+      h("div", null, [
+        h(
+          FormField,
+          { label: "Optional field" },
+          (controlProps) => h("input", { ...controlProps, type: "text" }),
+        ),
+        h(
+          FormField,
+          { label: "Title", variant: "modal", required: true, hint: "Enter a title" },
+          (controlProps) => h("input", { ...controlProps, type: "text", className: "modal-input" }),
+        ),
+      ]),
+      root as unknown as Element,
+    )
+
+    const fields = root.children[0]!.children
+    assert.equal(fields.length, 2)
+
+    // Optional default settings field
+    const optionalField = fields[0]!
+    const optionalLabel = findAll(optionalField, (el) => el.localName === "label")[0]!
+    const optionalInput = findAll(optionalField, (el) => el.localName === "input")[0]!
+    assert.equal(optionalField.getAttribute("class"), "s-field")
+    assert.equal(optionalLabel.getAttribute("class"), "s-field-label")
+    assert.equal(findAll(optionalLabel, (el) => el.localName === "span").length, 0)
+    assert.equal(optionalInput.getAttribute("required"), null)
+    assert.equal(optionalInput.getAttribute("aria-required"), null)
+
+    // Required modal field
+    const modalField = fields[1]!
+    const modalLabel = findAll(modalField, (el) => el.localName === "label")[0]!
+    const modalInput = findAll(modalField, (el) => el.localName === "input")[0]!
+    const asterisk = findAll(modalLabel, (el) => el.localName === "span")[0]
+    const hint = findAll(modalField, (el) => el.getAttribute("class") === "modal-hint")[0]
+
+    assert.equal(modalField.getAttribute("class"), "modal-field")
+    assert.equal(modalLabel.getAttribute("class"), "modal-label")
+    assert.ok(asterisk, "Expected required asterisk span inside label")
+    assert.equal(asterisk.getAttribute("class"), "modal-label-req")
+    assert.equal(asterisk.getAttribute("aria-hidden"), "true")
+    assert.equal(asterisk.textContent, "*")
+    assert.equal(modalLabel.getAttribute("for"), modalInput.getAttribute("id"))
+    assert.notEqual(modalInput.getAttribute("required"), null)
+    assert.equal(modalInput.getAttribute("aria-required"), "true")
+    assert.ok(hint, "Expected modal-hint element")
+    assert.equal(modalInput.getAttribute("aria-describedby"), hint.getAttribute("id"))
+  })
+})
+
 test("ModalAlert forwards id alongside role='alert' for div and p variants", () => {
   withMiniDocument((root) => {
     render(

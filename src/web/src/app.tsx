@@ -7,6 +7,7 @@ import {
   setDeepLinkListener,
   setExternalFileDragListener,
   setIngestProgressListener,
+  setPdfExcerptToNoteListener,
   setPdfShortcutListener,
   vaultRevision,
 } from "./bridge"
@@ -27,7 +28,7 @@ import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoun
 import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { TopicDesk } from "./components/TopicDesk"
-import { anyEditModalOpen, openAddItemModal, trashItems } from "./edit-state"
+import { anyEditModalOpen, dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { scrollDeskToKey } from "./lib/desk-navigation"
@@ -50,6 +51,7 @@ import {
   deskDrawerOpen,
   deskOrderedKeyIndex,
   deskOrderedKeys,
+  enqueuePdfExcerpt,
   enterStudio,
   externalDragActive,
   flushPendingDeepLink,
@@ -201,7 +203,7 @@ function triggerShortcutKey(key: string): boolean {
   return false
 }
 
-function onKeyDown(event: KeyboardEvent): void {
+export function onKeyDown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   const mod = event.metaKey || event.ctrlKey
   if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
@@ -210,6 +212,21 @@ function onKeyDown(event: KeyboardEvent): void {
     return
   }
   if (settingsOpen.value || anyEditModalOpen()) return
+  if (
+    mod &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    event.key.toLowerCase() === "z" &&
+    !typingIn(event.target) &&
+    !commandPaletteOpen.value &&
+    !conflictsModalOpen.value &&
+    editToast.value?.undo
+  ) {
+    event.preventDefault()
+    triggerEditToastUndo()
+    return
+  }
   if (event.key === "Escape" && !event.isComposing && !typingIn(event.target) && !commandPaletteOpen.value && !conflictsModalOpen.value) {
     if (standaloneMode.value && companionDrawerMode.value && companionDrawerOpen.value) {
       event.preventDefault()
@@ -247,6 +264,11 @@ function onKeyDown(event: KeyboardEvent): void {
       return
     }
     if (!mod && !event.shiftKey && !event.altKey && !commandPaletteOpen.value && !conflictsModalOpen.value) {
+      if (event.defaultPrevented) return
+      const keyTarget = event.target as HTMLElement | null
+      if (keyTarget?.closest?.('[role="grid"]')) {
+        return
+      }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         const keys = deskOrderedKeys.value
         if (keys.length === 0) return
@@ -267,7 +289,8 @@ function onKeyDown(event: KeyboardEvent): void {
             const nextEl = document.querySelector<HTMLElement>(`[data-paper-key="${escapedKey}"]`)
             if (nextEl) {
               nextEl.scrollIntoView({ block: "nearest" })
-              nextEl.focus({ preventScroll: true })
+              const focusTarget = nextEl.querySelector<HTMLElement>('[data-grid-primary="true"], button') ?? nextEl
+              focusTarget.focus({ preventScroll: true })
             }
           }
         }
@@ -316,6 +339,18 @@ function onKeyDown(event: KeyboardEvent): void {
       return
     }
   }
+  if (
+    event.key === "Escape" &&
+    !event.isComposing &&
+    !typingIn(event.target) &&
+    !commandPaletteOpen.value &&
+    !conflictsModalOpen.value &&
+    editToast.value
+  ) {
+    event.preventDefault()
+    dismissEditToast()
+    return
+  }
   if (mod && !event.altKey && !event.shiftKey && triggerShortcutKey(event.key.toLowerCase())) {
     event.preventDefault()
     return
@@ -361,6 +396,9 @@ export function App() {
       if (!payload || typeof payload !== "object") return
       const key = (payload as { key?: unknown }).key
       if (typeof key === "string") triggerShortcutKey(key.toLowerCase())
+    })
+    setPdfExcerptToNoteListener((payload) => {
+      enqueuePdfExcerpt(payload)
     })
     setDeepLinkListener((payload) => {
       const parsed = parseDeepLinkPayload(payload)
@@ -420,6 +458,7 @@ export function App() {
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       setPdfShortcutListener(() => {})
+      setPdfExcerptToNoteListener(() => {})
       setDeepLinkListener(() => {})
       setIngestProgressListener(() => {})
       setExternalFileDragListener(() => {})

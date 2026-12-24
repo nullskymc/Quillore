@@ -31,7 +31,10 @@ internal static class Program
         string[] rawArgs,
         Action<string>? openUrlHandler = null,
         Func<VaultDatabase, OnnxSearchService, DoctorReportDto>? doctorRunner = null,
-        ICredentialStore? credentialStore = null)
+        ICredentialStore? credentialStore = null,
+        IPdfPageRasterizer? pdfRasterizer = null,
+        CancellationToken serveCancellationToken = default,
+        Action<int>? onServeStarted = null)
     {
         var args = CliArgs.Parse(rawArgs);
         bool json = args.HasFlag("json");
@@ -245,6 +248,12 @@ internal static class Program
                     Emit(json, quiet, result, JsonSerializer.Serialize(result, JsonOptions));
                     return 0;
                 }
+
+                case "render":
+                    return await HandleRenderAsync(args, json, quiet, pdfRasterizer);
+
+                case "serve":
+                    return await HandleServeAsync(args, quiet, credentialStore, serveCancellationToken, onServeStarted);
 
                 case "note":
                     return HandleNote(args, json, quiet);
@@ -794,35 +803,257 @@ internal static class Program
         }
     }
 
-    private static int HandleOpen(CliArgs args, bool json, bool quiet, Action<string>? openUrlHandler = null)
+    private static async Task<int> HandleRenderAsync(
+        CliArgs args,
+        bool json,
+        bool quiet,
+        IPdfPageRasterizer? pdfRasterizer = null)
     {
-        if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore open <id> [--page N] [--tab notes|read] [--note KEY] [--annotation KEY] [--url]");
-        var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
-        using var db = OpenVault(vaultRoot);
-        var itemKey = LibraryCliService.ResolveItemKey(db, args.Positionals[1]);
-        var url = LibraryCliService.MakeDeepLink(
-            itemKey,
-            args.GetInt("page"),
-            args.GetOption("tab"),
-            args.GetOption("note"),
-            args.GetOption("annotation"));
-
-        if (!args.HasFlag("url") && !json)
+        if (args.Positionals.Count < 2)
         {
-            if (openUrlHandler is not null)
+            throw new CliErrorException(2, "Usage: quillore render <id|pdfPath> --pages <spec> [--dpi 72-300] [--out <dir>] [--json] [--vault <path>] [--quiet]");
+        }
+
+        int dpi = args.GetInt("dpi") ?? PdfPageRenderer.DefaultDpi;
+        if (dpi < PdfPageRenderer.MinDpi || dpi > PdfPageRenderer.MaxDpi)
+        {
+            throw new CliErrorException(2, $"--dpi must be between {PdfPageRenderer.MinDpi} and {PdfPageRenderer.MaxDpi}");
+        }
+
+        var pages = PdfPageRenderer.ParsePageSelection(args.GetOption("pages"));
+        var (pdfPath, itemKey) = PdfPageRenderer.ResolveTargetPdf(
+            args.Positionals[1],
+            args.GetOption("vault"),
+            OpenVault);
+        var outputDir = PdfPageRenderer.ResolveOutputDirectory(args.GetOption("out"), pdfPath, itemKey);
+
+        var rasterizer = pdfRasterizer ?? WindowsPdfPageRasterizer.Instance;
+        var result = await rasterizer.RenderAsync(pdfPath, pages, dpi, outputDir);
+
+        if (json)
+        {
+            WriteJson(result);
+        }
+        else if (!quiet)
+        {
+            foreach (var rendered in result.pages)
             {
-                openUrlHandler(url);
-            }
-            else
-            {
-                try
-                {
-                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-                }
-                catch { }
+                Console.WriteLine($"p.{rendered.page}\t{rendered.width}x{rendered.height}\t{rendered.image_path}");
             }
         }
-        Emit(json, quiet, new { item_key = itemKey, url }, url);
+
+        return 0;
+    }
+
+    private static async Task<int> HandleServeAsync(
+        CliArgs args,
+        bool quiet,
+        ICredentialStore? credentialStore = null,
+        CancellationToken externalCancellation = default,
+        Action<int>? onServeStarted = null)
+    {
+        var host = args.GetOption("host") ?? RemoteSearchServer.DefaultHost;
+        int port = args.GetInt("port") ?? RemoteSearchServer.DefaultPort;
+        if (port < 0 || port > 65535)
+        {
+            throw new CliErrorException(2, $"--port must be between 0 and 65535 (got {port})");
+        }
+
+        int idleTimeout = args.GetInt("idle-timeout") ?? RemoteSearchServer.DefaultIdleTimeoutSeconds;
+        if (idleTimeout < 1)
+        {
+            throw new CliErrorException(2, "--idle-timeout must be >= 1");
+        }
+
+        var token = ResolveServeBearerToken(args.GetOption("token"), credentialStore);
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new CliErrorException(
+                2,
+                $"Bearer token is required (pass --token, set QUILLORE_REMOTE_TOKEN, or store {RemoteSearchServer.CredentialAccount} in credentials)");
+        }
+
+        var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+        using (OpenVault(vaultRoot)) { }
+
+        var config = new RemoteSearchServerConfiguration(
+            VaultRoot: vaultRoot,
+            BearerToken: token,
+            Host: host,
+            Port: port,
+            IdleTimeoutSeconds: idleTimeout,
+            Version: AppVersion);
+
+        await using var server = new RemoteSearchServer(config);
+        int boundPort = server.Start();
+        onServeStarted?.Invoke(boundPort);
+
+        if (!quiet)
+        {
+            Console.Error.WriteLine($"quillore serve listening on http://{host}:{boundPort} (idle-timeout: {idleTimeout}s)");
+        }
+
+        await WaitForTerminationAsync(externalCancellation);
+
+        if (!quiet)
+        {
+            Console.Error.WriteLine("shutting down quillore serve");
+        }
+
+        await server.StopAsync();
+        return 0;
+    }
+
+    private static string? ResolveServeBearerToken(string? explicitToken, ICredentialStore? credentialStore)
+    {
+        var explicitClean = explicitToken?.Trim();
+        if (!string.IsNullOrEmpty(explicitClean)) return explicitClean;
+
+        var envClean = Environment.GetEnvironmentVariable("QUILLORE_REMOTE_TOKEN")?.Trim();
+        if (!string.IsNullOrEmpty(envClean)) return envClean;
+
+        try
+        {
+            var creds = credentialStore ?? new DpapiCredentialStore();
+            var stored = creds.Get(RemoteSearchServer.CredentialService, RemoteSearchServer.CredentialAccount)?.Trim();
+            if (!string.IsNullOrEmpty(stored)) return stored;
+        }
+        catch
+        {
+            // Fall through to missing token error.
+        }
+
+        return null;
+    }
+
+    private static async Task WaitForTerminationAsync(CancellationToken externalCancellation)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
+        {
+            e.Cancel = true;
+            tcs.TrySetResult();
+        }
+
+        void OnProcessExit(object? sender, EventArgs e)
+        {
+            tcs.TrySetResult();
+        }
+
+        Console.CancelKeyPress += OnCancelKeyPress;
+        AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+        using var reg = externalCancellation.Register(() => tcs.TrySetResult());
+        try
+        {
+            if (externalCancellation.IsCancellationRequested)
+            {
+                tcs.TrySetResult();
+            }
+            await tcs.Task;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= OnCancelKeyPress;
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        }
+    }
+
+    private static int HandleOpen(CliArgs args, bool json, bool quiet, Action<string>? openUrlHandler = null)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliErrorException(2, "Usage: quillore open <id> [--page N] [--tab read|overview|notes|cite] [--note KEY] [--annotation KEY] [--new-window] [--url]");
+        }
+
+        int? page = args.GetInt("page");
+        if (page.HasValue && page.Value < 1)
+        {
+            throw new CliErrorException(2, "--page must be >= 1");
+        }
+
+        string? explicitTab = null;
+        if (args.GetOption("tab") is { } rawTab)
+        {
+            explicitTab = QuilloreDeepLink.NormalizeTab(rawTab);
+            if (explicitTab is null)
+            {
+                throw new CliErrorException(2, $"Invalid --tab '{rawTab}'. Expected: read, overview, notes, or cite.");
+            }
+        }
+
+        var note = args.GetOption("note");
+        var annotation = args.GetOption("annotation");
+        bool newWindow = args.HasFlag("new-window");
+
+        string? effectiveTab = explicitTab;
+        if (effectiveTab is null)
+        {
+            if (!string.IsNullOrWhiteSpace(note))
+            {
+                effectiveTab = "notes";
+            }
+            else if (page.HasValue || !string.IsNullOrWhiteSpace(annotation))
+            {
+                effectiveTab = "read";
+            }
+        }
+
+        var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+        using var db = OpenVault(vaultRoot);
+        var item = LibraryCliService.ShowItem(db, args.Positionals[1]);
+        var linkString = LibraryCliService.MakeDeepLink(
+            item.item_key,
+            page,
+            effectiveTab,
+            note,
+            annotation,
+            newWindow);
+
+        bool urlOnly = args.HasFlag("url");
+        bool shouldLaunch = !urlOnly && !json;
+        if (shouldLaunch)
+        {
+            try
+            {
+                if (openUrlHandler is not null)
+                {
+                    openUrlHandler(linkString);
+                }
+                else
+                {
+                    Process.Start(new ProcessStartInfo(linkString) { UseShellExecute = true });
+                }
+            }
+            catch (CliErrorException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new CliErrorException(1, $"Failed to open {linkString}: {ex.Message}", ex);
+            }
+        }
+
+        if (json)
+        {
+            WriteJson(new
+            {
+                cite_key = item.cite_key,
+                deep_link = linkString,
+                item_key = item.item_key,
+                launched = shouldLaunch,
+                new_window = newWindow,
+                page,
+                tab = effectiveTab,
+                title = item.title,
+            });
+        }
+        else if (!quiet || urlOnly)
+        {
+            Console.WriteLine(linkString);
+        }
+
         return 0;
     }
 
@@ -896,6 +1127,8 @@ Commands:
   list               List items (--col, --tag, --unfiled, --recent) or --tree
   show <id>          Show item metadata, attachments, collections, and tags
   read <id>          Read PDF pages (--pages 1-3, --outline, --notes, --annotations, --max-chars)
+  render <id>        Render PDF pages to PNG (--pages 4-5, --dpi 150, --out <dir>)
+  serve              Run authenticated HTTP/1.1 JSON-RPC 2.0 search server (--host, --port, --token, --idle-timeout)
   note <id>          get | set | append | create | delete
   annotate <id>      list | add | update | delete
   item               create | update | delete
@@ -908,7 +1141,7 @@ Commands:
   model              status | install | uninstall
   sync               Run PostgreSQL/PostgREST metadata sync (--dry-run)
   auth gdrive        status | login | logout
-  open <id>          Generate/open quillore:// deep link (--page, --tab, --note, --url)
+  open <id>          Generate/open quillore:// deep link (--page, --tab, --note, --annotation, --new-window, --url)
   init <emptyDir>    Initialize a new empty vault
   status / doctor    Vault health, index counts, and model status
   version            Print CLI version

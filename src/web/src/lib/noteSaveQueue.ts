@@ -61,6 +61,7 @@ type Lane = {
   logicalId: string
   resolvedNoteKey: string | null
   inFlight: boolean
+  inFlightCanceled: boolean
   inFlightMarkdown: string | null
   inFlightResolvers: Array<(outcome: NoteSaveOutcome) => void>
   pending: QueuedSave | null
@@ -90,10 +91,16 @@ const defaultDeps: NoteSaveQueueDeps = {
   today: () => new Date().toISOString().slice(0, 10),
 }
 
+export type NoteSaveCancelTarget = {
+  logicalId?: string | null
+  noteKey?: string | null
+}
+
 export interface NoteSaveQueue {
   enqueue(request: NoteSaveRequest): Promise<NoteSaveOutcome>
   hasPending(itemKey: string, logicalId: string): boolean
   resolveNoteKey(itemKey: string, logicalId: string): string | null
+  cancelAndDrainTarget(itemKey: string, target: NoteSaveCancelTarget): Promise<void>
   waitForIdle(): Promise<void>
   reset(): void
 }
@@ -116,6 +123,24 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
     return undefined
   }
 
+  function makeSkippedOutcome(
+    itemKey: string,
+    logicalId: string,
+    previousNoteKey: string | null,
+    markdown: string,
+  ): NoteSaveOutcome {
+    return {
+      ok: true,
+      skipped: true,
+      itemKey,
+      logicalId,
+      previousNoteKey,
+      savedKey: null,
+      markdown,
+      note: null,
+    }
+  }
+
   async function drainLane(lane: Lane): Promise<void> {
     lane.inFlight = true
     try {
@@ -123,20 +148,12 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
         const current = lane.pending
         lane.pending = null
         const effectiveNoteKey = lane.resolvedNoteKey ?? current.noteKey ?? null
+        lane.inFlightCanceled = false
         lane.inFlightMarkdown = current.markdown
         lane.inFlightResolvers = current.resolvers
 
         if (!effectiveNoteKey && !current.markdown.trim()) {
-          const skippedOutcome: NoteSaveOutcome = {
-            ok: true,
-            skipped: true,
-            itemKey: current.itemKey,
-            logicalId: current.logicalId,
-            previousNoteKey: null,
-            savedKey: null,
-            markdown: current.markdown,
-            note: null,
-          }
+          const skippedOutcome = makeSkippedOutcome(current.itemKey, current.logicalId, null, current.markdown)
           const resolvers = lane.inFlightResolvers
           lane.inFlightResolvers = []
           lane.inFlightMarkdown = null
@@ -153,66 +170,77 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
             }
             if (effectiveNoteKey) params.noteKey = effectiveNoteKey
             const res = await deps.saveNote(params)
-            const savedKey =
-              typeof res?.noteKey === "string" && res.noteKey
-                ? res.noteKey
-                : typeof res?.key === "string" && res.key
-                  ? res.key
-                  : effectiveNoteKey
-            let patchedNote: Note | null = null
-            if (savedKey) {
-              lane.resolvedNoteKey = savedKey
-              boundNoteKeys.set(lane.laneId, savedKey)
-              const parsedDoc = MarkdownNoteDocument.parse(current.markdown)
-              const resolvedTitle =
-                typeof res?.title === "string" && res.title.trim()
-                  ? res.title.trim()
-                  : parsedDoc.title.trim() || deps.fallbackTitle()
-              const resolvedPreview =
-                typeof res?.preview === "string" ? res.preview : notePreviewFromMarkdown(current.markdown)
-              const resolvedUpdatedAt =
-                typeof res?.updatedAt === "string" && res.updatedAt ? res.updatedAt : deps.today()
-              patchedNote = {
-                key: savedKey,
-                title: resolvedTitle,
-                markdown: current.markdown,
-                preview: resolvedPreview,
-                updatedAt: resolvedUpdatedAt,
+            if (lane.inFlightCanceled) {
+              outcome = makeSkippedOutcome(current.itemKey, current.logicalId, effectiveNoteKey, current.markdown)
+            } else {
+              const savedKey =
+                typeof res?.noteKey === "string" && res.noteKey
+                  ? res.noteKey
+                  : typeof res?.key === "string" && res.key
+                    ? res.key
+                    : effectiveNoteKey
+              let patchedNote: Note | null = null
+              if (savedKey) {
+                lane.resolvedNoteKey = savedKey
+                boundNoteKeys.set(lane.laneId, savedKey)
+                const parsedDoc = MarkdownNoteDocument.parse(current.markdown)
+                const resolvedTitle =
+                  typeof res?.title === "string" && res.title.trim()
+                    ? res.title.trim()
+                    : parsedDoc.title.trim() || deps.fallbackTitle()
+                const resolvedPreview =
+                  typeof res?.preview === "string" ? res.preview : notePreviewFromMarkdown(current.markdown)
+                const resolvedUpdatedAt =
+                  typeof res?.updatedAt === "string" && res.updatedAt ? res.updatedAt : deps.today()
+                patchedNote = {
+                  key: savedKey,
+                  title: resolvedTitle,
+                  markdown: current.markdown,
+                  preview: resolvedPreview,
+                  updatedAt: resolvedUpdatedAt,
+                }
+                deps.patchNote(current.itemKey, patchedNote, effectiveNoteKey)
               }
-              deps.patchNote(current.itemKey, patchedNote, effectiveNoteKey)
-            }
-            outcome = {
-              ok: true,
-              skipped: false,
-              itemKey: current.itemKey,
-              logicalId: current.logicalId,
-              previousNoteKey: effectiveNoteKey,
-              savedKey,
-              markdown: current.markdown,
-              note: patchedNote,
+              outcome = {
+                ok: true,
+                skipped: false,
+                itemKey: current.itemKey,
+                logicalId: current.logicalId,
+                previousNoteKey: effectiveNoteKey,
+                savedKey,
+                markdown: current.markdown,
+                note: patchedNote,
+              }
             }
           } else {
-            outcome = {
-              ok: true,
-              skipped: false,
-              itemKey: current.itemKey,
-              logicalId: current.logicalId,
-              previousNoteKey: effectiveNoteKey,
-              savedKey: effectiveNoteKey,
-              markdown: current.markdown,
-              note: null,
-            }
+            outcome = lane.inFlightCanceled
+              ? makeSkippedOutcome(current.itemKey, current.logicalId, effectiveNoteKey, current.markdown)
+              : {
+                  ok: true,
+                  skipped: false,
+                  itemKey: current.itemKey,
+                  logicalId: current.logicalId,
+                  previousNoteKey: effectiveNoteKey,
+                  savedKey: effectiveNoteKey,
+                  markdown: current.markdown,
+                  note: null,
+                }
           }
         } catch (error) {
-          deps.reportError(error)
-          outcome = {
-            ok: false,
-            itemKey: current.itemKey,
-            logicalId: current.logicalId,
-            error,
+          if (lane.inFlightCanceled) {
+            outcome = makeSkippedOutcome(current.itemKey, current.logicalId, effectiveNoteKey, current.markdown)
+          } else {
+            deps.reportError(error)
+            outcome = {
+              ok: false,
+              itemKey: current.itemKey,
+              logicalId: current.logicalId,
+              error,
+            }
           }
         }
 
+        lane.inFlightCanceled = false
         const resolvers = lane.inFlightResolvers
         lane.inFlightResolvers = []
         lane.inFlightMarkdown = null
@@ -220,6 +248,7 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
       }
     } finally {
       lane.inFlight = false
+      lane.inFlightCanceled = false
       lane.drainPromise = null
       if (lane.pending === null && activeLanes.get(lane.laneId) === lane) {
         activeLanes.delete(lane.laneId)
@@ -238,6 +267,7 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
         logicalId: request.logicalId,
         resolvedNoteKey: boundKey,
         inFlight: false,
+        inFlightCanceled: false,
         inFlightMarkdown: null,
         inFlightResolvers: [],
         pending: null,
@@ -251,7 +281,12 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
 
     return new Promise<NoteSaveOutcome>((resolve) => {
       // If the exact same markdown is already in flight with nothing queued behind it, attach to it.
-      if (lane.inFlight && lane.pending === null && lane.inFlightMarkdown === request.markdown) {
+      if (
+        lane.inFlight &&
+        !lane.inFlightCanceled &&
+        lane.pending === null &&
+        lane.inFlightMarkdown === request.markdown
+      ) {
         lane.inFlightResolvers.push(resolve)
         return
       }
@@ -286,6 +321,57 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
     return activeLanes.get(laneId)?.resolvedNoteKey ?? boundNoteKeys.get(laneId) ?? null
   }
 
+  async function cancelAndDrainTarget(itemKey: string, target: NoteSaveCancelTarget): Promise<void> {
+    const targetLogicalId = target.logicalId ?? null
+    const targetNoteKey = target.noteKey ?? null
+    if (!targetLogicalId && !targetNoteKey) return
+
+    const itemPrefix = `${itemKey}::`
+    for (const [laneKey, boundKey] of [...boundNoteKeys.entries()]) {
+      if (!laneKey.startsWith(itemPrefix)) continue
+      const matchesLogical = targetLogicalId !== null && laneKey === makeLaneId(itemKey, targetLogicalId)
+      const matchesNote = targetNoteKey !== null && (boundKey === targetNoteKey || laneKey === makeLaneId(itemKey, targetNoteKey))
+      if (matchesLogical || matchesNote) {
+        boundNoteKeys.delete(laneKey)
+      }
+    }
+
+    const matchedLanes: Lane[] = []
+    for (const lane of activeLanes.values()) {
+      if (lane.itemKey !== itemKey) continue
+      const matchesLogical = targetLogicalId !== null && lane.logicalId === targetLogicalId
+      const matchesNote =
+        targetNoteKey !== null &&
+        (lane.resolvedNoteKey === targetNoteKey ||
+          lane.logicalId === targetNoteKey ||
+          lane.pending?.noteKey === targetNoteKey)
+      if (!matchesLogical && !matchesNote) continue
+
+      if (lane.pending !== null) {
+        const dropped = lane.pending
+        lane.pending = null
+        const outcome = makeSkippedOutcome(
+          dropped.itemKey,
+          dropped.logicalId,
+          lane.resolvedNoteKey ?? dropped.noteKey,
+          dropped.markdown,
+        )
+        for (const resolve of dropped.resolvers) resolve(outcome)
+      }
+      if (lane.inFlight) {
+        lane.inFlightCanceled = true
+      }
+      matchedLanes.push(lane)
+    }
+
+    const drainPromises = matchedLanes
+      .map((lane) => lane.drainPromise)
+      .filter((p): p is Promise<void> => p !== null)
+    if (drainPromises.length > 0) {
+      await Promise.all(drainPromises)
+    }
+  }
+
   async function waitForIdle(): Promise<void> {
     while (activeLanes.size > 0) {
       const promises = [...activeLanes.values()]
@@ -305,6 +391,7 @@ export function createNoteSaveQueue(overrides?: Partial<NoteSaveQueueDeps>): Not
     enqueue,
     hasPending,
     resolveNoteKey,
+    cancelAndDrainTarget,
     waitForIdle,
     reset,
   }

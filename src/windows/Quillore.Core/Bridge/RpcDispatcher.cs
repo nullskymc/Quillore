@@ -32,6 +32,7 @@ public sealed class RpcDispatcher : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly WindowEventHub? _eventHub;
+    private readonly long? _subscriberId;
     private readonly string _appHost;
     private int _disposed;
 
@@ -44,7 +45,8 @@ public sealed class RpcDispatcher : IDisposable
         IRpcHostAdapter host,
         HttpClient? httpClient = null,
         string appHost = WebViewOriginPolicy.DefaultAppHost,
-        WindowEventHub? eventHub = null)
+        WindowEventHub? eventHub = null,
+        long? subscriberId = null)
     {
         _vault = vault;
         _credentials = credentials;
@@ -61,6 +63,7 @@ public sealed class RpcDispatcher : IDisposable
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromSeconds(30));
         _appHost = appHost;
         _eventHub = eventHub;
+        _subscriberId = subscriberId;
     }
 
     public void Dispose()
@@ -408,7 +411,7 @@ public sealed class RpcDispatcher : IDisposable
                             localSeq = lease.Db.GetSyncState("pg_last_seq", "0"),
                             lastSyncedAt = syncedAt,
                         });
-                        NotifyVaultChanged();
+                        NotifyVaultChanged(isExternal: true);
                         TriggerBackgroundIndexIfReady(null);
                         return (object)res;
                     }
@@ -447,7 +450,7 @@ public sealed class RpcDispatcher : IDisposable
                     RunAutoExportBibSafe(lease.Db);
                     return (object)new { id = conflictId, resolved = true };
                 }).ConfigureAwait(false);
-                NotifyVaultChanged();
+                NotifyVaultChanged(isExternal: true);
                 return resolved;
             }
 
@@ -816,7 +819,10 @@ public sealed class RpcDispatcher : IDisposable
             {
                 var key = RequireString(p, "attachmentKey", "Missing attachmentKey.");
                 var localState = await RunWithVaultAsync(async lease =>
-                    await EnsureAttachmentDownloadedAsync(lease.Db, key).ConfigureAwait(false)).ConfigureAwait(false);
+                {
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                    return await EnsureAttachmentDownloadedAsync(lease.Db, key, linkedCts.Token).ConfigureAwait(false);
+                }).ConfigureAwait(false);
                 TriggerBackgroundIndexIfReady(key);
                 NotifyVaultChanged();
                 return new { attachmentKey = key, localState };
@@ -930,7 +936,7 @@ public sealed class RpcDispatcher : IDisposable
             }
 
             case "attachments.open":
-                return await HandleOpenAttachmentAsync(p).ConfigureAwait(false);
+                return await HandleOpenAttachmentAsync(p, ct).ConfigureAwait(false);
 
             case "attachments.reveal":
                 return await HandleRevealAttachmentAsync(p).ConfigureAwait(false);
@@ -1107,6 +1113,7 @@ public sealed class RpcDispatcher : IDisposable
 
         var result = await RunWithVaultAsync(async lease =>
         {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
             var rawResult = await LibraryCliService.IngestAsync(
                 lease.Db,
                 source,
@@ -1115,7 +1122,7 @@ public sealed class RpcDispatcher : IDisposable
                 offline: false,
                 dryRun: false,
                 http: _http,
-                ct: ct).ConfigureAwait(false);
+                ct: linkedCts.Token).ConfigureAwait(false);
 
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
             var root = doc.RootElement;
@@ -1316,7 +1323,7 @@ public sealed class RpcDispatcher : IDisposable
         return new { ok = true, revealed };
     }
 
-    private async Task<object> HandleOpenAttachmentAsync(JsonElement p)
+    private async Task<object> HandleOpenAttachmentAsync(JsonElement p, CancellationToken ct)
     {
         var attachmentKey = RequireString(p, "attachmentKey", "Missing attachmentKey.");
         var target = await RunWithVaultAsync(lease => lease.Db.GetAttachmentTarget(attachmentKey)).ConfigureAwait(false)
@@ -1342,7 +1349,8 @@ public sealed class RpcDispatcher : IDisposable
             var resolved = lease.Db.ResolveSafePath(target.RelPath);
             if (!File.Exists(resolved))
             {
-                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey).ConfigureAwait(false);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
+                await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey, linkedCts.Token).ConfigureAwait(false);
             }
             if (!File.Exists(resolved))
             {
@@ -1562,7 +1570,7 @@ public sealed class RpcDispatcher : IDisposable
             try { _host.SaveVaultRootConfig(newVaultDir); } catch { }
         }).ConfigureAwait(false);
         _eventHub?.NotifyVaultSwitched(newVaultDir);
-        NotifyVaultChanged();
+        NotifyVaultChanged(isExternal: true);
         return dbPath;
     }
 
@@ -1578,7 +1586,26 @@ public sealed class RpcDispatcher : IDisposable
         }
     }
 
-    private void NotifyVaultChanged() => BroadcastEvent("vaultDidChange", new { });
+    private void NotifyVaultChanged(bool isExternal = false)
+    {
+        if (_eventHub is not null)
+        {
+            if (isExternal)
+            {
+                _eventHub.NotifyExternalVaultChanged();
+            }
+            else
+            {
+                _eventHub.NotifyLocalVaultChanged(_subscriberId);
+            }
+            return;
+        }
+
+        object payload = isExternal
+            ? new { type = "vaultDidChange", source = "external" }
+            : new { type = "vaultDidChange", source = "local", mutationToken = Guid.NewGuid().ToString("D") };
+        _host.EmitEvent("vaultDidChange", payload);
+    }
 
     private void TriggerBackgroundIndexIfReady(string? singleAttachmentKey)
     {

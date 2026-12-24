@@ -9,7 +9,8 @@ import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
-import { collectionsSignal, itemsSignal, libraryPhase } from "../library-data"
+import { collectionsSignal, itemsSignal, libraryError, libraryPhase } from "../library-data"
+import { refreshLibrary } from "../load-library"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -50,8 +51,10 @@ import {
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { FilterChip } from "./AriaPrimitives"
 import { BatchActionBar } from "./BatchActionBar"
+import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
-import { openContextMenuAt } from "./ContextMenu"
+import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
@@ -67,6 +70,7 @@ import {
 } from "./Icons"
 
 const deskFilterInput = { current: null as HTMLInputElement | null }
+const DESK_FILTER_MENU_ID = "desk-filter-menu"
 
 const DESK_SEARCH_MODES: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "hybrid", labelKey: "modeHybrid" },
@@ -374,6 +378,25 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const firstItem = filteredItems[0] ?? null
   const firstItemKey = firstItem?.key ?? null
   const phase = libraryPhase.value
+  const loadError = libraryError.value
+  const totalItemsCount = itemsSignal.value.length
+  const [retrying, setRetrying] = useState(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const handleRetry = useCallback(async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      await refreshLibrary()
+    } finally {
+      if (mountedRef.current) setRetrying(false)
+    }
+  }, [retrying])
   const hasMountedOrderedKeysRef = useRef(false)
 
   useLayoutEffect(() => {
@@ -484,8 +507,11 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const hasActiveDeskFilter = yearFilter !== null || currentGroupBy !== "none"
   const filterTooltip = `${t("sortButtonPrefix", sortLabel)} · ${yearLabel} · ${groupLabel}`
 
+  const filterMenu = getContextMenuTriggerState(DESK_FILTER_MENU_ID)
+
   function openFilterMenu(event: MouseEvent): void {
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const fields: { id: SortBy; label: string }[] = [
       { id: "added", label: t("sortAdded") },
       { id: "year", label: t("sortYear") },
@@ -497,7 +523,10 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
       { id: "year", label: t("groupByYear") },
       { id: "tag", label: t("groupByTag") },
     ]
-    openContextMenuAt(rect.left, rect.bottom + 4, [
+    openContextMenuAt(
+      rect.left,
+      rect.bottom + 4,
+      [
       {
         type: "item",
         label: `${t("sortButtonPrefix", sortLabel)} (${currentSortDir === "asc" ? "↑" : "↓"})`,
@@ -573,7 +602,13 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             },
           ]
         : []),
-    ])
+      ],
+      {
+        triggerId: DESK_FILTER_MENU_ID,
+        menuId: DESK_FILTER_MENU_ID,
+        triggerElement,
+      },
+    )
   }
 
   const sidebarCollapsed = focusMode.value
@@ -630,18 +665,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 />
               </label>
 
-              <IconButton
-                type="button"
+              <MenuTriggerIconButton
                 size="1"
                 variant={hasActiveDeskFilter ? "soft" : "ghost"}
                 color={hasActiveDeskFilter ? "indigo" : "gray"}
+                label={filterTooltip}
                 title={filterTooltip}
-                aria-label={filterTooltip}
-                aria-haspopup="menu"
+                expanded={filterMenu.expanded}
+                controls={filterMenu.controls}
                 onClick={openFilterMenu}
               >
                 <SlidersIcon size={14} />
-              </IconButton>
+              </MenuTriggerIconButton>
 
               <SegmentedControl.Root
                 size="1"
@@ -668,19 +703,17 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
               </IconButton>
 
               {isDrawerMode || !inspectorOpen || filteredItems.length === 0 ? (
-                <IconButton
-                  type="button"
+                <DisclosureIconButton
                   size="1"
                   variant={isDrawerMode && drawerOpen ? "soft" : "ghost"}
                   color={isDrawerMode && drawerOpen ? "indigo" : "gray"}
-                  aria-pressed={inspectorVisible}
-                  aria-expanded={inspectorVisible}
+                  expanded={inspectorVisible}
+                  label={t("toggleInspector")}
                   title={`${t("toggleInspector")} (${formatShortcut(["mod", "I"])})`}
-                  aria-label={t("toggleInspector")}
                   onClick={toggleDeskInspector}
                 >
                   <PanelRightIcon size={15} />
-                </IconButton>
+                </DisclosureIconButton>
               ) : null}
             </div>
           </header>
@@ -777,6 +810,25 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             </div>
           ) : null}
 
+          {phase === "error" && totalItemsCount > 0 ? (
+            <div className="desk-error-banner" role="alert">
+              <div className="desk-error-banner-copy">
+                <span className="desk-error-banner-title">{t("libraryLoadFailed")}</span>
+                <span className="desk-error-banner-sub">{loadError || t("operationFailed")}</span>
+              </div>
+              <div className="desk-error-banner-actions">
+                <button
+                  type="button"
+                  className="desk-pill-btn"
+                  disabled={retrying}
+                  onClick={() => void handleRetry()}
+                >
+                  {retrying ? t("retrying") : t("retry")}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {isTrash && filteredItems.length > 0 ? (
             <div className="desk-trash-banner">
               <span>{formatItemCount(filteredItems.length)}</span>
@@ -821,7 +873,22 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             }}
           >
             <div className="desk-body-inner">
-              {filteredItems.length === 0 ? (
+              {phase === "error" && totalItemsCount === 0 ? (
+                <div className="desk-empty desk-empty-error" role="alert">
+                  <p className="desk-empty-title">{t("libraryLoadFailed")}</p>
+                  <p className="desk-empty-sub">{loadError || t("operationFailed")}</p>
+                  <div className="desk-empty-actions">
+                    <button
+                      type="button"
+                      className="desk-pill-btn"
+                      disabled={retrying}
+                      onClick={() => void handleRetry()}
+                    >
+                      {retrying ? t("retrying") : t("retry")}
+                    </button>
+                  </div>
+                </div>
+              ) : filteredItems.length === 0 ? (
                 <div className="desk-empty">
                   <p className="desk-empty-title">
                     {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}

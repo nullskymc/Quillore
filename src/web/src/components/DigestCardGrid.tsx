@@ -15,13 +15,23 @@ import {
   trashItems,
   updateItemState,
 } from "../edit-state"
-import { formatItemCount, locale, t } from "../i18n"
+import {
+  formatItemCount,
+  hitPageAriaLabel,
+  locale,
+  readPaperAriaLabel,
+  restorePaperAriaLabel,
+  selectPaperAriaLabel,
+  starPaperAriaLabel,
+  t,
+} from "../i18n"
 import { bibtex, citeKey, escapeRegExp, primaryPdf } from "../library"
 import { registerDeskScrollHandler } from "../lib/desk-navigation"
 import { getItemDerivations, type ItemDerivationLocale } from "../lib/item-derivations"
 import {
   buildOffsets,
   computeGridColumns,
+  computeRenderedIndices,
   computeScrollTargetForIndex,
   computeVirtualWindow,
   flattenGridEntries,
@@ -31,6 +41,7 @@ import {
   type VirtualListEntry,
 } from "../lib/virtual-list"
 import { collectionsSignal } from "../library-data"
+import { announcePolite } from "../live-announcer"
 import {
   browseScrollTop,
   clearDeskSelection,
@@ -44,8 +55,10 @@ import {
   setSingleDeskSelection,
   toggleDeskSelection,
   toggleTagFilter,
+  visibleSelectedItemKeys,
 } from "../state"
 import type { LibraryItem, SearchHit } from "../types"
+import { useVirtualizedAriaGrid, type GridEntryDescriptor } from "./a11y/useVirtualizedAriaGrid"
 import { CheckIcon, ChevronIcon, StarIcon } from "./Icons"
 
 export type DeskGroup = {
@@ -64,6 +77,43 @@ const GRID_ROW_ESTIMATE = 168
 const GRID_ROW_COVER_ESTIMATE = 278
 const GRID_ROW_HIT_EXTRA = 38
 const DEFAULT_VIEWPORT_HEIGHT = 800
+const PAPER_ROW_COL_COUNT = 6
+
+let nextGridInstanceId = 1
+
+function useGridInstructionsId(prefix: string): string {
+  const idRef = useRef<string | null>(null)
+  if (!idRef.current) {
+    idRef.current = `${prefix}-instructions-${nextGridInstanceId++}`
+  }
+  return idRef.current
+}
+
+function useSelectionCountAnnouncement(): void {
+  const count = visibleSelectedItemKeys.value.length
+  const prevCountRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (prevCountRef.current === null) {
+      prevCountRef.current = count
+      return
+    }
+    if (prevCountRef.current !== count) {
+      prevCountRef.current = count
+      announcePolite(count > 0 ? t("selectionCountAnnouncement", count) : t("selectionClearedAnnouncement"))
+    }
+  }, [count])
+}
+
+function cardHeadingId(itemKey: string): string {
+  return `paper-card-title-${itemKey}`
+}
+
+function getPaperRowFocusableCount(item: LibraryItem, hit?: SearchHit): number {
+  const pages = hitPages(hit)
+  const isTrashed = item.trashedAt != null
+  // Select (1) + Title open button (1) + hit page pills + Read/Restore (1) + Star (!isTrashed ? 1 : 0)
+  return 3 + pages.length + (isTrashed ? 0 : 1)
+}
 
 let cachedDerivationLocaleKey = ""
 let cachedDerivationLocale: ItemDerivationLocale | null = null
@@ -89,10 +139,14 @@ function escapePaperKey(key: string): string {
 
 function focusPaperKeyInContainer(container: HTMLElement | null, itemKey: string): boolean {
   const root = container ?? (typeof document !== "undefined" ? document : null)
-  if (!root) return false
+  if (!root || typeof root.querySelector !== "function") return false
   const el = root.querySelector<HTMLElement>(`[data-paper-key="${escapePaperKey(itemKey)}"]`)
   if (!el) return false
-  el.focus({ preventScroll: true })
+  const focusTarget =
+    typeof el.querySelector === "function"
+      ? (el.querySelector<HTMLElement>('[data-grid-primary="true"], button') ?? el)
+      : el
+  focusTarget.focus({ preventScroll: true })
   return true
 }
 
@@ -245,15 +299,13 @@ function openPaperOrHit(item: LibraryItem, hit?: SearchHit, pageOverride?: numbe
   enterStudio(item.key)
 }
 
-function handleDeskItemClick(
+function handlePrimaryPaperClick(
   event: MouseEvent,
   item: LibraryItem,
   anySelected: boolean,
   orderedKeys: string[],
   hit?: SearchHit,
 ): void {
-  const target = event.target as HTMLElement | null
-  if (target?.closest("button, a, input")) return
   if (event.metaKey || event.ctrlKey) {
     event.preventDefault()
     toggleDeskSelection(item.key)
@@ -276,30 +328,6 @@ function handleDeskItemClick(
   openPaperOrHit(item, hit)
 }
 
-function handleDeskItemKeyDown(
-  event: KeyboardEvent,
-  item: LibraryItem,
-  orderedKeys: string[],
-  hit?: SearchHit,
-): void {
-  if (event.target !== event.currentTarget) return
-  if (event.altKey || event.metaKey || event.ctrlKey) return
-  if (event.key === "Enter") {
-    event.preventDefault()
-    openPaperOrHit(item, hit)
-    return
-  }
-  if (event.key === " " || event.key === "Spacebar") {
-    event.preventDefault()
-    if (event.shiftKey) {
-      rangeSelectDesk(item.key, orderedKeys)
-    } else {
-      deskActiveKey.value = item.key
-      toggleDeskSelection(item.key)
-    }
-  }
-}
-
 type PaperRowProps = {
   item: LibraryItem
   orderedKeys: string[]
@@ -311,6 +339,7 @@ type PaperRowProps = {
   hasDivider?: boolean
   top: number
   entryIndex: number
+  activeCol: number
   onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
 }
 
@@ -325,6 +354,7 @@ const PaperRow = memo(function PaperRow({
   hasDivider = false,
   top,
   entryIndex,
+  activeCol,
   onMeasure,
 }: PaperRowProps): JSX.Element {
   const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
@@ -354,6 +384,9 @@ const PaperRow = memo(function PaperRow({
   const showReadingProgress = !isTrashed && page > 0
   const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
   const pages = hitPages(hit)
+  const actionCol = 2 + pages.length
+  const starCol = actionCol + 1
+  const hasMetadata = showReadingProgress || Boolean(badge)
 
   const rowRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -366,10 +399,11 @@ const PaperRow = memo(function PaperRow({
   return (
     <div
       ref={rowRef}
-      role="listitem"
-      tabIndex={0}
+      role="row"
+      aria-rowindex={entryIndex + 1}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
+      data-grid-active-row={activeCol >= 0 ? "true" : undefined}
       style={{ transform: `translateY(${top}px)` }}
       className={[
         "paper-row",
@@ -388,28 +422,19 @@ const PaperRow = memo(function PaperRow({
         event.dataTransfer.setData("application/x-quillore-item", item.key)
         event.dataTransfer.effectAllowed = "copyMove"
       }}
-      onFocus={(event) => {
-        if (event.target === event.currentTarget) {
-          deskActiveKey.value = item.key
-        }
-      }}
-      onKeyDown={(event) => handleDeskItemKeyDown(event, item, orderedKeys, hit)}
-      onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
-      onDblClick={(event) => {
-        const target = event.target as HTMLElement | null
-        if (target?.closest("button, a, input")) return
-        openPaperOrHit(item, hit)
-      }}
       onContextMenu={(event) => openPaperContextMenu(event, item)}
     >
-      <div className="paper-row-slot">
+      <div className="paper-row-slot" role="gridcell" aria-colindex={1}>
         <span className="paper-row-indicator" aria-hidden="true">
           {showReadingProgress ? <span className="paper-row-dot" /> : null}
         </span>
         <button
           type="button"
           className={["digest-select-box", selected ? "checked" : "", anySelected ? "visible" : ""].filter(Boolean).join(" ")}
-          aria-label={item.title}
+          tabIndex={activeCol === 0 ? 0 : -1}
+          data-grid-row={entryIndex}
+          data-grid-col={0}
+          aria-label={selectPaperAriaLabel(item.title, selected)}
           aria-pressed={selected}
           onClick={(event) => {
             event.stopPropagation()
@@ -425,32 +450,47 @@ const PaperRow = memo(function PaperRow({
         </button>
       </div>
 
-      <div className="paper-row-main">
-        <div className="paper-row-title-line" title={item.title}>
-          {parts.shortName ? (
-            <>
-              <span className="paper-row-short">{parts.shortName}</span>
-              <span className="paper-row-sep">: </span>
-              <span className="paper-row-sub">{parts.subtitle}</span>
-            </>
-          ) : (
-            <span className="paper-row-title">{item.title}</span>
-          )}
-          <span className="paper-row-author">{firstAuthor}</span>
+      <div className="paper-row-main" role="none">
+        <div className="paper-row-title-line" role="gridcell" aria-colindex={2} title={item.title}>
+          <button
+            type="button"
+            className="paper-row-title-btn"
+            tabIndex={activeCol === 1 ? 0 : -1}
+            data-grid-row={entryIndex}
+            data-grid-col={1}
+            data-grid-primary="true"
+            onClick={(event) => handlePrimaryPaperClick(event, item, anySelected, orderedKeys, hit)}
+            onDblClick={() => openPaperOrHit(item, hit)}
+          >
+            {parts.shortName ? (
+              <>
+                <span className="paper-row-short">{parts.shortName}</span>
+                <span className="paper-row-sep">: </span>
+                <span className="paper-row-sub">{parts.subtitle}</span>
+              </>
+            ) : (
+              <span className="paper-row-title">{item.title}</span>
+            )}
+            <span className="paper-row-author">{firstAuthor}</span>
+          </button>
         </div>
 
         {hasSnippet || pages.length > 0 ? (
-          <div className="paper-row-snippet-line">
+          <div className="paper-row-snippet-line" role="gridcell" aria-colindex={3}>
             {hasSnippet && hit?.snippet ? (
               <span className="paper-row-snippet">{renderHitSnippet(hit.snippet, searchQuery ?? "")}</span>
             ) : null}
             {pages.length > 0 && hit ? (
               <span className="paper-row-hit-pages">
-                {pages.map((p) => (
+                {pages.map((p, idx) => (
                   <button
                     key={p}
                     type="button"
                     className="palette-page-pill"
+                    tabIndex={activeCol === 2 + idx ? 0 : -1}
+                    data-grid-row={entryIndex}
+                    data-grid-col={2 + idx}
+                    aria-label={hitPageAriaLabel(item.title, p)}
                     onClick={(event) => {
                       event.stopPropagation()
                       openPaperOrHit(item, hit, p)
@@ -465,60 +505,79 @@ const PaperRow = memo(function PaperRow({
         ) : null}
       </div>
 
-      <div className="paper-row-meta">
+      <div className="paper-row-meta" role="none">
+        <div className="paper-row-cell" role="gridcell" aria-colindex={4}>
+          {!isTrashed ? (
+            <button
+              type="button"
+              className="paper-row-open-btn"
+              tabIndex={activeCol === actionCol ? 0 : -1}
+              data-grid-row={entryIndex}
+              data-grid-col={actionCol}
+              aria-label={readPaperAriaLabel(item.title)}
+              onClick={(event) => {
+                event.stopPropagation()
+                openPaperOrHit(item, hit)
+              }}
+            >
+              {t("rowReadAction")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="digest-inline-btn"
+              tabIndex={activeCol === actionCol ? 0 : -1}
+              data-grid-row={entryIndex}
+              data-grid-col={actionCol}
+              aria-label={restorePaperAriaLabel(item.title)}
+              onClick={(event) => {
+                event.stopPropagation()
+                void restoreItems([item.key])
+              }}
+            >
+              {t("restoreFromTrash")}
+            </button>
+          )}
+        </div>
+
+        {hasMetadata ? (
+          <div className="paper-row-cell" role="gridcell" aria-colindex={5}>
+            {showReadingProgress ? (
+              <span className="digest-progress-label">
+                <span className="digest-progress-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.round(progressRatio * 100)}%` }} />
+                </span>
+                <span>{total > 0 ? `p.${page}/${total}` : `p.${page}`}</span>
+              </span>
+            ) : null}
+
+            {badge ? (
+              <span className="digest-venue-pill" title={item.venue || badge}>
+                {badge}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         {!isTrashed ? (
-          <button
-            type="button"
-            className="paper-row-open-btn"
-            onClick={(event) => {
-              event.stopPropagation()
-              openPaperOrHit(item, hit)
-            }}
-          >
-            {t("rowReadAction")}
-          </button>
-        ) : null}
-
-        {isTrashed ? (
-          <button
-            type="button"
-            className="digest-inline-btn"
-            onClick={(event) => {
-              event.stopPropagation()
-              void restoreItems([item.key])
-            }}
-          >
-            {t("restoreFromTrash")}
-          </button>
-        ) : showReadingProgress ? (
-          <span className="digest-progress-label">
-            <span className="digest-progress-bar" aria-hidden="true">
-              <span style={{ width: `${Math.round(progressRatio * 100)}%` }} />
-            </span>
-            <span>{total > 0 ? `p.${page}/${total}` : `p.${page}`}</span>
-          </span>
-        ) : null}
-
-        {badge ? (
-          <span className="digest-venue-pill" title={item.venue || badge}>
-            {badge}
-          </span>
-        ) : null}
-
-        {!isTrashed ? (
-          <button
-            type="button"
-            className={item.starred ? "paper-row-star active" : "paper-row-star"}
-            title={item.starred ? t("unstarPaper") : t("starPaper")}
-            aria-label={item.starred ? t("unstarPaper") : t("starPaper")}
-            aria-pressed={item.starred === true}
-            onClick={(event) => {
-              event.stopPropagation()
-              void updateItemState(item.key, { starred: !item.starred })
-            }}
-          >
-            <StarIcon size={14} filled={item.starred === true} />
-          </button>
+          <div className="paper-row-cell" role="gridcell" aria-colindex={6}>
+            <button
+              type="button"
+              className={item.starred ? "paper-row-star active" : "paper-row-star"}
+              tabIndex={activeCol === starCol ? 0 : -1}
+              data-grid-row={entryIndex}
+              data-grid-col={starCol}
+              title={starPaperAriaLabel(item.title, item.starred === true)}
+              aria-label={starPaperAriaLabel(item.title, item.starred === true)}
+              aria-pressed={item.starred === true}
+              onClick={(event) => {
+                event.stopPropagation()
+                void updateItemState(item.key, { starred: !item.starred })
+              }}
+            >
+              <StarIcon size={14} filled={item.starred === true} />
+            </button>
+          </div>
         ) : null}
       </div>
     </div>
@@ -533,6 +592,8 @@ const VirtualGroupHeader = memo(function VirtualGroupHeader({
   isFirstGroup,
   top,
   entryIndex,
+  colSpan,
+  activeCol,
   onToggle,
   onMeasure,
 }: {
@@ -543,6 +604,8 @@ const VirtualGroupHeader = memo(function VirtualGroupHeader({
   isFirstGroup: boolean
   top: number
   entryIndex: number
+  colSpan: number
+  activeCol: number
   onToggle: (groupId: string) => void
   onMeasure?: (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => void
 }): JSX.Element {
@@ -556,20 +619,27 @@ const VirtualGroupHeader = memo(function VirtualGroupHeader({
   return (
     <div
       ref={headerRef}
-      role="presentation"
+      role="row"
+      aria-rowindex={entryIndex + 1}
       className={isFirstGroup ? "virtual-group-header-row" : "virtual-group-header-row spaced"}
       style={{ transform: `translateY(${top}px)` }}
     >
-      <button
-        type="button"
-        className="digest-group-header"
-        aria-expanded={!isCollapsed}
-        onClick={() => onToggle(groupId)}
-      >
-        <ChevronIcon open={!isCollapsed} size={12} />
-        <span className="digest-group-label">{label}</span>
-        <span className="digest-group-count">{formatItemCount(count)}</span>
-      </button>
+      <div role="rowheader" aria-colindex={1} aria-colspan={colSpan} className="virtual-group-header-cell">
+        <button
+          type="button"
+          className="digest-group-header"
+          tabIndex={activeCol === 0 ? 0 : -1}
+          data-grid-row={entryIndex}
+          data-grid-col={0}
+          data-grid-primary="true"
+          aria-expanded={!isCollapsed}
+          onClick={() => onToggle(groupId)}
+        >
+          <ChevronIcon open={!isCollapsed} size={12} />
+          <span className="digest-group-label">{label}</span>
+          <span className="digest-group-count">{formatItemCount(count)}</span>
+        </button>
+      </div>
     </div>
   )
 })
@@ -801,9 +871,89 @@ export function PaperRowList({
     [applyMeasuredHeight],
   )
 
+  const groupsRef = useRef(groups)
+  groupsRef.current = groups
+  const gridRef = useRef<HTMLDivElement>(null)
+  const instructionsId = useGridInstructionsId("paper-row-grid")
+  useSelectionCountAnnouncement()
+
   const toggleGroup = useCallback((groupId: string) => {
-    setCollapsed((prev) => ({ ...prev, [groupId]: prev[groupId] !== true }))
+    setCollapsed((prev) => {
+      const nextCollapsed = prev[groupId] !== true
+      const group = groupsRef.current.find((g) => g.id === groupId)
+      if (group) {
+        announcePolite(
+          nextCollapsed
+            ? t("groupCollapsedAnnouncement", group.label, group.items.length)
+            : t("groupExpandedAnnouncement", group.label, group.items.length),
+        )
+      }
+      return { ...prev, [groupId]: nextCollapsed }
+    })
   }, [])
+
+  const scrollToIndexNow = useCallback(
+    (entryIndex: number) => {
+      const el = scrollRef?.current ?? null
+      if (!el) return
+      const paddingTop =
+        typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+      const targetTop = computeScrollTargetForIndex(
+        layoutRef.current.offsets,
+        entryIndex,
+        el.scrollTop,
+        el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
+        paddingTop,
+      )
+      if (targetTop !== null) {
+        el.scrollTop = targetTop
+        syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
+      }
+    },
+    [scrollRef, syncWindow],
+  )
+
+  const gridEntries = useMemo<GridEntryDescriptor[]>(
+    () => entries.map((entry) => ({ id: entry.id, groupId: entry.groupId, isHeader: entry.type === "header" })),
+    [entries],
+  )
+
+  const getListColCount = useCallback((row: number) => {
+    const entry = entriesRef.current[row]
+    if (!entry || entry.type === "header") return 1
+    return getPaperRowFocusableCount(entry.item, hitByKeyRef.current?.get(entry.item.key))
+  }, [])
+
+  const getListDefaultCol = useCallback((row: number) => {
+    const entry = entriesRef.current[row]
+    if (!entry || entry.type === "header") return 0
+    return 1
+  }, [])
+
+  const handleListActivateRow = useCallback((row: number) => {
+    const entry = entriesRef.current[row]
+    if (entry && entry.type === "item") {
+      deskActiveKey.value = entry.item.key
+    }
+  }, [])
+
+  const listPageSize = Math.max(1, Math.floor(viewportHeightRef.current / LIST_ROW_ESTIMATE))
+  const {
+    activePos,
+    pinnedRowIndex,
+    focusCell,
+    handleGridKeyDown,
+    handleGridFocusIn,
+    handleGridFocusOut,
+  } = useVirtualizedAriaGrid({
+    gridRef,
+    entries: gridEntries,
+    getColCount: getListColCount,
+    getDefaultCol: getListDefaultCol,
+    pageSize: listPageSize,
+    onScrollToRow: scrollToIndexNow,
+    onActivateRow: handleListActivateRow,
+  })
 
   // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
   const pendingFocusKeyRef = useRef<string | null>(null)
@@ -824,31 +974,13 @@ export function PaperRowList({
         }
         return
       }
-      const el = scrollRef?.current ?? null
-      if (el) {
-        const paddingTop =
-          typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
-        const targetTop = computeScrollTargetForIndex(
-          layoutRef.current.offsets,
-          entryIndex,
-          el.scrollTop,
-          el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
-          paddingTop,
-        )
-        if (targetTop !== null) {
-          el.scrollTop = targetTop
-          syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
-        }
-      }
+      scrollToIndexNow(entryIndex)
       if (focus) {
-        if (!focusPaperKeyInContainer(el, itemKey)) {
-          pendingFocusKeyRef.current = itemKey
-        } else {
-          pendingFocusKeyRef.current = null
-        }
+        focusCell(entryIndex, 1)
+        pendingFocusKeyRef.current = null
       }
     },
-    [scrollRef, syncWindow],
+    [focusCell, scrollToIndexNow],
   )
 
   useEffect(() => {
@@ -872,56 +1004,68 @@ export function PaperRowList({
   }, [windowRange, entries, keyToEntryIndex, scrollRef, scrollToKeyNow])
 
   const totalHeight = layout.offsets[entries.length] ?? 0
-  const start = Math.max(0, Math.min(windowRange.startIndex, entries.length - 1))
-  const end = Math.min(windowRange.endIndex, entries.length - 1)
+  const renderedIndices = computeRenderedIndices(windowRange, entries.length, pinnedRowIndex)
 
   const rendered: JSX.Element[] = []
-  if (entries.length > 0 && end >= start) {
-    for (let i = start; i <= end; i += 1) {
-      const entry = entries[i]!
-      const top = layout.offsets[i] ?? 0
-      if (entry.type === "header") {
-        rendered.push(
-          <VirtualGroupHeader
-            key={entry.id}
-            groupId={entry.groupId}
-            label={entry.label}
-            count={entry.count}
-            isCollapsed={entry.isCollapsed}
-            isFirstGroup={entry.isFirstGroup}
-            top={top}
-            entryIndex={i}
-            onToggle={toggleGroup}
-            onMeasure={onMeasure}
-          />,
-        )
-      } else {
-        rendered.push(
-          <PaperRow
-            key={entry.id}
-            item={entry.item}
-            orderedKeys={orderedKeys}
-            itemByKey={itemByKey}
-            firstItemKey={firstItemKey}
-            activeKeyOverride={activeKey}
-            hit={hitByKey?.get(entry.item.key)}
-            searchQuery={searchQuery}
-            hasDivider={entry.indexInGroup > 0}
-            top={top}
-            entryIndex={i}
-            onMeasure={onMeasure}
-          />,
-        )
-      }
+  for (const i of renderedIndices) {
+    const entry = entries[i]!
+    const top = layout.offsets[i] ?? 0
+    const rowActiveCol = activePos.row === i ? activePos.col : -1
+    if (entry.type === "header") {
+      rendered.push(
+        <VirtualGroupHeader
+          key={entry.id}
+          groupId={entry.groupId}
+          label={entry.label}
+          count={entry.count}
+          isCollapsed={entry.isCollapsed}
+          isFirstGroup={entry.isFirstGroup}
+          top={top}
+          entryIndex={i}
+          colSpan={PAPER_ROW_COL_COUNT}
+          activeCol={rowActiveCol}
+          onToggle={toggleGroup}
+          onMeasure={onMeasure}
+        />,
+      )
+    } else {
+      rendered.push(
+        <PaperRow
+          key={entry.id}
+          item={entry.item}
+          orderedKeys={orderedKeys}
+          itemByKey={itemByKey}
+          firstItemKey={firstItemKey}
+          activeKeyOverride={activeKey}
+          hit={hitByKey?.get(entry.item.key)}
+          searchQuery={searchQuery}
+          hasDivider={entry.indexInGroup > 0}
+          top={top}
+          entryIndex={i}
+          activeCol={rowActiveCol}
+          onMeasure={onMeasure}
+        />,
+      )
     }
   }
 
   return (
     <div className="digest-grid-root">
+      <p id={instructionsId} className="sr-only">
+        {t("gridNavInstructions")}
+      </p>
       <div
+        ref={gridRef}
         className="paper-row-list virtual-list-canvas"
-        role="list"
+        role="grid"
+        aria-label={t("paperListGridAria")}
+        aria-describedby={instructionsId}
+        aria-rowcount={entries.length}
+        aria-colcount={PAPER_ROW_COL_COUNT}
         style={{ height: `${totalHeight}px` }}
+        onKeyDown={handleGridKeyDown}
+        onFocus={handleGridFocusIn}
+        onBlur={handleGridFocusOut}
       >
         {rendered}
       </div>
@@ -937,6 +1081,9 @@ type MinimalCardProps = {
   activeKeyOverride?: string | null
   hit?: SearchHit
   searchQuery?: string
+  rowIndex: number
+  colIndex: number
+  isActiveCell: boolean
 }
 
 const MinimalCard = memo(function MinimalCard({
@@ -947,6 +1094,9 @@ const MinimalCard = memo(function MinimalCard({
   activeKeyOverride,
   hit,
   searchQuery,
+  rowIndex,
+  colIndex,
+  isActiveCell,
 }: MinimalCardProps): JSX.Element {
   const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
   const anySelectedSig = useMemo(() => computed(() => hasDeskSelection.value), [])
@@ -976,10 +1126,14 @@ const MinimalCard = memo(function MinimalCard({
   const hasFooterContent = isTrashed || cardTags.length > 0 || progress.visible
   const hasSnippet = Boolean(hit?.snippet && hit.snippet.trim() !== item.title.trim())
   const pages = hitPages(hit)
+  const headingId = cardHeadingId(item.key)
+  const cellTabIndex = isActiveCell ? 0 : -1
 
   return (
     <article
-      tabIndex={0}
+      role="gridcell"
+      aria-colindex={colIndex + 1}
+      aria-labelledby={headingId}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
@@ -997,24 +1151,15 @@ const MinimalCard = memo(function MinimalCard({
         event.dataTransfer.setData("application/x-quillore-item", item.key)
         event.dataTransfer.effectAllowed = "copyMove"
       }}
-      onFocus={(event) => {
-        if (event.target === event.currentTarget) {
-          deskActiveKey.value = item.key
-        }
-      }}
-      onKeyDown={(event) => handleDeskItemKeyDown(event, item, orderedKeys, hit)}
-      onClick={(event) => handleDeskItemClick(event, item, anySelected, orderedKeys, hit)}
-      onDblClick={(event) => {
-        const target = event.target as HTMLElement | null
-        if (target?.closest("button, a, input")) return
-        openPaperOrHit(item, hit)
-      }}
       onContextMenu={(event) => openPaperContextMenu(event, item)}
     >
       <button
         type="button"
         className={["digest-select-box", selected ? "checked" : "", anySelected ? "visible" : ""].filter(Boolean).join(" ")}
-        aria-label={item.title}
+        tabIndex={cellTabIndex}
+        data-grid-row={rowIndex}
+        data-grid-col={colIndex}
+        aria-label={selectPaperAriaLabel(item.title, selected)}
         aria-pressed={selected}
         onClick={(event) => {
           event.stopPropagation()
@@ -1042,17 +1187,46 @@ const MinimalCard = memo(function MinimalCard({
       <div className="minimal-card-head">
         <div className="minimal-card-title-wrap">
           {parts.shortName ? (
-            <h2 className="digest-shortname">{parts.shortName}</h2>
+            <h2 id={headingId} className="digest-shortname">
+              <button
+                type="button"
+                className="minimal-card-title-btn"
+                tabIndex={cellTabIndex}
+                data-grid-row={rowIndex}
+                data-grid-col={colIndex}
+                data-grid-primary="true"
+                onClick={(event) => handlePrimaryPaperClick(event, item, anySelected, orderedKeys, hit)}
+                onDblClick={() => openPaperOrHit(item, hit)}
+              >
+                {parts.shortName}
+              </button>
+            </h2>
           ) : (
-            <h2 className="digest-fulltitle">{item.title}</h2>
+            <h2 id={headingId} className="digest-fulltitle">
+              <button
+                type="button"
+                className="minimal-card-title-btn"
+                tabIndex={cellTabIndex}
+                data-grid-row={rowIndex}
+                data-grid-col={colIndex}
+                data-grid-primary="true"
+                onClick={(event) => handlePrimaryPaperClick(event, item, anySelected, orderedKeys, hit)}
+                onDblClick={() => openPaperOrHit(item, hit)}
+              >
+                {item.title}
+              </button>
+            </h2>
           )}
         </div>
         {!isTrashed ? (
           <button
             type="button"
             className={item.starred ? "digest-star-btn active" : "digest-star-btn"}
-            title={item.starred ? t("unstarPaper") : t("starPaper")}
-            aria-label={item.starred ? t("unstarPaper") : t("starPaper")}
+            tabIndex={cellTabIndex}
+            data-grid-row={rowIndex}
+            data-grid-col={colIndex}
+            title={starPaperAriaLabel(item.title, item.starred === true)}
+            aria-label={starPaperAriaLabel(item.title, item.starred === true)}
             aria-pressed={item.starred === true}
             onClick={(event) => {
               event.stopPropagation()
@@ -1078,6 +1252,10 @@ const MinimalCard = memo(function MinimalCard({
                   key={p}
                   type="button"
                   className="palette-page-pill"
+                  tabIndex={cellTabIndex}
+                  data-grid-row={rowIndex}
+                  data-grid-col={colIndex}
+                  aria-label={hitPageAriaLabel(item.title, p)}
                   onClick={(event) => {
                     event.stopPropagation()
                     openPaperOrHit(item, hit, p)
@@ -1097,6 +1275,10 @@ const MinimalCard = memo(function MinimalCard({
           <button
             type="button"
             className="paper-row-open-btn"
+            tabIndex={cellTabIndex}
+            data-grid-row={rowIndex}
+            data-grid-col={colIndex}
+            aria-label={readPaperAriaLabel(item.title)}
             onClick={(event) => {
               event.stopPropagation()
               openPaperOrHit(item, hit)
@@ -1115,6 +1297,9 @@ const MinimalCard = memo(function MinimalCard({
                 key={tag}
                 type="button"
                 className="tag"
+                tabIndex={cellTabIndex}
+                data-grid-row={rowIndex}
+                data-grid-col={colIndex}
                 style={{ "--tag-hue": hue }}
                 onClick={(event) => {
                   event.stopPropagation()
@@ -1131,6 +1316,10 @@ const MinimalCard = memo(function MinimalCard({
               <button
                 type="button"
                 className="digest-inline-btn"
+                tabIndex={cellTabIndex}
+                data-grid-row={rowIndex}
+                data-grid-col={colIndex}
+                aria-label={restorePaperAriaLabel(item.title)}
                 onClick={(event) => {
                   event.stopPropagation()
                   void restoreItems([item.key])
@@ -1161,6 +1350,7 @@ const VirtualGridCardRow = memo(function VirtualGridCardRow({
   isLastRowInGroup,
   top,
   entryIndex,
+  activeCol,
   orderedKeys,
   itemByKey,
   firstItemKey,
@@ -1174,6 +1364,7 @@ const VirtualGridCardRow = memo(function VirtualGridCardRow({
   isLastRowInGroup: boolean
   top: number
   entryIndex: number
+  activeCol: number
   orderedKeys: string[]
   itemByKey?: Map<string, LibraryItem>
   firstItemKey?: string | null
@@ -1192,14 +1383,17 @@ const VirtualGridCardRow = memo(function VirtualGridCardRow({
   return (
     <div
       ref={rowRef}
+      role="row"
+      aria-rowindex={entryIndex + 1}
       className={isLastRowInGroup ? "virtual-grid-row last-in-group" : "virtual-grid-row"}
       style={{ transform: `translateY(${top}px)` }}
     >
       <div
+        role="none"
         className="minimal-card-grid minimal-card-grid-row"
         style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
       >
-        {items.map((item) => (
+        {items.map((item, idx) => (
           <MinimalCard
             key={item.key}
             item={item}
@@ -1209,6 +1403,9 @@ const VirtualGridCardRow = memo(function VirtualGridCardRow({
             activeKeyOverride={activeKeyOverride}
             hit={hitByKey?.get(item.key)}
             searchQuery={searchQuery}
+            rowIndex={entryIndex}
+            colIndex={idx}
+            isActiveCell={activeCol === idx}
           />
         ))}
       </div>
@@ -1480,9 +1677,83 @@ export function MinimalPaperGrid({
     [applyMeasuredHeight],
   )
 
+  const groupsRef = useRef(groups)
+  groupsRef.current = groups
+  const gridRef = useRef<HTMLDivElement>(null)
+  const instructionsId = useGridInstructionsId("paper-card-grid")
+  useSelectionCountAnnouncement()
+
   const toggleGroup = useCallback((groupId: string) => {
-    setCollapsed((prev) => ({ ...prev, [groupId]: prev[groupId] !== true }))
+    setCollapsed((prev) => {
+      const nextCollapsed = prev[groupId] !== true
+      const group = groupsRef.current.find((g) => g.id === groupId)
+      if (group) {
+        announcePolite(
+          nextCollapsed
+            ? t("groupCollapsedAnnouncement", group.label, group.items.length)
+            : t("groupExpandedAnnouncement", group.label, group.items.length),
+        )
+      }
+      return { ...prev, [groupId]: nextCollapsed }
+    })
   }, [])
+
+  const scrollToIndexNow = useCallback(
+    (entryIndex: number) => {
+      const el = scrollRef?.current ?? null
+      if (!el) return
+      const paddingTop =
+        typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+      const targetTop = computeScrollTargetForIndex(
+        layoutRef.current.offsets,
+        entryIndex,
+        el.scrollTop,
+        el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
+        paddingTop,
+      )
+      if (targetTop !== null) {
+        el.scrollTop = targetTop
+        syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
+      }
+    },
+    [scrollRef, syncWindow],
+  )
+
+  const gridEntries = useMemo<GridEntryDescriptor[]>(
+    () => entries.map((entry) => ({ id: entry.id, groupId: entry.groupId, isHeader: entry.type === "header" })),
+    [entries],
+  )
+
+  const getGridColCount = useCallback((row: number) => {
+    const entry = entriesRef.current[row]
+    if (!entry || entry.type === "header") return 1
+    return entry.items.length
+  }, [])
+
+  const handleGridActivateRow = useCallback((row: number, col: number) => {
+    const entry = entriesRef.current[row]
+    if (entry && entry.type === "card-row") {
+      const item = entry.items[col] ?? entry.items[0]
+      if (item) deskActiveKey.value = item.key
+    }
+  }, [])
+
+  const gridPageSize = Math.max(1, Math.floor(viewportHeightRef.current / GRID_ROW_ESTIMATE))
+  const {
+    activePos,
+    pinnedRowIndex,
+    focusCell,
+    handleGridKeyDown,
+    handleGridFocusIn,
+    handleGridFocusOut,
+  } = useVirtualizedAriaGrid({
+    gridRef,
+    entries: gridEntries,
+    getColCount: getGridColCount,
+    pageSize: gridPageSize,
+    onScrollToRow: scrollToIndexNow,
+    onActivateRow: handleGridActivateRow,
+  })
 
   // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
   const pendingFocusKeyRef = useRef<string | null>(null)
@@ -1503,31 +1774,18 @@ export function MinimalPaperGrid({
         }
         return
       }
-      const el = scrollRef?.current ?? null
-      if (el) {
-        const paddingTop =
-          typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
-        const targetTop = computeScrollTargetForIndex(
-          layoutRef.current.offsets,
-          entryIndex,
-          el.scrollTop,
-          el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
-          paddingTop,
-        )
-        if (targetTop !== null) {
-          el.scrollTop = targetTop
-          syncWindow(targetTop, el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current)
-        }
-      }
+      scrollToIndexNow(entryIndex)
       if (focus) {
-        if (!focusPaperKeyInContainer(el, itemKey)) {
-          pendingFocusKeyRef.current = itemKey
-        } else {
-          pendingFocusKeyRef.current = null
-        }
+        const entry = entriesRef.current[entryIndex]
+        const colIdx =
+          entry && entry.type === "card-row"
+            ? Math.max(0, entry.items.findIndex((item) => item.key === itemKey))
+            : 0
+        focusCell(entryIndex, colIdx)
+        pendingFocusKeyRef.current = null
       }
     },
-    [scrollRef, syncWindow],
+    [focusCell, scrollToIndexNow],
   )
 
   useEffect(() => {
@@ -1551,54 +1809,70 @@ export function MinimalPaperGrid({
   }, [windowRange, entries, keyToEntryIndex, scrollRef, scrollToKeyNow])
 
   const totalHeight = layout.offsets[entries.length] ?? 0
-  const start = Math.max(0, Math.min(windowRange.startIndex, entries.length - 1))
-  const end = Math.min(windowRange.endIndex, entries.length - 1)
+  const renderedIndices = computeRenderedIndices(windowRange, entries.length, pinnedRowIndex)
 
   const rendered: JSX.Element[] = []
-  if (entries.length > 0 && end >= start) {
-    for (let i = start; i <= end; i += 1) {
-      const entry = entries[i]!
-      const top = layout.offsets[i] ?? 0
-      if (entry.type === "header") {
-        rendered.push(
-          <VirtualGroupHeader
-            key={entry.id}
-            groupId={entry.groupId}
-            label={entry.label}
-            count={entry.count}
-            isCollapsed={entry.isCollapsed}
-            isFirstGroup={entry.isFirstGroup}
-            top={top}
-            entryIndex={i}
-            onToggle={toggleGroup}
-            onMeasure={onMeasure}
-          />,
-        )
-      } else {
-        rendered.push(
-          <VirtualGridCardRow
-            key={entry.id}
-            items={entry.items}
-            columns={columns}
-            isLastRowInGroup={entry.isLastRowInGroup}
-            top={top}
-            entryIndex={i}
-            orderedKeys={orderedKeys}
-            itemByKey={itemByKey}
-            firstItemKey={firstItemKey}
-            activeKeyOverride={activeKey}
-            hitByKey={hitByKey}
-            searchQuery={searchQuery}
-            onMeasure={onMeasure}
-          />,
-        )
-      }
+  for (const i of renderedIndices) {
+    const entry = entries[i]!
+    const top = layout.offsets[i] ?? 0
+    const rowActiveCol = activePos.row === i ? activePos.col : -1
+    if (entry.type === "header") {
+      rendered.push(
+        <VirtualGroupHeader
+          key={entry.id}
+          groupId={entry.groupId}
+          label={entry.label}
+          count={entry.count}
+          isCollapsed={entry.isCollapsed}
+          isFirstGroup={entry.isFirstGroup}
+          top={top}
+          entryIndex={i}
+          colSpan={columns}
+          activeCol={rowActiveCol}
+          onToggle={toggleGroup}
+          onMeasure={onMeasure}
+        />,
+      )
+    } else {
+      rendered.push(
+        <VirtualGridCardRow
+          key={entry.id}
+          items={entry.items}
+          columns={columns}
+          isLastRowInGroup={entry.isLastRowInGroup}
+          top={top}
+          entryIndex={i}
+          activeCol={rowActiveCol}
+          orderedKeys={orderedKeys}
+          itemByKey={itemByKey}
+          firstItemKey={firstItemKey}
+          activeKeyOverride={activeKey}
+          hitByKey={hitByKey}
+          searchQuery={searchQuery}
+          onMeasure={onMeasure}
+        />,
+      )
     }
   }
 
   return (
     <div ref={rootRef} className="digest-grid-root">
-      <div className="virtual-list-canvas" style={{ height: `${totalHeight}px` }}>
+      <p id={instructionsId} className="sr-only">
+        {t("gridNavInstructions")}
+      </p>
+      <div
+        ref={gridRef}
+        className="virtual-list-canvas"
+        role="grid"
+        aria-label={t("paperGridAria")}
+        aria-describedby={instructionsId}
+        aria-rowcount={entries.length}
+        aria-colcount={columns}
+        style={{ height: `${totalHeight}px` }}
+        onKeyDown={handleGridKeyDown}
+        onFocus={handleGridFocusIn}
+        onBlur={handleGridFocusOut}
+      >
         {rendered}
       </div>
     </div>

@@ -6,6 +6,7 @@ import { resolve } from "node:path"
 const WEB_SRC = resolve(import.meta.dirname, "../src")
 const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
 const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
+const menusModalsCss = readFileSync(resolve(WEB_SRC, "components/menus-modals.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
 const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
 const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
@@ -104,6 +105,19 @@ test("notion-note.css wraps note formatting toolbar below 640px", () => {
   assert.match(toolbar, /overflow-x:\s*visible/)
 })
 
+test("menus-modals.css stacks modal grids to single column and tightens padding below 520px", () => {
+  const narrowBlock = extractBlock(menusModalsCss, "@media (max-width: 520px)")
+
+  const backdrop = extractBlock(narrowBlock, ".modal-backdrop {")
+  assert.match(backdrop, /padding:\s*10px/)
+
+  const body = extractBlock(narrowBlock, ".modal-body {")
+  assert.match(body, /padding:\s*14px\s+12px\s+16px/)
+
+  const grids = extractBlock(narrowBlock, ".modal-grid-2,\n  .modal-grid-3 {")
+  assert.match(grids, /grid-template-columns:\s*1fr/)
+})
+
 test("layout components suppress inline width overrides on narrow viewports", () => {
   assert.match(appTsx, /useNarrowViewport\(\)/)
   assert.match(appTsx, /!isNarrowViewport\s*&&\s*(?:sidebarWidth\.value|effectiveSidebarWidth)\s*!==\s*null/)
@@ -121,3 +135,53 @@ test("layout components suppress inline width overrides on narrow viewports", ()
 
   assert.match(companionPaneTsx, /style=\{width\s*!=\s*null\s*\?\s*\{\s*width:\s*`\$\{width\}px`\s*\}\s*:\s*undefined\}/)
 })
+
+test("styles.css routes header insets through CSS variables across platforms and viewports", () => {
+  assert.match(stylesCss, /:root\s*\{\s*--titlebar-inset-start:\s*84px;\s*--titlebar-inset-end:\s*12px;\s*\}/)
+
+  const fullscreenInsets = extractBlock(stylesCss, 'html[data-fullscreen="true"] {')
+  assert.match(fullscreenInsets, /--titlebar-inset-start:\s*14px;/)
+
+  const platformInsets = extractBlock(stylesCss, 'html[data-platform="windows"],\nhtml[data-platform="linux"] {')
+  assert.match(platformInsets, /--titlebar-inset-start:\s*12px;/)
+  assert.match(platformInsets, /--titlebar-inset-end:\s*12px;/)
+
+  const overlayInsets = extractBlock(stylesCss, 'html[data-titlebar-overlay="true"] {')
+  assert.match(overlayInsets, /--titlebar-inset-end:\s*140px;/)
+
+  const sidebarBar = extractBlock(stylesCss, ".sidebar-bar {")
+  assert.match(sidebarBar, /padding-left:\s*var\(--titlebar-inset-start\)/)
+  assert.match(sidebarBar, /padding-right:\s*10px/)
+  assert.doesNotMatch(sidebarBar, /--titlebar-inset-end/)
+
+  const deskHeader = extractBlock(stylesCss, ".desk-header {")
+  assert.match(deskHeader, /padding-right:\s*max\(14px,\s*var\(--titlebar-inset-end\)\)/)
+
+  const deskHeaderTrafficPad = extractBlock(stylesCss, ".desk-header.traffic-pad {")
+  assert.match(deskHeaderTrafficPad, /padding-left:\s*var\(--titlebar-inset-start\)/)
+
+  const studioTopbar = extractBlock(stylesCss, ".studio-topbar {")
+  assert.match(studioTopbar, /padding:\s*0\s+var\(--titlebar-inset-end\)\s+0\s+var\(--titlebar-inset-start\)/)
+
+  // High-specificity platform selectors must not override header padding or shadow @media (max-width: 640px).
+  assert.doesNotMatch(stylesCss, /html\[data-platform="(?:windows|linux)"\]\s+\.sidebar-bar/)
+  assert.doesNotMatch(stylesCss, /html\[data-platform="(?:windows|linux)"\]\s+\.desk-header\.traffic-pad/)
+
+  // Studio responsive breakpoints must be ordered 900px -> 720px -> 640px so narrower rules win.
+  const studio900Idx = stylesCss.lastIndexOf("@media (max-width: 900px)")
+  const studio720Idx = stylesCss.indexOf("@media (max-width: 720px)")
+  const narrow640Idx = stylesCss.indexOf("@media (max-width: 640px)")
+  assert.ok(studio900Idx !== -1 && studio720Idx !== -1 && narrow640Idx !== -1)
+  assert.ok(studio900Idx < studio720Idx, "Expected @media (max-width: 900px) before @media (max-width: 720px)")
+  assert.ok(studio720Idx < narrow640Idx, "Expected @media (max-width: 720px) before @media (max-width: 640px)")
+
+  const studio900Block = extractBlock(stylesCss.slice(studio900Idx), "@media (max-width: 900px)")
+  const studio900Topbar = extractBlock(studio900Block, ".studio-topbar {")
+  assert.match(studio900Topbar, /padding:\s*6px\s+var\(--titlebar-inset-end\)\s+6px\s+var\(--titlebar-inset-start\)/)
+
+  const narrow640Block = extractBlock(stylesCss, "@media (max-width: 640px)")
+  const narrowSidebarBar = extractBlock(narrow640Block, ".sidebar-bar {")
+  assert.match(narrowSidebarBar, /padding-left:\s*12px/)
+  assert.match(narrowSidebarBar, /padding-right:\s*12px/)
+})
+

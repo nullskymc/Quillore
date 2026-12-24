@@ -32,13 +32,16 @@ public sealed partial class MainWindow : Window
     private readonly bool _isPrimary;
     private readonly RpcDispatcher _rpc;
     private readonly ExternalDropRouter _dropRouter;
-    private readonly IDisposable _hubSubscription;
+    private readonly WindowEventSubscription _hubSubscription;
     private readonly WebViewBridgeCoordinator _bridge;
     private readonly string? _startQuery;
+    private readonly bool _nativeVibrancySupported;
 
     private CoreWebView2? _coreWebView;
     private bool _webViewEventsAttached;
     private bool _fallbackNewWindowAttached;
+    private bool _navigationCompleted;
+    private QuilloreDeepLink? _pendingDeepLink;
     private volatile bool _isClosing;
 
     internal MainWindow(App app, VaultServices services, bool isPrimary, string? startQuery = null)
@@ -47,7 +50,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
         TrySetAppIcon();
-        TrySetMicaBackdrop();
+        _nativeVibrancySupported = TrySetMicaBackdrop();
 
         _app = app;
         _services = services;
@@ -76,7 +79,8 @@ public sealed partial class MainWindow : Window
             new WinUiRpcHostAdapter(this),
             httpClient: _services.ApiHttpClient,
             appHost: AppHost,
-            eventHub: _services.EventHub);
+            eventHub: _services.EventHub,
+            subscriberId: _hubSubscription.SubscriberId);
 
         Closed += OnWindowClosed;
         _ = InitializeWebViewAsync();
@@ -104,6 +108,7 @@ public sealed partial class MainWindow : Window
         {
             core.WebResourceRequested -= OnAssetRequested;
             core.NavigationStarting -= OnNavigationStarting;
+            core.NavigationCompleted -= OnNavigationCompleted;
             core.NewWindowRequested -= OnNewWindowRequested;
             core.WebMessageReceived -= OnWebMessageReceived;
             _webViewEventsAttached = false;
@@ -125,6 +130,24 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    internal void FocusAndDeliverDeepLink(QuilloreDeepLink deepLink)
+    {
+        if (_isClosing) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosing) return;
+            Activate();
+            if (_navigationCompleted && _bridge.IsReady)
+            {
+                EmitEvent("app.deepLink", deepLink.ToBridgePayload());
+            }
+            else
+            {
+                _pendingDeepLink = deepLink;
+            }
+        });
+    }
+
     internal void UpdateWindowTitle(string title)
     {
         var resolved = string.IsNullOrWhiteSpace(title) ? "Quillore" : title;
@@ -143,10 +166,15 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(iconPath);
     }
 
-    private void TrySetMicaBackdrop()
+    private bool TrySetMicaBackdrop()
     {
-        if (MicaController.IsSupported())
-            SystemBackdrop = new MicaBackdrop();
+        if (!MicaController.IsSupported())
+        {
+            return false;
+        }
+
+        SystemBackdrop = new MicaBackdrop();
+        return true;
     }
 
     private const string MissingWebDistErrorHtml = """
@@ -216,9 +244,7 @@ public sealed partial class MainWindow : Window
                 core.SetVirtualHostNameToFolderMapping(AppHost, webDist, CoreWebView2HostResourceAccessKind.Allow);
 
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
-                    $"window.__QUILLORE_ASSET_BASE__ = 'https://{AssetHost}';" +
-                    "document.documentElement.dataset.platform = 'windows';" +
-                    "document.documentElement.dataset.nativeVibrancy = 'true';");
+                    WebViewStartupScript.BuildStartupScript(AssetHost, _nativeVibrancySupported));
                 if (_bridge.IsClosing || _isClosing)
                 {
                     return false;
@@ -229,6 +255,8 @@ public sealed partial class MainWindow : Window
                 core.WebResourceRequested += OnAssetRequested;
                 core.NavigationStarting -= OnNavigationStarting;
                 core.NavigationStarting += OnNavigationStarting;
+                core.NavigationCompleted -= OnNavigationCompleted;
+                core.NavigationCompleted += OnNavigationCompleted;
                 core.NewWindowRequested -= OnNewWindowRequested;
                 core.NewWindowRequested += OnNewWindowRequested;
                 core.WebMessageReceived -= OnWebMessageReceived;
@@ -361,7 +389,8 @@ public sealed partial class MainWindow : Window
                 _services.Vault,
                 _services.Search,
                 _services.ApiHttpClient,
-                _services.EventHub);
+                _services.EventHub,
+                _bridge.ClosingToken);
         }
     }
 
@@ -390,6 +419,18 @@ public sealed partial class MainWindow : Window
         if (decision == WebViewNavigationDecision.CancelAndOpenExternal && externalUri is not null)
         {
             TryOpenExternalBrowser(externalUri);
+        }
+    }
+
+    private void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        if (_isClosing || !args.IsSuccess) return;
+        _navigationCompleted = true;
+        var pending = _pendingDeepLink;
+        if (pending is not null)
+        {
+            _pendingDeepLink = null;
+            EmitEvent("app.deepLink", pending.ToBridgePayload());
         }
     }
 
@@ -432,7 +473,7 @@ public sealed partial class MainWindow : Window
             await _bridge.HandleWebMessageAsync(
                 args.Source,
                 () => args.WebMessageAsJson,
-                rawJson => _rpc.HandleMessageAsync(rawJson));
+                rawJson => _rpc.HandleMessageAsync(rawJson, _bridge.ClosingToken));
         }
         catch (Exception ex)
         {

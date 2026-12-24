@@ -68,17 +68,13 @@ export function IngestQueuePill() {
     }
   }, [jobs])
 
-  useEffect(() => {
-    if (jobs.length === 0 || activeCount > 0 || expanded) return
-    const timer = window.setTimeout(() => {
-      ingestJobs.value = ingestJobs.value.filter((j) => j.status === "queued" || j.status === "running")
-    }, 8000)
-    return () => window.clearTimeout(timer)
-  }, [jobs, activeCount, expanded])
-
   if (jobs.length === 0) return null
 
   const latest = jobs[jobs.length - 1]
+  const clearFinishedJobs = () => {
+    ingestJobs.value = []
+    setExpanded(false)
+  }
 
   return (
     <div className="ingest-pill-wrap">
@@ -103,10 +99,7 @@ export function IngestQueuePill() {
               <button
                 type="button"
                 className="text-btn"
-                onClick={() => {
-                  ingestJobs.value = []
-                  setExpanded(false)
-                }}
+                onClick={clearFinishedJobs}
               >
                 {t("close")}
               </button>
@@ -146,26 +139,39 @@ export function IngestQueuePill() {
         </ul>
       </AnchoredPopover>
 
-      <DisclosureButton
-        ref={triggerRef}
-        className="ingest-pill"
-        expanded={expanded}
-        controls="ingest-queue-drawer"
-        onClick={() => setExpanded((v) => !v)}
-      >
-        {activeCount > 0 ? (
-          <SyncIcon size={13} className="spin" />
-        ) : (
-          <CheckIcon size={13} />
-        )}
-        <span className="ingest-pill-text">
-          {activeCount > 0
-            ? `${t("ingestQueueTitle")} · ${activeCount}`
-            : failedCount > 0
-              ? `${t("ingestStatusDone")} ${doneCount} / ${t("ingestStatusFailed")} ${failedCount}`
-              : latest?.title || `${t("ingestStatusDone")} (${doneCount})`}
-        </span>
-      </DisclosureButton>
+      <div className="ingest-pill-bar">
+        <DisclosureButton
+          ref={triggerRef}
+          className="ingest-pill"
+          expanded={expanded}
+          controls="ingest-queue-drawer"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {activeCount > 0 ? (
+            <SyncIcon size={13} className="spin" />
+          ) : (
+            <CheckIcon size={13} />
+          )}
+          <span className="ingest-pill-text">
+            {activeCount > 0
+              ? `${t("ingestQueueTitle")} · ${activeCount}`
+              : failedCount > 0
+                ? `${t("ingestStatusDone")} ${doneCount} / ${t("ingestStatusFailed")} ${failedCount}`
+                : latest?.title || `${t("ingestStatusDone")} (${doneCount})`}
+          </span>
+        </DisclosureButton>
+        {activeCount === 0 && !expanded ? (
+          <button
+            type="button"
+            className="icon-btn ingest-pill-dismiss"
+            aria-label={t("dismissIngestQueue")}
+            title={t("dismissIngestQueue")}
+            onClick={clearFinishedJobs}
+          >
+            <CloseIcon size={12} />
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

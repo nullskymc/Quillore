@@ -1,6 +1,7 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
-import { buildCollectionMenuItems, openContextMenuAt } from "./ContextMenu"
+import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
+import { buildCollectionMenuItems, getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import {
   batchOrganizeItems,
   openBatchTagModal,
@@ -15,6 +16,9 @@ import { collectionsSignal, itemsSignal } from "../library-data"
 import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
 import { CloseIcon, CopyIcon, FolderIcon, RestoreIcon, TrashIcon } from "./Icons"
 
+const BATCH_COLLECTIONS_MENU_ID = "batch-collections-menu"
+const BATCH_TAGS_MENU_ID = "batch-tags-menu"
+
 export function BatchActionBar(): JSX.Element | null {
   const visibleKeys = visibleSelectedItemKeys.value
   if (visibleKeys.length === 0) return null
@@ -27,8 +31,12 @@ export function BatchActionBar(): JSX.Element | null {
     selectedCollectionKey.value === "trash" ||
     (selectedItems.length > 0 && selectedItems.every((item) => item.trashedAt != null))
 
+  const collectionsMenu = getContextMenuTriggerState(BATCH_COLLECTIONS_MENU_ID)
+  const tagsMenu = getContextMenuTriggerState(BATCH_TAGS_MENU_ID)
+
   function openCollectionsMenu(event: MouseEvent): void {
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const cols = collectionsSignal.value
     if (cols.length === 0) return
     const addMenu = buildCollectionMenuItems(
@@ -41,43 +49,62 @@ export function BatchActionBar(): JSX.Element | null {
       (col) => void batchOrganizeItems(keys, { removeCollections: [col.key] }, t("removedFromCollection", col.name)),
       (col) => t("removeDirectlyFromCollection", col.name),
     )
-    openContextMenuAt(rect.left, rect.top - 8, [
+    openContextMenuAt(
+      rect.left,
+      rect.top - 8,
+      [
+        {
+          type: "item",
+          label: t("batchAddToCollection"),
+          children: addMenu,
+        },
+        {
+          type: "item",
+          label: t("batchRemoveFromCollection"),
+          children: removeMenu,
+        },
+      ],
       {
-        type: "item",
-        label: t("batchAddToCollection"),
-        children: addMenu,
+        triggerId: BATCH_COLLECTIONS_MENU_ID,
+        menuId: BATCH_COLLECTIONS_MENU_ID,
+        triggerElement,
       },
-      {
-        type: "item",
-        label: t("batchRemoveFromCollection"),
-        children: removeMenu,
-      },
-    ])
+    )
   }
 
   function openTagsMenu(event: MouseEvent): void {
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
     const presentTags = [...new Set(selectedItems.flatMap((item) => item.tags))].sort()
-    openContextMenuAt(rect.left, rect.top - 8, [
-      {
-        type: "item",
-        label: t("batchAddTag"),
-        onSelect: () => openBatchTagModal(keys),
-      },
-      ...(presentTags.length > 0
-        ? [
-            {
-              type: "item" as const,
-              label: t("batchRemoveTag"),
-              children: presentTags.map((tag) => ({
+    openContextMenuAt(
+      rect.left,
+      rect.top - 8,
+      [
+        {
+          type: "item",
+          label: t("batchAddTag"),
+          onSelect: () => openBatchTagModal(keys),
+        },
+        ...(presentTags.length > 0
+          ? [
+              {
                 type: "item" as const,
-                label: tag,
-                onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("batchTagRemoved", tag)),
-              })),
-            },
-          ]
-        : []),
-    ])
+                label: t("batchRemoveTag"),
+                children: presentTags.map((tag) => ({
+                  type: "item" as const,
+                  label: tag,
+                  onSelect: () => void batchOrganizeItems(keys, { removeTags: [tag] }, t("batchTagRemoved", tag)),
+                })),
+              },
+            ]
+          : []),
+      ],
+      {
+        triggerId: BATCH_TAGS_MENU_ID,
+        menuId: BATCH_TAGS_MENU_ID,
+        triggerElement,
+      },
+    )
   }
 
   return (
@@ -97,13 +124,25 @@ export function BatchActionBar(): JSX.Element | null {
         </>
       ) : (
         <>
-          <button type="button" className="batch-btn" onClick={openCollectionsMenu}>
+          <MenuTriggerButton
+            as="native"
+            className="batch-btn"
+            expanded={collectionsMenu.expanded}
+            controls={collectionsMenu.controls}
+            onClick={openCollectionsMenu}
+          >
             <FolderIcon size={14} />
             <span>{t("batchCollections")}</span>
-          </button>
-          <button type="button" className="batch-btn" onClick={openTagsMenu}>
+          </MenuTriggerButton>
+          <MenuTriggerButton
+            as="native"
+            className="batch-btn"
+            expanded={tagsMenu.expanded}
+            controls={tagsMenu.controls}
+            onClick={openTagsMenu}
+          >
             <span># {t("batchTags")}</span>
-          </button>
+          </MenuTriggerButton>
           <button
             type="button"
             className="batch-btn"
