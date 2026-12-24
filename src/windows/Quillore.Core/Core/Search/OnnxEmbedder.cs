@@ -12,6 +12,15 @@ internal interface ITextEmbedder : IDisposable
     float[] Embed(string text, EmbeddingPurpose purpose);
 }
 
+internal interface IOnnxInferenceRunner : IDisposable
+{
+    float[] RunAndExtract(
+        IReadOnlyCollection<NamedOnnxValue> inputs,
+        IReadOnlyCollection<string> outputNames,
+        string outputName,
+        int lastTokenIndex);
+}
+
 /// <summary>
 /// On-demand Qwen3-Embedding ONNX Runtime runner with DirectML GPU acceleration and automatic CPU fallback.
 /// Serializes <see cref="InferenceSession.Run"/> calls for DirectML thread safety.
@@ -19,10 +28,11 @@ internal interface ITextEmbedder : IDisposable
 public sealed class OnnxEmbedder : ITextEmbedder
 {
     public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
-    public string ExecutionProvider { get; }
+    public string ExecutionProvider => _executionProvider;
     public int Dimension { get; }
 
     private readonly object _inferLock = new();
+    private readonly string _modelPath;
     private readonly QwenBpeTokenizer _tokenizer;
     private readonly bool _inputsAreInt32;
     private readonly int? _fixedSequenceLength;
@@ -30,11 +40,14 @@ public sealed class OnnxEmbedder : ITextEmbedder
     private readonly string _outputName;
     private readonly string[] _outputNames;
     private readonly List<NamedOnnxValue> _emptyPastKvInputs;
-    private InferenceSession? _session;
+    private readonly Func<string, IOnnxInferenceRunner> _cpuSessionFactory;
+    private IOnnxInferenceRunner? _session;
+    private volatile string _executionProvider;
     private bool _disposed;
 
-    private OnnxEmbedder(
-        InferenceSession session,
+    internal OnnxEmbedder(
+        IOnnxInferenceRunner session,
+        string modelPath,
         QwenBpeTokenizer tokenizer,
         string executionProvider,
         int dimension,
@@ -42,11 +55,13 @@ public sealed class OnnxEmbedder : ITextEmbedder
         int? fixedSequenceLength,
         bool hasPositionIds,
         string outputName,
-        List<NamedOnnxValue> emptyPastKvInputs)
+        List<NamedOnnxValue> emptyPastKvInputs,
+        Func<string, IOnnxInferenceRunner>? cpuSessionFactory = null)
     {
         _session = session;
+        _modelPath = modelPath;
         _tokenizer = tokenizer;
-        ExecutionProvider = executionProvider;
+        _executionProvider = executionProvider;
         Dimension = dimension;
         _inputsAreInt32 = inputsAreInt32;
         _fixedSequenceLength = fixedSequenceLength;
@@ -54,6 +69,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
         _outputName = outputName;
         _outputNames = new[] { outputName };
         _emptyPastKvInputs = emptyPastKvInputs;
+        _cpuSessionFactory = cpuSessionFactory ?? (path => new InferenceSessionRunner(CreateCpuSession(path)));
     }
 
     public static OnnxEmbedder Load(string modelDir)
@@ -89,24 +105,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
             bool hasPositionIds = inputMeta.ContainsKey("position_ids");
             var emptyPastKv = BuildEmptyPastKvInputs(inputMeta);
 
-            string outputName;
-            if (outputMeta.ContainsKey("last_hidden_state"))
-            {
-                outputName = "last_hidden_state";
-            }
-            else if (outputMeta.ContainsKey("embedding"))
-            {
-                outputName = "embedding";
-            }
-            else if (outputMeta.ContainsKey("sentence_embedding"))
-            {
-                outputName = "sentence_embedding";
-            }
-            else
-            {
-                outputName = outputMeta.Keys.FirstOrDefault()
-                    ?? throw new InvalidDataException("ONNX model exposes no output tensors.");
-            }
+            string outputName = SelectOutputName(outputMeta.Keys);
 
             int dimension = OnnxEmbeddingContract.VectorDimension;
             if (outputMeta.TryGetValue(outputName, out var outMeta))
@@ -119,7 +118,8 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
 
             return new OnnxEmbedder(
-                session,
+                new InferenceSessionRunner(session),
+                modelPath,
                 tokenizer,
                 ep,
                 dimension,
@@ -185,11 +185,24 @@ public sealed class OnnxEmbedder : ITextEmbedder
             {
                 throw new ObjectDisposedException(nameof(OnnxEmbedder));
             }
-            using var results = _session.Run(inputs, _outputNames);
-            var outputValue = results.FirstOrDefault(r => r.Name == _outputName)
-                ?? results.FirstOrDefault()
-                ?? throw new InvalidOperationException("ONNX model returned no output tensor.");
-            vector = ExtractPooledVector(outputValue, prepared.LastTokenIndex);
+            try
+            {
+                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+            }
+            catch (Exception) when (string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal))
+            {
+                // Runtime DirectML failure (e.g. GPU driver reset, TDR, or VRAM exhaustion):
+                // dispose the failed session, rebuild on CPU, and retry inference once.
+                var failedSession = _session;
+                _session = null;
+                try { failedSession.Dispose(); } catch { }
+
+                var cpuSession = _cpuSessionFactory(_modelPath);
+                _session = cpuSession;
+                _executionProvider = "CPU";
+
+                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+            }
         }
 
         return VectorMath.L2Normalize(vector);
@@ -230,13 +243,43 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
         }
 
+        return (CreateCpuSession(modelPath), "CPU");
+    }
+
+    private static InferenceSession CreateCpuSession(string modelPath)
+    {
         using var cpuOptions = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             EnableMemoryPattern = true,
             IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 8),
         };
-        return (new InferenceSession(modelPath, cpuOptions), "CPU");
+        return new InferenceSession(modelPath, cpuOptions);
+    }
+
+    private sealed class InferenceSessionRunner : IOnnxInferenceRunner
+    {
+        private readonly InferenceSession _session;
+
+        public InferenceSessionRunner(InferenceSession session)
+        {
+            _session = session;
+        }
+
+        public float[] RunAndExtract(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            int lastTokenIndex)
+        {
+            using var results = _session.Run(inputs, outputNames);
+            var outputValue = results.FirstOrDefault(r => r.Name == outputName)
+                ?? results.FirstOrDefault()
+                ?? throw new InvalidOperationException("ONNX model returned no output tensor.");
+            return ExtractPooledVector(outputValue, lastTokenIndex);
+        }
+
+        public void Dispose() => _session.Dispose();
     }
 
     private static List<NamedOnnxValue> BuildEmptyPastKvInputs(IReadOnlyDictionary<string, NodeMetadata> inputMeta)
@@ -269,63 +312,99 @@ public sealed class OnnxEmbedder : ITextEmbedder
         return list;
     }
 
-    private float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
+    internal static string SelectOutputName(IEnumerable<string> availableOutputNames)
+    {
+        string? first = null;
+        bool hasEmbedding = false;
+        bool hasSentenceEmbedding = false;
+
+        foreach (var name in availableOutputNames)
+        {
+            first ??= name;
+            if (string.Equals(name, "last_hidden_state", StringComparison.Ordinal))
+            {
+                return "last_hidden_state";
+            }
+            if (string.Equals(name, "embedding", StringComparison.Ordinal))
+            {
+                hasEmbedding = true;
+            }
+            else if (string.Equals(name, "sentence_embedding", StringComparison.Ordinal))
+            {
+                hasSentenceEmbedding = true;
+            }
+        }
+
+        if (hasEmbedding) return "embedding";
+        if (hasSentenceEmbedding) return "sentence_embedding";
+        return first ?? throw new InvalidDataException("ONNX model exposes no output tensors.");
+    }
+
+    internal static float[] PoolTensor(Tensor<Float16> tensor, int lastTokenIndex)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = (float)tensor[0, tokIdx, i];
+            }
+            return vec;
+        }
+        if (dims.Length == 2)
+        {
+            int hidden = dims[1];
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = (float)tensor[0, i];
+            }
+            return vec;
+        }
+        throw new InvalidOperationException($"Unsupported Float16 output rank: {dims.Length}");
+    }
+
+    internal static float[] PoolTensor(Tensor<float> tensor, int lastTokenIndex)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = tensor[0, tokIdx, i];
+            }
+            return vec;
+        }
+        if (dims.Length == 2)
+        {
+            int hidden = dims[1];
+            var vec = new float[hidden];
+            for (int i = 0; i < hidden; i++)
+            {
+                vec[i] = tensor[0, i];
+            }
+            return vec;
+        }
+        throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
+    }
+
+    private static float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
     {
         if (outputValue.ElementType == TensorElementType.Float16)
         {
-            var tensor = outputValue.AsTensor<Float16>();
-            var dims = tensor.Dimensions;
-            if (dims.Length == 3)
-            {
-                int seqLen = dims[1];
-                int hidden = dims[2];
-                int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = (float)tensor[0, tokIdx, i];
-                }
-                return vec;
-            }
-            if (dims.Length == 2)
-            {
-                int hidden = dims[1];
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = (float)tensor[0, i];
-                }
-                return vec;
-            }
-            throw new InvalidOperationException($"Unsupported Float16 output rank: {dims.Length}");
+            return PoolTensor(outputValue.AsTensor<Float16>(), lastTokenIndex);
         }
         else
         {
-            var tensor = outputValue.AsTensor<float>();
-            var dims = tensor.Dimensions;
-            if (dims.Length == 3)
-            {
-                int seqLen = dims[1];
-                int hidden = dims[2];
-                int tokIdx = Math.Clamp(lastTokenIndex, 0, Math.Max(0, seqLen - 1));
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = tensor[0, tokIdx, i];
-                }
-                return vec;
-            }
-            if (dims.Length == 2)
-            {
-                int hidden = dims[1];
-                var vec = new float[hidden];
-                for (int i = 0; i < hidden; i++)
-                {
-                    vec[i] = tensor[0, i];
-                }
-                return vec;
-            }
-            throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
+            return PoolTensor(outputValue.AsTensor<float>(), lastTokenIndex);
         }
     }
 }

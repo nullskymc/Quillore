@@ -97,65 +97,96 @@ public struct VaultLayout: Sendable {
         }
     }
 
-    /// Rebuilds `collections/` as relative symlinks only.
+    struct SymlinkDiffResult: Equatable, Sendable {
+        var added: Int
+        var removed: Int
+    }
+
+    /// Reconciles `collections/` in place as relative symlinks only.
     ///
-    /// The new tree is written under `.quillore/collections-staging` and swapped
-    /// into place with directory renames. A failure before the swap leaves the
-    /// previous projection untouched. Symlinks are not copies of attachment bytes.
+    /// All links are validated before mutating disk so invalid inputs leave the
+    /// existing projection untouched. Unchanged symlinks remain intact on disk.
+    /// Symlinks are not copies of attachment bytes.
     public func reprojectCollections(_ links: [CollectionProjectionLink]) throws {
         let planned = try planProjection(links)
+        var desired: [String: String] = [:]
+        desired.reserveCapacity(planned.count)
+        for link in planned {
+            let path = (["collections"] + link.components + [link.fileName]).joined(separator: "/")
+            desired[path] = link.symlinkTarget
+        }
+        _ = try reconcileCollectionSymlinks(desired: desired)
+    }
+
+    /// Diffs existing symlinks under `collections/` against `desired` (vault-relative path -> relative target).
+    /// Unchanged symlinks are left untouched; stale symlinks and newly empty directories are removed.
+    @discardableResult
+    func reconcileCollectionSymlinks(desired: [String: String]) throws -> SymlinkDiffResult {
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: quilloreDirectoryURL, withIntermediateDirectories: true)
-
-        let staging = quilloreDirectoryURL.appendingPathComponent("collections-staging", isDirectory: true)
-        let previous = quilloreDirectoryURL.appendingPathComponent("collections-previous", isDirectory: true)
-        if fileManager.fileExists(atPath: staging.storagePath) {
-            try fileManager.removeItem(at: staging)
+        try fileManager.createDirectory(at: collectionsDirectoryURL, withIntermediateDirectories: true)
+        var existing: [String: String] = [:]
+        try collectSymlinks(at: collectionsDirectoryURL, relative: "collections", into: &existing)
+        var added = 0
+        var removed = 0
+        for (path, target) in existing where desired[path] != target {
+            let linkURL = try url(relativePath: path)
+            try fileManager.removeItem(at: linkURL)
+            removed += 1
         }
-        if fileManager.fileExists(atPath: previous.storagePath) {
-            try fileManager.removeItem(at: previous)
+        for (path, target) in desired where existing[path] != target {
+            let linkURL = try url(relativePath: path)
+            try fileManager.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (try? fileManager.destinationOfSymbolicLink(atPath: linkURL.storagePath)) != nil {
+                try fileManager.removeItem(at: linkURL)
+            }
+            try fileManager.createSymbolicLink(atPath: linkURL.storagePath, withDestinationPath: target)
+            added += 1
         }
+        try removeEmptyCollectionDirectories()
+        return SymlinkDiffResult(added: added, removed: removed)
+    }
 
-        do {
-            try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-            for link in planned {
-                var directory = staging
-                for component in link.components {
-                    directory = directory.appendingPathComponent(component, isDirectory: true)
-                }
-                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-                let linkPath = directory.appendingPathComponent(link.fileName).storagePath
-                try fileManager.createSymbolicLink(atPath: linkPath, withDestinationPath: link.symlinkTarget)
+    private func collectSymlinks(at directory: URL, relative: String, into result: inout [String: String]) throws {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: directory.storagePath) else { return }
+        let children = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        for child in children {
+            let rel = relative.isEmpty ? child.lastPathComponent : relative + "/" + child.lastPathComponent
+            if let target = try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath) {
+                result[rel] = target
+                continue
             }
-        } catch {
-            if fileManager.fileExists(atPath: staging.storagePath) {
-                try? fileManager.removeItem(at: staging)
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
+                try collectSymlinks(at: child, relative: rel, into: &result)
             }
-            throw error
         }
+    }
 
-        var movedLiveAside = false
-        do {
-            if fileManager.fileExists(atPath: collectionsDirectoryURL.storagePath) {
-                try fileManager.moveItem(at: collectionsDirectoryURL, to: previous)
-                movedLiveAside = true
+    private func removeEmptyCollectionDirectories() throws {
+        let root = collectionsDirectoryURL
+        guard FileManager.default.fileExists(atPath: root.storagePath) else { return }
+        try removeEmpty(root, preserving: root)
+    }
+
+    private func removeEmpty(_ directory: URL, preserving root: URL) throws {
+        let fileManager = FileManager.default
+        let children = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        for child in children {
+            if (try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath)) != nil {
+                continue
             }
-            do {
-                try fileManager.moveItem(at: staging, to: collectionsDirectoryURL)
-            } catch {
-                if movedLiveAside && !fileManager.fileExists(atPath: collectionsDirectoryURL.storagePath) {
-                    try? fileManager.moveItem(at: previous, to: collectionsDirectoryURL)
-                }
-                throw error
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
+                try removeEmpty(child, preserving: root)
             }
-            if fileManager.fileExists(atPath: previous.storagePath) {
-                try fileManager.removeItem(at: previous)
-            }
-        } catch {
-            if fileManager.fileExists(atPath: staging.storagePath) {
-                try? fileManager.removeItem(at: staging)
-            }
-            throw error
+        }
+        if directory.standardizedFileURL.storagePath == root.standardizedFileURL.storagePath {
+            return
+        }
+        let remaining = try fileManager.contentsOfDirectory(atPath: directory.storagePath)
+        if remaining.isEmpty {
+            try fileManager.removeItem(at: directory)
         }
     }
 
