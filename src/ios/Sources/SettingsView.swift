@@ -22,6 +22,28 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("PostgreSQL Metadata Sync") {
+                    if let legacyURL = model.pendingLegacyPostgresSyncURL {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("This vault contains a legacy sync endpoint (\(legacyURL)). For your security, vault-embedded endpoints are not trusted automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack {
+                                Button("Adopt Endpoint") {
+                                    do {
+                                        try model.savePostgresConfig(endpoint: legacyURL, token: "", clearToken: false)
+                                        pgURL = model.postgresSyncURL ?? ""
+                                        message = "Adopted sync endpoint"
+                                    } catch {
+                                        message = error.localizedDescription
+                                    }
+                                }
+                                Spacer()
+                                Button("Ignore", role: .cancel) {
+                                    model.dismissLegacyPostgresSyncURL()
+                                }
+                            }
+                        }
+                    }
                     TextField("https://quillore-sync.nullskymc.site", text: $pgURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -135,7 +157,7 @@ struct SettingsView: View {
                 }
             }
             .onAppear {
-                pgURL = model.config.postgresSyncURL ?? ""
+                pgURL = model.postgresSyncURL ?? ""
                 let svc = S3BlobStore.keychainService
                 s3Endpoint = (try? model.keychain.copyPassword(service: svc, account: "endpoint")) ?? ""
                 s3Region = (try? model.keychain.copyPassword(service: svc, account: "region")) ?? "auto"
