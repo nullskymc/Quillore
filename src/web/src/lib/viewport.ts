@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks"
 
-export const NARROW_VIEWPORT_MEDIA_QUERY = "(max-width: 640px)"
+export const NARROW_STACKED_BREAKPOINT = 640
+export const NARROW_VIEWPORT_MEDIA_QUERY = `(max-width: ${NARROW_STACKED_BREAKPOINT}px)`
 
 export const DESK_INSPECTOR_DRAWER_BREAKPOINT = 1060
 export const COMPANION_DRAWER_BREAKPOINT = 900
@@ -43,11 +44,19 @@ export function useNarrowViewport(): boolean {
 }
 
 export function isDeskDrawerViewport(width: number): boolean {
-  return Number.isFinite(width) && width > 0 && width <= DESK_INSPECTOR_DRAWER_BREAKPOINT
+  return (
+    Number.isFinite(width) &&
+    width > NARROW_STACKED_BREAKPOINT &&
+    width <= DESK_INSPECTOR_DRAWER_BREAKPOINT
+  )
 }
 
 export function isCompanionDrawerViewport(width: number): boolean {
-  return Number.isFinite(width) && width > 0 && width <= COMPANION_DRAWER_BREAKPOINT
+  return (
+    Number.isFinite(width) &&
+    width > NARROW_STACKED_BREAKPOINT &&
+    width <= COMPANION_DRAWER_BREAKPOINT
+  )
 }
 
 export function getMaxSidebarWidth(viewportWidth: number): number {

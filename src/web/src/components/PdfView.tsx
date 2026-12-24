@@ -22,11 +22,12 @@ import { attachmentKind, availability, availabilityLabel, primaryPdf } from "../
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import {
   commandPaletteOpen,
-  companionOpen,
   conflictsModalOpen,
   DEFAULT_STUDIO_PDF_STATE,
   externalDragActive,
   focusedChildKey,
+  isCompanionDrawerOpen,
+  isCompanionVisible,
   outlineSidebarOpen,
   pendingAnnotationKey,
   readerPage,
@@ -286,16 +287,18 @@ export function PdfView({
   const pdfJsFindStepperRef = useRef<((direction: "next" | "prev") => void) | null>(null)
   const demo = downloadDemo()
   const revision = vaultRevision.value
+  const companionDrawer = isCompanionDrawerOpen()
   const occluded =
     settingsOpen.value ||
     editModalOpen.value ||
     commandPaletteOpen.value ||
     conflictsModalOpen.value ||
     contextMenuOpen.value ||
-    externalDragActive.value !== null
+    externalDragActive.value !== null ||
+    companionDrawer
   const findOpen = studioFindOpen.value
   const outlineOpen = outlineSidebarOpen.value
-  const companion = companionOpen.value
+  const companion = isCompanionVisible()
   const selecting = highlightMode.value
   const color = highlightColor.value
   const nativeAvailable = bridgeAvailable()
@@ -660,7 +663,7 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, occluded, outlineOpen, findOpen, companion, attachment?.key, nativePdfActive])
+  }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, attachment?.key, nativePdfActive])
 
   function goToPage(target: number) {
     const total = studioPdfState.value.pageCount

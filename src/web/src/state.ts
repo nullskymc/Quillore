@@ -138,6 +138,10 @@ export function setCompanionDrawerMode(narrow: boolean): void {
   companionDrawerOpen.value = false
 }
 
+export function isCompanionDrawerOpen(): boolean {
+  return companionDrawerMode.value && companionDrawerOpen.value
+}
+
 export function isCompanionVisible(): boolean {
   return companionDrawerMode.value ? companionDrawerOpen.value : companionOpen.value
 }

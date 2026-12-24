@@ -42,13 +42,9 @@ import {
   clearDeskSelection,
   closeSettings,
   commandPaletteOpen,
-  companionDrawerMode,
-  companionDrawerOpen,
   companionTab,
   conflictsModalOpen,
   deskActiveKey,
-  deskDrawerMode,
-  deskDrawerOpen,
   deskOrderedKeyIndex,
   deskOrderedKeys,
   enqueuePdfExcerpt,
@@ -67,7 +63,6 @@ import {
   selectedItemKeys,
   setCompanionOpen,
   setDeskDrawerMode,
-  setDeskDrawerOpen,
   setDeskView,
   setOutlineSidebarOpen,
   setSidebarWidth,
@@ -226,18 +221,6 @@ export function onKeyDown(event: KeyboardEvent): void {
     event.preventDefault()
     triggerEditToastUndo()
     return
-  }
-  if (event.key === "Escape" && !event.isComposing && !typingIn(event.target) && !commandPaletteOpen.value && !conflictsModalOpen.value) {
-    if (standaloneMode.value && companionDrawerMode.value && companionDrawerOpen.value) {
-      event.preventDefault()
-      setCompanionOpen(false)
-      return
-    }
-    if (!standaloneMode.value && deskDrawerMode.value && deskDrawerOpen.value) {
-      event.preventDefault()
-      setDeskDrawerOpen(false)
-      return
-    }
   }
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
     const key = deskActiveKey.value ?? visibleSelectedItemKeys.value[0]

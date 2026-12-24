@@ -243,15 +243,8 @@ export function CompanionPane({
   const starred = Boolean(item.starred)
   const extEntry = primaryExternalEntry(item)
 
-  return (
-    <aside
-      className={isDrawer ? "companion-pane is-drawer" : "companion-pane"}
-      style={width != null ? { width: `${width}px` } : undefined}
-      role={isDrawer ? "dialog" : undefined}
-      aria-modal={isDrawer ? true : undefined}
-      aria-label={t("companionToggle")}
-      tabIndex={isDrawer ? -1 : undefined}
-    >
+  const content = (
+    <>
       <div className="companion-tabs">
         <SegmentedControl.Root
           size="1"
@@ -438,6 +431,18 @@ export function CompanionPane({
           onMouseLeave={() => scheduleWikiTooltipClose()}
         />
       ) : null}
+    </>
+  )
+
+  if (isDrawer) return content
+
+  return (
+    <aside
+      className="companion-pane"
+      style={width != null ? { width: `${width}px` } : undefined}
+      aria-label={t("companionToggle")}
+    >
+      {content}
     </aside>
   )
 }

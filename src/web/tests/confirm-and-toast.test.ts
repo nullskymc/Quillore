@@ -368,17 +368,23 @@ test("onKeyDown handles Mod+Z for active undo toast and Escape for toast dismiss
       assert.equal(editState.editToast.value, null)
     }
 
-    // Escape is consumed by desk drawer before dismissing toast
+    // Escape already consumed by SlideOverDrawer/modalStack in capture phase does not dismiss toast
     editState.showEditToast("Still visible", () => {})
-    state.deskDrawerMode.value = true
-    state.deskDrawerOpen.value = true
+    {
+      const { ev } = makeEvent({ key: "Escape", defaultPrevented: true })
+      onKeyDown(ev)
+      assert.notEqual(editState.editToast.value, null)
+    }
+
+    // Escape is ignored for toast dismissal while command palette or conflicts modal is open
+    state.commandPaletteOpen.value = true
     {
       const { ev, wasPrevented } = makeEvent({ key: "Escape" })
       onKeyDown(ev)
-      assert.equal(wasPrevented(), true)
-      assert.equal(state.deskDrawerOpen.value, false)
+      assert.equal(wasPrevented(), false)
       assert.notEqual(editState.editToast.value, null)
     }
+    state.commandPaletteOpen.value = false
 
     // Escape dismisses active toast when nothing else consumes it
     {

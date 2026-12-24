@@ -56,6 +56,7 @@ import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
+import { SlideOverDrawer } from "./SlideOverDrawer"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
   GridIcon,
@@ -187,14 +188,15 @@ function DeskInspectorPane({
 
   if (isDrawer) {
     return (
-      <>
-        <div
-          className="drawer-backdrop desk-drawer-backdrop"
-          aria-hidden="true"
-          onClick={() => setDeskDrawerOpen(false)}
-        />
+      <SlideOverDrawer
+        open={Boolean(activePreviewItem)}
+        onClose={() => setDeskDrawerOpen(false)}
+        backdropClassName="desk-drawer-backdrop"
+        panelClassName="desk-inspector is-drawer"
+        ariaLabel={activePreviewItem?.title ?? t("toggleInspector")}
+      >
         <DeskInspector item={activePreviewItem} isDrawer />
-      </>
+      </SlideOverDrawer>
     )
   }
 
