@@ -3,17 +3,15 @@ import type { JSX } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
-import { bridgeAvailable, callBridge, setPdfExcerptToNoteListener } from "../bridge"
+import { bridgeAvailable, callBridge } from "../bridge"
 import { invokePdfController } from "../lib/pdfController"
-import { useNoteSession } from "../lib/useNoteSession"
+import { useNoteSession, usePendingPdfExcerpts } from "../lib/useNoteSession"
 import { showEditToast, updateItemState } from "../edit-state"
 import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
 import { itemsSignal } from "../library-data"
 import { MarkdownNoteDocument, type OutlineHeading } from "../markdown/note-document"
-import { unicodeMathToLatex } from "../markdown/unicode-math"
 import {
-  companionTab,
   enterStudio,
 } from "../state"
 import type { LibraryItem } from "../types"
@@ -102,14 +100,16 @@ export function NotionNoteEditor({
 
   const {
     creatingNew,
-    setCreatingNew,
     activeNote,
     noteDraft,
+    noteLoadState,
+    noteLoadError,
     autoSaveState,
     scheduleSave,
     flushNoteNow,
     selectNotePill,
     startNewNote: startNewNoteSession,
+    retryLoad,
     applyExcerptToActiveNote,
     removeActiveNote,
   } = useNoteSession({
@@ -145,38 +145,13 @@ export function NotionNoteEditor({
     return () => window.removeEventListener("mousedown", onDown)
   }, [outlineOpen])
 
-  // Preserve PDF excerpt / figure / formula insertion into active note
-  useEffect(() => {
-    setPdfExcerptToNoteListener((payload) => {
-      if (!payload || typeof payload !== "object") return
-      const row = payload as {
-        annotationKey?: unknown
-        attachmentKey?: unknown
-        pageLabel?: unknown
-        type?: unknown
-        text?: unknown
-        asFormula?: unknown
-      }
-      const annKey = typeof row.annotationKey === "string" ? row.annotationKey : ""
-      const attKey = typeof row.attachmentKey === "string" ? row.attachmentKey : ""
-      if (!annKey) return
-      if (attKey && !item.attachments.some((a) => a.key === attKey)) return
-      const pageLabel = typeof row.pageLabel === "string" && row.pageLabel ? row.pageLabel : "1"
-      const quote = typeof row.text === "string" ? row.text.trim() : ""
-      const isImage = row.type === "image"
-      const asFormula = row.asFormula === true
-      const link = `quillore://open?item=${item.key}&page=${encodeURIComponent(pageLabel)}&annotation=${annKey}`
-      const snippet = isImage
-        ? `![Figure p.${pageLabel}](quillore://figure/${annKey}) ([p.${pageLabel}](${link}))`
-        : asFormula
-          ? `$$\n${unicodeMathToLatex(quote)}\n$$\n\n*— [p.${pageLabel}](${link})*`
-          : `> “${quote}” ([p.${pageLabel}](${link}))`
-      companionTab.value = "notes"
-      setViewingAnnotations(false)
-      void applyExcerptToActiveNote(snippet)
-    })
-    return () => setPdfExcerptToNoteListener(() => {})
-  }, [item.key, item.attachments])
+  // Drain root-buffered PDF excerpts in FIFO order once the session is ready
+  usePendingPdfExcerpts({
+    item,
+    noteLoadState,
+    applyExcerptToActiveNote,
+    onBeforeApply: () => setViewingAnnotations(false),
+  })
 
   function handleTitleInput(nextTitle: string) {
     const combined = MarkdownNoteDocument.combine(nextTitle, docBody, hasFrontMatter)
@@ -547,6 +522,7 @@ export function NotionNoteEditor({
   }
 
   function insertReadingTemplate() {
+    if (noteLoadState !== "ready") return
     const shortName = splitPaperTitle(item.title).shortName || item.title
     const pageRef = currentPage
       ? ` ([p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}))`
@@ -1090,7 +1066,7 @@ export function NotionNoteEditor({
         </div>
       </div>
 
-      {!viewingAnnotations ? (
+      {!viewingAnnotations && noteLoadState === "ready" ? (
         <div className="notion-toolbar" role="toolbar" aria-label={t("formattingToolbarAria")}>
           <ToolbarActionButton className="nt-btn" label={t("fmtHeading1")} onClick={() => prefixCurrentLine("# ")}>
             H1
@@ -1221,6 +1197,31 @@ export function NotionNoteEditor({
       >
         {viewingAnnotations ? (
           annotationsSurface
+        ) : noteLoadState === "loading" ? (
+          <div className="notion-empty-state notion-loading-state" role="status" aria-live="polite">
+            <div className="notion-empty-title">{t("loadingStatus")}</div>
+            <p className="notion-empty-desc">
+              {isZh ? "正在从文献库读取笔记内容…" : "Loading note content from the vault…"}
+            </p>
+          </div>
+        ) : noteLoadState === "error" ? (
+          <div className="notion-empty-state notion-error-state" role="alert">
+            <div className="notion-empty-title">{isZh ? "无法读取这条笔记" : "Couldn't load this note"}</div>
+            <p className="notion-empty-desc">{noteLoadError || t("operationFailed")}</p>
+            <p className="notion-empty-desc">
+              {isZh
+                ? "为避免覆盖磁盘上的原有内容，编辑已暂时锁定。"
+                : "Editing is locked to avoid overwriting the existing note on disk."}
+            </p>
+            <div className="notion-empty-actions">
+              <Button type="button" size="1" variant="solid" onClick={retryLoad}>
+                {t("retry")}
+              </Button>
+              <Button type="button" size="1" variant="soft" color="gray" onClick={startNewNote}>
+                {isZh ? "新建笔记" : "Start new note"}
+              </Button>
+            </div>
+          </div>
         ) : !noteDraft.trim() && !creatingNew ? (
           <div className="notion-empty-state">
             <div className="notion-empty-title">{isZh ? "为这篇论文建立精读笔记" : "Start reading notes"}</div>
@@ -1230,15 +1231,7 @@ export function NotionNoteEditor({
                 : "Live preview editing: headings, KaTeX math, tables, checklists, [[citations]], and PDF formula/page links."}
             </p>
             <div className="notion-empty-actions">
-              <Button
-                type="button"
-                size="1"
-                variant="solid"
-                onClick={() => {
-                  setCreatingNew(true)
-                  requestAnimationFrame(() => liveEditorRef.current?.focus(0))
-                }}
-              >
+              <Button type="button" size="1" variant="solid" onClick={startNewNote}>
                 {isZh ? "开始写作" : "Start writing"}
               </Button>
               <Button type="button" size="1" variant="soft" color="gray" onClick={insertReadingTemplate}>
@@ -1288,7 +1281,7 @@ export function NotionNoteEditor({
           <button
             type="button"
             className={copiedAll ? "notion-copy-btn copied" : "notion-copy-btn"}
-            disabled={viewingAnnotations ? filteredAnnotations.length === 0 : !noteDraft.trim()}
+            disabled={viewingAnnotations ? filteredAnnotations.length === 0 : noteLoadState !== "ready" || !noteDraft.trim()}
             onClick={handleCopyMarkdown}
           >
             {copiedAll ? <CheckIcon size={11} /> : <CopyIcon size={11} />}

@@ -625,3 +625,67 @@ export function flushPendingDeepLink(): void {
   queuedDeepLink = null
   applyDeepLink(next)
 }
+
+export type PdfExcerptPayload = {
+  annotationKey: string
+  attachmentKey: string
+  pageLabel: string
+  type: string
+  text: string
+  asFormula: boolean
+}
+
+export const pendingPdfExcerpts = signal<PdfExcerptPayload[]>([])
+
+export function parsePdfExcerptPayload(raw: unknown): PdfExcerptPayload | null {
+  if (!raw || typeof raw !== "object") return null
+  const row = raw as {
+    annotationKey?: unknown
+    attachmentKey?: unknown
+    pageLabel?: unknown
+    type?: unknown
+    text?: unknown
+    asFormula?: unknown
+  }
+  const annotationKey = typeof row.annotationKey === "string" ? row.annotationKey.trim() : ""
+  if (!annotationKey) return null
+  const attachmentKey = typeof row.attachmentKey === "string" ? row.attachmentKey.trim() : ""
+  const pageLabel = typeof row.pageLabel === "string" && row.pageLabel.trim() ? row.pageLabel.trim() : "1"
+  const type = typeof row.type === "string" ? row.type : ""
+  const text = typeof row.text === "string" ? row.text.trim() : ""
+  const asFormula = row.asFormula === true
+  return {
+    annotationKey,
+    attachmentKey,
+    pageLabel,
+    type,
+    text,
+    asFormula,
+  }
+}
+
+export function enqueuePdfExcerpt(raw: unknown): PdfExcerptPayload | null {
+  const parsed = parsePdfExcerptPayload(raw)
+  if (!parsed) return null
+  pendingPdfExcerpts.value = [...pendingPdfExcerpts.value, parsed]
+  openCompanionTab("notes")
+  return parsed
+}
+
+export function shiftPendingPdfExcerpt(
+  predicate?: (entry: PdfExcerptPayload) => boolean,
+): PdfExcerptPayload | null {
+  const current = pendingPdfExcerpts.value
+  if (current.length === 0) return null
+  const idx = predicate ? current.findIndex(predicate) : 0
+  if (idx < 0) return null
+  const entry = current[idx]!
+  pendingPdfExcerpts.value = [...current.slice(0, idx), ...current.slice(idx + 1)]
+  return entry
+}
+
+export function clearPendingPdfExcerpts(): void {
+  if (pendingPdfExcerpts.value.length > 0) {
+    pendingPdfExcerpts.value = []
+  }
+}
