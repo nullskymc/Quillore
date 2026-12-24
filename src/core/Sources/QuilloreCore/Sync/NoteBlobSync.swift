@@ -85,6 +85,8 @@ public struct NoteBlobSyncReport: Codable, Equatable, Sendable {
 
 /// Synchronizes per-item lossless Markdown `notes.md` files with the configured BlobStore.
 public enum NoteBlobSync {
+    static let maxConcurrentTransfers = 4
+
     public static func run(
         vaultRoot: URL,
         store blobStore: any BlobStore,
@@ -94,12 +96,12 @@ public enum NoteBlobSync {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
-        let library = try LibraryStore(vaultRoot: vaultRoot)
+        let library = try LibraryStore.shared(vaultRoot: vaultRoot)
         let now = Int64(clock.now().timeIntervalSince1970.rounded())
         var report = NoteBlobSyncReport()
         var changed = Set<String>()
 
-        let listed = try await blobStore.list(prefix: "library/")
+        let listed = try await blobStore.listNotes()
         var remoteByItem: [String: [BlobDescriptor]] = [:]
         for descriptor in listed where descriptor.objectKey.hasSuffix("/notes.md") {
             if let key = itemKey(fromNotesObjectKey: descriptor.objectKey) {
@@ -109,33 +111,274 @@ public enum NoteBlobSync {
 
         let items = try loadItems(library)
         let syncRows = try loadSyncRows(library)
+        let notesByItem = try library.allStoredNotesByItemKey()
 
-        for item in items {
+        let workItems: [NoteWorkItem] = items.enumerated().map { index, item in
             let desiredKey = "\(item.folderRelPath)/notes.md"
             let candidates = remoteByItem[item.key] ?? []
             let remoteDesc = selectRemoteDescriptor(candidates, desiredKey: desiredKey)
             let syncRow = syncRows[item.key]
+            let localNotes = notesByItem[item.key] ?? []
+            return NoteWorkItem(
+                order: index,
+                item: item,
+                desiredKey: desiredKey,
+                remoteDesc: remoteDesc,
+                syncRow: syncRow,
+                localNotes: localNotes
+            )
+        }
 
+        let transferResults = await runBounded(workItems, maxConcurrency: maxConcurrentTransfers) { work in
             do {
-                try await syncItem(
-                    item: item,
-                    desiredKey: desiredKey,
-                    remoteDesc: remoteDesc,
-                    syncRow: syncRow,
+                let action = try await executeNetworkPhase(
+                    work: work,
                     library: library,
                     blobStore: blobStore,
                     dryRun: dryRun,
-                    now: now,
-                    clock: clock,
-                    report: &report,
-                    changed: &changed
+                    clock: clock
                 )
+                return NoteTransferResult(order: work.order, work: work, action: action)
+            } catch {
+                return NoteTransferResult(
+                    order: work.order,
+                    work: work,
+                    action: .failed(NoteBlobFailure(
+                        itemKey: work.item.key,
+                        operation: "sync",
+                        message: AttachmentFileSync.publicMessage(error)
+                    ))
+                )
+            }
+        }
+
+        var pendingMergedUploads: [PendingMergedUpload] = []
+
+        for result in transferResults {
+            let work = result.work
+            do {
+                switch result.action {
+                case .noop:
+                    break
+
+                case .cleanupSyncRow:
+                    try deleteSyncRow(library, itemKey: work.item.key)
+
+                case .dryRunMoved:
+                    report.moved += 1
+
+                case .identical(let localSHA, let localBlocks, let activeDescriptor, let moved):
+                    if moved {
+                        report.moved += 1
+                    }
+                    let syncedSHA = work.syncRow?.syncedSHA256?.lowercased()
+                    if syncedSHA != localSHA
+                        || work.syncRow?.localSHA256?.lowercased() != localSHA
+                        || work.syncRow?.remoteObjectKey != activeDescriptor.objectKey
+                        || work.syncRow?.remoteBackend != blobStore.backendKind {
+                        try markSynced(
+                            library,
+                            itemKey: work.item.key,
+                            localSHA: localSHA,
+                            syncedSHA: localSHA,
+                            blocks: localBlocks.map { (key: $0.key, markdown: $0.markdown) },
+                            descriptor: activeDescriptor,
+                            backend: blobStore.backendKind,
+                            now: now
+                        )
+                    }
+
+                case .dryRunDeleted:
+                    report.deleted += 1
+
+                case .localDeletedRemote:
+                    try deleteSyncRow(library, itemKey: work.item.key)
+                    try clearNotesFileIfNeeded(library, folderRelPath: work.item.folderRelPath)
+                    report.deleted += 1
+
+                case .remoteDeletedLocal:
+                    try library.database.write { db in
+                        try db.execute(sql: "DELETE FROM notes WHERE parent_item_key = ?", arguments: [work.item.key])
+                        try db.execute(sql: "DELETE FROM note_blob_sync WHERE item_key = ?", arguments: [work.item.key])
+                        try LibraryStore.refreshSearchIndex(db, itemKey: work.item.key)
+                    }
+                    _ = try writeCanonicalNotesFile(library, folderRelPath: work.item.folderRelPath, text: "")
+                    report.deleted += 1
+                    changed.insert(work.item.key)
+
+                case .dryRunUploaded:
+                    report.uploaded += 1
+
+                case .uploaded(let localSHA, let localBlocks, let uploaded):
+                    try markSynced(
+                        library,
+                        itemKey: work.item.key,
+                        localSHA: localSHA,
+                        syncedSHA: localSHA,
+                        blocks: localBlocks.map { (key: $0.key, markdown: $0.markdown) },
+                        descriptor: uploaded,
+                        backend: blobStore.backendKind,
+                        now: now
+                    )
+                    report.uploaded += 1
+
+                case .dryRunDownloaded:
+                    report.downloaded += 1
+
+                case .downloaded(let remoteText, let remoteSHA, let activeDescriptor, let moved):
+                    let appliedBlocks = try applyDownloadedNotes(
+                        remoteText: remoteText,
+                        itemKey: work.item.key,
+                        library: library,
+                        now: now
+                    )
+                    let appliedText = NoteText.notesFile(notes: appliedBlocks)
+                    _ = try writeCanonicalNotesFile(library, folderRelPath: work.item.folderRelPath, text: appliedText)
+                    let appliedSHA = appliedText.isEmpty ? nil : ContentHash.sha256Hex(data: Data(appliedText.utf8)).lowercased()
+                    if moved {
+                        report.moved += 1
+                    }
+                    try markSynced(
+                        library,
+                        itemKey: work.item.key,
+                        localSHA: appliedSHA,
+                        syncedSHA: remoteSHA,
+                        blocks: appliedBlocks,
+                        descriptor: activeDescriptor,
+                        backend: blobStore.backendKind,
+                        now: now
+                    )
+                    report.downloaded += 1
+                    changed.insert(work.item.key)
+
+                case .dryRunMerged:
+                    report.merged += 1
+
+                case .merged(let mergedBlocks, let remoteDesc):
+                    let appliedBlocks = try replaceNotes(
+                        blocks: mergedBlocks.map { (key: $0.key, markdown: $0.markdown) },
+                        itemKey: work.item.key,
+                        library: library,
+                        now: now
+                    )
+                    let mergedText = NoteText.notesFile(notes: appliedBlocks)
+                    let notesURL = try writeCanonicalNotesFile(library, folderRelPath: work.item.folderRelPath, text: mergedText)
+                    let mergedSHA = mergedText.isEmpty ? nil : ContentHash.sha256Hex(data: Data(mergedText.utf8)).lowercased()
+                    pendingMergedUploads.append(PendingMergedUpload(
+                        order: work.order,
+                        itemKey: work.item.key,
+                        desiredKey: work.desiredKey,
+                        remoteDesc: remoteDesc,
+                        notesURL: notesURL,
+                        mergedSHA: mergedSHA,
+                        appliedBlocks: appliedBlocks.map { NoteBlock(key: $0.key, markdown: $0.markdown) }
+                    ))
+
+                case .conflict(let remoteText, let conflictFileName):
+                    if dryRun {
+                        report.conflicts.append(NoteBlobConflict(
+                            itemKey: work.item.key,
+                            conflictFileName: conflictFileName,
+                            message: "both local and remote edited notes"
+                        ))
+                    } else {
+                        let body = "<!-- quillore-conflict: remote notes.md was kept because both sides edited -->\n"
+                            + (remoteText.hasSuffix("\n") ? remoteText : remoteText + "\n")
+                        let directory = try VaultLayout(root: library.vaultRoot).url(relativePath: work.item.folderRelPath)
+                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                        try Data(body.utf8).write(to: directory.appendingPathComponent(conflictFileName), options: .atomic)
+                        try library.database.write { db in
+                            try db.execute(
+                                sql: "UPDATE notes SET sync_state = 'conflict' WHERE parent_item_key = ?",
+                                arguments: [work.item.key]
+                            )
+                        }
+                        report.conflicts.append(NoteBlobConflict(
+                            itemKey: work.item.key,
+                            conflictFileName: conflictFileName,
+                            message: "kept local notes.md; wrote \(conflictFileName)"
+                        ))
+                    }
+
+                case .failed(let failure):
+                    report.failed.append(failure)
+                }
             } catch {
                 report.failed.append(NoteBlobFailure(
-                    itemKey: item.key,
+                    itemKey: work.item.key,
                     operation: "sync",
                     message: AttachmentFileSync.publicMessage(error)
                 ))
+            }
+        }
+
+        if !pendingMergedUploads.isEmpty {
+            let mergeUploadResults = await runBounded(pendingMergedUploads, maxConcurrency: maxConcurrentTransfers) { pending in
+                do {
+                    if let mergedSHA = pending.mergedSHA {
+                        let uploaded = try await blobStore.put(
+                            localURL: pending.notesURL,
+                            objectKey: pending.desiredKey,
+                            contentType: "text/markdown; charset=utf-8",
+                            sha256: mergedSHA,
+                            onProgress: nil
+                        )
+                        if pending.remoteDesc.objectKey != pending.desiredKey {
+                            try? await blobStore.delete(objectKey: pending.remoteDesc.objectKey, providerId: pending.remoteDesc.providerId)
+                        }
+                        return MergedUploadResult(order: pending.order, pending: pending, outcome: .uploaded(uploaded))
+                    } else {
+                        try await blobStore.delete(objectKey: pending.remoteDesc.objectKey, providerId: pending.remoteDesc.providerId)
+                        return MergedUploadResult(order: pending.order, pending: pending, outcome: .deleted)
+                    }
+                } catch {
+                    return MergedUploadResult(
+                        order: pending.order,
+                        pending: pending,
+                        outcome: .failed(NoteBlobFailure(
+                            itemKey: pending.itemKey,
+                            operation: "sync",
+                            message: AttachmentFileSync.publicMessage(error)
+                        ))
+                    )
+                }
+            }
+
+            for result in mergeUploadResults {
+                let pending = result.pending
+                do {
+                    switch result.outcome {
+                    case .uploaded(let uploaded):
+                        try markSynced(
+                            library,
+                            itemKey: pending.itemKey,
+                            localSHA: pending.mergedSHA,
+                            syncedSHA: pending.mergedSHA,
+                            blocks: pending.appliedBlocks.map { (key: $0.key, markdown: $0.markdown) },
+                            descriptor: uploaded,
+                            backend: blobStore.backendKind,
+                            now: now
+                        )
+                        report.uploaded += 1
+                        report.merged += 1
+                        changed.insert(pending.itemKey)
+
+                    case .deleted:
+                        try deleteSyncRow(library, itemKey: pending.itemKey)
+                        report.deleted += 1
+                        report.merged += 1
+                        changed.insert(pending.itemKey)
+
+                    case .failed(let failure):
+                        report.failed.append(failure)
+                    }
+                } catch {
+                    report.failed.append(NoteBlobFailure(
+                        itemKey: pending.itemKey,
+                        operation: "sync",
+                        message: AttachmentFileSync.publicMessage(error)
+                    ))
+                }
             }
         }
 
@@ -143,12 +386,12 @@ public enum NoteBlobSync {
         return report
     }
 
-    private struct ItemEntry {
+    private struct ItemEntry: Sendable {
         var key: String
         var folderRelPath: String
     }
 
-    private struct SyncStateRow {
+    private struct SyncStateRow: Sendable {
         var itemKey: String
         var localSHA256: String?
         var syncedSHA256: String?
@@ -159,31 +402,122 @@ public enum NoteBlobSync {
         var remoteETag: String?
     }
 
-    private static func syncItem(
-        item: ItemEntry,
-        desiredKey: String,
-        remoteDesc: BlobDescriptor?,
-        syncRow: SyncStateRow?,
+    private struct NoteBlock: Sendable {
+        var key: String
+        var markdown: String
+    }
+
+    private struct NoteWorkItem: Sendable {
+        var order: Int
+        var item: ItemEntry
+        var desiredKey: String
+        var remoteDesc: BlobDescriptor?
+        var syncRow: SyncStateRow?
+        var localNotes: [StoredNote]
+    }
+
+    private enum NoteTransferAction: Sendable {
+        case noop
+        case cleanupSyncRow
+        case dryRunMoved
+        case identical(localSHA: String, localBlocks: [NoteBlock], descriptor: BlobDescriptor, moved: Bool)
+        case dryRunDeleted
+        case localDeletedRemote
+        case remoteDeletedLocal
+        case dryRunUploaded
+        case uploaded(localSHA: String, localBlocks: [NoteBlock], descriptor: BlobDescriptor)
+        case dryRunDownloaded
+        case downloaded(remoteText: String, remoteSHA: String, descriptor: BlobDescriptor, moved: Bool)
+        case dryRunMerged
+        case merged(mergedBlocks: [NoteBlock], remoteDesc: BlobDescriptor)
+        case conflict(remoteText: String, conflictFileName: String)
+        case failed(NoteBlobFailure)
+    }
+
+    private struct NoteTransferResult: Sendable {
+        var order: Int
+        var work: NoteWorkItem
+        var action: NoteTransferAction
+    }
+
+    private struct PendingMergedUpload: Sendable {
+        var order: Int
+        var itemKey: String
+        var desiredKey: String
+        var remoteDesc: BlobDescriptor
+        var notesURL: URL
+        var mergedSHA: String?
+        var appliedBlocks: [NoteBlock]
+    }
+
+    private enum MergedUploadOutcome: Sendable {
+        case uploaded(BlobDescriptor)
+        case deleted
+        case failed(NoteBlobFailure)
+    }
+
+    private struct MergedUploadResult: Sendable {
+        var order: Int
+        var pending: PendingMergedUpload
+        var outcome: MergedUploadOutcome
+    }
+
+    private static func runBounded<Item: Sendable, Result: Sendable>(
+        _ items: [Item],
+        maxConcurrency: Int = maxConcurrentTransfers,
+        operation: @escaping @Sendable (Item) async -> Result
+    ) async -> [Result] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        return await withTaskGroup(of: (Int, Result).self) { group in
+            var results: [(Int, Result)] = []
+            results.reserveCapacity(items.count)
+            var nextIndex = 0
+
+            while nextIndex < limit {
+                let index = nextIndex
+                let item = items[index]
+                group.addTask {
+                    (index, await operation(item))
+                }
+                nextIndex += 1
+            }
+
+            while let result = await group.next() {
+                results.append(result)
+                if nextIndex < items.count {
+                    let index = nextIndex
+                    let item = items[index]
+                    group.addTask {
+                        (index, await operation(item))
+                    }
+                    nextIndex += 1
+                }
+            }
+
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    private static func executeNetworkPhase(
+        work: NoteWorkItem,
         library: LibraryStore,
         blobStore: any BlobStore,
         dryRun: Bool,
-        now: Int64,
-        clock: any SyncClock,
-        report: inout NoteBlobSyncReport,
-        changed: inout Set<String>
-    ) async throws {
-        let localNotes = try library.storedNotes(itemKey: item.key)
-        let localBlocks = localNotes.map { (key: $0.key, markdown: $0.markdown) }
-        let localText = NoteText.notesFile(notes: localBlocks)
+        clock: any SyncClock
+    ) async throws -> NoteTransferAction {
+        let localBlocks = work.localNotes.map { NoteBlock(key: $0.key, markdown: $0.markdown) }
+        let localBlockTuples = localBlocks.map { (key: $0.key, markdown: $0.markdown) }
+        let localText = NoteText.notesFile(notes: localBlockTuples)
         let localSHA = localText.isEmpty ? nil : ContentHash.sha256Hex(data: Data(localText.utf8)).lowercased()
-        let syncedSHA = syncRow?.syncedSHA256?.lowercased()
+        let syncedSHA = work.syncRow?.syncedSHA256?.lowercased()
 
         var downloadedCache: (sha256: String, text: String)?
         let remoteSHA: String?
-        if let remoteDesc {
+        if let remoteDesc = work.remoteDesc {
             let resolved = try await resolveRemoteSHA(
                 descriptor: remoteDesc,
-                syncRow: syncRow,
+                syncRow: work.syncRow,
                 syncedSHA: syncedSHA,
                 blobStore: blobStore
             )
@@ -197,113 +531,73 @@ public enum NoteBlobSync {
 
         // Case A: neither side has notes.
         if localSHA == nil && remoteSHA == nil {
-            if syncRow != nil && !dryRun {
-                try deleteSyncRow(library, itemKey: item.key)
+            if work.syncRow != nil && !dryRun {
+                return .cleanupSyncRow
             }
-            return
+            return .noop
         }
 
         // Case B: both sides have identical content.
-        if let localSHA, let remoteSHA, localSHA == remoteSHA, let remoteDesc {
+        if let localSHA, let remoteSHA, localSHA == remoteSHA, let remoteDesc = work.remoteDesc {
             var activeDescriptor = remoteDesc
-            if remoteDesc.objectKey != desiredKey {
+            var moved = false
+            if remoteDesc.objectKey != work.desiredKey {
                 if dryRun {
-                    report.moved += 1
-                    return
+                    return .dryRunMoved
                 }
                 activeDescriptor = try await blobStore.move(
                     from: remoteDesc.objectKey,
                     providerId: remoteDesc.providerId,
-                    to: desiredKey
+                    to: work.desiredKey
                 )
-                report.moved += 1
+                moved = true
             }
-            if !dryRun && (
-                syncedSHA != localSHA
-                || syncRow?.localSHA256?.lowercased() != localSHA
-                || syncRow?.remoteObjectKey != activeDescriptor.objectKey
-                || syncRow?.remoteBackend != blobStore.backendKind
-            ) {
-                try markSynced(
-                    library,
-                    itemKey: item.key,
-                    localSHA: localSHA,
-                    syncedSHA: localSHA,
-                    blocks: localBlocks,
-                    descriptor: activeDescriptor,
-                    backend: blobStore.backendKind,
-                    now: now
-                )
+            if dryRun {
+                return .noop
             }
-            return
+            return .identical(localSHA: localSHA, localBlocks: localBlocks, descriptor: activeDescriptor, moved: moved)
         }
 
         // Case E: local deleted all notes, remote is unchanged since last sync.
-        if localSHA == nil, let remoteSHA, let syncedSHA, remoteSHA == syncedSHA, let remoteDesc {
+        if localSHA == nil, let remoteSHA, let syncedSHA, remoteSHA == syncedSHA, let remoteDesc = work.remoteDesc {
             if dryRun {
-                report.deleted += 1
-                return
+                return .dryRunDeleted
             }
             try await blobStore.delete(objectKey: remoteDesc.objectKey, providerId: remoteDesc.providerId)
-            try deleteSyncRow(library, itemKey: item.key)
-            try clearNotesFileIfNeeded(library, folderRelPath: item.folderRelPath)
-            report.deleted += 1
-            return
+            return .localDeletedRemote
         }
 
         // Case F: remote deleted all notes, local is unchanged since last sync.
         if remoteSHA == nil, let localSHA, let syncedSHA, localSHA == syncedSHA {
             if dryRun {
-                report.deleted += 1
-                return
+                return .dryRunDeleted
             }
-            try library.database.write { db in
-                try db.execute(sql: "DELETE FROM notes WHERE parent_item_key = ?", arguments: [item.key])
-                try db.execute(sql: "DELETE FROM note_blob_sync WHERE item_key = ?", arguments: [item.key])
-                try LibraryStore.refreshSearchIndex(db, itemKey: item.key)
-            }
-            try library.writeNotesFile(itemKey: item.key)
-            report.deleted += 1
-            changed.insert(item.key)
-            return
+            return .remoteDeletedLocal
         }
 
         // Case C: upload local notes (local created/edited while remote is absent or unchanged).
         if let localSHA, (remoteSHA == nil || (syncedSHA != nil && remoteSHA == syncedSHA)) {
             if dryRun {
-                report.uploaded += 1
-                return
+                return .dryRunUploaded
             }
-            let notesURL = try writeCanonicalNotesFile(library, folderRelPath: item.folderRelPath, text: localText)
+            let notesURL = try writeCanonicalNotesFile(library, folderRelPath: work.item.folderRelPath, text: localText)
             let uploaded = try await blobStore.put(
                 localURL: notesURL,
-                objectKey: desiredKey,
+                objectKey: work.desiredKey,
                 contentType: "text/markdown; charset=utf-8",
                 sha256: localSHA,
                 onProgress: nil
             )
-            if let old = remoteDesc, old.objectKey != desiredKey {
+            if let old = work.remoteDesc, old.objectKey != work.desiredKey {
                 try? await blobStore.delete(objectKey: old.objectKey, providerId: old.providerId)
             }
-            try markSynced(
-                library,
-                itemKey: item.key,
-                localSHA: localSHA,
-                syncedSHA: localSHA,
-                blocks: localBlocks,
-                descriptor: uploaded,
-                backend: blobStore.backendKind,
-                now: now
-            )
-            report.uploaded += 1
-            return
+            return .uploaded(localSHA: localSHA, localBlocks: localBlocks, descriptor: uploaded)
         }
 
         // Case D: download remote notes (remote created/edited while local is absent or unchanged).
-        if let remoteSHA, let remoteDesc, (localSHA == nil || (syncedSHA != nil && localSHA == syncedSHA)) {
+        if let remoteSHA, let remoteDesc = work.remoteDesc, (localSHA == nil || (syncedSHA != nil && localSHA == syncedSHA)) {
             if dryRun {
-                report.downloaded += 1
-                return
+                return .dryRunDownloaded
             }
             let remoteText: String
             if let cached = downloadedCache, cached.sha256 == remoteSHA {
@@ -311,41 +605,21 @@ public enum NoteBlobSync {
             } else {
                 remoteText = try await downloadText(descriptor: remoteDesc, blobStore: blobStore).text
             }
-            let appliedBlocks = try applyDownloadedNotes(
-                remoteText: remoteText,
-                itemKey: item.key,
-                library: library,
-                now: now
-            )
-            try library.writeNotesFile(itemKey: item.key)
-            let appliedText = NoteText.notesFile(notes: appliedBlocks)
-            let appliedSHA = appliedText.isEmpty ? nil : ContentHash.sha256Hex(data: Data(appliedText.utf8)).lowercased()
             var activeDescriptor = remoteDesc
-            if remoteDesc.objectKey != desiredKey {
+            var moved = false
+            if remoteDesc.objectKey != work.desiredKey {
                 activeDescriptor = try await blobStore.move(
                     from: remoteDesc.objectKey,
                     providerId: remoteDesc.providerId,
-                    to: desiredKey
+                    to: work.desiredKey
                 )
-                report.moved += 1
+                moved = true
             }
-            try markSynced(
-                library,
-                itemKey: item.key,
-                localSHA: appliedSHA,
-                syncedSHA: remoteSHA,
-                blocks: appliedBlocks,
-                descriptor: activeDescriptor,
-                backend: blobStore.backendKind,
-                now: now
-            )
-            report.downloaded += 1
-            changed.insert(item.key)
-            return
+            return .downloaded(remoteText: remoteText, remoteSHA: remoteSHA, descriptor: activeDescriptor, moved: moved)
         }
 
         // Case G: both sides diverged — attempt per-note-key 3-way merge.
-        guard let remoteDesc, let remoteSHA else { return }
+        guard let remoteDesc = work.remoteDesc, let remoteSHA else { return .noop }
         let remoteText: String
         if let cached = downloadedCache, cached.sha256 == remoteSHA {
             remoteText = cached.text
@@ -353,78 +627,20 @@ public enum NoteBlobSync {
             remoteText = try await downloadText(descriptor: remoteDesc, blobStore: blobStore).text
         }
         let remoteBlocks = NoteText.parseNotesFile(remoteText)
-        let baseMap = decodeNotesMap(syncRow?.syncedNotesJSON)
+        let baseMap = decodeNotesMap(work.syncRow?.syncedNotesJSON)
 
-        if let mergedBlocks = mergeBlocks(base: baseMap, local: localBlocks, remote: remoteBlocks) {
+        if let mergedBlocks = mergeBlocks(base: baseMap, local: localBlockTuples, remote: remoteBlocks) {
             if dryRun {
-                report.merged += 1
-                return
+                return .dryRunMerged
             }
-            let appliedBlocks = try replaceNotes(
-                blocks: mergedBlocks,
-                itemKey: item.key,
-                library: library,
-                now: now
+            return .merged(
+                mergedBlocks: mergedBlocks.map { NoteBlock(key: $0.key, markdown: $0.markdown) },
+                remoteDesc: remoteDesc
             )
-            let mergedText = NoteText.notesFile(notes: appliedBlocks)
-            let notesURL = try writeCanonicalNotesFile(library, folderRelPath: item.folderRelPath, text: mergedText)
-            let mergedSHA = mergedText.isEmpty ? nil : ContentHash.sha256Hex(data: Data(mergedText.utf8)).lowercased()
-            if let mergedSHA {
-                let uploaded = try await blobStore.put(
-                    localURL: notesURL,
-                    objectKey: desiredKey,
-                    contentType: "text/markdown; charset=utf-8",
-                    sha256: mergedSHA,
-                    onProgress: nil
-                )
-                if remoteDesc.objectKey != desiredKey {
-                    try? await blobStore.delete(objectKey: remoteDesc.objectKey, providerId: remoteDesc.providerId)
-                }
-                try markSynced(
-                    library,
-                    itemKey: item.key,
-                    localSHA: mergedSHA,
-                    syncedSHA: mergedSHA,
-                    blocks: appliedBlocks,
-                    descriptor: uploaded,
-                    backend: blobStore.backendKind,
-                    now: now
-                )
-                report.uploaded += 1
-            } else {
-                try await blobStore.delete(objectKey: remoteDesc.objectKey, providerId: remoteDesc.providerId)
-                try deleteSyncRow(library, itemKey: item.key)
-                report.deleted += 1
-            }
-            report.merged += 1
-            changed.insert(item.key)
         } else {
             let stamp = SyncTime.amzTimestamp(clock.now()).full
             let conflictFileName = "notes.conflict-\(stamp).md"
-            if dryRun {
-                report.conflicts.append(NoteBlobConflict(
-                    itemKey: item.key,
-                    conflictFileName: conflictFileName,
-                    message: "both local and remote edited notes"
-                ))
-                return
-            }
-            let body = "<!-- quillore-conflict: remote notes.md was kept because both sides edited -->\n"
-                + (remoteText.hasSuffix("\n") ? remoteText : remoteText + "\n")
-            let directory = try VaultLayout(root: library.vaultRoot).url(relativePath: item.folderRelPath)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data(body.utf8).write(to: directory.appendingPathComponent(conflictFileName), options: .atomic)
-            try library.database.write { db in
-                try db.execute(
-                    sql: "UPDATE notes SET sync_state = 'conflict' WHERE parent_item_key = ?",
-                    arguments: [item.key]
-                )
-            }
-            report.conflicts.append(NoteBlobConflict(
-                itemKey: item.key,
-                conflictFileName: conflictFileName,
-                message: "kept local notes.md; wrote \(conflictFileName)"
-            ))
+            return .conflict(remoteText: remoteText, conflictFileName: conflictFileName)
         }
     }
 

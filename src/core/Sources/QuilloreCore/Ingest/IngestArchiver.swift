@@ -89,7 +89,7 @@ public struct IngestArchiver: Sendable {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
         try VaultWriteGuard.refuse(vaultRoot)
-        let store = try LibraryStore(vaultRoot: vaultRoot)
+        let store = try LibraryStore.shared(vaultRoot: vaultRoot)
         let collectionKeys = try resolveCollections(collections, store: store)
         let mergedTags = mergedTags(candidate: candidate, extras: tags)
         if options.dryRun {

@@ -173,6 +173,136 @@ final class SyncGoogleDriveBlobStoreTests: XCTestCase {
         XCTAssertFalse(listQuery.contains("appProperties%20has") || listQuery.contains("appProperties has"))
     }
 
+    func testSyncListScopesToSyncAndOpsFoldersWithPageSize1000AndNoUnscopedScan() async throws {
+        let vaultID = GoogleDriveBlobStore.vaultID(for: "root-folder")
+        let snapshotJSON = #"{"id":"file-snap","name":"snapshot.json","size":"12","md5Checksum":"m1","appProperties":{"quillore_object_key":"_sync/snapshot.json","quillore_key_sha256":"h1","quillore_sha256":"s1","quillore_vault_id":"\#(vaultID)"}}"#
+        let op1JSON = #"{"id":"file-op1","name":"000001.json","size":"20","md5Checksum":"m2","appProperties":{"quillore_object_key":"_sync/ops/devA/000001.json","quillore_key_sha256":"h2","quillore_sha256":"s2"}}"#
+        let op2JSON = #"{"id":"file-op2","name":"000002.json","size":"25","md5Checksum":"m3","appProperties":{"quillore_object_key":"_sync/ops/devB/000002.json","quillore_key_sha256":"h3","quillore_sha256":"s3","quillore_vault_id":"\#(vaultID)"}}"#
+
+        let transport = ScriptedHTTPTransport([
+            // 0: findFolder("_sync", parent: "root-folder")
+            .init(status: 200, text: #"{"files":[{"id":"fld-sync","name":"_sync"}]}"#),
+            // 1: findFolder("ops", parent: "fld-sync")
+            .init(status: 200, text: #"{"files":[{"id":"fld-ops","name":"ops"}]}"#),
+            // 2: listChildFolders(inParentID: "fld-ops")
+            .init(status: 200, text: #"{"files":[{"id":"fld-devA","name":"devA"},{"id":"fld-devB","name":"devB"}]}"#),
+            // 3: listDirectFiles(inFolderIDs: ["fld-sync", "fld-ops", "fld-devA", "fld-devB"])
+            .init(status: 200, text: #"{"files":[\#(snapshotJSON),\#(op1JSON),\#(op2JSON)]}"#),
+        ])
+
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+
+        let listed = try await store.list(prefix: "_sync/")
+        XCTAssertEqual(listed.map(\.objectKey), [
+            "_sync/ops/devA/000001.json",
+            "_sync/ops/devB/000002.json",
+            "_sync/snapshot.json",
+        ])
+
+        let requests = transport.recorded()
+        XCTAssertEqual(requests.count, 4)
+        for request in requests {
+            let items = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let pageSize = items.first { $0.name == "pageSize" }?.value
+            let q = items.first { $0.name == "q" }?.value ?? ""
+            XCTAssertEqual(pageSize, "1000")
+            XCTAssertTrue(q.contains("in parents"), "Every _sync/ list query must be parent-scoped, got: \(q)")
+        }
+
+        let firstQ = URLComponents(url: requests[0].url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        XCTAssertTrue(firstQ.contains("'root-folder' in parents"))
+        XCTAssertTrue(firstQ.contains("name = '_sync'"))
+
+        let secondQ = URLComponents(url: requests[1].url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        XCTAssertTrue(secondQ.contains("'fld-sync' in parents"))
+        XCTAssertTrue(secondQ.contains("name = 'ops'"))
+
+        let fileQ = URLComponents(url: requests[3].url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        XCTAssertTrue(fileQ.contains("'fld-sync' in parents"))
+        XCTAssertTrue(fileQ.contains("'fld-ops' in parents"))
+        XCTAssertTrue(fileQ.contains("'fld-devA' in parents"))
+        XCTAssertTrue(fileQ.contains("'fld-devB' in parents"))
+    }
+
+    func testListNotesUsesServerSideNameFilterAndPreservesUntaggedLegacyFiles() async throws {
+        let myVaultID = GoogleDriveBlobStore.vaultID(for: "root-folder")
+        let otherVaultID = GoogleDriveBlobStore.vaultID(for: "other-root")
+        let taggedMine = #"{"id":"n1","name":"notes.md","size":"10","md5Checksum":"m1","appProperties":{"quillore_object_key":"library/PaperA [ITEM0001]/notes.md","quillore_key_sha256":"h1","quillore_sha256":"s1","quillore_vault_id":"\#(myVaultID)"}}"#
+        let untaggedLegacy = #"{"id":"n2","name":"notes.md","size":"12","md5Checksum":"m2","appProperties":{"quillore_object_key":"library/PaperB [ITEM0002]/notes.md","quillore_key_sha256":"h2","quillore_sha256":"s2"}}"#
+        let foreignVault = #"{"id":"n3","name":"notes.md","size":"14","md5Checksum":"m3","appProperties":{"quillore_object_key":"library/PaperC [ITEM0003]/notes.md","quillore_key_sha256":"h3","quillore_sha256":"s3","quillore_vault_id":"\#(otherVaultID)"}}"#
+
+        let transport = ScriptedHTTPTransport([
+            .init(status: 200, text: #"{"files":[\#(taggedMine),\#(untaggedLegacy),\#(foreignVault)]}"#),
+        ])
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+
+        let notes = try await store.listNotes()
+        XCTAssertEqual(notes.map(\.objectKey), [
+            "library/PaperA [ITEM0001]/notes.md",
+            "library/PaperB [ITEM0002]/notes.md",
+        ])
+        let request = try XCTUnwrap(transport.recorded().first)
+        let items = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(items.first { $0.name == "pageSize" }?.value, "1000")
+        let q = items.first { $0.name == "q" }?.value ?? ""
+        XCTAssertTrue(q.contains("name = 'notes.md'"))
+    }
+
+    func testUploadAndMoveTagFilesWithVaultIDWithinAppPropertyLimit() async throws {
+        let expectedVaultID = GoogleDriveBlobStore.vaultID(for: "root-folder")
+        let movedKey = "library/Renamed [ITEM0001]/notes.md"
+        let movedJSON = #"{"id":"file-1","name":"notes.md","size":"4","md5Checksum":"m1","appProperties":{"quillore_object_key":"\#(movedKey)","quillore_key_sha256":"h1","quillore_sha256":"sha1","quillore_vault_id":"\#(expectedVaultID)"}}"#
+
+        let transport = ScriptedHTTPTransport([
+            // stat(oldKey, providerId: "file-1")
+            .init(status: 200, text: #"{"id":"file-1","name":"notes.md","size":"4","md5Checksum":"m1","appProperties":{"quillore_sha256":"sha1"}}"#),
+            // ensureParentFolder("library")
+            .init(status: 200, text: #"{"files":[{"id":"fld-lib","name":"library"}]}"#),
+            // ensureParentFolder("library/Renamed [ITEM0001]")
+            .init(status: 200, text: #"{"files":[{"id":"fld-item","name":"Renamed [ITEM0001]"}]}"#),
+            // GET parents
+            .init(status: 200, text: #"{"id":"file-1","parents":["fld-old"]}"#),
+            // PATCH move
+            .init(status: 200, text: movedJSON),
+        ])
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+
+        let moved = try await store.move(from: "library/Old [ITEM0001]/notes.md", providerId: "file-1", to: movedKey)
+        XCTAssertEqual(moved.objectKey, movedKey)
+
+        let patchRequest = try XCTUnwrap(transport.recorded().first { $0.method == "PATCH" })
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: patchRequest.body ?? Data()) as? [String: Any])
+        let appProperties = try XCTUnwrap(payload["appProperties"] as? [String: String])
+        XCTAssertEqual(appProperties["quillore_vault_id"], expectedVaultID)
+        for (k, v) in appProperties {
+            XCTAssertLessThanOrEqual(k.utf8.count + v.utf8.count, 124)
+        }
+    }
+
     private func write(_ text: String) throws -> URL {
         let root = try SyncTestDirectory.make()
         roots.append(root)

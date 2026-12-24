@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace Quillore.Windows.Core.Search;
 
@@ -131,115 +132,123 @@ public sealed class OnnxModelInstaller
         var targetDir = NormalizeDirectoryPath(OnnxEmbeddingContract.ResolvedModelDirectory());
         var parentDir = Path.GetDirectoryName(targetDir)
             ?? throw new InvalidOperationException($"Invalid model install directory: {targetDir}");
-        RecoverOrphanedSwapDirectories(targetDir);
-        Directory.CreateDirectory(parentDir);
 
-        var stagingDir = Path.Combine(parentDir, $"{StagingDirPrefix}{Guid.NewGuid():N}");
-        var tempZip = Path.Combine(parentDir, $"{TempZipPrefix}{Guid.NewGuid():N}.zip");
-        ActiveSwapPaths[stagingDir] = 0;
-        ActiveSwapPaths[tempZip] = 0;
-        Directory.CreateDirectory(stagingDir);
-
-        try
+        using (await AcquireInstallMutexAsync(targetDir, ct))
         {
-            var trimmed = customUrl?.Trim();
-            if (string.IsNullOrEmpty(trimmed))
-            {
-                await DownloadFromBaseUrlAsync(
-                    OnnxEmbeddingContract.DefaultBaseUrl(),
-                    stagingDir,
-                    onProgress,
-                    ct);
-            }
-            else if (Directory.Exists(trimmed))
-            {
-                InstallFromLocalDirectory(trimmed, stagingDir, onProgress, ct);
-            }
-            else if (File.Exists(trimmed) && trimmed.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-            {
-                await InstallFromZipFileAsync(trimmed, stagingDir, onProgress, ct);
-            }
-            else if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ArgumentException("Insecure HTTP model URLs are not allowed; use HTTPS instead.", nameof(customUrl));
-            }
-            else if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var remoteUri)
-                    || !string.Equals(remoteUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new ArgumentException($"Invalid HTTPS model URL: {trimmed}", nameof(customUrl));
-                }
+            RecoverOrphanedSwapDirectoriesCore(targetDir);
+            Directory.CreateDirectory(parentDir);
 
-                if (trimmed.Split('?', '#')[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            var stagingDir = Path.Combine(parentDir, $"{StagingDirPrefix}{Guid.NewGuid():N}");
+            var tempZip = Path.Combine(parentDir, $"{TempZipPrefix}{Guid.NewGuid():N}.zip");
+            ActiveSwapPaths[stagingDir] = 0;
+            ActiveSwapPaths[tempZip] = 0;
+            Directory.CreateDirectory(stagingDir);
+
+            try
+            {
+                var trimmed = customUrl?.Trim();
+                if (string.IsNullOrEmpty(trimmed))
                 {
-                    onProgress("downloading", 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes);
-                    await DownloadFileAsync(trimmed, tempZip, 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes, onProgress, ct);
-                    await InstallFromZipFileAsync(tempZip, stagingDir, onProgress, ct);
+                    await DownloadFromBaseUrlAsync(
+                        OnnxEmbeddingContract.DefaultBaseUrl(),
+                        stagingDir,
+                        onProgress,
+                        ct);
                 }
-                else if (trimmed.Split('?', '#')[0].EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+                else if (Directory.Exists(trimmed))
                 {
-                    await DownloadDirectOnnxAsync(trimmed, stagingDir, onProgress, ct);
+                    InstallFromLocalDirectory(trimmed, stagingDir, onProgress, ct);
+                }
+                else if (File.Exists(trimmed) && trimmed.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    await InstallFromZipFileAsync(trimmed, stagingDir, onProgress, ct);
+                }
+                else if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ArgumentException("Insecure HTTP model URLs are not allowed; use HTTPS instead.", nameof(customUrl));
+                }
+                else if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var remoteUri)
+                        || !string.Equals(remoteUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException($"Invalid HTTPS model URL: {trimmed}", nameof(customUrl));
+                    }
+
+                    if (trimmed.Split('?', '#')[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        onProgress("downloading", 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes);
+                        await DownloadFileAsync(trimmed, tempZip, 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes, onProgress, ct);
+                        await InstallFromZipFileAsync(tempZip, stagingDir, onProgress, ct);
+                    }
+                    else if (trimmed.Split('?', '#')[0].EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await DownloadDirectOnnxAsync(trimmed, stagingDir, onProgress, ct);
+                    }
+                    else
+                    {
+                        await DownloadFromBaseUrlAsync(trimmed.TrimEnd('/'), stagingDir, onProgress, ct);
+                    }
+                }
+                else if (Uri.TryCreate(trimmed, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
+                {
+                    var localPath = fileUri.LocalPath;
+                    if (Directory.Exists(localPath))
+                    {
+                        InstallFromLocalDirectory(localPath, stagingDir, onProgress, ct);
+                    }
+                    else if (File.Exists(localPath) && localPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await InstallFromZipFileAsync(localPath, stagingDir, onProgress, ct);
+                    }
+                    else
+                    {
+                        throw new FileNotFoundException($"Model source path not found: {localPath}");
+                    }
                 }
                 else
                 {
-                    await DownloadFromBaseUrlAsync(trimmed.TrimEnd('/'), stagingDir, onProgress, ct);
+                    throw new ArgumentException($"Unsupported model source URL or path: {trimmed}");
                 }
-            }
-            else if (Uri.TryCreate(trimmed, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
-            {
-                var localPath = fileUri.LocalPath;
-                if (Directory.Exists(localPath))
-                {
-                    InstallFromLocalDirectory(localPath, stagingDir, onProgress, ct);
-                }
-                else if (File.Exists(localPath) && localPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                {
-                    await InstallFromZipFileAsync(localPath, stagingDir, onProgress, ct);
-                }
-                else
-                {
-                    throw new FileNotFoundException($"Model source path not found: {localPath}");
-                }
-            }
-            else
-            {
-                throw new ArgumentException($"Unsupported model source URL or path: {trimmed}");
-            }
 
-            ct.ThrowIfCancellationRequested();
-
-            var payloadDir = LocatePayloadDirectory(stagingDir)
-                ?? throw new InvalidDataException($"Model package is missing {OnnxEmbeddingContract.ModelFileName} or {OnnxEmbeddingContract.TokenizerFileName}.");
-
-            if (!skipVerify)
-            {
                 ct.ThrowIfCancellationRequested();
-                onProgress("verifying", 0, 0);
-                VerifyPayloadSha256(payloadDir);
-            }
 
-            ReplaceDirectoryAtomically(payloadDir, targetDir);
-            onProgress("done", 1, 1);
-            return GetStatus();
+                var payloadDir = LocatePayloadDirectory(stagingDir)
+                    ?? throw new InvalidDataException($"Model package is missing {OnnxEmbeddingContract.ModelFileName} or {OnnxEmbeddingContract.TokenizerFileName}.");
+
+                if (!skipVerify)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    onProgress("verifying", 0, 0);
+                    VerifyPayloadSha256(payloadDir);
+                }
+
+                ReplaceDirectoryAtomically(payloadDir, targetDir);
+                onProgress("done", 1, 1);
+            }
+            finally
+            {
+                TryDeleteFile(tempZip);
+                TryDeleteDirectory(stagingDir);
+                ActiveSwapPaths.TryRemove(tempZip, out _);
+                ActiveSwapPaths.TryRemove(stagingDir, out _);
+            }
         }
-        finally
-        {
-            TryDeleteFile(tempZip);
-            TryDeleteDirectory(stagingDir);
-            ActiveSwapPaths.TryRemove(tempZip, out _);
-            ActiveSwapPaths.TryRemove(stagingDir, out _);
-        }
+
+        return GetStatus();
     }
 
     public ModelStatusDto Uninstall()
     {
         var targetDir = NormalizeDirectoryPath(OnnxEmbeddingContract.ResolvedModelDirectory());
-        RecoverOrphanedSwapDirectories(targetDir);
-        if (Directory.Exists(targetDir))
+        WithInstallMutex(targetDir, () =>
         {
-            Directory.Delete(targetDir, recursive: true);
-        }
+            RecoverOrphanedSwapDirectoriesCore(targetDir);
+            if (Directory.Exists(targetDir))
+            {
+                Directory.Delete(targetDir, recursive: true);
+            }
+        });
         return GetStatus();
     }
 
@@ -536,11 +545,48 @@ public sealed class OnnxModelInstaller
         return null;
     }
 
+    internal static string GetInstallMutexName(string targetDir)
+    {
+        var normalized = NormalizeDirectoryPath(targetDir);
+        var canonical = OperatingSystem.IsWindows() ? normalized.ToUpperInvariant() : normalized;
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+        return $"Local\\Quillore.OnnxModel.{hash[..32]}";
+    }
+
     public static void RecoverOrphanedSwapDirectories(string targetDir)
     {
         if (string.IsNullOrWhiteSpace(targetDir)) return;
 
         var normalizedTarget = NormalizeDirectoryPath(targetDir);
+        Mutex? mutex = null;
+        bool acquired = false;
+        try
+        {
+            mutex = new Mutex(initiallyOwned: false, name: GetInstallMutexName(normalizedTarget));
+            acquired = TryAcquireMutexNonBlocking(mutex);
+            if (!acquired)
+            {
+                // Another process holds the install mutex (active download/swap); skip cleanup without blocking.
+                return;
+            }
+            RecoverOrphanedSwapDirectoriesCore(normalizedTarget);
+        }
+        catch
+        {
+            // Best-effort cleanup and recovery; never block startup or lookup.
+        }
+        finally
+        {
+            if (acquired && mutex is not null)
+            {
+                SafeReleaseMutex(mutex);
+            }
+            mutex?.Dispose();
+        }
+    }
+
+    private static void RecoverOrphanedSwapDirectoriesCore(string normalizedTarget)
+    {
         var parentDir = Path.GetDirectoryName(normalizedTarget);
         if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
         {
@@ -596,6 +642,154 @@ public sealed class OnnxModelInstaller
         catch
         {
             // Best-effort cleanup and recovery; never block startup or lookup.
+        }
+    }
+
+    private static bool TryAcquireMutexNonBlocking(Mutex mutex)
+    {
+        try
+        {
+            return mutex.WaitOne(0);
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous owner process exited abnormally; the current thread now owns the mutex.
+            return true;
+        }
+    }
+
+    private static void WithInstallMutex(string targetDir, Action action)
+    {
+        using var mutex = new Mutex(initiallyOwned: false, name: GetInstallMutexName(targetDir));
+        bool acquired = false;
+        try
+        {
+            try
+            {
+                acquired = mutex.WaitOne();
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            action();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                SafeReleaseMutex(mutex);
+            }
+        }
+    }
+
+    private static Task<IDisposable> AcquireInstallMutexAsync(string targetDir, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var mutexName = GetInstallMutexName(targetDir);
+        var acquiredTcs = new TaskCompletionSource<IDisposable>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSignal = new ManualResetEventSlim(false);
+        var exitedSignal = new ManualResetEventSlim(false);
+
+        var ownerThread = new Thread(() =>
+        {
+            Mutex? mutex = null;
+            bool acquired = false;
+            try
+            {
+                mutex = new Mutex(initiallyOwned: false, name: mutexName);
+                try
+                {
+                    if (ct.CanBeCanceled)
+                    {
+                        int signaled = WaitHandle.WaitAny(new[] { mutex, ct.WaitHandle });
+                        if (signaled == 1)
+                        {
+                            acquiredTcs.TrySetCanceled(ct);
+                            return;
+                        }
+                        acquired = signaled == 0;
+                    }
+                    else
+                    {
+                        acquired = mutex.WaitOne();
+                    }
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+
+                if (!acquired)
+                {
+                    acquiredTcs.TrySetException(new InvalidOperationException($"Failed to acquire model install mutex: {mutexName}"));
+                    return;
+                }
+
+                var lease = new CrossProcessMutexLease(releaseSignal, exitedSignal);
+                if (!acquiredTcs.TrySetResult(lease))
+                {
+                    return;
+                }
+
+                releaseSignal.Wait();
+            }
+            catch (Exception ex)
+            {
+                acquiredTcs.TrySetException(ex);
+            }
+            finally
+            {
+                if (acquired && mutex is not null)
+                {
+                    SafeReleaseMutex(mutex);
+                }
+                mutex?.Dispose();
+                exitedSignal.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Quillore-OnnxInstallMutex",
+        };
+
+        ownerThread.Start();
+        return acquiredTcs.Task;
+    }
+
+    private static void SafeReleaseMutex(Mutex mutex)
+    {
+        try
+        {
+            mutex.ReleaseMutex();
+        }
+        catch (ApplicationException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private sealed class CrossProcessMutexLease : IDisposable
+    {
+        private readonly ManualResetEventSlim _releaseSignal;
+        private readonly ManualResetEventSlim _exitedSignal;
+        private int _disposed;
+
+        public CrossProcessMutexLease(ManualResetEventSlim releaseSignal, ManualResetEventSlim exitedSignal)
+        {
+            _releaseSignal = releaseSignal;
+            _exitedSignal = exitedSignal;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _releaseSignal.Set();
+            _exitedSignal.Wait();
+            _releaseSignal.Dispose();
+            _exitedSignal.Dispose();
         }
     }
 
