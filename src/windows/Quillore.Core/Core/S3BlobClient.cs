@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace Quillore.Windows.Core;
 
@@ -404,14 +406,14 @@ public sealed class S3BlobClient : IDisposable
 
         copyResp.EnsureSuccessStatusCode();
         var copyBody = await copyResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var etag = ParseCopyObjectResultEtag(copyBody);
 
         await DeleteObjectAsync(endpoint, region, bucket, oldKey, accessKey, secretKey, keyPrefix, ct).ConfigureAwait(false);
 
-        var etag = StripQuotes(GetHeader(copyResp, "ETag") ?? ExtractXmlTag(copyBody, "ETag"));
         return new BlobDescriptor(
             ObjectKey: newKey,
             SizeBytes: source.SizeBytes,
-            Etag: etag ?? source.Etag,
+            Etag: etag,
             Sha256: source.Sha256,
             ProviderId: null,
             ModifiedAt: DateTimeOffset.UtcNow);
@@ -558,20 +560,57 @@ public sealed class S3BlobClient : IDisposable
         if (string.IsNullOrWhiteSpace(value)) return null;
         var trimmed = value.Trim();
         if (trimmed.Length >= 2 && trimmed.StartsWith('"') && trimmed.EndsWith('"'))
-            return trimmed[1..^1];
-        return trimmed;
+            trimmed = trimmed[1..^1].Trim();
+        return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
     }
 
-    private static string? ExtractXmlTag(string xml, string tag)
+    private static string ParseCopyObjectResultEtag(string copyBody)
     {
-        var open = $"<{tag}>";
-        var close = $"</{tag}>";
-        var start = xml.IndexOf(open, StringComparison.Ordinal);
-        if (start < 0) return null;
-        start += open.Length;
-        var end = xml.IndexOf(close, start, StringComparison.Ordinal);
-        if (end < start) return null;
-        return xml[start..end].Replace("&quot;", "\"");
+        var trimmed = copyBody?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            throw new HttpRequestException("S3 CopyObject returned an empty response body.");
+
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Parse(trimmed);
+        }
+        catch (XmlException ex)
+        {
+            throw new HttpRequestException($"S3 CopyObject returned malformed XML: {ex.Message}", ex);
+        }
+
+        var root = doc.Root
+            ?? throw new HttpRequestException("S3 CopyObject returned an XML document without a root element.");
+
+        if (string.Equals(root.Name.LocalName, "Error", StringComparison.Ordinal))
+        {
+            var code = root.Elements()
+                .FirstOrDefault(e => string.Equals(e.Name.LocalName, "Code", StringComparison.Ordinal))
+                ?.Value?.Trim();
+            var message = root.Elements()
+                .FirstOrDefault(e => string.Equals(e.Name.LocalName, "Message", StringComparison.Ordinal))
+                ?.Value?.Trim();
+            var detail = !string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(message)
+                ? $"{code}: {message}"
+                : !string.IsNullOrEmpty(code)
+                    ? code
+                    : !string.IsNullOrEmpty(message)
+                        ? message
+                        : "Unknown S3 error";
+            throw new HttpRequestException($"S3 CopyObject failed with Error response ({detail}).");
+        }
+
+        if (!string.Equals(root.Name.LocalName, "CopyObjectResult", StringComparison.Ordinal))
+            throw new HttpRequestException($"S3 CopyObject returned unexpected XML root element '<{root.Name.LocalName}>'.");
+
+        var etagElement = root.Elements()
+            .FirstOrDefault(e => string.Equals(e.Name.LocalName, "ETag", StringComparison.Ordinal));
+        var etag = StripQuotes(etagElement?.Value);
+        if (string.IsNullOrEmpty(etag))
+            throw new HttpRequestException("S3 CopyObjectResult response is missing a non-empty <ETag> element.");
+
+        return etag;
     }
 
     internal static Uri ValidateRemoteEndpoint(string endpoint)
