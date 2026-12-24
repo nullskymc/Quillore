@@ -9,7 +9,8 @@ import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { formatShortcut } from "../lib/platform"
 import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
-import { collectionsSignal, itemsSignal, libraryPhase } from "../library-data"
+import { collectionsSignal, itemsSignal, libraryError, libraryPhase } from "../library-data"
+import { refreshLibrary } from "../load-library"
 import { queryLibrarySearch } from "../search"
 import {
   browseScrollTop,
@@ -374,6 +375,25 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const firstItem = filteredItems[0] ?? null
   const firstItemKey = firstItem?.key ?? null
   const phase = libraryPhase.value
+  const loadError = libraryError.value
+  const totalItemsCount = itemsSignal.value.length
+  const [retrying, setRetrying] = useState(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const handleRetry = useCallback(async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      await refreshLibrary()
+    } finally {
+      if (mountedRef.current) setRetrying(false)
+    }
+  }, [retrying])
   const hasMountedOrderedKeysRef = useRef(false)
 
   useLayoutEffect(() => {
@@ -777,6 +797,25 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             </div>
           ) : null}
 
+          {phase === "error" && totalItemsCount > 0 ? (
+            <div className="desk-error-banner" role="alert">
+              <div className="desk-error-banner-copy">
+                <span className="desk-error-banner-title">{t("libraryLoadFailed")}</span>
+                <span className="desk-error-banner-sub">{loadError || t("operationFailed")}</span>
+              </div>
+              <div className="desk-error-banner-actions">
+                <button
+                  type="button"
+                  className="desk-pill-btn"
+                  disabled={retrying}
+                  onClick={() => void handleRetry()}
+                >
+                  {retrying ? t("retrying") : t("retry")}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {isTrash && filteredItems.length > 0 ? (
             <div className="desk-trash-banner">
               <span>{formatItemCount(filteredItems.length)}</span>
@@ -821,7 +860,22 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             }}
           >
             <div className="desk-body-inner">
-              {filteredItems.length === 0 ? (
+              {phase === "error" && totalItemsCount === 0 ? (
+                <div className="desk-empty desk-empty-error" role="alert">
+                  <p className="desk-empty-title">{t("libraryLoadFailed")}</p>
+                  <p className="desk-empty-sub">{loadError || t("operationFailed")}</p>
+                  <div className="desk-empty-actions">
+                    <button
+                      type="button"
+                      className="desk-pill-btn"
+                      disabled={retrying}
+                      onClick={() => void handleRetry()}
+                    >
+                      {retrying ? t("retrying") : t("retry")}
+                    </button>
+                  </div>
+                </div>
+              ) : filteredItems.length === 0 ? (
                 <div className="desk-empty">
                   <p className="desk-empty-title">
                     {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
