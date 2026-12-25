@@ -772,6 +772,43 @@ type RawOutlineNode = {
   items?: unknown
 }
 
+export type PdfTextDocumentLike = {
+  numPages: number
+  getPage: (pageNumber: number) => Promise<{
+    getTextContent: () => Promise<{ items: Array<{ str?: string }> }>
+  }>
+}
+
+/**
+ * Extracts text across all pages of a PDF document while checking `isCurrent()`
+ * before each `doc.getPage(p)`, after `page.getTextContent()`, on errors, and
+ * before returning. Returns `[]` immediately when superseded.
+ */
+export async function extractDocumentPageTexts(
+  doc: PdfTextDocumentLike,
+  isCurrent: () => boolean,
+): Promise<PdfPageTextEntry[]> {
+  const entries: PdfPageTextEntry[] = []
+  for (let p = 1; p <= doc.numPages; p += 1) {
+    if (!isCurrent()) return []
+    try {
+      const page = await doc.getPage(p)
+      if (!isCurrent()) return []
+      const content = await page.getTextContent()
+      if (!isCurrent()) return []
+      const text = joinPageTextItems(
+        (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
+      )
+      entries.push({ page: p, text })
+    } catch {
+      if (!isCurrent()) return []
+      entries.push({ page: p, text: "" })
+    }
+  }
+  if (!isCurrent()) return []
+  return entries
+}
+
 export type NormalizePdfOutlineOptions = {
   concurrency?: number
   signal?: AbortSignal

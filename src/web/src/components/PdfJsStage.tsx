@@ -207,7 +207,7 @@ export function PdfJsPage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
-  const [rendered, setRendered] = useState(false)
+  const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
   const effectiveRotation = computeEffectiveRotation(dims.intrinsicRotation, rotation)
@@ -216,8 +216,8 @@ export function PdfJsPage({
   const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
+    setTextLayerReady(false)
     if (!shouldRender || !doc || !pdfjs) {
-      setRendered(false)
       setActiveViewport(null)
       return
     }
@@ -263,7 +263,6 @@ export function PdfJsPage({
         renderTask = page.render(renderParams)
         await renderTask!.promise
         if (cancelled) return
-        setRendered(true)
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -278,9 +277,8 @@ export function PdfJsPage({
             viewport,
           })
           await textLayerInstance!.render()
-          if (!cancelled && findQuery.trim()) {
-            highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-          }
+          if (cancelled) return
+          setTextLayerReady(true)
         }
       } catch (err: any) {
         if (err?.name === "RenderingCancelledException") return
@@ -304,9 +302,9 @@ export function PdfJsPage({
 
   useEffect(() => {
     const textEl = textLayerRef.current
-    if (!textEl || !rendered) return
+    if (!textEl || !textLayerReady) return
     highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-  }, [findQuery, activeMatchIndexInPage, rendered])
+  }, [findQuery, activeMatchIndexInPage, textLayerReady])
 
   const captureSelection = useCallback(
     (source: "pointer" | "keyboard" | "selectionchange") => {
@@ -617,6 +615,7 @@ export function PdfJsStage({
   const partialPageTextsRef = useRef<PdfPageTextEntry[]>([])
   const pageTextListenersRef = useRef<Set<(entries: PdfPageTextEntry[]) => void>>(new Set())
   const textExtractPromiseRef = useRef<Promise<PdfPageTextEntry[]> | null>(null)
+  const docGenerationRef = useRef(0)
   const docAbortRef = useRef<AbortController | null>(null)
   const activeMatchRef = useRef<PdfSearchMatch | null>(null)
   const docRef = useRef<any>(null)
@@ -735,7 +734,13 @@ export function PdfJsStage({
         return
       }
       const match = list.find((a) => a.key === key)
-      if (!match) return
+      if (!match) {
+        pendingAnnotationKeyRef.current = key
+        return
+      }
+      if (pendingAnnotationKeyRef.current === key) {
+        pendingAnnotationKeyRef.current = null
+      }
       const targetPage = match.pageIndex + 1
       scrollToPage(targetPage, getScrollBehavior("smooth"), { recordHistory: true })
       setFocusedAnnotationKey(key)
@@ -754,6 +759,17 @@ export function PdfJsStage({
     },
     [scrollToPage],
   )
+
+  // Replay pending annotation focus once the document is ready and annotations contain the key
+  useEffect(() => {
+    if (status !== "ready") return
+    const key = pendingAnnotationKeyRef.current
+    if (!key) return
+    if (!annotations.some((a) => a.key === key)) return
+    pendingAnnotationKeyRef.current = null
+    const frameId = requestAnimationFrame(() => focusAnnotationByKey(key))
+    return () => cancelAnimationFrame(frameId)
+  }, [status, annotations, focusAnnotationByKey])
 
   // Register unified PdfController for this PdfJsStage instance
   useEffect(() => {
@@ -831,6 +847,7 @@ export function PdfJsStage({
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
     let cancelled = false
+    docGenerationRef.current += 1
     const abortController = new AbortController()
     docAbortRef.current = abortController
     setStatus("loading")
@@ -932,11 +949,6 @@ export function PdfJsStage({
               slotElementsRef.current.get(targetClamped)?.scrollIntoView({ behavior: "auto", block: "start" })
             })
           }
-          if (pendingAnnotationKeyRef.current) {
-            const key = pendingAnnotationKeyRef.current
-            pendingAnnotationKeyRef.current = null
-            requestAnimationFrame(() => focusAnnotationByKey(key))
-          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -948,10 +960,14 @@ export function PdfJsStage({
 
     return () => {
       cancelled = true
+      docGenerationRef.current += 1
       abortController.abort()
       if (docAbortRef.current === abortController) {
         docAbortRef.current = null
       }
+      pendingPageRef.current = null
+      pendingAnnotationKeyRef.current = null
+      pageTextsRef.current = null
       pageTextListenersRef.current.clear()
       partialPageTextsRef.current = []
       textExtractPromiseRef.current = null
@@ -1110,18 +1126,21 @@ export function PdfJsStage({
         return { promise: textExtractPromiseRef.current, unsubscribe }
       }
 
+      const generation = docGenerationRef.current
       const signal = docAbortRef.current?.signal
+      const isCurrent = () =>
+        !signal?.aborted && docGenerationRef.current === generation && docRef.current === doc
       const promise = extractPdfPageTexts(doc, {
         signal,
         onProgress: (entries) => {
-          if (signal?.aborted || docRef.current !== doc) return
+          if (!isCurrent()) return
           partialPageTextsRef.current = entries
           for (const listener of pageTextListenersRef.current) {
             listener(entries)
           }
         },
       }).then((entries) => {
-        if (signal?.aborted || docRef.current !== doc) return []
+        if (!isCurrent()) return []
         pageTextsRef.current = entries
         partialPageTextsRef.current = []
         if (textExtractPromiseRef.current === promise) {
