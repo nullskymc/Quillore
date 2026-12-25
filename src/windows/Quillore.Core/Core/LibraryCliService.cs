@@ -42,6 +42,12 @@ public sealed record DoctorReportDto(
     DoctorModelDto model,
     List<string> issues);
 
+public sealed record SearchHitMetadata(
+    string? CiteKey,
+    string Title,
+    int? Year,
+    string FolderPath);
+
 public sealed record ItemDetailDto(
     string item_key,
     string? cite_key,
@@ -524,6 +530,66 @@ ORDER BY created_at DESC, zotero_key";
         }
 
         return new { count = items.Count, items };
+    }
+
+    public static Dictionary<string, SearchHitMetadata> LoadSearchHitMetadata(
+        VaultDatabase db,
+        IReadOnlyCollection<string> itemKeys)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        ArgumentNullException.ThrowIfNull(itemKeys);
+
+        var result = new Dictionary<string, SearchHitMetadata>(StringComparer.Ordinal);
+        if (itemKeys.Count == 0)
+        {
+            return result;
+        }
+
+        var uniqueKeys = new List<string>(itemKeys.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in itemKeys)
+        {
+            if (!string.IsNullOrEmpty(key) && seen.Add(key))
+            {
+                uniqueKeys.Add(key);
+            }
+        }
+
+        if (uniqueKeys.Count == 0)
+        {
+            return result;
+        }
+
+        using var conn = db.OpenReadConnection();
+        for (int offset = 0; offset < uniqueKeys.Count; offset += VaultDatabase.SqliteInChunkSize)
+        {
+            int chunkCount = Math.Min(VaultDatabase.SqliteInChunkSize, uniqueKeys.Count - offset);
+            var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
+SELECT zotero_key, cite_key, title, year, folder_rel_path
+FROM items
+WHERE zotero_key IN ({inClause})";
+            for (int i = 0; i < chunkCount; i++)
+            {
+                cmd.Parameters.AddWithValue($"$k{i}", uniqueKeys[offset + i]);
+            }
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var key = r.GetString(0);
+                var citeKey = r.IsDBNull(1) ? null : r.GetString(1);
+                var title = r.IsDBNull(2) ? "" : r.GetString(2);
+                int? year = r.IsDBNull(3) ? null : r.GetInt32(3);
+                var folderRel = r.IsDBNull(4) ? "" : r.GetString(4);
+                var folderPath = folderRel.Length > 0 ? SafeResolve(db, folderRel) ?? db.VaultRoot : db.VaultRoot;
+                result[key] = new SearchHitMetadata(citeKey, title, year, folderPath);
+            }
+        }
+
+        return result;
     }
 
     public static ItemDetailDto ShowItem(VaultDatabase db, string id)
@@ -1604,9 +1670,9 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
     private static (Dictionary<string, CollectionRow> ByKey, Dictionary<string, string> FullPaths) LoadCollectionIndex(VaultDatabase db)
     {
         var byKey = new Dictionary<string, CollectionRow>(StringComparer.Ordinal);
-        lock (db.SyncRoot)
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = "SELECT zotero_key, parent_key, name FROM collections";
             using var r = cmd.ExecuteReader();
             while (r.Read())
