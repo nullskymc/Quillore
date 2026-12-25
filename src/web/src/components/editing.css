@@ -51,6 +51,7 @@
   z-index: var(--z-popover);
   width: min(280px, calc(100vw - 16px));
   padding: 8px;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-4);
   background: var(--raised);
   box-shadow: var(--shadow-popover);
@@ -97,9 +98,16 @@
 .edit-tree button[disabled]:hover { background: none; }
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
+.toast-layer {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-toast);
+  pointer-events: none;
+}
+
 .edit-toast {
   position: fixed;
-  z-index: var(--z-popover);
+  z-index: var(--z-toast);
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
@@ -108,11 +116,13 @@
   gap: 10px;
   max-width: min(440px, calc(100vw - 32px));
   padding: 8px 8px 8px 14px;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-4);
   background: var(--raised);
   box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 13px;
+  pointer-events: auto;
 }
 .edit-toast-text {
   overflow: hidden;

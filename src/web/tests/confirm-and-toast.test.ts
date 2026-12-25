@@ -415,6 +415,33 @@ test("IngestQueuePill removes 8000ms auto-clear timer and exposes accessible dis
   assert.ok(disclosureCloseIdx > 0 && dismissBtnIdx > disclosureCloseIdx, "Dismiss button must not be nested inside DisclosureButton")
 })
 
+test("PdfView inline alert persists without auto-dismiss timer and exposes accessible close button", () => {
+  const source = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfView.tsx"), "utf8")
+  const styles = fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8")
+
+  assert.equal(
+    /setTimeout\s*\([^)]*setNotice\s*\(\s*""\s*\)/.test(source),
+    false,
+    "PdfView must not auto-clear notice via setTimeout",
+  )
+
+  const noticeBlockStart = source.indexOf('className="pdf-inline-notice"')
+  assert.ok(noticeBlockStart > 0, "PdfView must render .pdf-inline-notice")
+  const noticeBlockEnd = source.indexOf("{findOpen ?", noticeBlockStart)
+  assert.ok(noticeBlockEnd > noticeBlockStart, "Expected .pdf-inline-notice block before find bar")
+  const noticeBlock = source.slice(noticeBlockStart, noticeBlockEnd)
+
+  assert.ok(noticeBlock.includes("AccessibleIconButton"), ".pdf-inline-notice must render AccessibleIconButton")
+  assert.ok(noticeBlock.includes('label={t("close")}'), ".pdf-inline-notice close button must use localized t(\"close\") label")
+  assert.ok(noticeBlock.includes('className="pdf-inline-notice-close"'), ".pdf-inline-notice close button must have .pdf-inline-notice-close class")
+  assert.ok(noticeBlock.includes('onClick={() => setNotice("")}'), ".pdf-inline-notice close button must clear notice on click")
+  assert.ok(noticeBlock.includes('event.key === "Escape"'), ".pdf-inline-notice must support Escape key dismissal")
+
+  const closeRuleMatch = styles.match(/\.pdf-inline-notice-close\s*\{[^}]*\}/)
+  assert.ok(closeRuleMatch, "styles.css must define .pdf-inline-notice-close rule")
+  assert.ok(closeRuleMatch[0].includes("--target-min"), ".pdf-inline-notice-close must enforce --target-min target size")
+})
+
 test("batch toast and confirmation i18n keys are distinct and accurate in English and Chinese", () => {
   const prevLang = i18n.languagePref.value
   try {

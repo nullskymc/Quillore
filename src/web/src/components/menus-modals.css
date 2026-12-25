@@ -122,6 +122,7 @@
   max-height: min(740px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   background: var(--raised);
   box-shadow: var(--shadow-modal);
@@ -181,7 +182,7 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), box-shadow var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .modal-seg-btn:active:not(:disabled) {
@@ -418,7 +419,7 @@
   justify-content: center;
   gap: 6px;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease-enter-snappy), filter var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .modal-btn:active:not(:disabled) {

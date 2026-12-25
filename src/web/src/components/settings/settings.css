@@ -29,6 +29,7 @@
   height: min(620px, calc(100vh - 56px));
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   overflow: hidden;
   background: var(--reader);
@@ -585,6 +586,7 @@
 }
 
 .s-option-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -594,11 +596,22 @@
   background: var(--raised);
   box-shadow: var(--shadow-raised);
   text-align: left;
-  transition: box-shadow var(--dur-fast) var(--ease-enter-snappy), background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
-.s-option-card:hover:not(:disabled) {
-  box-shadow: var(--shadow-raised), 0 0 0 1px var(--hairline-strong);
+.s-option-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1px var(--hairline-strong);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.s-option-card:hover:not(:disabled):not(.active)::after {
+  opacity: 1;
 }
 
 .s-option-card:active:not(:disabled) {
@@ -1023,7 +1036,7 @@
   color: var(--on-danger);
   font-size: 12px;
   font-weight: 600;
-  transition: filter var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+  transition: transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .s-danger-primary:hover:not(:disabled) {
@@ -1084,10 +1097,12 @@
 }
 
 .s-progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: var(--radius-pill);
   background: var(--accent);
-  transition: width var(--dur-basic) var(--ease-move);
+  transform-origin: left center;
+  transition: transform var(--dur-basic) var(--ease-move);
 }
 
 /* ---------- CLI Quick Commands ---------- */
@@ -1468,6 +1483,7 @@
 @media (prefers-reduced-motion: reduce) {
   .s-switch,
   .s-switch-knob,
+  .s-option-card::after,
   .s-progress-fill,
   .s-disclosure-chev {
     transition: none;

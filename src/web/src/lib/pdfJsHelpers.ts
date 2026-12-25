@@ -772,6 +772,43 @@ type RawOutlineNode = {
   items?: unknown
 }
 
+export type PdfTextDocumentLike = {
+  numPages: number
+  getPage: (pageNumber: number) => Promise<{
+    getTextContent: () => Promise<{ items: Array<{ str?: string }> }>
+  }>
+}
+
+/**
+ * Extracts text across all pages of a PDF document while checking `isCurrent()`
+ * before each `doc.getPage(p)`, after `page.getTextContent()`, on errors, and
+ * before returning. Returns `[]` immediately when superseded.
+ */
+export async function extractDocumentPageTexts(
+  doc: PdfTextDocumentLike,
+  isCurrent: () => boolean,
+): Promise<PdfPageTextEntry[]> {
+  const entries: PdfPageTextEntry[] = []
+  for (let p = 1; p <= doc.numPages; p += 1) {
+    if (!isCurrent()) return []
+    try {
+      const page = await doc.getPage(p)
+      if (!isCurrent()) return []
+      const content = await page.getTextContent()
+      if (!isCurrent()) return []
+      const text = joinPageTextItems(
+        (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
+      )
+      entries.push({ page: p, text })
+    } catch {
+      if (!isCurrent()) return []
+      entries.push({ page: p, text: "" })
+    }
+  }
+  if (!isCurrent()) return []
+  return entries
+}
+
 export type NormalizePdfOutlineOptions = {
   concurrency?: number
   signal?: AbortSignal
@@ -831,3 +868,92 @@ export async function normalizePdfOutline(
 
   return normalizeLevel(nodes)
 }
+
+export type SelectionAnchorBox = {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+export type AnchorRectBounds = {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
+/**
+ * Computes a normalized [0, 1] bounding box relative to the PDF page dimensions
+ * from one or more page-relative client selection rects.
+ */
+export function computeSelectionAnchorBox(
+  rawRects: ReadonlyArray<{ left: number; top: number; width: number; height: number }>,
+  pageWidth: number,
+  pageHeight: number,
+): SelectionAnchorBox | null {
+  if (pageWidth <= 0 || pageHeight <= 0 || rawRects.length === 0) return null
+  let minLeft = Number.POSITIVE_INFINITY
+  let minTop = Number.POSITIVE_INFINITY
+  let maxRight = Number.NEGATIVE_INFINITY
+  let maxBottom = Number.NEGATIVE_INFINITY
+  for (const r of rawRects) {
+    if (r.width <= 0 && r.height <= 0) continue
+    const l = Math.max(0, Math.min(pageWidth, r.left))
+    const t = Math.max(0, Math.min(pageHeight, r.top))
+    const ri = Math.max(0, Math.min(pageWidth, r.left + r.width))
+    const b = Math.max(0, Math.min(pageHeight, r.top + r.height))
+    if (ri <= l && b <= t) continue
+    if (l < minLeft) minLeft = l
+    if (t < minTop) minTop = t
+    if (ri > maxRight) maxRight = ri
+    if (b > maxBottom) maxBottom = b
+  }
+  if (!Number.isFinite(minLeft) || !Number.isFinite(minTop)) return null
+  return {
+    left: minLeft / pageWidth,
+    top: minTop / pageHeight,
+    right: maxRight / pageWidth,
+    bottom: maxBottom / pageHeight,
+  }
+}
+
+/**
+ * Resolves a live viewport AnchorRect for the PDF highlight toolbar from either the
+ * active DOM Range rect or the normalized selection box projected onto the page slot,
+ * returning null when the selection has scrolled outside the visible PDF viewport.
+ */
+export function resolveSelectionAnchorRect(options: {
+  slotRect: AnchorRectBounds
+  viewportRect: AnchorRectBounds | null
+  anchorBox?: SelectionAnchorBox | null
+  liveRangeRect?: AnchorRectBounds | null
+}): AnchorRectBounds | null {
+  const { slotRect, viewportRect, anchorBox, liveRangeRect } = options
+  let candidate: AnchorRectBounds | null = null
+  if (liveRangeRect && (liveRangeRect.width > 0 || liveRangeRect.height > 0)) {
+    candidate = liveRangeRect
+  } else if (anchorBox && slotRect.width > 0 && slotRect.height > 0) {
+    const left = slotRect.left + anchorBox.left * slotRect.width
+    const top = slotRect.top + anchorBox.top * slotRect.height
+    const right = slotRect.left + anchorBox.right * slotRect.width
+    const bottom = slotRect.top + anchorBox.bottom * slotRect.height
+    candidate = {
+      left,
+      top,
+      right,
+      bottom,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    }
+  }
+  if (!candidate) return null
+  if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
+    if (candidate.bottom <= viewportRect.top || candidate.top >= viewportRect.bottom) return null
+    if (candidate.right <= viewportRect.left || candidate.left >= viewportRect.right) return null
+  }
+  return candidate
+}
+

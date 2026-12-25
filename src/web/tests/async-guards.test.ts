@@ -875,7 +875,7 @@ test("DeskInspector ignores stale metadata preview responses after switching sel
   }
 })
 
-test("PdfJsStage executeCreateHighlight preserves selection on null or error and clears only on success", async () => {
+test("PdfJsStage executeCreateHighlight clears selection immediately after optimistic insertion and notifies on null or error", async () => {
   const pendingSelection = {
     pageNum: 2,
     text: "Key theorem statement",
@@ -885,14 +885,15 @@ test("PdfJsStage executeCreateHighlight preserves selection on null or error and
     toolbarY: 100,
   }
 
-  // Case 1: createAnnotation returns null -> preserve DOM selection & pendingSelection, notify error
+  // Case 1: createAnnotation resolves to null -> selection cleared immediately, notify error when resolved
   {
     let clearedDomSelection = false
     let clearedPending = false
     let selectedRectCalled = false
     const toasts: string[] = []
+    let resolveCreate: ((value: null) => void) | null = null
 
-    const result = await executeCreateHighlight({
+    const promise = executeCreateHighlight({
       attachmentKey: "ATT-1",
       parentItemKey: "ITEM-1",
       color: "#ffd400",
@@ -900,7 +901,10 @@ test("PdfJsStage executeCreateHighlight preserves selection on null or error and
       onSelectRect: () => {
         selectedRectCalled = true
       },
-      create: async () => null,
+      create: () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve
+        }),
       notifyError: (msg) => toasts.push(msg),
       clearSelection: () => {
         clearedDomSelection = true
@@ -910,14 +914,19 @@ test("PdfJsStage executeCreateHighlight preserves selection on null or error and
       },
     })
 
+    // Immediately cleared before RPC resolves
+    assert.equal(clearedDomSelection, true)
+    assert.equal(clearedPending, true)
+    assert.equal(selectedRectCalled, true)
+    assert.deepEqual(toasts, [])
+
+    resolveCreate!(null)
+    const result = await promise
     assert.equal(result, null)
-    assert.equal(clearedDomSelection, false)
-    assert.equal(clearedPending, false)
-    assert.equal(selectedRectCalled, false)
     assert.deepEqual(toasts, [t("operationFailed")])
   }
 
-  // Case 2: createAnnotation rejects -> preserve DOM selection & pendingSelection, notify error message
+  // Case 2: createAnnotation rejects -> selection cleared immediately, notify error message
   {
     let clearedDomSelection = false
     let clearedPending = false
@@ -941,12 +950,12 @@ test("PdfJsStage executeCreateHighlight preserves selection on null or error and
     })
 
     assert.equal(result, null)
-    assert.equal(clearedDomSelection, false)
-    assert.equal(clearedPending, false)
+    assert.equal(clearedDomSelection, true)
+    assert.equal(clearedPending, true)
     assert.deepEqual(toasts, ["Bridge write failed"])
   }
 
-  // Case 3: createAnnotation succeeds -> clear DOM selection & pendingSelection, no error toast
+  // Case 3: createAnnotation succeeds -> cleared immediately, no error toast
   {
     let clearedDomSelection = false
     let clearedPending = false

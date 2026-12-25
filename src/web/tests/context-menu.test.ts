@@ -8,6 +8,10 @@ type Listener = (event: FakeEvent) => void
 class FakeEvent {
   type: string
   key: string
+  shiftKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  altKey: boolean
   isComposing: boolean
   bubbles: boolean
   defaultPrevented = false
@@ -15,9 +19,24 @@ class FakeEvent {
   target: FakeNode | null = null
   currentTarget: FakeNode | null = null
 
-  constructor(type: string, init: { key?: string; isComposing?: boolean; bubbles?: boolean } = {}) {
+  constructor(
+    type: string,
+    init: {
+      key?: string
+      shiftKey?: boolean
+      ctrlKey?: boolean
+      metaKey?: boolean
+      altKey?: boolean
+      isComposing?: boolean
+      bubbles?: boolean
+    } = {},
+  ) {
     this.type = type
     this.key = init.key ?? ""
+    this.shiftKey = Boolean(init.shiftKey)
+    this.ctrlKey = Boolean(init.ctrlKey)
+    this.metaKey = Boolean(init.metaKey)
+    this.altKey = Boolean(init.altKey)
     this.isComposing = Boolean(init.isComposing)
     this.bubbles = init.bubbles ?? true
   }
@@ -344,7 +363,11 @@ const {
   findNextEnabledIndex,
   getContextMenuItemRole,
   getContextMenuTriggerState,
+  handleContextMenuKeyDown,
+  isContextMenuKeyEvent,
   openContextMenuAt,
+  openContextMenuForElement,
+  toContextMenuId,
 } = await import("../src/components/ContextMenu.tsx")
 const { getBridgeTransport, setBridgeTransport } = await import("../src/bridge.ts")
 
@@ -820,6 +843,125 @@ test("ContextMenu clears active trigger when native bridge menu settles and fall
     })
   } finally {
     setBridgeTransport(prevTransport)
+    cleanup()
+  }
+})
+
+test("isContextMenuKeyEvent and handleContextMenuKeyDown open anchored menus on Shift+F10 and ContextMenu key and restore focus on Escape", async () => {
+  assert.equal(isContextMenuKeyEvent(new FakeEvent("keydown", { key: "F10", shiftKey: true }) as unknown as KeyboardEvent), true)
+  assert.equal(isContextMenuKeyEvent(new FakeEvent("keydown", { key: "ContextMenu" }) as unknown as KeyboardEvent), true)
+  assert.equal(isContextMenuKeyEvent(new FakeEvent("keydown", { key: "F10" }) as unknown as KeyboardEvent), false)
+  assert.equal(
+    isContextMenuKeyEvent(new FakeEvent("keydown", { key: "F10", shiftKey: true, ctrlKey: true }) as unknown as KeyboardEvent),
+    false,
+  )
+  assert.equal(
+    isContextMenuKeyEvent(new FakeEvent("keydown", { key: "ContextMenu", isComposing: true }) as unknown as KeyboardEvent),
+    false,
+  )
+  assert.equal(toContextMenuId("tag-menu", "Test Time/2025"), "tag-menu-Test_20_Time_2f_2025")
+
+  const { host, trigger, cleanup } = mountMenu()
+  try {
+    const row = fakeDoc.createElement("div")
+    const rowButton = fakeDoc.createElement("button")
+    rowButton.textContent = "Collection Row"
+    row.appendChild(rowButton)
+    fakeDoc.body.appendChild(row)
+    rowButton.focus()
+
+    // Shift+F10 opens menu anchored below focused rowButton with triggerId/menuId
+    const shiftF10 = new FakeEvent("keydown", { key: "F10", shiftKey: true })
+    shiftF10.target = rowButton
+    shiftF10.currentTarget = row
+    const handledShiftF10 = handleContextMenuKeyDown(
+      shiftF10 as unknown as KeyboardEvent,
+      () => [{ type: "item", label: "Rename...", onSelect: () => {} }],
+      { triggerId: "collection-menu-col1", menuId: "collection-menu-col1" },
+    )
+    assert.equal(handledShiftF10, true)
+    assert.equal(shiftF10.defaultPrevented, true)
+    assert.equal(shiftF10.propagationStopped, true)
+
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    assert.equal(contextMenuOpen.value, true)
+    assert.deepEqual(getContextMenuTriggerState("collection-menu-col1"), {
+      expanded: true,
+      controls: "collection-menu-col1",
+    })
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    assert.equal(rootMenu.getAttribute("id"), "collection-menu-col1")
+    // Anchored from rowButton.getBoundingClientRect() -> left=100, bottom+4=132
+    assert.equal(rootMenu.style.left, "100px")
+    assert.equal(rootMenu.style.top, "132px")
+    const items = getDirectMenuItems(rootMenu)
+    assertActiveElement(items[0]!, "Rename...")
+
+    // Escape closes menu and restores focus to rowButton
+    pressKey(items[0]!, "Escape")
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+    assert.equal(contextMenuOpen.value, false)
+    assertActiveElement(rowButton, "rowButton")
+
+    // ContextMenu key opens menu and restores focus to trigger on Escape
+    trigger.focus()
+    const ctxKey = new FakeEvent("keydown", { key: "ContextMenu" })
+    ctxKey.target = trigger
+    ctxKey.currentTarget = trigger
+    const handledCtxKey = handleContextMenuKeyDown(
+      ctxKey as unknown as KeyboardEvent,
+      () => [{ type: "item", label: "Delete", danger: true, onSelect: () => {} }],
+      { triggerId: "tag-menu-tta", menuId: "tag-menu-tta" },
+    )
+    assert.equal(handledCtxKey, true)
+    assert.equal(ctxKey.defaultPrevented, true)
+    assert.equal(ctxKey.propagationStopped, true)
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+    assert.equal(activeContextMenuId.value, "tag-menu-tta")
+
+    pressKey(fakeDoc.activeElement!, "Escape")
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+    assert.equal(contextMenuOpen.value, false)
+    assertActiveElement(trigger, "trigger")
+
+    // Input targets are ignored so native text context menus remain intact
+    const input = fakeDoc.createElement("input")
+    row.appendChild(input)
+    input.focus()
+    const inputShiftF10 = new FakeEvent("keydown", { key: "F10", shiftKey: true })
+    inputShiftF10.target = input
+    inputShiftF10.currentTarget = row
+    assert.equal(
+      handleContextMenuKeyDown(inputShiftF10 as unknown as KeyboardEvent, () => [
+        { type: "item", label: "Should Not Open", onSelect: () => {} },
+      ]),
+      false,
+    )
+    assert.equal(contextMenuOpen.value, false)
+
+    // openContextMenuForElement anchors to the element and restores focus on Escape
+    trigger.focus()
+    openContextMenuForElement(
+      trigger as unknown as HTMLElement,
+      [{ type: "item", label: "Overflow Action", onSelect: () => {} }],
+      { triggerId: "overflow-menu-1", menuId: "overflow-menu-1" },
+    )
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+    assert.deepEqual(getContextMenuTriggerState("overflow-menu-1"), {
+      expanded: true,
+      controls: "overflow-menu-1",
+    })
+    pressKey(fakeDoc.activeElement!, "Escape")
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+    assertActiveElement(trigger, "trigger")
+  } finally {
     cleanup()
   }
 })
