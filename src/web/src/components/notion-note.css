@@ -92,16 +92,14 @@
 .notion-workspace .notion-toolbar {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
+  row-gap: 4px;
   padding: 5px 12px;
   border-bottom: 0.5px solid var(--hairline);
   background: var(--bg);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.notion-workspace .notion-toolbar::-webkit-scrollbar {
-  display: none;
+  overflow-x: visible;
 }
 
 .notion-workspace .nt-btn {
@@ -474,10 +472,7 @@
     flex-wrap: wrap;
   }
   .notion-workspace .notion-toolbar {
-    flex-wrap: wrap;
-    overflow-x: visible;
     padding: 5px 10px;
-    row-gap: 4px;
   }
   .notion-outline-popover {
     width: min(248px, calc(100vw - 24px));

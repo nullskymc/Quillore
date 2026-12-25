@@ -1,5 +1,6 @@
 import { WidgetType, type EditorView } from "@codemirror/view"
 import katex from "katex"
+import { resolveFigureSrc } from "../lib/assetUrl"
 import { renderInlineMarkdown } from "./render"
 
 export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
@@ -226,7 +227,7 @@ export class ImageWidget extends WidgetType {
     wrap.className = "cm-md-img-wrap"
     const img = document.createElement("img")
     img.className = "cm-md-img"
-    img.src = this.src
+    img.src = resolveFigureSrc(this.src)
     img.alt = this.alt
     img.loading = "lazy"
     wrap.appendChild(img)

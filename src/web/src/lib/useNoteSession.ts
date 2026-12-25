@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
-import { appendExcerptToNote, deleteNote, requestConfirm, showEditToast } from "../edit-state"
+import {
+  deleteNote,
+  formatAppendedExcerpt,
+  requestConfirm,
+  saveLocalNoteFallback,
+  showEditToast,
+} from "../edit-state"
 import { locale, t } from "../i18n"
 import { itemsSignal } from "../library-data"
 import { loadNoteBody } from "../load-library"
 import { unicodeMathToLatex } from "../markdown/unicode-math"
 import {
   focusedChildKey,
+  peekPendingPdfExcerpt,
   pendingPdfExcerpts,
-  shiftPendingPdfExcerpt,
+  removePendingPdfExcerpt,
   type PdfExcerptPayload,
 } from "../state"
 import type { LibraryItem, Note } from "../types"
@@ -42,6 +49,7 @@ export function formatPdfExcerptSnippet(itemKey: string, payload: PdfExcerptPayl
 export type UsePendingPdfExcerptsOptions = {
   item: LibraryItem
   noteLoadState: NoteLoadState
+  activeTargetKey?: string | null
   applyExcerptToActiveNote: (snippet: string) => Promise<Note | null>
   onBeforeApply?: () => void
 }
@@ -55,6 +63,7 @@ export type UsePendingPdfExcerptsOptions = {
 export function usePendingPdfExcerpts({
   item,
   noteLoadState,
+  activeTargetKey,
   applyExcerptToActiveNote,
   onBeforeApply,
 }: UsePendingPdfExcerptsOptions): void {
@@ -110,17 +119,19 @@ export function usePendingPdfExcerpts({
     void (async () => {
       try {
         while (mountedRef.current && loadStateRef.current === "ready") {
-          const next = shiftPendingPdfExcerpt(matchesItem)
+          const next = peekPendingPdfExcerpt(matchesItem)
           if (!next) break
           onBeforeApplyRef.current?.()
           const snippet = formatPdfExcerptSnippet(itemRef.current.key, next)
-          await applyRef.current(snippet)
+          const saved = await applyRef.current(snippet)
+          if (!saved) break
+          removePendingPdfExcerpt(next)
         }
       } finally {
         drainingRef.current = false
       }
     })()
-  }, [queued, noteLoadState, item.key, item.attachments])
+  }, [queued, noteLoadState, item.key, item.attachments, activeTargetKey])
 }
 
 export type UseNoteSessionOptions = {
@@ -329,26 +340,78 @@ export function useNoteSession({
   async function applyExcerptToActiveNote(snippet: string): Promise<Note | null> {
     if (noteLoadStateRef.current !== "ready") return null
     const baseForAppend = draftRef.current
+    const nextMarkdown = formatAppendedExcerpt(baseForAppend, snippet)
+    if (!nextMarkdown) return null
+
     const snapTarget = { ...activeTargetRef.current }
     const targetNoteKey = queue.resolveNoteKey(snapTarget.itemKey, snapTarget.logicalId) ?? snapTarget.noteKey
-    const saved = await appendExcerptToNote(snapTarget.itemKey, targetNoteKey, snippet, baseForAppend)
-    if (saved && isTargetActive(snapTarget.itemKey, snapTarget.logicalId)) {
-      window.clearTimeout(saveTimerRef.current)
+
+    window.clearTimeout(saveTimerRef.current)
+    draftRef.current = nextMarkdown
+    setNoteDraft(nextMarkdown)
+    setAutoSaveState("saving")
+
+    const outcome = await queue.enqueue({
+      itemKey: snapTarget.itemKey,
+      logicalId: snapTarget.logicalId,
+      noteKey: targetNoteKey,
+      markdown: nextMarkdown,
+    })
+
+    const rollbackIfUntouched = () => {
+      if (!isTargetActive(snapTarget.itemKey, snapTarget.logicalId)) return
+      if (draftRef.current === nextMarkdown) {
+        draftRef.current = baseForAppend
+        setNoteDraft(baseForAppend)
+      }
+      if (!queue.hasPending(snapTarget.itemKey, snapTarget.logicalId)) {
+        setAutoSaveState("idle")
+      }
+    }
+
+    if (!outcome.ok || outcome.skipped) {
+      rollbackIfUntouched()
+      return null
+    }
+
+    let savedNote = outcome.note
+    if (!savedNote) {
+      if (!bridgeAvailable()) {
+        savedNote = saveLocalNoteFallback(
+          snapTarget.itemKey,
+          outcome.savedKey ?? targetNoteKey,
+          outcome.markdown,
+        )
+      } else {
+        showEditToast(t("noteMissingKey"), undefined, 3600)
+        rollbackIfUntouched()
+        return null
+      }
+    }
+
+    if (!savedNote) {
+      rollbackIfUntouched()
+      return null
+    }
+
+    if (isTargetActive(snapTarget.itemKey, snapTarget.logicalId)) {
       setCreatingNew(false)
-      setActiveNoteKey(saved.key)
+      setActiveNoteKey(savedNote.key)
       activeTargetRef.current = {
         itemKey: snapTarget.itemKey,
-        noteKey: saved.key,
+        noteKey: savedNote.key,
         logicalId: snapTarget.logicalId,
       }
-      const savedMarkdown = saved.markdown ?? ""
-      lastCommittedRef.current = savedMarkdown
-      draftRef.current = savedMarkdown
-      setNoteDraft(savedMarkdown)
-      setLoadStateSync("ready")
-      setAutoSaveState("saved")
+      lastCommittedRef.current = outcome.markdown
+      if (!queue.hasPending(snapTarget.itemKey, snapTarget.logicalId) && draftRef.current === outcome.markdown) {
+        setAutoSaveState("saved")
+        window.setTimeout(() => {
+          if (!mountedRef.current) return
+          setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev))
+        }, 1800)
+      }
     }
-    return saved
+    return savedNote
   }
 
   async function removeActiveNote(): Promise<void> {

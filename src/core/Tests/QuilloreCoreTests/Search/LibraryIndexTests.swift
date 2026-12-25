@@ -605,6 +605,100 @@ final class LibraryIndexTests: XCTestCase {
         XCTAssertGreaterThan(countingEmbedder.tokenCountCalls, 0)
     }
 
+    func testNoOpIncrementalPassUsesConstantQueriesAndReadTransactions() async throws {
+        let fixture = try makeVault()
+        let pdfCount = 8
+        for index in 1...pdfCount {
+            _ = try addPDFItem(
+                fixture,
+                itemKey: "ITEM\(index)",
+                attachmentKey: "ATT\(index)",
+                title: "Paper \(index)",
+                text: pageText("QUILLORETOKEN\(index)"),
+                sha256: "sha-\(index)",
+                localState: "present"
+            )
+        }
+
+        let initial = try await LibraryIndex(store: fixture.store).run(embedder: HashEmbedder())
+        XCTAssertEqual(initial.indexedAttachments, pdfCount)
+        XCTAssertEqual(initial.skippedUnchanged, 0)
+
+        let recorder = IndexSQLRecorder()
+        let tracedStore = try LibraryStore(vaultRoot: fixture.root, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        recorder.reset()
+
+        let readCounter = IndexReadCounter()
+        let targetDBPath = tracedStore.database.path.standardizedFileURL
+        DatabaseStore.setReadObserver { url in
+            if url.standardizedFileURL == targetDBPath {
+                readCounter.increment()
+            }
+        }
+        defer { DatabaseStore.setReadObserver(nil) }
+
+        let writeGenerationBefore = tracedStore.database.writeGeneration
+        let report = try await LibraryIndex(store: tracedStore).run(
+            embedderID: HashEmbedder().embedderID,
+            embedderFactory: { ExplodingEmbedder() }
+        )
+
+        XCTAssertEqual(report.indexedAttachments, 0)
+        XCTAssertEqual(report.skippedUnchanged, pdfCount)
+        XCTAssertEqual(report.localSkipped, pdfCount)
+        XCTAssertEqual(report.chunksWritten, 0)
+
+        let statements = recorder.snapshot()
+        let preloadQueries = statements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT attachment_key, content_sha256, embedder_id FROM attachment_index")
+        }
+        let perAttachmentIndexQueries = statements.filter {
+            $0.localizedCaseInsensitiveContains("FROM attachment_index WHERE attachment_key")
+        }
+        let perAttachmentChunkQueries = statements.filter {
+            $0.localizedCaseInsensitiveContains("FROM chunks WHERE attachment_key")
+        }
+
+        XCTAssertEqual(preloadQueries.count, 1, "Expected a single attachment_index preload query, got: \(statements)")
+        XCTAssertEqual(perAttachmentIndexQueries.count, 0, "Expected zero per-PDF attachment_index queries, got: \(perAttachmentIndexQueries)")
+        XCTAssertEqual(perAttachmentChunkQueries.count, 0, "Expected zero per-PDF chunks queries, got: \(perAttachmentChunkQueries)")
+        XCTAssertEqual(readCounter.value, 2, "Expected constant read transactions (1 preload + 1 attachment listing) for \(pdfCount) PDFs")
+        XCTAssertEqual(tracedStore.database.writeGeneration, writeGenerationBefore + 1, "Expected only deleteOrphans() write transaction on no-op pass")
+    }
+
+    func testRebuildSkipsAttachmentIndexPreload() async throws {
+        let fixture = try makeVault()
+        for index in 1...3 {
+            _ = try addPDFItem(
+                fixture,
+                itemKey: "REBUILD\(index)",
+                attachmentKey: "RATT\(index)",
+                title: "Rebuild Paper \(index)",
+                text: pageText("REBUILDTOKEN\(index)"),
+                sha256: "rsha-\(index)",
+                localState: "present"
+            )
+        }
+        _ = try await LibraryIndex(store: fixture.store).run(embedder: HashEmbedder())
+
+        let recorder = IndexSQLRecorder()
+        let tracedStore = try LibraryStore(vaultRoot: fixture.root, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        recorder.reset()
+
+        let report = try await LibraryIndex(store: tracedStore).run(rebuild: true, embedder: HashEmbedder())
+        XCTAssertEqual(report.indexedAttachments, 3)
+        XCTAssertEqual(report.skippedUnchanged, 0)
+
+        let preloadQueries = recorder.snapshot().filter {
+            $0.localizedCaseInsensitiveContains("SELECT attachment_key, content_sha256, embedder_id FROM attachment_index")
+        }
+        XCTAssertTrue(preloadQueries.isEmpty, "Expected rebuild to skip preloading attachment_index, got: \(preloadQueries)")
+    }
+
     private struct Fixture {
         var root: URL
         var store: LibraryStore
@@ -897,6 +991,46 @@ private final class RecordingNotifier: VaultChangeNotifying, @unchecked Sendable
     func vaultDidChange() {
         lock.lock()
         calls += 1
+        lock.unlock()
+    }
+}
+
+private final class IndexSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.lock()
+        statements.append(sql)
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        statements.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return statements
+    }
+}
+
+private final class IndexReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func increment() {
+        lock.lock()
+        count += 1
         lock.unlock()
     }
 }
