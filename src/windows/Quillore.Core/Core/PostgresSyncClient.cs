@@ -444,6 +444,7 @@ ON CONFLICT(zotero_key) DO UPDATE SET
   size_bytes=excluded.size_bytes,
   page_count=excluded.page_count,
   local_state=CASE
+    WHEN attachments.local_state = 'dirty' THEN 'dirty'
     WHEN attachments.local_state IN ('present', 'local') THEN 'present'
     ELSE excluded.local_state
   END,
