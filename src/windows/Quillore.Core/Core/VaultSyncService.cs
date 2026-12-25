@@ -194,8 +194,13 @@ public static class VaultSyncService
         return PostgresSyncSettings.ResolveEndpoint(credentials, db);
     }
 
-    public static void RunAutoExportBibSafe(VaultDatabase db, AutoExportBibStore? autoExportBibStore = null)
+    public static void RunAutoExportBibSafe(
+        VaultDatabase db,
+        AutoExportBibStore? autoExportBibStore = null,
+        CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested) return;
+
         var store = autoExportBibStore ?? new AutoExportBibStore();
         List<AutoExportBibRule> rules;
         try
@@ -209,6 +214,7 @@ public static class VaultSyncService
 
         foreach (var rule in rules)
         {
+            if (ct.IsCancellationRequested) return;
             if (!rule.enabled || string.IsNullOrWhiteSpace(rule.outputPath)) continue;
             TryExportAutoExportBibRule(db, rule);
         }

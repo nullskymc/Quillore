@@ -36,6 +36,7 @@ public sealed class RpcDispatcher : IDisposable
     private readonly long? _subscriberId;
     private readonly string _appHost;
     private readonly AutoExportBibStore _autoExportBibStore;
+    private readonly AutoExportBibScheduler _autoExportBibScheduler;
     private int _disposed;
 
     public RpcDispatcher(
@@ -68,11 +69,18 @@ public sealed class RpcDispatcher : IDisposable
         _eventHub = eventHub;
         _subscriberId = subscriberId;
         _autoExportBibStore = new AutoExportBibStore(userConfigPath);
+        _autoExportBibScheduler = new AutoExportBibScheduler(_vault, _autoExportBibStore);
     }
+
+    internal AutoExportBibScheduler AutoExportBibScheduler => _autoExportBibScheduler;
+
+    internal Task FlushAutoExportBibAsync(CancellationToken ct = default) =>
+        _autoExportBibScheduler.FlushAsync(ct);
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _autoExportBibScheduler.Dispose();
         if (_ownsHttpClient)
         {
             _http.Dispose();
@@ -439,9 +447,9 @@ public sealed class RpcDispatcher : IDisposable
                 var resolved = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.ResolveConflict(conflictId, strategy, mergedContent);
-                    RunAutoExportBibSafe(lease.Db);
                     return (object)new { id = conflictId, resolved = true };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged(isExternal: true);
                 return resolved;
             }
@@ -606,11 +614,8 @@ public sealed class RpcDispatcher : IDisposable
                 var name = RequireString(p, "name", "Collection name is required.");
                 var parentKey = ReadOptionalString(p, "parentKey");
                 var created = await RunWithVaultAsync(lease =>
-                {
-                    var result = lease.Db.CreateCollection(name, parentKey);
-                    RunAutoExportBibSafe(lease.Db);
-                    return result;
-                }).ConfigureAwait(false);
+                    lease.Db.CreateCollection(name, parentKey)).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return created;
             }
@@ -622,10 +627,10 @@ public sealed class RpcDispatcher : IDisposable
                 var renamed = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RenameCollection(collectionKey, name);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildCollectionUpsertDelta(collectionKey);
                     return (object)new { ok = true, key = collectionKey, collectionKey, name, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return renamed;
             }
@@ -637,10 +642,10 @@ public sealed class RpcDispatcher : IDisposable
                 {
                     var childKeys = lease.Db.GetChildCollectionKeys(collectionKey);
                     lease.Db.DeleteEntity("collections", "collection", collectionKey);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildCollectionDeleteDelta(collectionKey, childKeys);
                     return (object)new { ok = true, collectionKey, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return deleted;
             }
@@ -651,11 +656,8 @@ public sealed class RpcDispatcher : IDisposable
             case "items.create":
             {
                 var created = await RunWithVaultAsync(lease =>
-                {
-                    var result = lease.Db.CreateItem(p);
-                    RunAutoExportBibSafe(lease.Db);
-                    return result;
-                }).ConfigureAwait(false);
+                    lease.Db.CreateItem(p)).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return created;
             }
@@ -665,10 +667,10 @@ public sealed class RpcDispatcher : IDisposable
                 var updated = await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItem(p);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemUpsertDelta(itemKey);
                     return (object)new { ok = true, itemKey, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return updated;
             }
@@ -678,7 +680,6 @@ public sealed class RpcDispatcher : IDisposable
                 var updated = await RunWithVaultAsync(lease =>
                 {
                     var itemKey = lease.Db.UpdateItemState(p);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemUpsertDelta(itemKey);
                     return (object)new { ok = true, itemKey, delta };
                 }).ConfigureAwait(false);
@@ -696,9 +697,9 @@ public sealed class RpcDispatcher : IDisposable
                 var membership = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(new[] { itemKey }, addCols, rmCols, addTags, rmTags);
-                    RunAutoExportBibSafe(lease.Db);
                     return lease.Db.GetItemMembership(itemKey);
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return membership;
             }
@@ -713,10 +714,10 @@ public sealed class RpcDispatcher : IDisposable
                 var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.OrganizeItems(itemKeys, addCols, rmCols, addTags, rmTags);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
                     return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -727,10 +728,10 @@ public sealed class RpcDispatcher : IDisposable
                 var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.TrashItems(itemKeys);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
                     return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -741,10 +742,10 @@ public sealed class RpcDispatcher : IDisposable
                 var result = await RunWithVaultAsync(lease =>
                 {
                     lease.Db.RestoreItems(itemKeys);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsUpsertDelta(itemKeys);
                     return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -756,10 +757,10 @@ public sealed class RpcDispatcher : IDisposable
                 {
                     lease.Db.PurgeItems(itemKeys);
                     await TryDrainPendingBlobDeletesAsync(lease.Db, lease.Token).ConfigureAwait(false);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsRemoveDelta(itemKeys);
                     return (object)new { ok = true, itemKeys, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -784,10 +785,10 @@ public sealed class RpcDispatcher : IDisposable
                 {
                     var affectedKeys = lease.Db.GetItemKeysWithTag(from);
                     lease.Db.RenameTag(from, to);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsUpsertDelta(affectedKeys);
                     return (object)new { ok = true, from, to, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -799,10 +800,10 @@ public sealed class RpcDispatcher : IDisposable
                 {
                     var affectedKeys = lease.Db.GetItemKeysWithTag(tag);
                     lease.Db.DeleteTag(tag);
-                    RunAutoExportBibSafe(lease.Db);
                     var delta = lease.Db.BuildItemsUpsertDelta(affectedKeys);
                     return (object)new { ok = true, tag, delta };
                 }).ConfigureAwait(false);
+                _autoExportBibScheduler.Schedule();
                 NotifyVaultChanged();
                 return result;
             }
@@ -1048,9 +1049,6 @@ public sealed class RpcDispatcher : IDisposable
         return result;
     }
 
-    private void RunAutoExportBibSafe(VaultDatabase db) =>
-        VaultSyncService.RunAutoExportBibSafe(db, _autoExportBibStore);
-
     private static void TryExportAutoExportBibRule(VaultDatabase db, AutoExportBibRule rule) =>
         VaultSyncService.TryExportAutoExportBibRule(db, rule);
 
@@ -1087,10 +1085,10 @@ public sealed class RpcDispatcher : IDisposable
             {
                 TriggerBackgroundIndexIfReady(attKey);
             }
-            RunAutoExportBibSafe(lease.Db);
             var delta = !string.IsNullOrEmpty(itemKey) ? lease.Db.BuildItemUpsertDelta(itemKey) : null;
             return (object)new { itemKey, title = title ?? source, duplicate, delta };
         }).ConfigureAwait(false);
+        _autoExportBibScheduler.Schedule();
         NotifyVaultChanged();
         return result;
     }
@@ -1129,7 +1127,6 @@ public sealed class RpcDispatcher : IDisposable
                 tags);
             var attKey = lease.Db.ImportLocalPdf(created.item_key, Path.GetFullPath(picked));
             TriggerBackgroundIndexIfReady(attKey);
-            RunAutoExportBibSafe(lease.Db);
             var delta = lease.Db.BuildItemUpsertDelta(created.item_key);
             return (object)new
             {
@@ -1141,6 +1138,7 @@ public sealed class RpcDispatcher : IDisposable
                 delta,
             };
         }).ConfigureAwait(false);
+        _autoExportBibScheduler.Schedule();
         NotifyVaultChanged();
         return result;
     }
@@ -1217,10 +1215,10 @@ public sealed class RpcDispatcher : IDisposable
             delta = await RunWithVaultAsync(lease =>
             {
                 lease.Db.UpdateItem(patchEl);
-                RunAutoExportBibSafe(lease.Db);
                 return lease.Db.BuildItemUpsertDelta(itemKey);
             }).ConfigureAwait(false);
             applied = true;
+            _autoExportBibScheduler.Schedule();
             NotifyVaultChanged();
         }
 
@@ -1433,7 +1431,11 @@ public sealed class RpcDispatcher : IDisposable
 
     private async Task<string> SwitchVaultAsync(string newVaultDir)
     {
-        var dbPath = await _vault.SwitchVaultAsync(newVaultDir, () => _search.InvalidateVault()).ConfigureAwait(false);
+        var dbPath = await _vault.SwitchVaultAsync(newVaultDir, () =>
+        {
+            _search.InvalidateVault();
+            _autoExportBibScheduler.CancelPending();
+        }).ConfigureAwait(false);
         await Task.Run(() =>
         {
             try { _host.SaveVaultRootConfig(newVaultDir); } catch { }
