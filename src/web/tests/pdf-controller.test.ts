@@ -525,6 +525,8 @@ test("PdfJsPage applies latest Find highlights only after textLayerInstance.rend
     createElement: (tag: string) => new FakeElement(tag),
     createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
     createTextNode: (text: string) => new FakeText(text),
+    addEventListener: () => {},
+    removeEventListener: () => {},
   }
 
   const { PdfJsPage } = await import("../src/components/PdfJsStage.tsx")

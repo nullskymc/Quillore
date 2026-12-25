@@ -338,6 +338,282 @@ struct BlobMetadataSyncTests {
         // Final state must reflect batch 8 (latest HLC/seq applied in deterministic order).
         #expect(try storeB.show(id: itemKey).title == "Title 8")
     }
+
+    @Test("BlobMetadataSync 1,000-item snapshot, incremental ops, SQL batching, orphan skips, deleted FTS cleanup, and local_state preservation")
+    func thousandItemBatchingOrphansAndLocalState() async throws {
+        final class BlobSQLRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var statements: [String] = []
+            func record(_ sql: String) {
+                lock.withLock { statements.append(sql) }
+            }
+            func reset() {
+                lock.withLock { statements.removeAll() }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { statements }
+            }
+        }
+
+        let (dirA, _) = try makeVault("blob-1k-a")
+        let (dirB, _) = try makeVault("blob-1k-b")
+        let (blobDir, blob) = try makeBlobStore()
+        let dbURLA = dirA.appendingPathComponent(".quillore/library.sqlite")
+        let dbURLB = dirB.appendingPathComponent(".quillore/library.sqlite")
+        let recorderA = BlobSQLRecorder()
+        let recorderB = BlobSQLRecorder()
+        defer {
+            DatabaseStore.unregisterSQLObserver(for: dbURLA)
+            DatabaseStore.unregisterSQLObserver(for: dbURLB)
+            LibraryStore.evictCached(vaultRoot: dirA)
+            LibraryStore.evictCached(vaultRoot: dirB)
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: blobDir)
+        }
+
+        DatabaseStore.registerSQLObserver(for: dbURLA) { recorderA.record($0) }
+        DatabaseStore.registerSQLObserver(for: dbURLB) { recorderB.record($0) }
+        LibraryStore.evictCached(vaultRoot: dirA)
+        LibraryStore.evictCached(vaultRoot: dirB)
+
+        let clock = StepClock()
+        let itemCount = 1_000
+        let storeA = try LibraryStore.shared(vaultRoot: dirA)
+        try storeA.database.write { db in
+            try db.execute(
+                sql: "INSERT INTO collections (zotero_key, name, version, sync_state, updated_at) VALUES ('COL00001', 'RootCol', 1, 'dirty', 1000)"
+            )
+            try db.execute(sql: "INSERT INTO tags (name) VALUES ('blobtag')")
+            for i in 1...itemCount {
+                let itemKey = String(format: "BITM%04d", i)
+                let attKey = String(format: "BATT%04d", i)
+                let annKey = String(format: "BANN%04d", i)
+                let folder = "library/\(itemKey)"
+                let relPath = "\(folder)/paper.pdf"
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, creators_json, year, folder_rel_path,
+                        raw_zotero_json, version, sync_state, created_at, updated_at
+                    ) VALUES (?, 'preprint', ?, '[{"firstName":"Grace","lastName":"Hopper","creatorType":"author"}]', 2025, ?, '{}', 1, 'dirty', 1000, 1000)
+                    """,
+                    arguments: [itemKey, "BlobPaper\(i)", folder]
+                )
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL00001', ?)",
+                    arguments: [itemKey]
+                )
+                try db.execute(
+                    sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, 'blobtag', 0)",
+                    arguments: [itemKey]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (
+                        zotero_key, parent_item_key, filename, rel_path, local_state, version, sync_state, updated_at
+                    ) VALUES (?, ?, 'paper.pdf', ?, 'missing', 1, 'dirty', 1000)
+                    """,
+                    arguments: [attKey, itemKey, relPath]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO annotations (
+                        zotero_key, attachment_key, parent_item_key, annotation_type, color,
+                        page_index, text, position_json, version, sync_state, updated_at
+                    ) VALUES (?, ?, ?, 'highlight', '#ffd400', 0, ?, '{}', 1, 'dirty', 1000)
+                    """,
+                    arguments: [annKey, attKey, itemKey, "BlobHighlight\(i)"]
+                )
+            }
+        }
+
+        // Pre-populate one attachment file on disk in Vault B before cold pull.
+        let presentFileB = dirB.appendingPathComponent("library/BITM0001/paper.pdf")
+        try FileManager.default.createDirectory(at: presentFileB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("%PDF-1.4\n".utf8).write(to: presentFileB)
+
+        // 1. Bootstrap snapshot export from Vault A: assert chunked collection_items and item_tags reads.
+        recorderA.reset()
+        let reportA = try await BlobMetadataSync.sync(vaultRoot: dirA, store: blob, clock: clock)
+        #expect(reportA.snapshotUploaded)
+        let snapSQL = recorderA.snapshot()
+        let snapColReads = snapSQL.filter { $0.contains("FROM collection_items WHERE item_key") }.count
+        let snapTagReads = snapSQL.filter { $0.contains("FROM item_tags WHERE item_key") }.count
+        #expect(snapColReads == 2, "Expected 2 chunked collection_items reads during snapshot export, got \(snapColReads)")
+        #expect(snapTagReads == 2, "Expected 2 chunked item_tags reads during snapshot export, got \(snapTagReads)")
+
+        // 2. Cold pull into Vault B: assert zero per-row SELECT COUNT(*) and chunked FTS rebuild.
+        _ = try LibraryStore.shared(vaultRoot: dirB)
+        recorderB.reset()
+        clock.advance(5)
+        let reportB = try await BlobMetadataSync.sync(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(reportB.snapshotDownloaded)
+        #expect(reportB.pulled.items == itemCount)
+        #expect(reportB.pulled.attachments == itemCount)
+        #expect(reportB.pulled.annotations == itemCount)
+
+        let pullSQL = recorderB.snapshot()
+        let perRowCountChecks = pullSQL.filter {
+            $0.contains("SELECT COUNT(*) FROM") && $0.contains("WHERE zotero_key =")
+        }.count
+        let perRowAttMetaReads = pullSQL.filter { $0.contains("SELECT local_state, sha256, remote_backend") }.count
+        let ftsDeletes = pullSQL.filter { $0.contains("DELETE FROM fts_items") }.count
+        let ftsItemReads = pullSQL.filter { $0.contains("SELECT zotero_key, title, creators_json, abstract FROM items") }.count
+        #expect(perRowCountChecks == 0, "Expected zero per-row SELECT COUNT(*) checks in applyRemote, got \(perRowCountChecks)")
+        #expect(perRowAttMetaReads == 0, "Expected zero per-row attachment metadata reads in applyRemote, got \(perRowAttMetaReads)")
+        #expect(ftsDeletes == 2, "Expected 2 chunked FTS deletes for 1,000 items, got \(ftsDeletes)")
+        #expect(ftsItemReads == 2, "Expected 2 chunked FTS item reads for 1,000 items, got \(ftsItemReads)")
+
+        let storeB = try LibraryStore.shared(vaultRoot: dirB)
+        let bVerify = try storeB.database.read { db -> (Int, Int, Int, String?, String?) in
+            let ftsTotal = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items") ?? 0
+            let hitFirst = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'blobpaper1'") ?? 0
+            let hitLast = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'blobhighlight1000'") ?? 0
+            let state1 = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'BATT0001'")
+            let state2 = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'BATT0002'")
+            return (ftsTotal, hitFirst, hitLast, state1, state2)
+        }
+        #expect(bVerify.0 == itemCount)
+        #expect(bVerify.1 == 1)
+        #expect(bVerify.2 == 1)
+        #expect(bVerify.3 == "present")
+        #expect(bVerify.4 == "missing")
+
+        // 3. Mark BATT0001 as 'dirty' on Vault B, then push 550 incremental item/attachment updates + 1 delete from Vault A.
+        try storeB.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'dirty' WHERE zotero_key = 'BATT0001'")
+        }
+
+        clock.advance(10)
+        try storeA.database.write { db in
+            for i in 1...550 {
+                let itemKey = String(format: "BITM%04d", i)
+                try db.execute(
+                    sql: "UPDATE items SET title = ?, sync_state = 'dirty', updated_at = 2000 WHERE zotero_key = ?",
+                    arguments: ["UpdatedBlobPaper\(i)", itemKey]
+                )
+            }
+            try db.execute(
+                sql: "UPDATE attachments SET last_read_page = 7, sync_state = 'dirty', updated_at = 2000 WHERE zotero_key = 'BATT0001'"
+            )
+            try db.execute(sql: "DELETE FROM items WHERE zotero_key = 'BITM1000'")
+            try db.execute(
+                sql: "INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, created_at) VALUES ('item', 'BITM1000', 'delete', 'del-bitm1000', 2000)"
+            )
+        }
+
+        recorderA.reset()
+        let incPush = try await BlobMetadataSync.push(vaultRoot: dirA, store: blob, compactionThreshold: 100, clock: clock)
+        #expect(incPush.pushed == 552)
+        let incPushSQL = recorderA.snapshot()
+        let incItemReads = incPushSQL.filter { $0.contains("SELECT * FROM items WHERE zotero_key") }.count
+        let incColReads = incPushSQL.filter { $0.contains("FROM collection_items WHERE item_key") }.count
+        let incTagReads = incPushSQL.filter { $0.contains("FROM item_tags WHERE item_key") }.count
+        #expect(incItemReads == 2, "Expected 2 chunked item reads for 550 pending ops, got \(incItemReads)")
+        #expect(incColReads == 2, "Expected 2 chunked collection_items reads for 550 pending ops, got \(incColReads)")
+        #expect(incTagReads == 2, "Expected 2 chunked item_tags reads for 550 pending ops, got \(incTagReads)")
+
+        // Pull incremental ops on Vault B and verify dirty local_state preservation + deleted FTS cleanup.
+        clock.advance(5)
+        let incPull = try await BlobMetadataSync.pull(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(incPull.pulled.items == 550)
+        #expect(incPull.pulled.attachments == 1)
+        #expect(incPull.pulled.deleted == 1)
+
+        let postInc = try storeB.database.read { db -> (String?, Int?, Int, Int) in
+            let dirtyState = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'BATT0001'")
+            let lastPage = try Int.fetchOne(db, sql: "SELECT last_read_page FROM attachments WHERE zotero_key = 'BATT0001'")
+            let deletedFTS = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE item_key = 'BITM1000'") ?? -1
+            let updatedHit = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'updatedblobpaper550'") ?? -1
+            return (dirtyState, lastPage, deletedFTS, updatedHit)
+        }
+        #expect(postInc.0 == "dirty")
+        #expect(postInc.1 == 7)
+        #expect(postInc.2 == 0)
+        #expect(postInc.3 == 1)
+
+        // 4. Orphan-parent attachment and annotation ops are skipped without failing applyRemote.
+        clock.advance(10)
+        let orphanHLC = HybridLogicalClock.tick(last: nil, now: clock.now(), deviceID: "dev-orphan")
+        let orphanHLC2 = HybridLogicalClock.tick(last: orphanHLC, now: clock.now(), deviceID: "dev-orphan")
+        let orphanBatch = MetadataSyncOpBatch(
+            deviceID: "dev-orphan",
+            seq: 1,
+            createdAt: Int64(clock.now().timeIntervalSince1970),
+            ops: [
+                MetadataSyncOp(
+                    id: "orphan-att-op",
+                    entityType: "attachment",
+                    entityKey: "BATTORPH",
+                    operation: "upsert",
+                    hlc: orphanHLC,
+                    updatedAt: Int64(clock.now().timeIntervalSince1970),
+                    attachment: SyncAttachmentRecord(
+                        key: "BATTORPH",
+                        parentItemKey: "MISSING_ITEM",
+                        filename: "orphan.pdf",
+                        contentType: "application/pdf",
+                        relPath: "library/MISSING_ITEM/orphan.pdf",
+                        sha256: nil,
+                        sizeBytes: nil,
+                        pageCount: nil,
+                        remoteBackend: nil,
+                        remoteObjectKey: nil,
+                        remoteProviderID: nil,
+                        remoteETag: nil,
+                        linkMode: "imported_file",
+                        title: nil,
+                        url: nil,
+                        updatedAt: Int64(clock.now().timeIntervalSince1970),
+                        hlc: orphanHLC
+                    )
+                ),
+                MetadataSyncOp(
+                    id: "orphan-ann-op",
+                    entityType: "annotation",
+                    entityKey: "BANNORPH",
+                    operation: "upsert",
+                    hlc: orphanHLC2,
+                    updatedAt: Int64(clock.now().timeIntervalSince1970),
+                    annotation: SyncAnnotationRecord(
+                        key: "BANNORPH",
+                        attachmentKey: "MISSING_ATT",
+                        parentItemKey: "BITM0001",
+                        annotationType: "highlight",
+                        color: "#ffd400",
+                        pageIndex: 0,
+                        text: "orphan",
+                        comment: nil,
+                        positionJSON: "{}",
+                        sortIndex: nil,
+                        updatedAt: Int64(clock.now().timeIntervalSince1970),
+                        hlc: orphanHLC2
+                    )
+                ),
+            ]
+        )
+        let orphanData = try JSONEncoder().encode(orphanBatch)
+        let orphanTmp = blobDir.appendingPathComponent("orphan-batch.json")
+        try orphanData.write(to: orphanTmp)
+        _ = try await blob.put(
+            localURL: orphanTmp,
+            objectKey: "\(BlobMetadataSync.opsPrefix)dev-orphan/000001.json",
+            contentType: "application/json",
+            sha256: ContentHash.sha256Hex(data: orphanData),
+            onProgress: nil
+        )
+
+        let orphanPull = try await BlobMetadataSync.pull(vaultRoot: dirB, store: blob, clock: clock)
+        #expect(orphanPull.pulled.attachments == 0)
+        #expect(orphanPull.pulled.annotations == 0)
+        let orphanCounts = try storeB.database.read { db -> (Int, Int) in
+            let att = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM attachments WHERE zotero_key = 'BATTORPH'") ?? -1
+            let ann = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM annotations WHERE zotero_key = 'BANNORPH'") ?? -1
+            return (att, ann)
+        }
+        #expect(orphanCounts == (0, 0))
+    }
 }
 
 private final class ConcurrentOpTrackingBlobStore: BlobStore, @unchecked Sendable {

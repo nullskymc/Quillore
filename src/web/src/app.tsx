@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact"
-import { useCallback, useEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
   callBridge,
@@ -24,6 +24,7 @@ import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./compon
 import { Onboarding } from "./components/Onboarding"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
+import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
 import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
@@ -478,12 +479,9 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   )
-  const dragCleanupRef = useRef<(() => void) | null>(null)
   const [ReaderMod, setReaderMod] = useState<typeof ReaderComponent | null>(null)
   const [readerLoadError, setReaderLoadError] = useState<unknown | null>(null)
   const [readerImportAttempt, setReaderImportAttempt] = useState(0)
-
-  useEffect(() => () => dragCleanupRef.current?.(), [])
 
   useEffect(() => {
     const syncViewport = () => {
@@ -525,68 +523,26 @@ export function App() {
     }
   }, [ReaderMod, readerLoadError, readerImportAttempt])
 
-  const beginResize = useCallback((event: PointerEvent): void => {
-    if (event.button !== 0 || focusMode.value) return
-    event.preventDefault()
-    dragCleanupRef.current?.()
-    const root = appRef.current
-    const resizerEl = event.currentTarget as HTMLElement | null
-    const startX = event.clientX
-    const sidebarEl = root?.querySelector(".sidebar") as HTMLElement | null
-    const startSidebar = sidebarEl
-      ? Math.round(sidebarEl.getBoundingClientRect().width)
-      : (clampSidebarWidth(sidebarWidth.value, viewportWidth) ?? SIDEBAR_WIDTH_DEFAULT)
-    let latestWidth = startSidebar
-    let moved = false
-    let rafId = 0
-    root?.classList.add("resizing")
-    resizerEl?.classList.add("active")
-    document.body.style.cursor = "col-resize"
-
-    const applyWidthStyle = (width: number) => {
-      root?.style.setProperty("--sidebar-w", `${width}px`)
-    }
-
-    const onMove = (moveEvent: PointerEvent) => {
+  const { onPointerDown: beginResize } = usePaneResizeDrag({
+    containerRef: appRef,
+    cssVar: "--sidebar-w",
+    disabled: focusMode.value,
+    canStart: () => !focusMode.value,
+    initDrag: (_event, root) => {
+      const sidebarEl = root.querySelector(".sidebar") as HTMLElement | null
+      const startSidebar = sidebarEl
+        ? Math.round(sidebarEl.getBoundingClientRect().width)
+        : (clampSidebarWidth(sidebarWidth.value, viewportWidth) ?? SIDEBAR_WIDTH_DEFAULT)
+      return { initialValue: startSidebar, state: undefined }
+    },
+    computeValue: (moveEvent, { startX, initialValue }) => {
       const delta = moveEvent.clientX - startX
       const maxAllowed = getMaxSidebarWidth(window.innerWidth)
-      latestWidth = Math.round(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, startSidebar + delta)))
-      moved = true
-      if (!rafId) {
-        rafId = window.requestAnimationFrame(() => {
-          rafId = 0
-          applyWidthStyle(latestWidth)
-        })
-      }
-    }
-
-    const detach = () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId)
-        rafId = 0
-      }
-      window.removeEventListener("pointermove", onMove)
-      window.removeEventListener("pointerup", onEnd)
-      window.removeEventListener("pointercancel", onEnd)
-      document.body.style.cursor = ""
-      root?.classList.remove("resizing")
-      resizerEl?.classList.remove("active")
-      dragCleanupRef.current = null
-    }
-
-    const onEnd = () => {
-      detach()
-      if (moved) {
-        applyWidthStyle(latestWidth)
-        setSidebarWidth(latestWidth)
-      }
-    }
-
-    dragCleanupRef.current = detach
-    window.addEventListener("pointermove", onMove)
-    window.addEventListener("pointerup", onEnd)
-    window.addEventListener("pointercancel", onEnd)
-  }, [])
+      return Math.round(Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN, initialValue + delta)))
+    },
+    formatValue: (width) => `${width}px`,
+    onCommit: (width) => setSidebarWidth(width),
+  })
 
   let shell: ComponentChildren
   if (gate === "onboarding") {
@@ -678,7 +634,9 @@ export function App() {
     <>
       {shell}
       <ConfirmDialog />
-      <EditToast />
+      <div className="toast-layer" data-toast-layer="" data-inert-exempt="">
+        <EditToast />
+      </div>
       <LiveAnnouncer />
     </>
   )

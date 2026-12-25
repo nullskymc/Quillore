@@ -21,6 +21,15 @@ export type LiveCursorTrigger =
   | { kind: "slash"; query: string; start: number; end: number }
   | { kind: "wiki"; query: string; start: number; end: number }
 
+export type EditorCoordsRect = {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
 export type LiveMarkdownEditorHandle = {
   focus: (pos?: number) => void
   scrollToLine: (lineOneBased: number) => void
@@ -30,6 +39,7 @@ export type LiveMarkdownEditorHandle = {
   replaceRange: (from: number, to: number, text: string, cursorOffset?: number) => void
   insertAtCursor: (text: string) => void
   getSelectionRange: () => { from: number; to: number }
+  getCoordsAtPos: (pos?: number) => EditorCoordsRect | null
   getDoc: () => string
 }
 
@@ -1308,6 +1318,21 @@ export class LiveEditorController implements LiveMarkdownEditorHandle {
   getSelectionRange(): { from: number; to: number } {
     const sel = this.view.state.selection.main
     return { from: sel.from, to: sel.to }
+  }
+
+  getCoordsAtPos(pos?: number): EditorCoordsRect | null {
+    const rawPos = pos ?? this.view.state.selection.main.head
+    const clamped = Math.max(0, Math.min(this.view.state.doc.length, rawPos))
+    const coords = this.view.coordsAtPos(clamped)
+    if (!coords) return null
+    return {
+      left: coords.left,
+      top: coords.top,
+      right: coords.right,
+      bottom: coords.bottom,
+      width: Math.max(0, coords.right - coords.left),
+      height: Math.max(0, coords.bottom - coords.top),
+    }
   }
 
   getDoc(): string {

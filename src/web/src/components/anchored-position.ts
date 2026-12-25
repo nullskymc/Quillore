@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "preact/hooks"
+import { useLayoutEffect, useRef, useState } from "preact/hooks"
 
 export type AnchoredSide = "top" | "bottom" | "left" | "right"
 export type AnchoredAlign = "start" | "center" | "end"
@@ -132,9 +132,21 @@ export function computeAnchoredPosition(options: AnchoredPositionOptions): Ancho
   return { left, top, side: chosenSide, flipped }
 }
 
+/**
+ * Returns true when an anchor rect overlaps the visible bounds of its scroll container.
+ * Used to hide virtual-rect popovers when the caret or text selection scrolls out of view.
+ */
+export function isRectVisibleInContainer(rect: AnchorRectLike, container: AnchorRectLike): boolean {
+  if (container.width <= 0 || container.height <= 0) return true
+  if (rect.bottom <= container.top || rect.top >= container.bottom) return false
+  if (rect.right <= container.left || rect.left >= container.right) return false
+  return true
+}
+
 export interface UseAnchoredPositionOptions {
   open: boolean
-  anchorRef: ElementRefLike
+  anchorRef?: ElementRefLike
+  getAnchorRect?: () => AnchorRectLike | null
   popoverRef: ElementRefLike
   side?: AnchoredSide
   align?: AnchoredAlign
@@ -145,6 +157,7 @@ export interface UseAnchoredPositionOptions {
 export function useAnchoredPosition({
   open,
   anchorRef,
+  getAnchorRect,
   popoverRef,
   side = "bottom",
   align = "start",
@@ -152,31 +165,48 @@ export function useAnchoredPosition({
   padding = 8,
 }: UseAnchoredPositionOptions): AnchoredPositionResult | null {
   const [position, setPosition] = useState<AnchoredPositionResult | null>(null)
+  const getAnchorRectRef = useRef(getAnchorRect)
+  getAnchorRectRef.current = getAnchorRect
+  const updateRef = useRef<(() => void) | null>(null)
 
   useLayoutEffect(() => {
     if (!open) {
+      updateRef.current = null
       setPosition(null)
       return
     }
     if (typeof window === "undefined") return
 
     const update = () => {
-      const anchorEl = anchorRef.current
       const popoverEl = popoverRef.current
-      if (!anchorEl || !popoverEl) return
-      const anchorRect = anchorEl.getBoundingClientRect()
-      const overlayRect = popoverEl.getBoundingClientRect()
-      const width = overlayRect.width || popoverEl.offsetWidth || 0
-      const height = overlayRect.height || popoverEl.offsetHeight || 0
-      const next = computeAnchoredPosition({
-        anchor: {
+      if (!popoverEl) return
+
+      let anchor: AnchorRectLike | null = null
+      const resolver = getAnchorRectRef.current
+      if (resolver) {
+        anchor = resolver()
+      } else if (anchorRef?.current) {
+        const anchorRect = anchorRef.current.getBoundingClientRect()
+        anchor = {
           left: anchorRect.left,
           top: anchorRect.top,
           right: anchorRect.right,
           bottom: anchorRect.bottom,
           width: anchorRect.width,
           height: anchorRect.height,
-        },
+        }
+      }
+
+      if (!anchor) {
+        setPosition((prev) => (prev === null ? prev : null))
+        return
+      }
+
+      const overlayRect = popoverEl.getBoundingClientRect()
+      const width = overlayRect.width || popoverEl.offsetWidth || 0
+      const height = overlayRect.height || popoverEl.offsetHeight || 0
+      const next = computeAnchoredPosition({
+        anchor,
         overlay: { width, height },
         viewport: { width: window.innerWidth, height: window.innerHeight },
         side,
@@ -198,6 +228,7 @@ export function useAnchoredPosition({
       })
     }
 
+    updateRef.current = update
     update()
     window.addEventListener("resize", update)
     window.addEventListener("scroll", update, true)
@@ -209,11 +240,18 @@ export function useAnchoredPosition({
     }
 
     return () => {
+      updateRef.current = null
       window.removeEventListener("resize", update)
       window.removeEventListener("scroll", update, true)
       resizeObserver?.disconnect()
     }
   }, [open, anchorRef, popoverRef, side, align, offset, padding])
+
+  useLayoutEffect(() => {
+    if (open && getAnchorRect) {
+      updateRef.current?.()
+    }
+  }, [open, getAnchorRect])
 
   return position
 }

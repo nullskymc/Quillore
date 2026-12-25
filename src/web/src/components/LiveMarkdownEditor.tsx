@@ -110,6 +110,7 @@ export function LiveMarkdownEditor({
       controllerRef.current?.replaceRange(from, to, text, cursorOffset),
     insertAtCursor: (text) => controllerRef.current?.insertAtCursor(text),
     getSelectionRange: () => controllerRef.current?.getSelectionRange() ?? { from: 0, to: 0 },
+    getCoordsAtPos: (pos) => controllerRef.current?.getCoordsAtPos(pos) ?? null,
     getDoc: () => controllerRef.current?.getDoc() ?? "",
   }))
 

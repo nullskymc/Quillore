@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -200,11 +201,7 @@ public sealed class S3BlobClient : IDisposable
             {
                 try
                 {
-                    var dirInfo = new DirectoryInfo(current);
-                    if (dirInfo.LinkTarget is not null)
-                        throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
-
-                    if (dirInfo.Exists && (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    if (FileSystemSafety.IsLinkReparsePoint(current))
                         throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
                 }
                 catch (ArgumentException)
@@ -551,8 +548,8 @@ public sealed class S3BlobClient : IDisposable
         var targetUri = new Uri(baseUri, $"{Uri.EscapeDataString(bucket)}/{escapedKey}");
 
         var now = DateTime.UtcNow;
-        var amzDate = now.ToString("yyyyMMddTHHmmssZ");
-        var dateStamp = now.ToString("yyyyMMdd");
+        var amzDate = now.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
+        var dateStamp = now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         var payloadHash = HexHash(bodyBytes ?? Array.Empty<byte>());
         var host = targetUri.IsDefaultPort ? targetUri.Host : $"{targetUri.Host}:{targetUri.Port}";
 

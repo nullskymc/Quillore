@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Quillore.Windows.Core;
 
 namespace Quillore.Windows.Bridge;
 
@@ -124,7 +125,7 @@ public static partial class WebViewAssetPolicy
                 continue;
             }
 
-            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            if ((attrs & FileAttributes.ReparsePoint) != 0 && FileSystemSafety.IsLinkReparsePoint(current))
             {
                 FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
                     ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
@@ -191,23 +192,16 @@ public static partial class WebViewAssetPolicy
     /// Validates a single existing path component below the confined root.
     /// Returns <see langword="true"/> if the component exists and is safe to traverse,
     /// <see langword="false"/> if the component does not exist yet, or throws
-    /// <see cref="UnauthorizedAccessException"/> if it is a symlink or reparse point.
+    /// <see cref="UnauthorizedAccessException"/> if it is a symlink or link reparse point.
     /// </summary>
     private static bool ValidateComponentNoReparsePoint(
         string componentPath,
         string canonicalRootWithSep,
         string originalInput)
     {
-        var fileInfo = new FileInfo(componentPath);
-        if (fileInfo.LinkTarget is not null)
+        if (FileSystemSafety.IsLinkReparsePoint(componentPath))
         {
-            throw new UnauthorizedAccessException($"Path traverses a symbolic link: {originalInput}");
-        }
-
-        var dirInfo = new DirectoryInfo(componentPath);
-        if (dirInfo.LinkTarget is not null)
-        {
-            throw new UnauthorizedAccessException($"Path traverses a symbolic link: {originalInput}");
+            throw new UnauthorizedAccessException($"Path traverses a symbolic link or link reparse point: {originalInput}");
         }
 
         FileAttributes attrs;
@@ -224,14 +218,9 @@ public static partial class WebViewAssetPolicy
             return false;
         }
 
-        if ((attrs & FileAttributes.ReparsePoint) != 0)
-        {
-            throw new UnauthorizedAccessException($"Path traverses a reparse point: {originalInput}");
-        }
-
         FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
-            ? dirInfo.ResolveLinkTarget(returnFinalTarget: true)
-            : fileInfo.ResolveLinkTarget(returnFinalTarget: true);
+            ? new DirectoryInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true)
+            : new FileInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true);
         if (target is not null)
         {
             var resolvedTarget = NormalizePath(target.FullName);

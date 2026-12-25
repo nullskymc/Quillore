@@ -17,8 +17,16 @@ import { attachmentKind, primaryPdf } from "../library"
 import { enterStudio, externalDragActive, focusChild } from "../state"
 import type { Attachment, LibraryItem } from "../types"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import { openContextMenuAt, type ContextMenuItem } from "./ContextMenu"
-import { DocIcon, ExternalIcon, GlobeIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
+import {
+  getContextMenuTriggerState,
+  handleContextMenuKeyDown,
+  openContextMenuAt,
+  toContextMenuId,
+  type ContextMenuItem,
+  type OpenContextMenuOptions,
+} from "./ContextMenu"
+import { DocIcon, ExternalIcon, GlobeIcon, MoreHorizontalIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
 import "./attachment-list.css"
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -92,25 +100,95 @@ export function AttachmentList({
 
   useEffect(() => {
     if (!bridgeAvailable()) return
+    let rafId: number | null = null
+    let isVisible = true
+    let lastRect: { x: number; y: number; width: number; height: number } | null = null
+
     const reportRect = () => {
+      rafId = null
+      if (!isVisible) return
       const el = rootRef.current
       if (!el) return
       const r = el.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) return
+      const next = {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      }
+      if (
+        lastRect &&
+        lastRect.x === next.x &&
+        lastRect.y === next.y &&
+        lastRect.width === next.width &&
+        lastRect.height === next.height
+      ) {
+        return
+      }
+      lastRect = next
       void callBridge("attachments.setDropTarget", {
         itemKey: item.key,
-        rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+        rect: next,
       }).catch(() => {})
     }
-    reportRect()
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reportRect) : null
-    if (observer && rootRef.current) observer.observe(rootRef.current)
-    window.addEventListener("resize", reportRect)
-    window.addEventListener("scroll", reportRect, true)
+
+    const scheduleFrame = (cb: FrameRequestCallback): number =>
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(cb)
+        : typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(cb)
+          : window.setTimeout(() => cb(Date.now()), 0)
+
+    const cancelFrame = (id: number): void => {
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(id)
+      } else if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(id)
+      } else {
+        window.clearTimeout(id)
+      }
+    }
+
+    const scheduleReport = () => {
+      if (!isVisible || rafId !== null) return
+      rafId = scheduleFrame(reportRect)
+    }
+
+    const el = rootRef.current
+    const intersectionObserver =
+      typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver((entries) => {
+            const entry = entries[entries.length - 1]
+            if (!entry) return
+            const nextVisible = entry.isIntersecting
+            const becameVisible = !isVisible && nextVisible
+            isVisible = nextVisible
+            if (becameVisible) {
+              scheduleReport()
+            } else if (!isVisible && rafId !== null) {
+              cancelFrame(rafId)
+              rafId = null
+            }
+          })
+        : null
+    if (intersectionObserver && el) intersectionObserver.observe(el)
+
+    scheduleReport()
+
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleReport) : null
+    if (resizeObserver && el) resizeObserver.observe(el)
+    window.addEventListener("resize", scheduleReport, { passive: true })
+    window.addEventListener("scroll", scheduleReport, { capture: true, passive: true })
     return () => {
-      observer?.disconnect()
-      window.removeEventListener("resize", reportRect)
-      window.removeEventListener("scroll", reportRect, true)
+      if (rafId !== null) {
+        cancelFrame(rafId)
+        rafId = null
+      }
+      intersectionObserver?.disconnect()
+      resizeObserver?.disconnect()
+      window.removeEventListener("resize", scheduleReport)
+      window.removeEventListener("scroll", scheduleReport, { capture: true })
       void callBridge("attachments.setDropTarget", { itemKey: null, rect: null }).catch(() => {})
     }
   }, [item.key, item.attachments.length, addingLink])
@@ -161,9 +239,7 @@ export function AttachmentList({
     void openAttachmentItem(att.key)
   }
 
-  function openMenu(event: MouseEvent, att: Attachment): void {
-    event.preventDefault()
-    event.stopPropagation()
+  function buildAttachmentMenuItems(att: Attachment): ContextMenuItem[] {
     const kind = attachmentKind(att)
     const isPrimary = mainPdf?.key === att.key
     const label = att.title || att.filename || att.url || "attachment"
@@ -210,7 +286,16 @@ export function AttachmentList({
       },
     })
 
-    openContextMenuAt(event.clientX, event.clientY, items)
+    return items
+  }
+
+  function openMenu(
+    att: Attachment,
+    x: number,
+    y: number,
+    options?: OpenContextMenuOptions,
+  ): void {
+    openContextMenuAt(x, y, buildAttachmentMenuItems(att), options)
   }
 
   async function confirmDeleteAttachment(attachmentKey: string, label: string): Promise<void> {
@@ -331,11 +416,24 @@ export function AttachmentList({
             const isActive = mode === "studio" && activeAttachmentKey === att.key
             const displayTitle = att.title || att.filename || att.url || "Attachment"
             const subtitle = attachmentSubtitle(att)
+            const menuId = toContextMenuId("att-menu", att.key)
+            const menuTrigger = getContextMenuTriggerState(menuId)
             return (
               <li
                 key={att.key}
                 className={isActive ? "att-row active" : "att-row"}
-                onContextMenu={(e) => openMenu(e, att)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  openMenu(att, e.clientX, e.clientY, { triggerId: menuId, menuId })
+                }}
+                onKeyDown={(e) => {
+                  if (renamingKey === att.key) return
+                  handleContextMenuKeyDown(e, () => buildAttachmentMenuItems(att), {
+                    triggerId: menuId,
+                    menuId,
+                  })
+                }}
               >
                 {renamingKey === att.key ? (
                   <TextField.Root
@@ -377,6 +475,27 @@ export function AttachmentList({
                     {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
                   </button>
                 )}
+                <MenuTriggerIconButton
+                  size="1"
+                  variant="ghost"
+                  color="gray"
+                  className="att-row-more"
+                  label={t("attachmentActionsAria", displayTitle)}
+                  expanded={menuTrigger.expanded}
+                  controls={menuTrigger.controls}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    const triggerElement = e.currentTarget as HTMLElement
+                    const rect = triggerElement.getBoundingClientRect()
+                    openMenu(att, rect.left, rect.bottom + 4, {
+                      triggerId: menuId,
+                      menuId,
+                      triggerElement,
+                    })
+                  }}
+                >
+                  <MoreHorizontalIcon size={13} />
+                </MenuTriggerIconButton>
                 <AccessibleIconButton
                   size="1"
                   variant="ghost"

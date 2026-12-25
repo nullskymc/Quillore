@@ -353,7 +353,7 @@ function LocalModelTab({
             {busy === "install" && progress ? (
               <div className="s-progress-wrap" role="status">
                 <div className="s-progress-track">
-                  <div className="s-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
+                  <div className="s-progress-fill" style={{ transform: `scaleX(${ratio})` }} />
                 </div>
                 <p className="s-row-desc s-mt-0">
                   {modelProgressText(progress)}
@@ -544,7 +544,7 @@ function LocalVectorIndexGroup({ locked }: { locked: boolean }) {
           {busy && progress && progress.state === "indexing" ? (
             <div className="s-progress-wrap" role="status">
               <div className="s-progress-track">
-                <div className="s-progress-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
+                <div className="s-progress-fill" style={{ transform: `scaleX(${ratio})` }} />
               </div>
               <p className="s-row-desc s-mt-0">
                 {t("vectorIndexIndexing", doneCount, progress.total, progress.currentTitle ?? "…")}
