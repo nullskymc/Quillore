@@ -1,4 +1,5 @@
 import type { ComponentChildren, JSX, RefObject } from "preact"
+import { createPortal } from "preact/compat"
 import { useRef } from "preact/hooks"
 import { useModalFocus } from "./ModalDialog"
 
@@ -38,6 +39,7 @@ function SlideOverDrawerSurface({
 
   const handleRef = useModalFocus({
     open: true,
+    kind: "drawer",
     rootRef: backdropRef,
     dialogRef: activePanelRef,
     initialFocusRef,
@@ -47,7 +49,7 @@ function SlideOverDrawerSurface({
 
   const rootClassName = backdropClassName ? `drawer-backdrop ${backdropClassName}` : "drawer-backdrop"
 
-  return (
+  const surface = (
     <div
       ref={backdropRef}
       className={rootClassName}
@@ -71,6 +73,17 @@ function SlideOverDrawerSurface({
       </aside>
     </div>
   )
+
+  const portalTarget =
+    typeof document !== "undefined"
+      ? (typeof document.querySelector === "function" ? document.querySelector(".radix-themes") : null) ?? document.body
+      : null
+
+  if (portalTarget) {
+    return createPortal(surface, portalTarget)
+  }
+
+  return surface
 }
 
 export function SlideOverDrawer({ open, ...rest }: SlideOverDrawerProps): JSX.Element | null {

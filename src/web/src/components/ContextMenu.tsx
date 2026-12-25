@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { childCollections } from "../library"
 import type { Collection } from "../types"
+import { modalStack, type ModalElementLike } from "./modal-focus"
 import "./menus-modals.css"
 
 export type ContextMenuItem =
@@ -274,9 +275,19 @@ export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
   if (!options?.restoreFocus) return
   const trigger = prev?.triggerElement
   if (!trigger || !trigger.isConnected) return
-  const active = typeof document !== "undefined" ? (document.activeElement as (Element & { closest?: (selector: string) => Element | null }) | null) : null
-  if (active && typeof active.closest === "function" && active.closest('[role="dialog"]')) {
+  const topBlocking = modalStack.getTopBlockingDialog()
+  if (topBlocking && !topBlocking.contains(trigger)) {
     return
+  }
+  const active =
+    typeof document !== "undefined"
+      ? (document.activeElement as (Element & { closest?: (selector: string) => Element | null }) | null)
+      : null
+  if (active && typeof active.closest === "function") {
+    const activeDialog = active.closest('[role="dialog"]') as { contains?: (node: unknown) => boolean } | null
+    if (activeDialog && (!activeDialog.contains || !activeDialog.contains(trigger))) {
+      return
+    }
   }
   trigger.focus()
 }
@@ -712,6 +723,23 @@ export function GlobalContextMenu(): JSX.Element | null {
     }
   }, [current, pos])
 
+  useLayoutEffect(() => {
+    if (!current || !rootRef.current) return
+    const handle = modalStack.register({
+      kind: "menu",
+      rootEl: rootRef.current as unknown as ModalElementLike,
+      dialogEl: rootRef.current as unknown as ModalElementLike,
+      onClose: () => closeContextMenu({ restoreFocus: true }),
+      trapFocus: false,
+      inertSiblings: false,
+      autoFocus: false,
+      restoreFocusOnUnregister: false,
+    })
+    return () => {
+      handle.unregister()
+    }
+  }, [current])
+
   useEffect(() => {
     if (!current) return
     const handlePointerDown = (event: PointerEvent) => {
@@ -719,28 +747,17 @@ export function GlobalContextMenu(): JSX.Element | null {
       if (target && rootRef.current?.contains(target)) return
       closeContextMenu()
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        const target = event.target as Node | null
-        if (target && rootRef.current?.contains(target)) return
-        event.preventDefault()
-        event.stopPropagation()
-        closeContextMenu({ restoreFocus: true })
-      }
-    }
     const handleDismiss = () => {
       closeContextMenu()
     }
 
     window.addEventListener("pointerdown", handlePointerDown, true)
-    window.addEventListener("keydown", handleKeyDown, true)
     window.addEventListener("scroll", handleDismiss, true)
     window.addEventListener("resize", handleDismiss)
     window.addEventListener("blur", handleDismiss)
     return () => {
       window.clearTimeout(closeTimerRef.current)
       window.removeEventListener("pointerdown", handlePointerDown, true)
-      window.removeEventListener("keydown", handleKeyDown, true)
       window.removeEventListener("scroll", handleDismiss, true)
       window.removeEventListener("resize", handleDismiss)
       window.removeEventListener("blur", handleDismiss)

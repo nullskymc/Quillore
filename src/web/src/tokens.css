@@ -117,6 +117,8 @@
   --z-overlay: 40;
   --z-popover: 60;
   --z-modal: 1000;
+  --z-modal-popover: 1050;
+  --z-toast: 1100;
   --z-menu: 1200;
   --z-submenu: 1210;
 }

@@ -1968,7 +1968,7 @@ button.tag {
   }
 }
 .drawer-backdrop {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: var(--z-overlay);
   background: var(--drawer-backdrop);
