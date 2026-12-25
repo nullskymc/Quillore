@@ -502,3 +502,13 @@ export function UserIcon(props: IconProps) {
     </Svg>
   )
 }
+
+export function MoreHorizontalIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="4.25" cy="9" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="9" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="13.75" cy="9" r="1.2" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}

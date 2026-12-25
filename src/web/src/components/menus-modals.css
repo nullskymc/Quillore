@@ -39,6 +39,11 @@
   color: var(--text);
   text-align: left;
   cursor: default;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.ctx-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .ctx-item-label {
@@ -117,6 +122,7 @@
   max-height: min(740px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   background: var(--raised);
   box-shadow: var(--shadow-modal);
@@ -176,6 +182,11 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.modal-seg-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .modal-seg-btn:hover:not(.active):not(:disabled) {
@@ -326,11 +337,16 @@
   color: var(--text-2);
   font-family: var(--mono);
   font-size: 11px;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .modal-example-chip:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+
+.modal-example-chip:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .modal-pdf-box {
@@ -403,6 +419,11 @@
   justify-content: center;
   gap: 6px;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.modal-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .modal-btn.secondary {
@@ -467,11 +488,16 @@
   color: var(--text);
   text-align: left;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .batch-tag-option:hover:not(:disabled),
 .batch-tag-option.active:not(:disabled) {
   background: var(--hover);
+}
+
+.batch-tag-option:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .modal-btn:disabled {
@@ -484,13 +510,7 @@
   border-radius: var(--radius-pill);
   border: 1.6px solid currentColor;
   border-right-color: transparent;
-  animation: modal-spin 0.7s linear infinite;
-}
-
-@keyframes modal-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: quillore-spin var(--dur-spin) var(--ease-linear) infinite;
 }
 
 @media (max-width: 520px) {
@@ -534,5 +554,12 @@
   .modal-btn.primary,
   .modal-btn.danger {
     filter: none;
+  }
+  .ctx-item:active:not(:disabled),
+  .modal-seg-btn:active:not(:disabled),
+  .modal-example-chip:active:not(:disabled),
+  .modal-btn:active:not(:disabled),
+  .batch-tag-option:active:not(:disabled) {
+    transform: none;
   }
 }

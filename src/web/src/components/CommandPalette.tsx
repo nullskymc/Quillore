@@ -214,8 +214,8 @@ export function CommandPalette() {
       return filtered.map((action) => ({ kind: "action", action }))
     }
     if (!trimmed) {
-      const recentPapers = itemsFor("recent", "").slice(0, 6)
-      const fallbackPapers = recentPapers.length > 0 ? recentPapers : itemsFor("all", "").slice(0, 6)
+      const recentPapers = itemsFor("recent", "", { limit: 6 })
+      const fallbackPapers = recentPapers.length > 0 ? recentPapers : itemsFor("all", "", { limit: 6 })
       return [
         ...fallbackPapers.map((item): PaletteEntry => ({ kind: "paper", item })),
         ...quickActions.map((action): PaletteEntry => ({ kind: "action", action })),
@@ -240,11 +240,14 @@ export function CommandPalette() {
         result.push({ kind: "paper", item, hit })
       }
     } else {
-      for (const item of itemsFor("all", parsedQuery.queryText)) {
-        if (seen.has(item.key) || !passesFilters(item)) continue
+      const matched = itemsFor("all", parsedQuery.queryText, {
+        limit: 12,
+        predicate: passesFilters,
+      })
+      for (const item of matched) {
+        if (seen.has(item.key)) continue
         seen.add(item.key)
         result.push({ kind: "paper", item })
-        if (result.length >= 12) break
       }
     }
     return result

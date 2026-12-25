@@ -703,6 +703,134 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     }
 
     [Fact]
+    public async Task SyncResolveConflict_RejectsMalformedTraversalSiblingAndAdsIds_WithInvalidFormat()
+    {
+        var itemA = (await CallOkAsync("items.create", new { title = "RPC Conflict Target A" })).GetProperty("itemKey").GetString()!;
+        var itemB = (await CallOkAsync("items.create", new { title = "RPC Conflict Sibling B" })).GetProperty("itemKey").GetString()!;
+        await CallOkAsync("notes.save", new { itemKey = itemA, markdown = "# Untouched Note\nKeep me" });
+
+        string folderA;
+        string folderB;
+        string pdfA;
+        string pdfB;
+        string nestedConflict;
+        using (var lease = _vault.AcquireLease())
+        {
+            folderA = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemA)!);
+            folderB = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemB)!);
+            Directory.CreateDirectory(folderA);
+            Directory.CreateDirectory(folderB);
+            pdfA = Path.Combine(folderA, "paper.pdf");
+            pdfB = Path.Combine(folderB, "paper.pdf");
+            var subDir = Path.Combine(folderA, "sub");
+            Directory.CreateDirectory(subDir);
+            nestedConflict = Path.Combine(subDir, "notes.conflict-1.md");
+
+            File.WriteAllText(pdfA, "RPC-PDF-A");
+            File.WriteAllText(pdfB, "RPC-PDF-B");
+            File.WriteAllText(nestedConflict, "RPC-NESTED");
+        }
+
+        var folderBName = Path.GetFileName(folderB);
+        var malformedIds = new[]
+        {
+            $"note:{itemA}:../{folderBName}/paper.pdf",
+            $"note:{itemA}:paper.pdf",
+            $"note:{itemA}:notes.conflict-1.md:ads",
+            $"note:{itemA}:sub/notes.conflict-1.md",
+            $"note:{itemA}:notes.conflict-.md",
+        };
+
+        foreach (var badId in malformedIds)
+        {
+            var reply = await CallRawAsync(JsonSerializer.Serialize(new
+            {
+                id = "bad-conflict",
+                method = "sync.resolveConflict",
+                @params = new { id = badId, strategy = "keepRemote" },
+            }));
+            Assert.False(reply.response.ok, $"Expected invalidFormat error for conflict id '{badId}'");
+            Assert.Equal("invalidFormat", reply.response.error?.category);
+        }
+
+        Assert.Equal("RPC-PDF-A", File.ReadAllText(pdfA));
+        Assert.Equal("RPC-PDF-B", File.ReadAllText(pdfB));
+        Assert.Equal("RPC-NESTED", File.ReadAllText(nestedConflict));
+
+        var snap = await CallOkAsync("library.snapshot");
+        var itemEl = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == itemA);
+        var notes = itemEl.GetProperty("notes").EnumerateArray().ToList();
+        Assert.Single(notes);
+        Assert.Equal("Untouched Note", notes[0].GetProperty("title").GetString());
+
+        using (var lease = _vault.AcquireLease())
+        using (var conn = lease.Db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemA);
+            Assert.Equal("# Untouched Note\nKeep me", cmd.ExecuteScalar() as string);
+        }
+    }
+
+    [Fact]
+    public async Task SyncResolveConflict_ValidAndEmptyFilenameIds_SucceedAndPreserveSiblingFiles()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "RPC Valid Conflict Paper" })).GetProperty("itemKey").GetString()!;
+        await CallOkAsync("notes.save", new { itemKey, markdown = "# Local Note" });
+
+        string folderPath;
+        string siblingPdf;
+        string conflictLocal;
+        string conflictRemote;
+        string conflictMerge;
+        using (var lease = _vault.AcquireLease())
+        {
+            folderPath = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemKey)!);
+            Directory.CreateDirectory(folderPath);
+            siblingPdf = Path.Combine(folderPath, "paper.pdf");
+            conflictLocal = Path.Combine(folderPath, "notes.conflict-20260101.md");
+            conflictRemote = Path.Combine(folderPath, "notes.conflict-20260102.md");
+            conflictMerge = Path.Combine(folderPath, "notes.conflict-20260103.md");
+
+            File.WriteAllText(siblingPdf, "PRESERVED-PDF");
+            File.WriteAllText(conflictLocal, "<!-- quillore-conflict: remote -->\nRemote 1");
+            File.WriteAllText(conflictRemote, "<!-- quillore-conflict: remote -->\n# Remote Applied");
+            File.WriteAllText(conflictMerge, "<!-- quillore-conflict: remote -->\nRemote 3");
+        }
+
+        await CallOkAsync("sync.resolveConflict", new { id = $"note:{itemKey}:notes.conflict-20260101.md", strategy = "keepLocal" });
+        Assert.False(File.Exists(conflictLocal));
+        Assert.True(File.Exists(conflictRemote));
+        Assert.True(File.Exists(siblingPdf));
+
+        await CallOkAsync("sync.resolveConflict", new { id = $"note:{itemKey}:notes.conflict-20260102.md", strategy = "keepRemote" });
+        Assert.False(File.Exists(conflictRemote));
+        Assert.True(File.Exists(conflictMerge));
+        Assert.True(File.Exists(siblingPdf));
+
+        await CallOkAsync("sync.resolveConflict", new
+        {
+            id = $"note:{itemKey}:notes.conflict-20260103.md",
+            strategy = "merged",
+            mergedContent = "# Merged Over RPC",
+        });
+        Assert.False(File.Exists(conflictMerge));
+        Assert.True(File.Exists(siblingPdf));
+
+        // Empty filename conflict ID cleans up conflict files in the item folder while preserving sibling PDFs.
+        var flagOnlyConflict = Path.Combine(folderPath, "notes.conflict-20260104.md");
+        File.WriteAllText(flagOnlyConflict, "Flag-only leftover");
+        await CallOkAsync("sync.resolveConflict", new
+        {
+            id = $"note:{itemKey}:",
+            strategy = "keepLocal",
+        });
+        Assert.False(File.Exists(flagOnlyConflict));
+        Assert.True(File.Exists(siblingPdf));
+    }
+
+    [Fact]
     public async Task SyncRunNow_SerializesConcurrentCallsPerVaultAndReportsLiveStatusAndPendingCount()
     {
         var vaultDir = Path.Combine(_tempRoot, "sync-lock-vault");
@@ -1294,6 +1422,205 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
 
         var reply = await ingestTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.False(reply.response.ok);
+    }
+
+    [Fact]
+    public void GetAttachmentBlobInfo_ReturnsRemoteBackendAlongsideExistingFields()
+    {
+        using var lease = _vault.AcquireLease();
+        var pdfPath = Path.Combine(_tempRoot, "blob-info-check.pdf");
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nblob-info\n%%EOF\n");
+        File.WriteAllBytes(pdfPath, payload);
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+
+        var created = LibraryCliService.CreateItemFull(
+            lease.Db, "Blob Info Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+        var attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+        var relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+        var descriptor = new BlobDescriptor(
+            ObjectKey: relPath,
+            SizeBytes: payload.Length,
+            Etag: "etag-1",
+            Sha256: sha,
+            ProviderId: "s3-provider-id",
+            ModifiedAt: null);
+        lease.Db.MarkAttachmentDownloaded(attKey, "s3", descriptor, sha, payload.Length, null, 1000, 1000_000);
+
+        var blobInfo = lease.Db.GetAttachmentBlobInfo(attKey);
+        Assert.Equal(relPath, blobInfo.relPath);
+        Assert.Equal(relPath, blobInfo.remoteObjectKey);
+        Assert.Equal("s3-provider-id", blobInfo.remoteProviderId);
+        Assert.Equal(sha, blobInfo.sha256);
+        Assert.Equal("s3", blobInfo.remoteBackend);
+    }
+
+    [Fact]
+    public async Task AttachmentsMaterialize_WhenRemoteBackendMismatchesActiveBackend_IgnoresForeignProviderIdAndPersistsRefreshedMetadata()
+    {
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nbackend-switch-payload\n%%EOF\n");
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+        var requestedPaths = new List<string>();
+
+        using var gdriveHttp = new HttpClient(new AsyncDelegateHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            files = new[]
+                            {
+                                new
+                                {
+                                    id = "gdrive-resolved-id",
+                                    name = "paper.pdf",
+                                    size = payload.Length.ToString(),
+                                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                                },
+                            },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/gdrive-resolved-id")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var vaultDir = Path.Combine(_tempRoot, "vault-materialize-mismatch");
+        Directory.CreateDirectory(vaultDir);
+        await using var vault = new VaultSessionCoordinator(vaultDir);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(GoogleDriveClient.Service, "accessToken", "ya29.test-token");
+        creds.Set(GoogleDriveClient.Service, "refreshToken", "1//test-refresh");
+        creds.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+
+        using var blobs = new S3BlobClient(gdriveHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, gdriveHttp);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, gdriveHttp);
+
+        string attKey;
+        string relPath;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "gdrive");
+            var pdfPath = Path.Combine(_tempRoot, "mismatch-source.pdf");
+            await File.WriteAllBytesAsync(pdfPath, payload);
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Backend Switch Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+            var foreignDescriptor = new BlobDescriptor(
+                ObjectKey: relPath,
+                SizeBytes: payload.Length,
+                Etag: "s3-etag",
+                Sha256: sha,
+                ProviderId: "foreign-s3-provider-id",
+                ModifiedAt: null);
+            lease.Db.MarkAttachmentDownloaded(attKey, "s3", foreignDescriptor, sha, payload.Length, null, 1000, 1000_000);
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "mat-mismatch", method = "attachments.materialize", @params = new { attachmentKey = attKey } });
+        var reply = await rpc.HandleMessageAsync(reqJson);
+        Assert.True(reply.response.ok, $"Expected materialize to succeed, got: {reply.response.error?.message}");
+
+        // Must NOT attempt direct download with the foreign S3 provider ID.
+        Assert.DoesNotContain(requestedPaths, p => p.Contains("foreign-s3-provider-id", StringComparison.Ordinal));
+        Assert.Equal(new[] { "/drive/v3/files", "/drive/v3/files/gdrive-resolved-id" }, requestedPaths);
+
+        using (var lease = vault.AcquireLease())
+        {
+            var updated = lease.Db.GetAttachmentBlobInfo(attKey);
+            Assert.Equal("gdrive", updated.remoteBackend);
+            Assert.Equal("gdrive-resolved-id", updated.remoteProviderId);
+            Assert.True(File.Exists(lease.Db.ResolveSafePath(relPath)));
+        }
+    }
+
+    [Fact]
+    public async Task AttachmentsMaterialize_WhenRemoteBackendMatchesActiveBackend_UsesStoredProviderIdDirectly()
+    {
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nmatching-backend-payload\n%%EOF\n");
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+        var requestedPaths = new List<string>();
+
+        using var gdriveHttp = new HttpClient(new AsyncDelegateHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/gdrive-direct-id")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var vaultDir = Path.Combine(_tempRoot, "vault-materialize-match");
+        Directory.CreateDirectory(vaultDir);
+        await using var vault = new VaultSessionCoordinator(vaultDir);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(GoogleDriveClient.Service, "accessToken", "ya29.test-token");
+        creds.Set(GoogleDriveClient.Service, "refreshToken", "1//test-refresh");
+        creds.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+
+        using var blobs = new S3BlobClient(gdriveHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, gdriveHttp);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, gdriveHttp);
+
+        string attKey;
+        string relPath;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "gdrive");
+            var pdfPath = Path.Combine(_tempRoot, "match-source.pdf");
+            await File.WriteAllBytesAsync(pdfPath, payload);
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Matching Backend Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+            var matchingDescriptor = new BlobDescriptor(
+                ObjectKey: relPath,
+                SizeBytes: payload.Length,
+                Etag: null,
+                Sha256: sha,
+                ProviderId: "gdrive-direct-id",
+                ModifiedAt: null);
+            lease.Db.MarkAttachmentDownloaded(attKey, "gdrive", matchingDescriptor, sha, payload.Length, null, 1000, 1000_000);
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "mat-match", method = "attachments.materialize", @params = new { attachmentKey = attKey } });
+        var reply = await rpc.HandleMessageAsync(reqJson);
+        Assert.True(reply.response.ok, $"Expected materialize to succeed, got: {reply.response.error?.message}");
+
+        // Must take the fast direct download path with no StatFileAsync list call.
+        Assert.Equal(new[] { "/drive/v3/files/gdrive-direct-id" }, requestedPaths);
     }
 
     private sealed class InMemoryCredentialStore : ICredentialStore

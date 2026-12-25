@@ -20,7 +20,7 @@ export async function resolve(specifier, context, next) {
     return await next(specifier, context)
   } catch (error) {
     const relative = specifier.startsWith("./") || specifier.startsWith("../")
-    if (relative && !/\.(?:ts|tsx|js|jsx|mjs|cjs|json)$/i.test(specifier)) {
+    if (relative && !/\.(?:ts|tsx|js|jsx|mjs|cjs|json|css)$/i.test(specifier)) {
       try {
         return await next(specifier + ".ts", context)
       } catch {

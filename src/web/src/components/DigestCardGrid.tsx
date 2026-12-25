@@ -4,7 +4,16 @@ import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
-import { buildCollectionMenuItems, openContextMenu } from "./ContextMenu"
+import {
+  buildCollectionMenuItems,
+  getContextMenuTriggerState,
+  handleContextMenuKeyDown,
+  openContextMenu,
+  openContextMenuForElement,
+  toContextMenuId,
+  type ContextMenuItem,
+  type OpenContextMenuOptions,
+} from "./ContextMenu"
 import {
   activeDragItemKeySet,
   addItemCollection,
@@ -62,8 +71,9 @@ import {
   visibleSelectedItemKeys,
 } from "../state"
 import type { LibraryItem, SearchHit } from "../types"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { useVirtualizedAriaGrid, type GridEntryDescriptor } from "./a11y/useVirtualizedAriaGrid"
-import { CheckIcon, ChevronIcon, StarIcon } from "./Icons"
+import { CheckIcon, ChevronIcon, MoreHorizontalIcon, StarIcon } from "./Icons"
 
 export type DeskGroup = {
   id: string
@@ -115,8 +125,8 @@ function cardHeadingId(itemKey: string): string {
 function getPaperRowFocusableCount(item: LibraryItem, hit?: SearchHit): number {
   const pages = hitPages(hit)
   const isTrashed = item.trashedAt != null
-  // Select (1) + Title open button (1) + hit page pills + Read/Restore (1) + Star (!isTrashed ? 1 : 0)
-  return 3 + pages.length + (isTrashed ? 0 : 1)
+  // Select (1) + Title open button (1) + hit page pills + Read/Restore (1) + Star (!isTrashed ? 1 : 0) + More actions (1)
+  return 4 + pages.length + (isTrashed ? 0 : 1)
 }
 
 let cachedDerivationLocaleKey = ""
@@ -192,7 +202,7 @@ function hitPages(hit: SearchHit | undefined): number[] {
   return pages
 }
 
-function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
+function buildPaperContextMenuItems(item: LibraryItem): ContextMenuItem[] {
   const isTrashed = item.trashedAt != null
   const pdf = primaryPdf(item)
   const externalUrl = safeExternalUrl(item.url)
@@ -215,14 +225,13 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
     : []
 
   if (isTrashed) {
-    openContextMenu(event, [
+    return [
       { type: "item", label: t("restoreFromTrash"), onSelect: () => void restoreItems([item.key]) },
       { type: "item", label: t("purgeForever"), danger: true, onSelect: () => void purgeItems([item.key]) },
-    ])
-    return
+    ]
   }
 
-  openContextMenu(event, [
+  return [
     { type: "item", label: t("openForReading"), shortcut: "↩", onSelect: () => enterStudio(item.key) },
     { type: "separator" },
     {
@@ -291,7 +300,15 @@ function openPaperContextMenu(event: MouseEvent, item: LibraryItem): void {
       danger: true,
       onSelect: () => void trashItems([item.key]),
     },
-  ])
+  ]
+}
+
+function openPaperContextMenu(
+  event: MouseEvent,
+  item: LibraryItem,
+  options?: OpenContextMenuOptions,
+): void {
+  openContextMenu(event, buildPaperContextMenuItems(item), options)
 }
 
 function openPaperOrHit(item: LibraryItem, hit?: SearchHit, pageOverride?: number | null): void {
@@ -394,7 +411,10 @@ const PaperRow = memo(function PaperRow({
   const pages = hitPages(hit)
   const actionCol = 2 + pages.length
   const starCol = actionCol + 1
+  const moreCol = isTrashed ? actionCol + 1 : starCol + 1
   const hasMetadata = showReadingProgress || Boolean(badge)
+  const menuId = toContextMenuId("paper-menu", item.key)
+  const menuTrigger = getContextMenuTriggerState(menuId)
 
   const rowRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -430,7 +450,10 @@ const PaperRow = memo(function PaperRow({
         startPaperDrag(event, item, visibleSelectedItemKeys.value, selectedItemKeySet.value)
       }}
       onDragEnd={() => endPaperDrag()}
-      onContextMenu={(event) => openPaperContextMenu(event, item)}
+      onContextMenu={(event) => openPaperContextMenu(event, item, { triggerId: menuId, menuId })}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, () => buildPaperContextMenuItems(item), { triggerId: menuId, menuId })
+      }}
     >
       <div className="paper-row-slot" role="gridcell" aria-colindex={1}>
         <span className="paper-row-indicator" aria-hidden="true">
@@ -567,8 +590,8 @@ const PaperRow = memo(function PaperRow({
           </div>
         ) : null}
 
-        {!isTrashed ? (
-          <div className="paper-row-cell" role="gridcell" aria-colindex={6}>
+        <div className="paper-row-cell paper-row-actions-cell" role="gridcell" aria-colindex={6}>
+          {!isTrashed ? (
             <button
               type="button"
               className={item.starred ? "paper-row-star active" : "paper-row-star"}
@@ -585,8 +608,29 @@ const PaperRow = memo(function PaperRow({
             >
               <StarIcon size={14} filled={item.starred === true} />
             </button>
-          </div>
-        ) : null}
+          ) : null}
+          <MenuTriggerIconButton
+            size="1"
+            variant="ghost"
+            color="gray"
+            className="paper-row-more"
+            tabIndex={activeCol === moreCol ? 0 : -1}
+            data-grid-row={entryIndex}
+            data-grid-col={moreCol}
+            label={t("paperActionsAria", item.title)}
+            expanded={menuTrigger.expanded}
+            controls={menuTrigger.controls}
+            onClick={(event) => {
+              event.stopPropagation()
+              openContextMenuForElement(event.currentTarget as HTMLElement, buildPaperContextMenuItems(item), {
+                triggerId: menuId,
+                menuId,
+              })
+            }}
+          >
+            <MoreHorizontalIcon size={14} />
+          </MenuTriggerIconButton>
+        </div>
       </div>
     </div>
   )
@@ -726,7 +770,7 @@ export function PaperRowList({
       ? scrollRef.current.clientHeight
       : DEFAULT_VIEWPORT_HEIGHT,
   )
-  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.peek() ?? 0)
 
   const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
     const initial = computeVirtualWindow(
@@ -1138,12 +1182,13 @@ const MinimalCard = memo(function MinimalCard({
   const pages = hitPages(hit)
   const headingId = cardHeadingId(item.key)
   const cellTabIndex = isActiveCell ? 0 : -1
+  const menuId = toContextMenuId("paper-card-menu", item.key)
+  const menuTrigger = getContextMenuTriggerState(menuId)
 
   return (
     <article
       role="gridcell"
       aria-colindex={colIndex + 1}
-      aria-labelledby={headingId}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
@@ -1161,7 +1206,10 @@ const MinimalCard = memo(function MinimalCard({
         startPaperDrag(event, item, visibleSelectedItemKeys.value, selectedItemKeySet.value)
       }}
       onDragEnd={() => endPaperDrag()}
-      onContextMenu={(event) => openPaperContextMenu(event, item)}
+      onContextMenu={(event) => openPaperContextMenu(event, item, { triggerId: menuId, menuId })}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, () => buildPaperContextMenuItems(item), { triggerId: menuId, menuId })
+      }}
     >
       <button
         type="button"
@@ -1228,24 +1276,47 @@ const MinimalCard = memo(function MinimalCard({
             </h2>
           )}
         </div>
-        {!isTrashed ? (
-          <button
-            type="button"
-            className={item.starred ? "digest-star-btn active" : "digest-star-btn"}
+        <div className="minimal-card-actions">
+          {!isTrashed ? (
+            <button
+              type="button"
+              className={item.starred ? "digest-star-btn active" : "digest-star-btn"}
+              tabIndex={cellTabIndex}
+              data-grid-row={rowIndex}
+              data-grid-col={colIndex}
+              title={starPaperAriaLabel(item.title, item.starred === true)}
+              aria-label={starPaperAriaLabel(item.title, item.starred === true)}
+              aria-pressed={item.starred === true}
+              onClick={(event) => {
+                event.stopPropagation()
+                void updateItemState(item.key, { starred: !item.starred })
+              }}
+            >
+              <StarIcon size={14} filled={item.starred === true} />
+            </button>
+          ) : null}
+          <MenuTriggerIconButton
+            size="1"
+            variant="ghost"
+            color="gray"
+            className="minimal-card-more"
             tabIndex={cellTabIndex}
             data-grid-row={rowIndex}
             data-grid-col={colIndex}
-            title={starPaperAriaLabel(item.title, item.starred === true)}
-            aria-label={starPaperAriaLabel(item.title, item.starred === true)}
-            aria-pressed={item.starred === true}
+            label={t("paperActionsAria", item.title)}
+            expanded={menuTrigger.expanded}
+            controls={menuTrigger.controls}
             onClick={(event) => {
               event.stopPropagation()
-              void updateItemState(item.key, { starred: !item.starred })
+              openContextMenuForElement(event.currentTarget as HTMLElement, buildPaperContextMenuItems(item), {
+                triggerId: menuId,
+                menuId,
+              })
             }}
           >
-            <StarIcon size={14} filled={item.starred === true} />
-          </button>
-        ) : null}
+            <MoreHorizontalIcon size={14} />
+          </MenuTriggerIconButton>
+        </div>
       </div>
 
       {parts.shortName ? <p className="minimal-card-subtitle">{parts.subtitle}</p> : null}
@@ -1533,7 +1604,7 @@ export function MinimalPaperGrid({
       ? scrollRef.current.clientHeight
       : DEFAULT_VIEWPORT_HEIGHT,
   )
-  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.peek() ?? 0)
 
   const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
     const initial = computeVirtualWindow(

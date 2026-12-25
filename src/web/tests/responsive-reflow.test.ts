@@ -16,6 +16,7 @@ const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane
 const digestCardGridTsx = readFileSync(resolve(WEB_SRC, "components/DigestCardGrid.tsx"), "utf8")
 const pdfViewTsx = readFileSync(resolve(WEB_SRC, "components/PdfView.tsx"), "utf8")
 const slideOverDrawerTsx = readFileSync(resolve(WEB_SRC, "components/SlideOverDrawer.tsx"), "utf8")
+const conflictsModalTsx = readFileSync(resolve(WEB_SRC, "components/ConflictsModal.tsx"), "utf8")
 
 function extractBlock(css: string, startMarker: string): string {
   const idx = css.indexOf(startMarker)
@@ -53,22 +54,36 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const deskSearch = extractBlock(narrowBlock, ".desk-search {")
   assert.match(deskSearch, /min-width:\s*0/)
 
-  const deskWorkspace = extractBlock(narrowBlock, ".desk-workspace {")
-  assert.match(deskWorkspace, /flex-direction:\s*column/)
-  assert.match(deskWorkspace, /overflow-y:\s*auto/)
+  // Narrow viewport keeps desk-main-col uncollapsed and routes inspector through SlideOverDrawer
+  assert.doesNotMatch(narrowBlock, /\.desk-workspace\s*\{/)
+  assert.doesNotMatch(narrowBlock, /\.desk-main-col\s*\{/)
+  assert.doesNotMatch(narrowBlock, /\.desk-inspector\s*\{[\s\S]*?position:\s*static/)
+  assert.doesNotMatch(narrowBlock, /\.sidebar\s*\{[\s\S]*?max-height:\s*36vh/)
 
   const deskInspectorResizer = extractBlock(narrowBlock, ".desk-inspector-resizer {")
   assert.match(deskInspectorResizer, /display:\s*none/)
 
-  const deskInspector = extractBlock(narrowBlock, ".desk-inspector {")
-  assert.match(deskInspector, /position:\s*static/)
-  assert.match(deskInspector, /width:\s*100%/)
-  assert.match(deskInspector, /min-width:\s*0/)
-  assert.match(deskInspector, /max-width:\s*100%/)
-  assert.match(deskInspector, /box-shadow:\s*none/)
+  const deskInspectorDrawer = extractBlock(narrowBlock, ".desk-inspector.is-drawer {")
+  assert.match(deskInspectorDrawer, /width:\s*min\(420px,\s*100%\)/)
+
+  const paperRowTitles = extractBlock(narrowBlock, ".paper-row-title-line,\n  .paper-row-title-btn {")
+  assert.match(paperRowTitles, /white-space:\s*normal/)
+  assert.match(paperRowTitles, /overflow-wrap:\s*anywhere/)
+
+  const paperRowAuthor = extractBlock(narrowBlock, ".paper-row-author {")
+  assert.match(paperRowAuthor, /white-space:\s*normal/)
+  assert.match(paperRowAuthor, /overflow-wrap:\s*anywhere/)
+
+  const notesPillScroll = extractBlock(narrowBlock, ".notes-pill-scroll {")
+  assert.match(notesPillScroll, /flex-wrap:\s*wrap/)
+  assert.match(notesPillScroll, /overflow-x:\s*visible/)
+
+  const notesPillTablist = extractBlock(narrowBlock, ".notes-pill-tablist {")
+  assert.match(notesPillTablist, /flex-wrap:\s*wrap/)
 
   const studioTopbar = extractBlock(narrowBlock, ".studio-topbar {")
   assert.match(studioTopbar, /flex-wrap:\s*wrap/)
+  assert.match(studioTopbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
 
   const studioBody = extractBlock(narrowBlock, ".studio-body {")
   assert.match(studioBody, /flex-direction:\s*column/)
@@ -84,9 +99,9 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(companionPane, /box-shadow:\s*none/)
 })
 
-test("styles.css scopes 1060px desk drawer media query to (min-width: 641px) and (max-width: 1060px)", () => {
-  assert.doesNotMatch(stylesCss, /@media\s*\(max-width:\s*1060px\)/)
-  const drawerBand = extractBlock(stylesCss, "@media (min-width: 641px) and (max-width: 1060px)")
+test("styles.css applies 1060px desk drawer media query down to the narrowest supported width", () => {
+  assert.doesNotMatch(stylesCss, /@media\s*\(min-width:\s*641px\)\s*and\s*\(max-width:\s*1060px\)/)
+  const drawerBand = extractBlock(stylesCss, "@media (max-width: 1060px)")
   assert.match(drawerBand, /\.desk-inspector\s*\{[\s\S]*?position:\s*absolute/)
   assert.match(drawerBand, /\.desk-inspector-resizer\s*\{[\s\S]*?display:\s*none/)
 })
@@ -151,7 +166,8 @@ test("layout components suppress inline width overrides on narrow viewports", ()
   assert.doesNotMatch(topicDeskTsx, /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/)
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
-  assert.match(readerTsx, /panelStyle=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+  assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:\s*\{\s*"--companion-w":/)
+  assert.doesNotMatch(readerTsx, /<SlideOverDrawer[\s\S]*?panelStyle=/)
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.doesNotMatch(companionPaneTsx, /<aside\b/)
@@ -173,7 +189,8 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   const hiddenHost = extractBlock(stylesCss, ".drawer-backdrop[hidden],\n.drawer-inline-host[hidden] {")
   assert.match(hiddenHost, /display:\s*none/)
 
-  // TopicDesk and Reader route drawers through SlideOverDrawer
+  // App, TopicDesk, and Reader route drawers through SlideOverDrawer
+  assert.match(appTsx, /<SlideOverDrawer[\s\S]*?panelClassName="sidebar-drawer-panel"/)
   assert.match(topicDeskTsx, /<SlideOverDrawer[\s\S]*?panelClassName="desk-inspector is-drawer"/)
   assert.match(
     readerTsx,
@@ -183,11 +200,8 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.equal((readerTsx.match(/<CompanionPane\b/g) ?? []).length, 1)
   assert.equal((readerTsx.match(/<SlideOverDrawer\b/g) ?? []).length, 1)
 
-  // Reader cleans up PaneResizer global pointer listeners on unmount, resizer hide, and repeated drags
-  assert.match(readerTsx, /companionDragCleanupRef\s*=\s*useRef<\(\(\)\s*=>\s*void\)\s*\|\s*null>\(null\)/)
-  assert.match(readerTsx, /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*companionDragCleanupRef\.current\?\.\(\),\s*\[\]\)/)
-  assert.match(readerTsx, /if\s*\(!showCompanionResizer\)\s*\{\s*companionDragCleanupRef\.current\?\.\(\)/)
-  assert.match(readerTsx, /companionDragCleanupRef\.current\s*=\s*detach/)
+  // Reader delegates companion drag lifecycle and cleanup to usePaneResizeDrag
+  assert.match(readerTsx, /usePaneResizeDrag\(\{[\s\S]*?containerRef:\s*studioBodyRef[\s\S]*?cssVar:\s*"--companion-w"[\s\S]*?disabled:\s*!showCompanionResizer/)
 
   // Docked/stacked DeskInspector and CompanionPane omit dialog ARIA attributes
   assert.doesNotMatch(deskInspectorTsx, /role="dialog"|role=\{/)
@@ -253,8 +267,49 @@ test("styles.css routes header insets through CSS variables across platforms and
   const studio900Topbar = extractBlock(studio900Block, ".studio-topbar {")
   assert.match(studio900Topbar, /padding:\s*6px\s+var\(--titlebar-inset-end\)\s+6px\s+var\(--titlebar-inset-start\)/)
 
+  const studio720Block = extractBlock(stylesCss.slice(studio720Idx), "@media (max-width: 720px)")
+  const studio720Topbar = extractBlock(studio720Block, ".studio-topbar {")
+  assert.match(studio720Topbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+
   const narrow640Block = extractBlock(stylesCss, "@media (max-width: 640px)")
   const narrowSidebarBar = extractBlock(narrow640Block, ".sidebar-bar {")
-  assert.match(narrowSidebarBar, /padding-left:\s*12px/)
-  assert.match(narrowSidebarBar, /padding-right:\s*12px/)
+  assert.match(narrowSidebarBar, /padding-left:\s*max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+  assert.match(narrowSidebarBar, /padding-right:\s*max\(12px,\s*var\(--titlebar-inset-end\)\)/)
+
+  const narrowDeskHeader = extractBlock(narrow640Block, ".desk-header {")
+  assert.match(narrowDeskHeader, /padding:\s*8px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+8px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+
+  const narrowDeskTrafficPad = extractBlock(narrow640Block, ".desk-header.traffic-pad {")
+  assert.match(narrowDeskTrafficPad, /padding-left:\s*max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+})
+
+test("ConflictsModal uses .modal-window surface, busy guard, and single-column narrow reflow below 640px", () => {
+  assert.match(conflictsModalTsx, /import\s+["']\.\/menus-modals\.css["']/)
+  assert.match(conflictsModalTsx, /dialogClassName="modal-window conflicts-modal"/)
+  assert.doesNotMatch(conflictsModalTsx, /\bmodal-panel\b/)
+  assert.match(conflictsModalTsx, /dismissDisabled=\{busy\}/)
+  assert.match(conflictsModalTsx, /aria-label=\{t\("close"\)\}[\s\S]*?disabled=\{busy\}/)
+
+  const desktopConflictsModal = extractBlock(stylesCss, ".modal-window.conflicts-modal {")
+  assert.match(desktopConflictsModal, /width:\s*min\(880px,\s*94vw\)/)
+
+  const narrowBlock = extractBlock(stylesCss, "@media (max-width: 640px)")
+
+  const narrowConflictsModal = extractBlock(narrowBlock, ".modal-window.conflicts-modal {")
+  assert.match(narrowConflictsModal, /width:\s*min\(100%,\s*calc\(100vw\s*-\s*20px\)\)/)
+  assert.match(narrowConflictsModal, /max-height:\s*calc\(100vh\s*-\s*20px\)/)
+
+  const narrowSplit = extractBlock(narrowBlock, ".conflicts-split {")
+  assert.match(narrowSplit, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+
+  const narrowList = extractBlock(narrowBlock, ".conflicts-list {")
+  assert.match(narrowList, /max-height:\s*/)
+  assert.match(narrowList, /border-right:\s*0/)
+  assert.match(narrowList, /border-bottom:\s*0\.5px\s+solid\s+var\(--hairline\)/)
+
+  const narrowDiffGrid = extractBlock(narrowBlock, ".conflict-diff-grid {")
+  assert.match(narrowDiffGrid, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+
+  const narrowActions = extractBlock(narrowBlock, ".conflict-actions {")
+  assert.match(narrowActions, /flex-wrap:\s*wrap/)
 })

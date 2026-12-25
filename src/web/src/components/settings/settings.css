@@ -21,7 +21,7 @@
   background: var(--scrim-modal);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
-  animation: settings-backdrop-in var(--dur-basic, 160ms) ease both;
+  animation: settings-backdrop-in var(--dur-basic) var(--ease-enter-snappy) both;
 }
 
 .settings-window {
@@ -29,12 +29,13 @@
   height: min(620px, calc(100vh - 56px));
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   overflow: hidden;
   background: var(--reader);
   color: var(--text);
   box-shadow: var(--shadow-modal);
-  animation: settings-window-in var(--dur-moderate, 220ms) var(--ease-enter-snappy, cubic-bezier(0.23, 1, 0.32, 1)) both;
+  animation: settings-window-in var(--dur-moderate) var(--ease-enter-snappy) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -88,18 +89,22 @@
   text-align: left;
   color: var(--text-2);
   font-size: 13px;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .settings-nav-btn .icon {
   flex: none;
   color: var(--text-3);
-  transition: color 0.12s ease;
+  transition: color var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .settings-nav-btn:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.settings-nav-btn:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .settings-nav-btn:hover .icon {
@@ -535,7 +540,11 @@
   padding: 3px;
   border-radius: var(--radius-pill);
   background: var(--control-border);
-  transition: background 0.16s ease;
+  transition: background var(--dur-basic) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.s-switch:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .s-switch.on {
@@ -554,7 +563,7 @@
   background: var(--on-accent);
   box-shadow: var(--shadow-control);
   transform: translateX(0);
-  transition: transform 0.16s ease;
+  transition: transform var(--dur-basic) var(--ease-spring-snappy);
 }
 
 .s-switch.on .s-switch-knob {
@@ -577,6 +586,7 @@
 }
 
 .s-option-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -586,11 +596,26 @@
   background: var(--raised);
   box-shadow: var(--shadow-raised);
   text-align: left;
-  transition: box-shadow 0.12s ease, background 0.12s ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
-.s-option-card:hover:not(:disabled) {
-  box-shadow: var(--shadow-raised), 0 0 0 1px var(--hairline-strong);
+.s-option-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1px var(--hairline-strong);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.s-option-card:hover:not(:disabled):not(.active)::after {
+  opacity: 1;
+}
+
+.s-option-card:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .s-option-card.active {
@@ -667,11 +692,15 @@
   font-weight: 500;
   color: var(--text-2);
   white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .s-subtab:hover:not(.active) {
   color: var(--text);
+}
+
+.s-subtab:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .s-subtab.active {
@@ -867,7 +896,7 @@
 .s-disclosure-chev {
   flex: none;
   color: var(--text-3);
-  transition: transform 0.15s ease;
+  transition: transform var(--dur-basic) var(--ease-move);
 }
 
 .s-disclosure[open] > summary .s-disclosure-chev {
@@ -1007,10 +1036,15 @@
   color: var(--on-danger);
   font-size: 12px;
   font-weight: 600;
+  transition: transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .s-danger-primary:hover:not(:disabled) {
   filter: brightness(1.07);
+}
+
+.s-danger-primary:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .s-danger-primary:disabled {
@@ -1063,10 +1097,12 @@
 }
 
 .s-progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: var(--radius-pill);
   background: var(--accent);
-  transition: width 0.16s ease;
+  transform-origin: left center;
+  transition: transform var(--dur-basic) var(--ease-move);
 }
 
 /* ---------- CLI Quick Commands ---------- */
@@ -1447,11 +1483,19 @@
 @media (prefers-reduced-motion: reduce) {
   .s-switch,
   .s-switch-knob,
+  .s-option-card::after,
   .s-progress-fill,
   .s-disclosure-chev {
     transition: none;
   }
   .s-danger-primary {
     filter: none;
+  }
+  .settings-nav-btn:active:not(:disabled),
+  .s-switch:active:not(:disabled),
+  .s-option-card:active:not(:disabled),
+  .s-subtab:active:not(:disabled),
+  .s-danger-primary:active:not(:disabled) {
+    transform: none;
   }
 }

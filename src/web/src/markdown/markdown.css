@@ -98,13 +98,14 @@
   border-radius: var(--radius-1);
   padding: 0;
   opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy), background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
   cursor: pointer;
 }
 .md .code-block:hover .code-copy,
 .md .code-copy:focus-visible,
 .md .code-copy.done { opacity: 1; }
 .md .code-copy:hover { background: var(--hover); color: var(--text); }
+.md .code-copy:active:not(:disabled) { transform: scale(0.94); }
 .md .code-copy.done { color: var(--ok); }
 .md .code-copy-check { display: none; }
 .md .code-copy.done .code-copy-icon { display: none; }
@@ -134,7 +135,7 @@
   user-select: none;
 }
 .md .front-matter summary::-webkit-details-marker { display: none; }
-.md .front-matter summary::before { content: "▸"; font-size: 10px; transition: transform 0.12s; }
+.md .front-matter summary::before { content: "▸"; font-size: 10px; transition: transform var(--dur-fast) var(--ease-move); }
 .md .front-matter details[open] > summary::before { transform: rotate(90deg); }
 .md .front-matter summary:hover { color: var(--text-2); }
 .md .front-matter .code-block { margin: 6px 0 0; }
@@ -169,7 +170,7 @@
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy), background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
   -webkit-user-select: none;
   user-select: none;
 }
@@ -177,6 +178,7 @@
 .md .math-copy:focus-visible,
 .md .math-copy.done { opacity: 1; pointer-events: auto; }
 .md .math-copy:hover { background: var(--hover); color: var(--text); }
+.md .math-copy:active:not(:disabled) { transform: scale(0.94); }
 .md .math-copy-check { display: none; }
 .md .math-copy.done .math-copy-icon { display: none; }
 .md .math-copy.done .math-copy-check { display: grid; }
@@ -198,3 +200,10 @@
 .md th,
 .md td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; overflow-wrap: normal; }
 .md th { font-weight: 600; background: var(--fill-2); white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  .md .code-copy:active:not(:disabled),
+  .md .math-copy:active:not(:disabled) {
+    transform: none;
+  }
+}

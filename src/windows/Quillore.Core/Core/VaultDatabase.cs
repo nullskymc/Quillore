@@ -164,6 +164,75 @@ public sealed class VaultDatabase : IDisposable
     public string ResolveSafeFigurePath(string? annKey) =>
         WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
 
+    private const string NoteConflictPrefix = "notes.conflict-";
+    private const string NoteConflictSuffix = ".md";
+    private static readonly char[] ForbiddenConflictFileNameChars = ['/', '\\', ':', '<', '>', '"', '|', '?', '*'];
+
+    /// <summary>
+    /// Validates that <paramref name="fileName"/> is a bare note conflict filename matching
+    /// <c>notes.conflict-&lt;non-empty&gt;.md</c> with no path separators, traversal segments,
+    /// drive/ADS colons, control characters, or invalid filename characters.
+    /// </summary>
+    internal static bool IsValidNoteConflictFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        if (fileName.Length <= NoteConflictPrefix.Length + NoteConflictSuffix.Length
+            || !fileName.StartsWith(NoteConflictPrefix, StringComparison.Ordinal)
+            || !fileName.EndsWith(NoteConflictSuffix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var token = fileName[NoteConflictPrefix.Length..^NoteConflictSuffix.Length];
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return false;
+        }
+
+        if (fileName.Contains("..", StringComparison.Ordinal)
+            || fileName.IndexOfAny(ForbiddenConflictFileNameChars) >= 0
+            || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || Path.IsPathRooted(fileName))
+        {
+            return false;
+        }
+
+        foreach (var ch in fileName)
+        {
+            if (ch < 0x20)
+            {
+                return false;
+            }
+        }
+
+        return string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Validates <paramref name="fileName"/> as a bare note conflict filename and confines its
+    /// resolved path strictly inside the canonical item directory <paramref name="folderPath"/>,
+    /// rejecting symlinks and NTFS reparse points via <see cref="WebViewAssetPolicy.ResolveConfinedSubpath"/>.
+    /// </summary>
+    internal static string ResolveSafeNoteConflictPath(string folderPath, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath))
+        {
+            throw new UnauthorizedAccessException("Item folder path cannot be empty.");
+        }
+
+        if (!IsValidNoteConflictFileName(fileName))
+        {
+            throw new RpcException($"Invalid note conflict filename: {fileName}", "invalidFormat");
+        }
+
+        var canonicalFolder = WebViewAssetPolicy.ResolveCanonicalPath(folderPath);
+        return WebViewAssetPolicy.ResolveConfinedSubpath(canonicalFolder, fileName, fileName);
+    }
+
     private const int CurrentSchemaVersion = 2;
 
     private void ApplySchema()
@@ -1763,19 +1832,20 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
         return cmd.ExecuteScalar() as string;
     }
 
-    public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256) GetAttachmentBlobInfo(string attachmentKey)
+    public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256, string? remoteBackend) GetAttachmentBlobInfo(string attachmentKey)
     {
         using var conn = OpenReadConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256 FROM attachments WHERE zotero_key = $k";
+        cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256, remote_backend FROM attachments WHERE zotero_key = $k";
         cmd.Parameters.AddWithValue("$k", attachmentKey);
         using var r = cmd.ExecuteReader();
-        if (!r.Read()) return (null, null, null, null);
+        if (!r.Read()) return (null, null, null, null, null);
         return (
             r.IsDBNull(0) ? null : r.GetString(0),
             r.IsDBNull(1) ? null : r.GetString(1),
             r.IsDBNull(2) ? null : r.GetString(2),
-            r.IsDBNull(3) ? null : r.GetString(3));
+            r.IsDBNull(3) ? null : r.GetString(3),
+            r.IsDBNull(4) ? null : r.GetString(4));
     }
 
     public (string Key, string Name, string? ParentKey) CreateCollectionTuple(string name, string? parentKey)
@@ -3298,18 +3368,14 @@ ORDER BY i.zotero_key";
             {
                 foreach (var fn in indexedFiles)
                 {
-                    if (folderPath is null
-                        || string.IsNullOrWhiteSpace(fn)
-                        || !fn.StartsWith("notes.conflict-", StringComparison.Ordinal)
-                        || !fn.EndsWith(".md", StringComparison.Ordinal)
-                        || fn.IndexOfAny(new[] { '/', '\\' }) >= 0)
+                    if (folderPath is null)
                     {
                         staleRows.Add((item.Key, fn));
                         continue;
                     }
 
                     string fullPath;
-                    try { fullPath = ResolveSafePath(Path.Combine(item.FolderRel, fn)); }
+                    try { fullPath = ResolveSafeNoteConflictPath(folderPath, fn); }
                     catch
                     {
                         staleRows.Add((item.Key, fn));
@@ -3333,8 +3399,11 @@ ORDER BY i.zotero_key";
                     .OrderByDescending(Path.GetFileName, StringComparer.Ordinal))
                 {
                     var fn = Path.GetFileName(file);
-                    existingFiles.Add((fn, file));
-                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeSeconds();
+                    string fullPath;
+                    try { fullPath = ResolveSafeNoteConflictPath(folderPath, fn); }
+                    catch { continue; }
+                    existingFiles.Add((fn, fullPath));
+                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath)).ToUnixTimeSeconds();
                     discoveredRows.Add((item.Key, fn, mtime));
                 }
             }
@@ -3601,9 +3670,25 @@ ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at"
         if (string.IsNullOrWhiteSpace(itemKey))
             throw new RpcException($"Invalid note conflict id: {id}", "invalidFormat");
 
+        if (!string.IsNullOrEmpty(fileName) && !IsValidNoteConflictFileName(fileName))
+            throw new RpcException($"Invalid note conflict filename: {fileName}", "invalidFormat");
+
         var folderRel = GetItemFolderRelPath(itemKey)
             ?? throw new RpcException($"Item not found: {itemKey}", "notFound");
         var folderPath = ResolveSafePath(folderRel);
+
+        string? conflictPath = null;
+        if (!string.IsNullOrEmpty(fileName))
+        {
+            try
+            {
+                conflictPath = ResolveSafeNoteConflictPath(folderPath, fileName);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new RpcException(ex.Message, "invalidFormat");
+            }
+        }
 
         string chosenText;
         if (strategy == "keepLocal")
@@ -3611,9 +3696,8 @@ ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at"
             using var rConn = OpenReadConnection();
             chosenText = LoadLocalNotesMarkdown(rConn, itemKey, folderPath);
         }
-        else if (strategy == "keepRemote" && !string.IsNullOrEmpty(fileName))
+        else if (strategy == "keepRemote" && conflictPath is not null)
         {
-            var conflictPath = ResolveSafePath(Path.Combine(folderRel, fileName));
             chosenText = File.Exists(conflictPath) ? StripConflictBanner(File.ReadAllText(conflictPath)) : "";
         }
         else
@@ -3687,11 +3771,10 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
             tx.Commit();
         }
 
-        if (!string.IsNullOrEmpty(fileName))
+        if (conflictPath is not null)
         {
             try
             {
-                var conflictPath = ResolveSafePath(Path.Combine(folderRel, fileName));
                 if (File.Exists(conflictPath)) File.Delete(conflictPath);
             }
             catch { }
@@ -3700,7 +3783,13 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
         {
             foreach (var f in Directory.GetFiles(folderPath, "notes.conflict-*.md"))
             {
-                try { File.Delete(f); } catch { }
+                try
+                {
+                    var fn = Path.GetFileName(f);
+                    var safePath = ResolveSafeNoteConflictPath(folderPath, fn);
+                    if (File.Exists(safePath)) File.Delete(safePath);
+                }
+                catch { }
             }
         }
     }
