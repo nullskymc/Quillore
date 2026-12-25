@@ -1778,19 +1778,20 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
         return cmd.ExecuteScalar() as string;
     }
 
-    public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256) GetAttachmentBlobInfo(string attachmentKey)
+    public (string? relPath, string? remoteObjectKey, string? remoteProviderId, string? sha256, string? remoteBackend) GetAttachmentBlobInfo(string attachmentKey)
     {
         using var conn = OpenReadConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256 FROM attachments WHERE zotero_key = $k";
+        cmd.CommandText = "SELECT rel_path, remote_object_key, remote_provider_id, sha256, remote_backend FROM attachments WHERE zotero_key = $k";
         cmd.Parameters.AddWithValue("$k", attachmentKey);
         using var r = cmd.ExecuteReader();
-        if (!r.Read()) return (null, null, null, null);
+        if (!r.Read()) return (null, null, null, null, null);
         return (
             r.IsDBNull(0) ? null : r.GetString(0),
             r.IsDBNull(1) ? null : r.GetString(1),
             r.IsDBNull(2) ? null : r.GetString(2),
-            r.IsDBNull(3) ? null : r.GetString(3));
+            r.IsDBNull(3) ? null : r.GetString(3),
+            r.IsDBNull(4) ? null : r.GetString(4));
     }
 
     public (string Key, string Name, string? ParentKey) CreateCollectionTuple(string name, string? parentKey)
