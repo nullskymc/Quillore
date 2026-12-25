@@ -31,6 +31,8 @@ public final class DatabaseStore: Sendable {
         let parent = path.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
 
+        let effectiveSQLObserver = sqlObserver ?? Self.registeredSQLObserver(for: path)
+
         var configuration = Configuration()
         configuration.foreignKeysEnabled = true
         configuration.busyMode = .timeout(5)
@@ -38,9 +40,9 @@ public final class DatabaseStore: Sendable {
             try database.execute(sql: "PRAGMA journal_mode = WAL")
             try database.execute(sql: "PRAGMA foreign_keys = ON")
             try database.execute(sql: "PRAGMA busy_timeout = 5000")
-            if let sqlObserver {
+            if let effectiveSQLObserver {
                 database.trace { event in
-                    sqlObserver(event.description)
+                    effectiveSQLObserver(event.description)
                 }
             }
         }
@@ -94,6 +96,31 @@ public final class DatabaseStore: Sendable {
 
     private static let readObserverLock = NSLock()
     nonisolated(unsafe) private static var readObserver: (@Sendable (URL) -> Void)?
+
+    private static let sqlObserverLock = NSLock()
+    nonisolated(unsafe) private static var sqlObserversByPath: [String: @Sendable (String) -> Void] = [:]
+
+    static func registerSQLObserver(for databaseURL: URL, _ observer: @escaping @Sendable (String) -> Void) {
+        let key = LibraryStorePath.normalized(databaseURL)
+        sqlObserverLock.lock()
+        sqlObserversByPath[key] = observer
+        sqlObserverLock.unlock()
+    }
+
+    static func unregisterSQLObserver(for databaseURL: URL) {
+        let key = LibraryStorePath.normalized(databaseURL)
+        sqlObserverLock.lock()
+        sqlObserversByPath.removeValue(forKey: key)
+        sqlObserverLock.unlock()
+    }
+
+    private static func registeredSQLObserver(for databaseURL: URL) -> (@Sendable (String) -> Void)? {
+        let key = LibraryStorePath.normalized(databaseURL)
+        sqlObserverLock.lock()
+        let observer = sqlObserversByPath[key]
+        sqlObserverLock.unlock()
+        return observer
+    }
 
     static func setReadObserver(_ observer: (@Sendable (URL) -> Void)?) {
         readObserverLock.lock()

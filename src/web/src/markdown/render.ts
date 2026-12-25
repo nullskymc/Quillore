@@ -5,6 +5,7 @@ import DOMPurify from "dompurify"
 import { Marked, Renderer, type Token, type Tokens } from "marked"
 import { CHECK_ICON_BODY, COPY_ICON_BODY, svgIconHtml } from "../components/Icons"
 import { t } from "../i18n"
+import { resolveFigureSrc } from "../lib/assetUrl"
 import { canonicalLang, highlight } from "./highlight"
 import { mathExtensions, mountMath, renderMathFence } from "./math"
 
@@ -67,6 +68,10 @@ marked.use({
       if (math) return math
       return codeBlockHTML(label, text)
     },
+    image(token: Tokens.Image) {
+      const href = resolveFigureSrc(token.href)
+      return Renderer.prototype.image.call(this, href === token.href ? token : { ...token, href })
+    },
     table(token: Tokens.Table) {
       const html = Renderer.prototype.table.call(this, token)
       return `<div class="table-wrap">${html}</div>`
@@ -85,10 +90,39 @@ const purify = (html: string) =>
     ALLOWED_URI_REGEXP: QUILLORE_ALLOWED_URI_REGEXP,
   })
 
+function remapFigureImages(root: HTMLElement): void {
+  root.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
+    const raw = img.getAttribute("src")
+    if (!raw) return
+    const resolved = resolveFigureSrc(raw)
+    if (resolved !== raw) img.setAttribute("src", resolved)
+  })
+}
+
+/** Parse inline GFM Markdown to unsanitized HTML with figure URLs remapped. */
+export function renderInlineMarkdownHtml(text: string): string {
+  return marked.parseInline(text) as string
+}
+
+/** Parse block GFM Markdown to unsanitized HTML with figure URLs remapped. */
+export function renderBlockMarkdownHtml(text: string): string {
+  const tokens = marked.lexer(text)
+  const links = (tokens as unknown as { links: Tokens.Generic["links"] }).links
+  const parts: string[] = []
+  for (const token of tokens) {
+    if (token.type === "space") continue
+    const list = [token] as Token[] & { links: unknown }
+    list.links = links ?? {}
+    parts.push(marked.parser(list as never))
+  }
+  return parts.join("")
+}
+
 /** Render inline GFM Markdown (emphasis, code, links, wiki-links, inline math) safely into an element. */
 export function renderInlineMarkdown(el: HTMLElement, text: string): void {
-  const html = marked.parseInline(text) as string
+  const html = renderInlineMarkdownHtml(text)
   el.innerHTML = purify(html)
+  remapFigureImages(el)
   mountMath(el)
 }
 
@@ -199,6 +233,7 @@ function renderToken(token: Token, links: Tokens.Generic["links"]): HTMLElement 
   div.className = "blk"
   const html = marked.parser(list as never)
   div.innerHTML = purifyDocument(html)
+  remapFigureImages(div)
   lockInputs(div)
   mountCodeCopy(div)
   mountMath(div)

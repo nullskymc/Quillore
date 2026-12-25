@@ -215,11 +215,7 @@
 }
 
 .pdf-js-highlight-bar {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: var(--z-sticky);
+  z-index: var(--z-popover);
   display: inline-flex;
   align-items: center;
   gap: 8px;

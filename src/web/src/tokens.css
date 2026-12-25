@@ -20,6 +20,7 @@
   --text-3: #5c5c61;
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
+  --surface-border: transparent;
   --control-border: #76767c;
   --control-outline: inset 0 0 0 1px var(--control-border);
   --control-surface: var(--well);
@@ -37,7 +38,7 @@
 
   /* Semantic status */
   --ok: #1e7a49;
-  --status-bound: #16a34a;
+  --status-bound: #15803d;
   --warn: #9e560e;
   --star: #a16b08;
   --star-hover: #8c5a00;
@@ -117,6 +118,8 @@
   --z-overlay: 40;
   --z-popover: 60;
   --z-modal: 1000;
+  --z-modal-popover: 1050;
+  --z-toast: 1100;
   --z-menu: 1200;
   --z-submenu: 1210;
 }
@@ -161,6 +164,7 @@
     --selected-nav: rgba(255, 255, 255, 0.10);
 
     --ok: #5cc28a;
+    --status-bound: #22c55e;
     --warn: #e69a4c;
     --star: #e5a928;
     --star-hover: #eab308;
@@ -213,8 +217,28 @@
     --control-border: ButtonText;
     --hairline: CanvasText;
     --hairline-strong: CanvasText;
+    --surface-border: CanvasText;
     --accent: Highlight;
     --accent-text: Highlight;
     --accent-ring: Highlight;
+    --status-bound: Highlight;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-basic: 0.01ms;
+    --dur-moderate: 0.01ms;
+    --dur-relaxed: 0.01ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
