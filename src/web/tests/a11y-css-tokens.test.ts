@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { readdirSync, readFileSync } from "node:fs"
+import { join, relative, resolve } from "node:path"
 
 const WEB_SRC = resolve(import.meta.dirname, "../src")
 const mainTsx = readFileSync(resolve(WEB_SRC, "main.tsx"), "utf8")
@@ -319,23 +319,15 @@ test("unchecked switches and selection checkboxes use --control-border and high-
   assert.doesNotMatch(selectBox, /var\(--hairline-strong\)/)
 })
 
-test("shared control boundary tokens, classes, and all 8 form/toolbar selectors enforce WCAG 2.2 SC 1.4.11", () => {
+test("shared control boundary tokens and all 8 form/toolbar selectors enforce WCAG 2.2 SC 1.4.11", () => {
   const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
   const lightRoot = extractBlock(tokensCss, ":root {")
   assert.equal(getVar(lightRoot, "--control-outline"), "inset 0 0 0 1px var(--control-border)")
   assert.equal(getVar(lightRoot, "--control-surface"), "var(--well)")
 
-  const sharedControls = extractBlock(stylesCss, ".control-field,\n.control-search,\n.control-button {")
-  assert.match(sharedControls, /border:\s*1px solid transparent/)
-  assert.match(sharedControls, /background:\s*var\(--control-surface\)/)
-  assert.match(sharedControls, /box-shadow:\s*(?:var\(--control-outline\)|inset 0 0 0 1px var\(--control-border\))/)
-
   const forcedColors = extractBlock(stylesCss, "@media (forced-colors: active)")
   assert.match(forcedColors, /border-color:\s*(ButtonBorder|CanvasText)/)
   for (const selector of [
-    ".control-field",
-    ".control-search",
-    ".control-button",
     ".modal-input",
     ".modal-select",
     ".modal-textarea",
@@ -533,14 +525,33 @@ test("portaled .notion-outline-popover styles are unscoped from .notion-workspac
   }
 })
 
-test("tokens.css, styles.css, and notion-note.css define @media (forced-colors: active) rules with system colors", () => {
+test("tokens.css, styles.css, and component stylesheets enforce forced-colors surface borders with system colors", () => {
   const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const lightRoot = extractBlock(tokensCss, ":root {")
+  assert.equal(getVar(lightRoot, "--surface-border"), "transparent")
 
   const tokensForced = extractBlock(tokensCss, "@media (forced-colors: active)")
   assert.match(tokensForced, /--focus-ring:\s*Highlight/)
   assert.match(tokensForced, /--control-border:\s*ButtonText/)
+  assert.match(tokensForced, /--surface-border:\s*CanvasText/)
   assert.match(tokensForced, /--status-bound:\s*Highlight/)
   assert.match(tokensForced, /CanvasText/)
+
+  const floatingSurfaces: Array<{ name: string; css: string; marker: string }> = [
+    { name: ".modal-window", css: menusModalsCss, marker: ".modal-window {" },
+    { name: ".settings-window", css: settingsCss, marker: ".settings-window {" },
+    { name: ".conflicts-modal", css: stylesCss, marker: ".conflicts-modal {" },
+    { name: ".edit-pop", css: editingCss, marker: ".edit-pop {" },
+    { name: ".edit-toast", css: editingCss, marker: ".edit-toast {" },
+  ]
+  for (const surface of floatingSurfaces) {
+    const block = extractBlock(surface.css, surface.marker)
+    assert.match(
+      block,
+      /border:\s*1px solid var\(--surface-border\)/,
+      `${surface.name} must declare border: 1px solid var(--surface-border)`,
+    )
+  }
 
   const stylesForced = extractBlock(stylesCss, "@media (forced-colors: active)")
   assert.match(stylesForced, /:focus-visible/)
@@ -548,16 +559,241 @@ test("tokens.css, styles.css, and notion-note.css define @media (forced-colors: 
   assert.match(stylesForced, /CanvasText/)
   assert.match(stylesForced, /ButtonText/)
   assert.match(stylesForced, /\.tag-popover/)
+  assert.match(stylesForced, /\.ctx-menu/)
+  assert.match(stylesForced, /\.ingest-drawer/)
+  assert.match(stylesForced, /\.wiki-hover-card/)
+
+  const drawerForcedBlock = extractBlock(stylesForced, ".desk-inspector.is-drawer,\n  .companion-pane.is-drawer {")
+  assert.match(drawerForcedBlock, /border-left:\s*1px solid CanvasText/)
+
   const bibDotForced = extractBlock(stylesForced, ".bib-bound-dot {")
   assert.match(bibDotForced, /background:\s*Highlight/)
   assert.match(bibDotForced, /border:\s*1px solid CanvasText/)
   assert.match(bibDotForced, /box-shadow:\s*none/)
+
+  for (const deadSelector of [
+    /\.control-field(?![a-zA-Z0-9_-])/,
+    /\.control-search(?![a-zA-Z0-9_-])/,
+    /\.control-button(?![a-zA-Z0-9_-])/,
+    /\.modal(?![a-zA-Z0-9_-])/,
+    /\.palette(?![a-zA-Z0-9_-])/,
+  ]) {
+    assert.doesNotMatch(
+      stylesCss,
+      deadSelector,
+      `styles.css must not reference unused selector ${deadSelector}`,
+    )
+  }
 
   const notionForced = extractBlock(notionNoteCss, "@media (forced-colors: active)")
   assert.match(notionForced, /\.notion-outline-popover/)
   assert.match(notionForced, /Highlight/)
   assert.match(notionForced, /CanvasText/)
   assert.match(notionForced, /ButtonText/)
+})
+
+function walkSrcFiles(dir: string, ext: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      walkSrcFiles(fullPath, ext, out)
+    } else if (fullPath.endsWith(ext)) {
+      out.push(fullPath)
+    }
+  }
+  return out.sort()
+}
+
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "")
+}
+
+function extractAllForcedColorsBlocks(css: string): string[] {
+  const clean = stripCssComments(css)
+  const blocks: string[] = []
+  const marker = /@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{/g
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(clean)) !== null) {
+    const openIdx = match.index + match[0].length - 1
+    let depth = 1
+    let i = openIdx + 1
+    while (i < clean.length && depth > 0) {
+      if (clean[i] === "{") depth++
+      else if (clean[i] === "}") depth--
+      i++
+    }
+    if (depth === 0) {
+      blocks.push(clean.slice(openIdx + 1, i - 1))
+    }
+  }
+  return blocks
+}
+
+function extractClassNamesFromCssBlock(block: string): string[] {
+  const classes = new Set<string>()
+  let i = 0
+  let depth = 0
+  let selectorBuf = ""
+  while (i < block.length) {
+    const ch = block[i]
+    if (ch === "{") {
+      if (depth === 0) {
+        for (const m of selectorBuf.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+          classes.add(m[1])
+        }
+        selectorBuf = ""
+      }
+      depth++
+    } else if (ch === "}") {
+      depth = Math.max(0, depth - 1)
+    } else if (depth === 0) {
+      selectorBuf += ch
+    }
+    i++
+  }
+  return [...classes]
+}
+
+function addClassTokens(raw: string, out: Set<string>): void {
+  for (const token of raw.split(/\s+/)) {
+    if (/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(token)) {
+      out.add(token)
+    }
+  }
+}
+
+function extractStringTokensFromExpr(expr: string, out: Set<string>): void {
+  let i = 0
+  while (i < expr.length) {
+    const ch = expr[i]
+    if (ch === "/" && expr[i + 1] === "/") {
+      while (i < expr.length && expr[i] !== "\n") i++
+      continue
+    }
+    if (ch === "/" && expr[i + 1] === "*") {
+      i += 2
+      while (i < expr.length && !(expr[i] === "*" && expr[i + 1] === "/")) i++
+      i += 2
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch
+      let buf = ""
+      i++
+      while (i < expr.length && expr[i] !== quote) {
+        if (expr[i] === "\\") {
+          i += 2
+          continue
+        }
+        buf += expr[i++]
+      }
+      i++
+      addClassTokens(buf, out)
+      continue
+    }
+    if (ch === "`") {
+      let buf = ""
+      i++
+      while (i < expr.length && expr[i] !== "`") {
+        if (expr[i] === "\\") {
+          i += 2
+          continue
+        }
+        if (expr[i] === "$" && expr[i + 1] === "{") {
+          addClassTokens(buf, out)
+          buf = ""
+          i += 2
+          let depth = 1
+          const start = i
+          while (i < expr.length && depth > 0) {
+            if (expr[i] === "{") depth++
+            else if (expr[i] === "}") depth--
+            i++
+          }
+          extractStringTokensFromExpr(expr.slice(start, i - 1), out)
+          continue
+        }
+        buf += expr[i++]
+      }
+      i++
+      addClassTokens(buf, out)
+      continue
+    }
+    i++
+  }
+}
+
+function extractTsxClassNames(source: string, out: Set<string>): void {
+  const attrRe = /\b(?:[a-zA-Z0-9_]*[Cc]lassName)\s*=\s*/g
+  let match: RegExpExecArray | null
+  while ((match = attrRe.exec(source)) !== null) {
+    let i = match.index + match[0].length
+    const ch = source[i]
+    if (ch === '"' || ch === "'") {
+      const quote = ch
+      let buf = ""
+      i++
+      while (i < source.length && source[i] !== quote) {
+        if (source[i] === "\\") {
+          i += 2
+          continue
+        }
+        buf += source[i++]
+      }
+      addClassTokens(buf, out)
+    } else if (ch === "{") {
+      i++
+      let depth = 1
+      const start = i
+      let inQuote: string | null = null
+      while (i < source.length && depth > 0) {
+        const c = source[i]
+        if (inQuote) {
+          if (c === "\\") {
+            i += 2
+            continue
+          }
+          if (c === inQuote) inQuote = null
+        } else {
+          if (c === '"' || c === "'" || c === "`") inQuote = c
+          else if (c === "{") depth++
+          else if (c === "}") depth--
+        }
+        i++
+      }
+      extractStringTokensFromExpr(source.slice(start, i - 1), out)
+    }
+  }
+}
+
+test("every class selector inside @media (forced-colors: active) blocks exists in src/web/src TSX or Radix primitives", () => {
+  const tsxClasses = new Set<string>()
+  for (const file of walkSrcFiles(WEB_SRC, ".tsx")) {
+    extractTsxClassNames(readFileSync(file, "utf8"), tsxClasses)
+  }
+
+  const missing: string[] = []
+  let checkedCount = 0
+  for (const cssFile of walkSrcFiles(WEB_SRC, ".css")) {
+    const rel = relative(WEB_SRC, cssFile)
+    const css = readFileSync(cssFile, "utf8")
+    for (const block of extractAllForcedColorsBlocks(css)) {
+      for (const cls of extractClassNamesFromCssBlock(block)) {
+        checkedCount++
+        if (cls.startsWith("rt-")) continue
+        if (!tsxClasses.has(cls)) {
+          missing.push(`${rel}: .${cls}`)
+        }
+      }
+    }
+  }
+
+  assert.ok(checkedCount > 0, "Expected at least one class selector inside @media (forced-colors: active) blocks")
+  assert.deepEqual(
+    missing,
+    [],
+    `Found forced-colors class selectors with no matching TSX usage or Radix primitive:\n${missing.join("\n")}`,
+  )
 })
 
 test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light and dark themes", () => {

@@ -1296,6 +1296,205 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.False(reply.response.ok);
     }
 
+    [Fact]
+    public void GetAttachmentBlobInfo_ReturnsRemoteBackendAlongsideExistingFields()
+    {
+        using var lease = _vault.AcquireLease();
+        var pdfPath = Path.Combine(_tempRoot, "blob-info-check.pdf");
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nblob-info\n%%EOF\n");
+        File.WriteAllBytes(pdfPath, payload);
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+
+        var created = LibraryCliService.CreateItemFull(
+            lease.Db, "Blob Info Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+        var attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+        var relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+        var descriptor = new BlobDescriptor(
+            ObjectKey: relPath,
+            SizeBytes: payload.Length,
+            Etag: "etag-1",
+            Sha256: sha,
+            ProviderId: "s3-provider-id",
+            ModifiedAt: null);
+        lease.Db.MarkAttachmentDownloaded(attKey, "s3", descriptor, sha, payload.Length, null, 1000, 1000_000);
+
+        var blobInfo = lease.Db.GetAttachmentBlobInfo(attKey);
+        Assert.Equal(relPath, blobInfo.relPath);
+        Assert.Equal(relPath, blobInfo.remoteObjectKey);
+        Assert.Equal("s3-provider-id", blobInfo.remoteProviderId);
+        Assert.Equal(sha, blobInfo.sha256);
+        Assert.Equal("s3", blobInfo.remoteBackend);
+    }
+
+    [Fact]
+    public async Task AttachmentsMaterialize_WhenRemoteBackendMismatchesActiveBackend_IgnoresForeignProviderIdAndPersistsRefreshedMetadata()
+    {
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nbackend-switch-payload\n%%EOF\n");
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+        var requestedPaths = new List<string>();
+
+        using var gdriveHttp = new HttpClient(new AsyncDelegateHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            files = new[]
+                            {
+                                new
+                                {
+                                    id = "gdrive-resolved-id",
+                                    name = "paper.pdf",
+                                    size = payload.Length.ToString(),
+                                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                                },
+                            },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/gdrive-resolved-id")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var vaultDir = Path.Combine(_tempRoot, "vault-materialize-mismatch");
+        Directory.CreateDirectory(vaultDir);
+        await using var vault = new VaultSessionCoordinator(vaultDir);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(GoogleDriveClient.Service, "accessToken", "ya29.test-token");
+        creds.Set(GoogleDriveClient.Service, "refreshToken", "1//test-refresh");
+        creds.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+
+        using var blobs = new S3BlobClient(gdriveHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, gdriveHttp);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, gdriveHttp);
+
+        string attKey;
+        string relPath;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "gdrive");
+            var pdfPath = Path.Combine(_tempRoot, "mismatch-source.pdf");
+            await File.WriteAllBytesAsync(pdfPath, payload);
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Backend Switch Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+            var foreignDescriptor = new BlobDescriptor(
+                ObjectKey: relPath,
+                SizeBytes: payload.Length,
+                Etag: "s3-etag",
+                Sha256: sha,
+                ProviderId: "foreign-s3-provider-id",
+                ModifiedAt: null);
+            lease.Db.MarkAttachmentDownloaded(attKey, "s3", foreignDescriptor, sha, payload.Length, null, 1000, 1000_000);
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "mat-mismatch", method = "attachments.materialize", @params = new { attachmentKey = attKey } });
+        var reply = await rpc.HandleMessageAsync(reqJson);
+        Assert.True(reply.response.ok, $"Expected materialize to succeed, got: {reply.response.error?.message}");
+
+        // Must NOT attempt direct download with the foreign S3 provider ID.
+        Assert.DoesNotContain(requestedPaths, p => p.Contains("foreign-s3-provider-id", StringComparison.Ordinal));
+        Assert.Equal(new[] { "/drive/v3/files", "/drive/v3/files/gdrive-resolved-id" }, requestedPaths);
+
+        using (var lease = vault.AcquireLease())
+        {
+            var updated = lease.Db.GetAttachmentBlobInfo(attKey);
+            Assert.Equal("gdrive", updated.remoteBackend);
+            Assert.Equal("gdrive-resolved-id", updated.remoteProviderId);
+            Assert.True(File.Exists(lease.Db.ResolveSafePath(relPath)));
+        }
+    }
+
+    [Fact]
+    public async Task AttachmentsMaterialize_WhenRemoteBackendMatchesActiveBackend_UsesStoredProviderIdDirectly()
+    {
+        var payload = Encoding.ASCII.GetBytes("%PDF-1.4\nmatching-backend-payload\n%%EOF\n");
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+        var requestedPaths = new List<string>();
+
+        using var gdriveHttp = new HttpClient(new AsyncDelegateHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/gdrive-direct-id")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var vaultDir = Path.Combine(_tempRoot, "vault-materialize-match");
+        Directory.CreateDirectory(vaultDir);
+        await using var vault = new VaultSessionCoordinator(vaultDir);
+        var creds = new InMemoryCredentialStore();
+        creds.Set(GoogleDriveClient.Service, "accessToken", "ya29.test-token");
+        creds.Set(GoogleDriveClient.Service, "refreshToken", "1//test-refresh");
+        creds.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+
+        using var blobs = new S3BlobClient(gdriveHttp);
+        using var search = new OnnxSearchService();
+        using var google = new GoogleDriveClient(creds, gdriveHttp);
+        var host = new FakeRpcHostAdapter(vaultDir);
+        using var rpc = new RpcDispatcher(vault, creds, blobs, search, google, host, gdriveHttp);
+
+        string attKey;
+        string relPath;
+        using (var lease = vault.AcquireLease())
+        {
+            lease.Db.SetSyncState("blob_backend", "gdrive");
+            var pdfPath = Path.Combine(_tempRoot, "match-source.pdf");
+            await File.WriteAllBytesAsync(pdfPath, payload);
+            var created = LibraryCliService.CreateItemFull(
+                lease.Db, "Matching Backend Paper", "journalArticle", new(), null, null, null, null, null, null, null, new(), new());
+            attKey = lease.Db.ImportLocalPdf(created.item_key, pdfPath);
+            relPath = lease.Db.GetAttachmentRelPath(attKey)!;
+
+            var matchingDescriptor = new BlobDescriptor(
+                ObjectKey: relPath,
+                SizeBytes: payload.Length,
+                Etag: null,
+                Sha256: sha,
+                ProviderId: "gdrive-direct-id",
+                ModifiedAt: null);
+            lease.Db.MarkAttachmentDownloaded(attKey, "gdrive", matchingDescriptor, sha, payload.Length, null, 1000, 1000_000);
+            File.Delete(lease.Db.ResolveSafePath(relPath));
+        }
+
+        var reqJson = JsonSerializer.Serialize(new { id = "mat-match", method = "attachments.materialize", @params = new { attachmentKey = attKey } });
+        var reply = await rpc.HandleMessageAsync(reqJson);
+        Assert.True(reply.response.ok, $"Expected materialize to succeed, got: {reply.response.error?.message}");
+
+        // Must take the fast direct download path with no StatFileAsync list call.
+        Assert.Equal(new[] { "/drive/v3/files/gdrive-direct-id" }, requestedPaths);
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _store = new();

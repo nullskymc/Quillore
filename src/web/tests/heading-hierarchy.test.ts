@@ -63,7 +63,17 @@ class MiniElement extends MiniNode {
   localName: string
   attrs = new Map<string, string>()
   listeners = new Map<string, Set<(ev: unknown) => void>>()
-  style: Record<string, string> = {}
+  style: Record<string, unknown> = {
+    setProperty(name: string, value: string) {
+      this[name] = value
+    },
+    getPropertyValue(name: string) {
+      return typeof this[name] === "string" ? (this[name] as string) : ""
+    },
+    removeProperty(name: string) {
+      delete this[name]
+    },
+  }
   className = ""
   tabIndex = 0
   disabled = false

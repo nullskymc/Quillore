@@ -17,8 +17,16 @@ import { attachmentKind, primaryPdf } from "../library"
 import { enterStudio, externalDragActive, focusChild } from "../state"
 import type { Attachment, LibraryItem } from "../types"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import { openContextMenuAt, type ContextMenuItem } from "./ContextMenu"
-import { DocIcon, ExternalIcon, GlobeIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
+import {
+  getContextMenuTriggerState,
+  handleContextMenuKeyDown,
+  openContextMenuAt,
+  toContextMenuId,
+  type ContextMenuItem,
+  type OpenContextMenuOptions,
+} from "./ContextMenu"
+import { DocIcon, ExternalIcon, GlobeIcon, MoreHorizontalIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
 import "./attachment-list.css"
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -231,9 +239,7 @@ export function AttachmentList({
     void openAttachmentItem(att.key)
   }
 
-  function openMenu(event: MouseEvent, att: Attachment): void {
-    event.preventDefault()
-    event.stopPropagation()
+  function buildAttachmentMenuItems(att: Attachment): ContextMenuItem[] {
     const kind = attachmentKind(att)
     const isPrimary = mainPdf?.key === att.key
     const label = att.title || att.filename || att.url || "attachment"
@@ -280,7 +286,16 @@ export function AttachmentList({
       },
     })
 
-    openContextMenuAt(event.clientX, event.clientY, items)
+    return items
+  }
+
+  function openMenu(
+    att: Attachment,
+    x: number,
+    y: number,
+    options?: OpenContextMenuOptions,
+  ): void {
+    openContextMenuAt(x, y, buildAttachmentMenuItems(att), options)
   }
 
   async function confirmDeleteAttachment(attachmentKey: string, label: string): Promise<void> {
@@ -401,11 +416,24 @@ export function AttachmentList({
             const isActive = mode === "studio" && activeAttachmentKey === att.key
             const displayTitle = att.title || att.filename || att.url || "Attachment"
             const subtitle = attachmentSubtitle(att)
+            const menuId = toContextMenuId("att-menu", att.key)
+            const menuTrigger = getContextMenuTriggerState(menuId)
             return (
               <li
                 key={att.key}
                 className={isActive ? "att-row active" : "att-row"}
-                onContextMenu={(e) => openMenu(e, att)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  openMenu(att, e.clientX, e.clientY, { triggerId: menuId, menuId })
+                }}
+                onKeyDown={(e) => {
+                  if (renamingKey === att.key) return
+                  handleContextMenuKeyDown(e, () => buildAttachmentMenuItems(att), {
+                    triggerId: menuId,
+                    menuId,
+                  })
+                }}
               >
                 {renamingKey === att.key ? (
                   <TextField.Root
@@ -447,6 +475,27 @@ export function AttachmentList({
                     {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
                   </button>
                 )}
+                <MenuTriggerIconButton
+                  size="1"
+                  variant="ghost"
+                  color="gray"
+                  className="att-row-more"
+                  label={t("attachmentActionsAria", displayTitle)}
+                  expanded={menuTrigger.expanded}
+                  controls={menuTrigger.controls}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    const triggerElement = e.currentTarget as HTMLElement
+                    const rect = triggerElement.getBoundingClientRect()
+                    openMenu(att, rect.left, rect.bottom + 4, {
+                      triggerId: menuId,
+                      menuId,
+                      triggerElement,
+                    })
+                  }}
+                >
+                  <MoreHorizontalIcon size={13} />
+                </MenuTriggerIconButton>
                 <AccessibleIconButton
                   size="1"
                   variant="ghost"

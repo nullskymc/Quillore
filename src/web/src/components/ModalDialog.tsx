@@ -1,9 +1,10 @@
 import type { ComponentChildren, JSX, RefObject } from "preact"
 import { useLayoutEffect, useRef } from "preact/hooks"
-import { modalStack, type ModalElementLike, type ModalHandle } from "./modal-focus"
+import { modalStack, type ModalElementLike, type ModalHandle, type OverlayKind } from "./modal-focus"
 
 export interface UseModalFocusOptions {
   open: boolean
+  kind?: OverlayKind
   rootRef: RefObject<HTMLElement>
   dialogRef: RefObject<HTMLElement>
   initialFocusRef?: RefObject<HTMLElement>
@@ -13,6 +14,7 @@ export interface UseModalFocusOptions {
 
 export function useModalFocus({
   open,
+  kind = "modal",
   rootRef,
   dialogRef,
   initialFocusRef,
@@ -30,6 +32,7 @@ export function useModalFocus({
     if (!rootEl || !dialogEl) return
 
     const handle = modalStack.register({
+      kind,
       rootEl: rootEl as unknown as ModalElementLike,
       dialogEl: dialogEl as unknown as ModalElementLike,
       initialFocusEl: (initialFocusRef?.current as unknown as ModalElementLike | null) ?? null,

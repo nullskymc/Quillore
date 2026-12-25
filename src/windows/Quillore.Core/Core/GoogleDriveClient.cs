@@ -399,7 +399,7 @@ public sealed class GoogleDriveClient : IDisposable
             {
                 _tokenLock.Release();
             }
-            await EnsureRootFolderAsync(accessToken, cts.Token);
+            await EnsureRootFolderAsync(cts.Token);
             await RefreshUserProfileAsync(cts.Token);
             return GetStatus();
         }
@@ -721,46 +721,81 @@ public sealed class GoogleDriveClient : IDisposable
         BlobObjectKey.Validate(objectKey);
 
         var fileId = NonEmpty(providerId);
+        var usedExplicitProviderId = !string.IsNullOrEmpty(fileId);
         string? remoteSha256 = null;
-        if (string.IsNullOrEmpty(fileId))
+        if (!usedExplicitProviderId)
         {
             var found = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
-            if (found is null || string.IsNullOrEmpty(found.ProviderId))
+            if (found is null || string.IsNullOrWhiteSpace(found.ProviderId))
                 throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
             fileId = found.ProviderId;
             remoteSha256 = found.Sha256;
         }
 
-        using var resp = await SendWithAuthRetryAsync(
+        HttpResponseMessage? resp = await SendWithAuthRetryAsync(
             token =>
             {
-                var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId)}?alt=media");
+                var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId!)}?alt=media");
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 return req;
             },
             HttpCompletionOption.ResponseHeadersRead,
             ct).ConfigureAwait(false);
 
-        if (resp.StatusCode == HttpStatusCode.NotFound)
-            throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
-        resp.EnsureSuccessStatusCode();
+        try
+        {
+            if (resp.StatusCode == HttpStatusCode.NotFound && usedExplicitProviderId)
+            {
+                resp.Dispose();
+                resp = null;
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        var (actualSha256, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
-            stream,
-            destinationPath,
-            objectKey,
-            expectedSha256: expectedSha256,
-            remoteSha256: remoteSha256,
-            ct: ct).ConfigureAwait(false);
+                var found = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
+                if (found is null
+                    || string.IsNullOrWhiteSpace(found.ProviderId)
+                    || string.Equals(found.ProviderId, fileId, StringComparison.Ordinal))
+                {
+                    throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
+                }
 
-        return new BlobDescriptor(
-            ObjectKey: objectKey,
-            SizeBytes: sizeBytes,
-            Etag: null,
-            Sha256: actualSha256,
-            ProviderId: fileId,
-            ModifiedAt: null);
+                fileId = found.ProviderId;
+                remoteSha256 = found.Sha256;
+
+                resp = await SendWithAuthRetryAsync(
+                    token =>
+                    {
+                        var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId)}?alt=media");
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                        return req;
+                    },
+                    HttpCompletionOption.ResponseHeadersRead,
+                    ct).ConfigureAwait(false);
+            }
+
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
+            resp.EnsureSuccessStatusCode();
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var (actualSha256, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
+                stream,
+                destinationPath,
+                objectKey,
+                expectedSha256: expectedSha256,
+                remoteSha256: remoteSha256,
+                ct: ct).ConfigureAwait(false);
+
+            return new BlobDescriptor(
+                ObjectKey: objectKey,
+                SizeBytes: sizeBytes,
+                Etag: null,
+                Sha256: actualSha256,
+                ProviderId: fileId!,
+                ModifiedAt: null);
+        }
+        finally
+        {
+            resp?.Dispose();
+        }
     }
 
     public async Task<BlobDescriptor?> StatFileAsync(string objectKey, string? providerId = null, CancellationToken ct = default)
@@ -1372,14 +1407,8 @@ public sealed class GoogleDriveClient : IDisposable
 
     private async Task<string> EnsureParentFolderAsync(string objectKey, CancellationToken ct)
     {
-        var rootFolderId = NonEmpty(_credentials.Get(Service, AccRootFolderId));
-        if (rootFolderId is null)
-        {
-            var token = await GetValidAccessTokenAsync(false, ct).ConfigureAwait(false);
-            await EnsureRootFolderAsync(token, ct).ConfigureAwait(false);
-            rootFolderId = NonEmpty(_credentials.Get(Service, AccRootFolderId))
-                ?? throw new InvalidOperationException("Unable to resolve Google Drive root folder.");
-        }
+        var rootFolderId = await EnsureRootFolderAsync(ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Unable to resolve Google Drive root folder.");
 
         var segments = objectKey.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (segments.Length <= 1)
@@ -1628,55 +1657,90 @@ public sealed class GoogleDriveClient : IDisposable
         return q;
     }
 
-    private async Task EnsureRootFolderAsync(string accessToken, CancellationToken ct)
+    private async Task<string?> EnsureRootFolderAsync(CancellationToken ct)
     {
-        var q = $"mimeType = 'application/vnd.google-apps.folder' and name = '{RootFolderName}' and trashed = false";
-        using (var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(q)}&fields=files(id)&pageSize=1"))
-        {
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-            using var resp = await _http.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode)
-            {
-                _credentials.Delete(Service, AccRootFolderId);
-                return;
-            }
+        var cachedRootId = NonEmpty(_credentials.Get(Service, AccRootFolderId));
+        if (cachedRootId is not null)
+            return cachedRootId;
 
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-            if (doc.RootElement.TryGetProperty("files", out var files) && files.GetArrayLength() > 0)
-            {
-                var id = files[0].GetProperty("id").GetString();
-                if (!string.IsNullOrEmpty(id))
+        await _folderLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            cachedRootId = NonEmpty(_credentials.Get(Service, AccRootFolderId));
+            if (cachedRootId is not null)
+                return cachedRootId;
+
+            var q = $"mimeType = 'application/vnd.google-apps.folder' and name = '{RootFolderName}' and trashed = false";
+            var searchUrl = $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(q)}&fields=files(id)&pageSize=1";
+            using (var resp = await SendWithAuthRetryAsync(
+                token =>
                 {
-                    _credentials.Set(Service, AccRootFolderId, id);
-                    return;
+                    var req = new HttpRequestMessage(HttpMethod.Get, searchUrl);
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    return req;
+                },
+                HttpCompletionOption.ResponseContentRead,
+                ct).ConfigureAwait(false))
+            {
+                if (!resp.IsSuccessStatusCode)
+                    return null;
+
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                if (doc.RootElement.TryGetProperty("files", out var files)
+                    && files.ValueKind == JsonValueKind.Array
+                    && files.GetArrayLength() > 0
+                    && files[0].TryGetProperty("id", out var existingIdEl)
+                    && existingIdEl.ValueKind == JsonValueKind.String)
+                {
+                    var id = NonEmpty(existingIdEl.GetString());
+                    if (id is not null)
+                    {
+                        _credentials.Set(Service, AccRootFolderId, id);
+                        return id;
+                    }
                 }
             }
-        }
 
-        var meta = JsonSerializer.Serialize(new
-        {
-            name = RootFolderName,
-            mimeType = "application/vnd.google-apps.folder",
-            appProperties = new { quillore_root = "1" },
-        });
-        using var createReq = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
-        {
-            Content = new StringContent(meta, Encoding.UTF8, "application/json"),
-        };
-        createReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        using var createResp = await _http.SendAsync(createReq, ct);
-        if (createResp.IsSuccessStatusCode)
-        {
-            using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct));
-            var id = doc.RootElement.GetProperty("id").GetString();
-            if (!string.IsNullOrEmpty(id))
+            var meta = JsonSerializer.Serialize(new
             {
-                _credentials.Set(Service, AccRootFolderId, id);
-                return;
-            }
-        }
+                name = RootFolderName,
+                mimeType = "application/vnd.google-apps.folder",
+                appProperties = new { quillore_root = "1" },
+            });
+            using var createResp = await SendWithAuthRetryAsync(
+                token =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
+                    {
+                        Content = new StringContent(meta, Encoding.UTF8, "application/json"),
+                    };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    return req;
+                },
+                HttpCompletionOption.ResponseContentRead,
+                ct).ConfigureAwait(false);
 
-        _credentials.Delete(Service, AccRootFolderId);
+            if (createResp.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                if (doc.RootElement.TryGetProperty("id", out var createdIdEl)
+                    && createdIdEl.ValueKind == JsonValueKind.String)
+                {
+                    var id = NonEmpty(createdIdEl.GetString());
+                    if (id is not null)
+                    {
+                        _credentials.Set(Service, AccRootFolderId, id);
+                        return id;
+                    }
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            _folderLock.Release();
+        }
     }
 
     private (string clientId, string? clientSecret, string tokenEndpoint, bool isCustom) ResolveOAuth()

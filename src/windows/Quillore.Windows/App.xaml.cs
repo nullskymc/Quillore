@@ -60,6 +60,9 @@ public partial class App : Application
         var services = _services;
         if (services is null || services.IsDisposing) return;
 
+        var route = DeepLinkIngestCoordinator.ClassifyRoute(deepLink);
+        if (route == DeepLinkRouteKind.Ignore) return;
+
         MainWindow? primary;
         lock (_windowsLock)
         {
@@ -70,13 +73,18 @@ public partial class App : Application
 
         primary.DispatcherQueue.TryEnqueue(() =>
         {
-            if (string.Equals(deepLink.Action, "open", StringComparison.Ordinal) && deepLink.NewWindow)
+            switch (route)
             {
-                OpenReaderWindow(deepLink.ToStandaloneReaderQuery());
-                return;
+                case DeepLinkRouteKind.OpenNewWindow:
+                    OpenReaderWindow(deepLink.ToStandaloneReaderQuery());
+                    break;
+                case DeepLinkRouteKind.NativeIngest:
+                    primary.HandleIngestDeepLink(deepLink);
+                    break;
+                case DeepLinkRouteKind.DeliverToWebView:
+                    primary.FocusAndDeliverDeepLink(deepLink);
+                    break;
             }
-
-            primary.FocusAndDeliverDeepLink(deepLink);
         });
     }
 

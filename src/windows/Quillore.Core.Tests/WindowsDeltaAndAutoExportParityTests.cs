@@ -191,6 +191,7 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
         var refreshedItem = AssertSingleUpsertItem(applied, ingestedKey);
         Assert.Equal("Published Delta Paper", refreshedItem.GetProperty("title").GetString());
         Assert.Equal("Nature", refreshedItem.GetProperty("venue").GetString());
+        await _rpc.FlushAutoExportBibAsync();
         Assert.Contains("Published Delta Paper", File.ReadAllText(previewBibPath));
     }
 
@@ -378,37 +379,44 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
             collectionKeys = new[] { colKey },
         });
         var itemKey = created.GetProperty("itemKey").GetString()!;
+        await _rpc.FlushAutoExportBibAsync();
         Assert.Contains("First Live Bib Paper", File.ReadAllText(colBib));
         Assert.Contains("First Live Bib Paper", File.ReadAllText(allBib));
 
         // items.update -> title revision propagates to .bib files, primary RPC succeeds with delta.
         var updated = await CallOkAsync("items.update", new { itemKey, title = "Revised Live Bib Paper", year = 2025 });
         AssertSingleUpsertItem(updated, itemKey);
+        await _rpc.FlushAutoExportBibAsync();
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.DoesNotContain("First Live Bib Paper", File.ReadAllText(colBib));
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(allBib));
 
         // items.organize removing item from collection -> removed from collection .bib, kept in "all" .bib.
         await CallOkAsync("items.organize", new { itemKey, removeCollections = new[] { colKey } });
+        await _rpc.FlushAutoExportBibAsync();
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(allBib));
 
         // items.batchOrganize adding item back -> reappears in collection .bib.
         await CallOkAsync("items.batchOrganize", new { itemKeys = new[] { itemKey }, addCollections = new[] { colKey } });
+        await _rpc.FlushAutoExportBibAsync();
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(colBib));
 
         // items.trash -> disappears from both .bib files.
         await CallOkAsync("items.trash", new { itemKeys = new[] { itemKey } });
+        await _rpc.FlushAutoExportBibAsync();
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(allBib));
 
         // items.restore -> reappears in both .bib files.
         await CallOkAsync("items.restore", new { itemKeys = new[] { itemKey } });
+        await _rpc.FlushAutoExportBibAsync();
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.Contains("Revised Live Bib Paper", File.ReadAllText(allBib));
 
         // items.purge -> permanently removed from both .bib files.
         await CallOkAsync("items.purge", new { itemKeys = new[] { itemKey } });
+        await _rpc.FlushAutoExportBibAsync();
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(colBib));
         Assert.DoesNotContain("Revised Live Bib Paper", File.ReadAllText(allBib));
     }
@@ -457,6 +465,7 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
         }));
 
         Assert.True(envelope.response.ok, $"items.create failed: {envelope.response.error?.message}");
+        await reopenedRpc.FlushAutoExportBibAsync();
         Assert.Equal(originalContent, File.ReadAllText(canaryTxtPath));
         Assert.Equal(originalContent, File.ReadAllText(canaryBibPath));
     }
@@ -572,6 +581,7 @@ public sealed class WindowsDeltaAndAutoExportParityTests : IDisposable
         File.WriteAllText(_userConfigPath, JsonSerializer.Serialize(configPayload));
 
         await CallOkAsync("items.create", new { title = "Tamper Guard Paper", itemType = "journalArticle", year = 2026 });
+        await _rpc.FlushAutoExportBibAsync();
 
         Assert.Contains("Tamper Guard Paper", File.ReadAllText(validBib));
         Assert.Equal("ORIGINAL_TAMPERED", File.ReadAllText(tamperedTxt));
