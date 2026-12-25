@@ -687,6 +687,60 @@ END;";
     }
 
     [Fact]
+    public void DeleteEntity_Items_DeletesLocalFiles_EnqueuesPendingBlobDeletes_AndPreservesFilesOnRollback()
+    {
+        using var db = new VaultDatabase(NewVaultDir("delete-entity-item-cleanup"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Item Cleanup Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+        var attKey = db.ImportLocalPdf(itemKey, CreatePdf(db.VaultRoot, "cleanup.pdf"));
+        var relPath = db.GetAttachmentRelPath(attKey)!;
+        var localPdfPath = db.ResolveSafePath(relPath);
+        Assert.True(File.Exists(localPdfPath));
+
+        lock (db.SyncRoot)
+        {
+            using var upd = db.Connection.CreateCommand();
+            upd.CommandText = "UPDATE attachments SET remote_backend = 'local', remote_object_key = $rk, remote_provider_id = 'prov-1' WHERE zotero_key = $k";
+            upd.Parameters.AddWithValue("$rk", $"library/{itemKey}/cleanup.pdf");
+            upd.Parameters.AddWithValue("$k", attKey);
+            upd.ExecuteNonQuery();
+        }
+
+        db.DeleteEntity("items", "item", itemKey);
+
+        Assert.False(File.Exists(localPdfPath));
+        var pending = db.ListPendingBlobDeletes();
+        var row = Assert.Single(pending);
+        Assert.Equal(attKey, row.AttachmentKey);
+        Assert.Equal("local", row.RemoteBackend);
+        Assert.Equal($"library/{itemKey}/cleanup.pdf", row.RemoteObjectKey);
+        Assert.Equal("prov-1", row.RemoteProviderId);
+
+        // Rollback path must not delete local files when transaction fails before commit.
+        using var rbItemDoc = JsonDocument.Parse("""{"title":"Rollback Local File Paper","kind":"journalArticle"}""");
+        var rbItemKey = GetStringProp(db.CreateItem(rbItemDoc.RootElement), "key");
+        var rbAttKey = db.ImportLocalPdf(rbItemKey, CreatePdf(db.VaultRoot, "rollback.pdf"));
+        var rbLocalPath = db.ResolveSafePath(db.GetAttachmentRelPath(rbAttKey)!);
+        Assert.True(File.Exists(rbLocalPath));
+
+        lock (db.SyncRoot)
+        {
+            using var trg = db.Connection.CreateCommand();
+            trg.CommandText = @"
+CREATE TRIGGER trg_fail_outbox_cleanup
+BEFORE INSERT ON sync_outbox
+BEGIN
+    SELECT RAISE(ABORT, 'injected_outbox_failure');
+END;";
+            trg.ExecuteNonQuery();
+        }
+
+        Assert.Throws<SqliteException>(() => db.DeleteEntity("items", "item", rbItemKey));
+        Assert.True(File.Exists(rbLocalPath));
+    }
+
+    [Fact]
     public void DeleteAttachment_EnqueuesChildAnnotationTombstones_AndRefreshesParentFts()
     {
         using var db = new VaultDatabase(NewVaultDir("delete-attachment"));

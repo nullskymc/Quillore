@@ -263,7 +263,7 @@ internal static class Program
                     return HandleAnnotate(args, json, quiet);
 
                 case "item":
-                    return HandleItem(args, json, quiet);
+                    return await HandleItemAsync(args, json, quiet, credentialStore, blobStoreOverride);
 
                 case "attach":
                     return await HandleAttachAsync(args, json, quiet, credentialStore, blobStoreOverride);
@@ -523,7 +523,12 @@ internal static class Program
         }
     }
 
-    private static int HandleItem(CliArgs args, bool json, bool quiet)
+    private static async Task<int> HandleItemAsync(
+        CliArgs args,
+        bool json,
+        bool quiet,
+        ICredentialStore? credentialStore = null,
+        IBlobStore? blobStoreOverride = null)
     {
         if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore item <create|update|delete>");
         var action = args.Positionals[1].ToLowerInvariant();
@@ -573,7 +578,8 @@ internal static class Program
             {
                 if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore item delete <id>");
                 var itemKey = LibraryCliService.ResolveItemKey(db, args.Positionals[2]);
-                db.DeleteEntity("items", "item", itemKey);
+                db.PurgeItems(new[] { itemKey });
+                await DrainPendingBlobDeletesAsync(db, credentialStore, blobStoreOverride);
                 Emit(json, quiet, new { deleted = itemKey }, $"deleted {itemKey}");
                 return 0;
             }
@@ -611,35 +617,42 @@ internal static class Program
                 if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore attach delete <attachmentKey>");
                 var attKey = args.Positionals[2];
                 db.DeleteAttachment(attKey);
-                var creds = credentialStore ?? new DpapiCredentialStore();
-                using var google = new GoogleDriveClient(creds);
-                using var blobs = new S3BlobClient();
-                if (blobStoreOverride is not null)
-                {
-                    try
-                    {
-                        await AttachmentFileSync.ProcessPendingDeletesAsync(
-                            db,
-                            blobStoreOverride,
-                            dryRun: false,
-                            report: null,
-                            ct: CancellationToken.None);
-                    }
-                    catch
-                    {
-                        // Leave queued in pending_blob_deletes for retry on next sync.
-                    }
-                }
-                else
-                {
-                    await VaultSyncService.TryDrainPendingBlobDeletesAsync(db, creds, google, blobs, CancellationToken.None);
-                }
+                await DrainPendingBlobDeletesAsync(db, credentialStore, blobStoreOverride);
                 Emit(json, quiet, new { deleted = attKey }, $"deleted {attKey}");
                 return 0;
             }
             default:
                 throw new CliErrorException(2, $"Unknown attach action: {action}");
         }
+    }
+
+    private static async Task DrainPendingBlobDeletesAsync(
+        VaultDatabase db,
+        ICredentialStore? credentialStore,
+        IBlobStore? blobStoreOverride)
+    {
+        if (blobStoreOverride is not null)
+        {
+            try
+            {
+                await AttachmentFileSync.ProcessPendingDeletesAsync(
+                    db,
+                    blobStoreOverride,
+                    dryRun: false,
+                    report: null,
+                    ct: CancellationToken.None);
+            }
+            catch
+            {
+                // Leave queued in pending_blob_deletes for retry on next sync.
+            }
+            return;
+        }
+
+        var creds = credentialStore ?? new DpapiCredentialStore();
+        using var google = new GoogleDriveClient(creds);
+        using var blobs = new S3BlobClient();
+        await VaultSyncService.TryDrainPendingBlobDeletesAsync(db, creds, google, blobs, CancellationToken.None);
     }
 
     private static int HandleCollection(CliArgs args, bool json, bool quiet)
