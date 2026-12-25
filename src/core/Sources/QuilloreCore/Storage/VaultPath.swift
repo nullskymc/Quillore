@@ -256,6 +256,9 @@ public enum VaultPath {
         if path.isEmpty {
             throw VaultLayoutError.emptyRelativePath
         }
+        if path.utf8.contains(0) {
+            throw VaultLayoutError.pathEscapesVault(path)
+        }
         if path.hasPrefix("/") || path.hasPrefix("~") || path.contains("://") {
             throw VaultLayoutError.absolutePathForbidden(path)
         }

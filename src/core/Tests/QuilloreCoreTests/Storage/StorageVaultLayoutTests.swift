@@ -262,6 +262,177 @@ final class StorageVaultLayoutTests: XCTestCase {
         XCTAssertNoStagingDirectories(in: root)
     }
 
+    func testValidateVaultRelativePathRejectsNulBytes() throws {
+        let root = try makeRoot()
+        let layout = VaultLayout(root: root)
+        try layout.prepare()
+
+        XCTAssertThrowsError(try VaultPath.validateVaultRelativePath("library/paper\0.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("library/paper\0.pdf"))
+        }
+        XCTAssertThrowsError(try layout.url(relativePath: "library/paper\0.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("library/paper\0.pdf"))
+        }
+    }
+
+    func testURLRejectsSymlinksUnderLibrary() throws {
+        let root = try makeRoot()
+        let outside = try makeRoot()
+        let layout = VaultLayout(root: root)
+        try layout.prepare()
+
+        let outsideSecret = outside.appendingPathComponent("secret.txt")
+        try Data("secret".utf8).write(to: outsideSecret)
+
+        let folder = try layout.createItemFolder(
+            year: 2021,
+            firstAuthorLastName: "Wang",
+            title: "Tent",
+            zoteroKey: "8WZPBSM7"
+        )
+        let folderURL = try layout.url(relativePath: folder)
+        let normalFile = folderURL.appendingPathComponent("paper.pdf")
+        try Data("paper".utf8).write(to: normalFile)
+
+        // Normal existing and non-existent paths under library/ remain allowed.
+        XCTAssertEqual(
+            try layout.url(relativePath: "\(folder)/paper.pdf").standardizedFileURL,
+            normalFile.standardizedFileURL
+        )
+        XCTAssertEqual(
+            try layout.url(relativePath: "\(folder)/future.pdf").standardizedFileURL,
+            folderURL.appendingPathComponent("future.pdf").standardizedFileURL
+        )
+
+        // Existing file symlink pointing outside the vault is rejected.
+        let escapedFileLink = folderURL.appendingPathComponent("escape.pdf")
+        try FileManager.default.createSymbolicLink(
+            atPath: escapedFileLink.storagePath,
+            withDestinationPath: outsideSecret.storagePath
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "\(folder)/escape.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("\(folder)/escape.pdf"))
+        }
+
+        // Internal symlink inside library/ is also rejected.
+        let internalLink = folderURL.appendingPathComponent("alias.pdf")
+        try FileManager.default.createSymbolicLink(
+            atPath: internalLink.storagePath,
+            withDestinationPath: "paper.pdf"
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "\(folder)/alias.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("\(folder)/alias.pdf"))
+        }
+
+        // Broken symlink inside library/ pointing outside the vault is rejected.
+        let brokenLink = folderURL.appendingPathComponent("broken.pdf")
+        try FileManager.default.createSymbolicLink(
+            atPath: brokenLink.storagePath,
+            withDestinationPath: outside.appendingPathComponent("nonexistent.txt").storagePath
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "\(folder)/broken.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("\(folder)/broken.pdf"))
+        }
+
+        // Non-existent child under a symlinked directory inside library/ is rejected.
+        let symlinkedDir = layout.libraryDirectoryURL.appendingPathComponent("escaped_dir")
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkedDir.storagePath,
+            withDestinationPath: outside.storagePath
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "library/escaped_dir/new-file.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("library/escaped_dir/new-file.pdf"))
+        }
+
+        // Multi-hop symlink chain inside library/ pointing outside the vault is rejected.
+        let hop2 = layout.libraryDirectoryURL.appendingPathComponent("hop2")
+        let hop1 = layout.libraryDirectoryURL.appendingPathComponent("hop1")
+        try FileManager.default.createSymbolicLink(
+            atPath: hop2.storagePath,
+            withDestinationPath: outside.storagePath
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: hop1.storagePath,
+            withDestinationPath: "hop2"
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "library/hop1/secret.txt")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("library/hop1/secret.txt"))
+        }
+    }
+
+    func testURLAllowsSymlinkedVaultRootAndConfinedCollectionSymlinks() throws {
+        let realRoot = try makeRoot()
+        let aliasParent = try makeRoot()
+        let outside = try makeRoot()
+
+        let outsideSecret = outside.appendingPathComponent("secret.txt")
+        try Data("keep-me".utf8).write(to: outsideSecret)
+
+        let symlinkedRoot = aliasParent.appendingPathComponent("vault-link")
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkedRoot.storagePath,
+            withDestinationPath: realRoot.storagePath
+        )
+
+        let layout = VaultLayout(root: symlinkedRoot)
+        try layout.prepare()
+
+        let folder = try layout.createItemFolder(
+            year: 2021,
+            firstAuthorLastName: "Wang",
+            title: "Tent",
+            zoteroKey: "8WZPBSM7"
+        )
+        let paperRelative = "\(folder)/paper.pdf"
+        let paperURL = try layout.url(relativePath: paperRelative)
+        try Data("paper".utf8).write(to: paperURL)
+
+        try layout.reprojectCollections([
+            CollectionProjectionLink(
+                collectionNames: ["Vision"],
+                linkFileName: "2021_Wang_Tent [8WZPBSM7].pdf",
+                targetRelativePath: paperRelative
+            ),
+        ])
+
+        let validLinkRelative = "collections/Vision/2021_Wang_Tent [8WZPBSM7].pdf"
+        let resolvedLinkURL = try layout.url(relativePath: validLinkRelative)
+        try assertSymlink(at: resolvedLinkURL, resolvesToSameInodeAs: paperURL, byteCount: 5)
+
+        // A rogue escaping symlink under collections/ is rejected by url(relativePath:)
+        // but safely removed (without deleting its external target) during reconciliation.
+        let rogueDir = layout.collectionsDirectoryURL.appendingPathComponent("Rogue", isDirectory: true)
+        try FileManager.default.createDirectory(at: rogueDir, withIntermediateDirectories: true)
+        let rogueLink = rogueDir.appendingPathComponent("escape.pdf")
+        try FileManager.default.createSymbolicLink(
+            atPath: rogueLink.storagePath,
+            withDestinationPath: outsideSecret.storagePath
+        )
+        XCTAssertThrowsError(try layout.url(relativePath: "collections/Rogue/escape.pdf")) { error in
+            XCTAssertEqual(error as? VaultLayoutError, .pathEscapesVault("collections/Rogue/escape.pdf"))
+        }
+
+        // Reprojecting with an escaping desired target fails without mutating disk.
+        XCTAssertThrowsError(
+            try layout.reconcileCollectionSymlinks(desired: [
+                validLinkRelative: "../../\(paperRelative)",
+                "collections/Bad/escape.pdf": "../../../../outside/secret.txt",
+            ])
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resolvedLinkURL.storagePath))
+
+        // Valid reprojection removes the rogue symlink while leaving the external target intact.
+        try layout.reprojectCollections([
+            CollectionProjectionLink(
+                collectionNames: ["Vision"],
+                linkFileName: "2021_Wang_Tent [8WZPBSM7].pdf",
+                targetRelativePath: paperRelative
+            ),
+        ])
+        XCTAssertEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: rogueLink.storagePath), nil)
+        XCTAssertEqual(try Data(contentsOf: outsideSecret), Data("keep-me".utf8))
+    }
+
     private func makeRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuilloreStorage-\(UUID().uuidString)", isDirectory: true)
