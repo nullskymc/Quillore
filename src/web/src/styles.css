@@ -111,28 +111,6 @@ a { color: inherit; text-decoration: none; }
   min-height: var(--target-min);
 }
 
-/* Shared accessible control boundaries (WCAG 2.2 SC 1.4.11) */
-.control-field,
-.control-search,
-.control-button {
-  border: 1px solid transparent;
-  background: var(--control-surface);
-  background-clip: padding-box;
-  box-shadow: inset 0 0 0 1px var(--control-border);
-}
-.control-search:focus-within {
-  background: var(--raised);
-  box-shadow: 0 0 0 2px var(--reader), 0 0 0 3.5px var(--focus-ring);
-}
-.control-button:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--text);
-}
-.control-field:disabled,
-.control-button:disabled {
-  opacity: 0.55;
-}
-
 kbd {
   display: inline-grid;
   place-items: center;
@@ -3467,6 +3445,7 @@ a.wiki-link:hover {
   max-height: 84vh;
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--surface-border);
 }
 .conflicts-title-row {
   display: flex;
@@ -3968,9 +3947,6 @@ html[data-titlebar-overlay="true"] {
 }
 
 @media (forced-colors: active) {
-  .control-field,
-  .control-search,
-  .control-button,
   .modal-input,
   .modal-select,
   .modal-textarea,
@@ -3993,10 +3969,13 @@ html[data-titlebar-overlay="true"] {
   .tag-popover,
   .ctx-menu,
   .ingest-drawer,
-  .wiki-hover-card,
-  .modal,
-  .palette {
+  .wiki-hover-card {
     border: 1px solid CanvasText;
+  }
+
+  .desk-inspector.is-drawer,
+  .companion-pane.is-drawer {
+    border-left: 1px solid CanvasText;
   }
 
   .studio-topbar,
@@ -4013,7 +3992,8 @@ html[data-titlebar-overlay="true"] {
   .rt-Button[aria-pressed="true"],
   .desk-scope-btn.active,
   .nav-line.active,
-  .row.selected {
+  .nav-row.selected,
+  .paper-row.selected {
     border: 1px solid Highlight;
   }
 
