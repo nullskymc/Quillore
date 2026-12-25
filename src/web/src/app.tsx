@@ -28,13 +28,14 @@ import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
 import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
+import { SlideOverDrawer } from "./components/SlideOverDrawer"
 import { TopicDesk } from "./components/TopicDesk"
 import { anyEditModalOpen, dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { scrollDeskToKey } from "./lib/desk-navigation"
 import { getPdfController, invokePdfController } from "./lib/pdfController"
-import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, useNarrowViewport } from "./lib/viewport"
+import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, isNarrowViewportWidth, useNarrowViewport } from "./lib/viewport"
 import { resolveNextKeyboardKey } from "./lib/virtual-list"
 import { libraryPhase, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
@@ -66,16 +67,20 @@ import {
   setDeskDrawerMode,
   setDeskView,
   setOutlineSidebarOpen,
+  setSidebarDrawerMode,
+  setSidebarDrawerOpen,
   setSidebarWidth,
   settingsOpen,
   SIDEBAR_WIDTH_DEFAULT,
   SIDEBAR_WIDTH_MIN,
+  sidebarDrawerOpen,
   sidebarWidth,
   standaloneMode,
   studioItemKey,
   studioPdfState,
   toggleCompanionPane,
   toggleDeskInspector,
+  toggleSidebar,
   visibleSelectedItemKeys,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
@@ -181,7 +186,7 @@ function triggerShortcutKey(key: string): boolean {
     return true
   }
   if (key === "\\") {
-    focusMode.value = !focusMode.value
+    toggleSidebar()
     return true
   }
   if (key === "i") {
@@ -484,10 +489,15 @@ export function App() {
   const [readerImportAttempt, setReaderImportAttempt] = useState(0)
 
   useEffect(() => {
+    setSidebarDrawerMode(isNarrowViewport)
+  }, [isNarrowViewport])
+
+  useEffect(() => {
     const syncViewport = () => {
       const next = Math.round(appRef.current?.getBoundingClientRect().width || window.innerWidth)
       setViewportWidth(next)
       setDeskDrawerMode(isDeskDrawerViewport(next))
+      setSidebarDrawerMode(isNarrowViewportWidth(next))
     }
     syncViewport()
     window.addEventListener("resize", syncViewport)
@@ -581,7 +591,7 @@ export function App() {
     const appClass = [
       "app",
       "browse",
-      focusMode.value ? "focus" : "",
+      !isNarrowViewport && focusMode.value ? "focus" : "",
     ]
       .filter(Boolean)
       .join(" ")
@@ -595,7 +605,19 @@ export function App() {
     shell = (
       <>
         <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
-          <Collections />
+          {isNarrowViewport ? (
+            <SlideOverDrawer
+              open={sidebarDrawerOpen.value}
+              onClose={() => setSidebarDrawerOpen(false)}
+              backdropClassName="sidebar-drawer-backdrop"
+              panelClassName="sidebar-drawer-panel"
+              ariaLabel={t("collections")}
+            >
+              <Collections inDrawer onCloseDrawer={() => setSidebarDrawerOpen(false)} />
+            </SlideOverDrawer>
+          ) : (
+            <Collections />
+          )}
           <PaneErrorBoundary paneName="TopicDesk">
             <TopicDesk />
           </PaneErrorBoundary>

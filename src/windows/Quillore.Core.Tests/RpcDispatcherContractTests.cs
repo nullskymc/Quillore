@@ -703,6 +703,134 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     }
 
     [Fact]
+    public async Task SyncResolveConflict_RejectsMalformedTraversalSiblingAndAdsIds_WithInvalidFormat()
+    {
+        var itemA = (await CallOkAsync("items.create", new { title = "RPC Conflict Target A" })).GetProperty("itemKey").GetString()!;
+        var itemB = (await CallOkAsync("items.create", new { title = "RPC Conflict Sibling B" })).GetProperty("itemKey").GetString()!;
+        await CallOkAsync("notes.save", new { itemKey = itemA, markdown = "# Untouched Note\nKeep me" });
+
+        string folderA;
+        string folderB;
+        string pdfA;
+        string pdfB;
+        string nestedConflict;
+        using (var lease = _vault.AcquireLease())
+        {
+            folderA = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemA)!);
+            folderB = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemB)!);
+            Directory.CreateDirectory(folderA);
+            Directory.CreateDirectory(folderB);
+            pdfA = Path.Combine(folderA, "paper.pdf");
+            pdfB = Path.Combine(folderB, "paper.pdf");
+            var subDir = Path.Combine(folderA, "sub");
+            Directory.CreateDirectory(subDir);
+            nestedConflict = Path.Combine(subDir, "notes.conflict-1.md");
+
+            File.WriteAllText(pdfA, "RPC-PDF-A");
+            File.WriteAllText(pdfB, "RPC-PDF-B");
+            File.WriteAllText(nestedConflict, "RPC-NESTED");
+        }
+
+        var folderBName = Path.GetFileName(folderB);
+        var malformedIds = new[]
+        {
+            $"note:{itemA}:../{folderBName}/paper.pdf",
+            $"note:{itemA}:paper.pdf",
+            $"note:{itemA}:notes.conflict-1.md:ads",
+            $"note:{itemA}:sub/notes.conflict-1.md",
+            $"note:{itemA}:notes.conflict-.md",
+        };
+
+        foreach (var badId in malformedIds)
+        {
+            var reply = await CallRawAsync(JsonSerializer.Serialize(new
+            {
+                id = "bad-conflict",
+                method = "sync.resolveConflict",
+                @params = new { id = badId, strategy = "keepRemote" },
+            }));
+            Assert.False(reply.response.ok, $"Expected invalidFormat error for conflict id '{badId}'");
+            Assert.Equal("invalidFormat", reply.response.error?.category);
+        }
+
+        Assert.Equal("RPC-PDF-A", File.ReadAllText(pdfA));
+        Assert.Equal("RPC-PDF-B", File.ReadAllText(pdfB));
+        Assert.Equal("RPC-NESTED", File.ReadAllText(nestedConflict));
+
+        var snap = await CallOkAsync("library.snapshot");
+        var itemEl = snap.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("key").GetString() == itemA);
+        var notes = itemEl.GetProperty("notes").EnumerateArray().ToList();
+        Assert.Single(notes);
+        Assert.Equal("Untouched Note", notes[0].GetProperty("title").GetString());
+
+        using (var lease = _vault.AcquireLease())
+        using (var conn = lease.Db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemA);
+            Assert.Equal("# Untouched Note\nKeep me", cmd.ExecuteScalar() as string);
+        }
+    }
+
+    [Fact]
+    public async Task SyncResolveConflict_ValidAndEmptyFilenameIds_SucceedAndPreserveSiblingFiles()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "RPC Valid Conflict Paper" })).GetProperty("itemKey").GetString()!;
+        await CallOkAsync("notes.save", new { itemKey, markdown = "# Local Note" });
+
+        string folderPath;
+        string siblingPdf;
+        string conflictLocal;
+        string conflictRemote;
+        string conflictMerge;
+        using (var lease = _vault.AcquireLease())
+        {
+            folderPath = lease.Db.ResolveSafePath(lease.Db.GetItemFolderRelPath(itemKey)!);
+            Directory.CreateDirectory(folderPath);
+            siblingPdf = Path.Combine(folderPath, "paper.pdf");
+            conflictLocal = Path.Combine(folderPath, "notes.conflict-20260101.md");
+            conflictRemote = Path.Combine(folderPath, "notes.conflict-20260102.md");
+            conflictMerge = Path.Combine(folderPath, "notes.conflict-20260103.md");
+
+            File.WriteAllText(siblingPdf, "PRESERVED-PDF");
+            File.WriteAllText(conflictLocal, "<!-- quillore-conflict: remote -->\nRemote 1");
+            File.WriteAllText(conflictRemote, "<!-- quillore-conflict: remote -->\n# Remote Applied");
+            File.WriteAllText(conflictMerge, "<!-- quillore-conflict: remote -->\nRemote 3");
+        }
+
+        await CallOkAsync("sync.resolveConflict", new { id = $"note:{itemKey}:notes.conflict-20260101.md", strategy = "keepLocal" });
+        Assert.False(File.Exists(conflictLocal));
+        Assert.True(File.Exists(conflictRemote));
+        Assert.True(File.Exists(siblingPdf));
+
+        await CallOkAsync("sync.resolveConflict", new { id = $"note:{itemKey}:notes.conflict-20260102.md", strategy = "keepRemote" });
+        Assert.False(File.Exists(conflictRemote));
+        Assert.True(File.Exists(conflictMerge));
+        Assert.True(File.Exists(siblingPdf));
+
+        await CallOkAsync("sync.resolveConflict", new
+        {
+            id = $"note:{itemKey}:notes.conflict-20260103.md",
+            strategy = "merged",
+            mergedContent = "# Merged Over RPC",
+        });
+        Assert.False(File.Exists(conflictMerge));
+        Assert.True(File.Exists(siblingPdf));
+
+        // Empty filename conflict ID cleans up conflict files in the item folder while preserving sibling PDFs.
+        var flagOnlyConflict = Path.Combine(folderPath, "notes.conflict-20260104.md");
+        File.WriteAllText(flagOnlyConflict, "Flag-only leftover");
+        await CallOkAsync("sync.resolveConflict", new
+        {
+            id = $"note:{itemKey}:",
+            strategy = "keepLocal",
+        });
+        Assert.False(File.Exists(flagOnlyConflict));
+        Assert.True(File.Exists(siblingPdf));
+    }
+
+    [Fact]
     public async Task SyncRunNow_SerializesConcurrentCallsPerVaultAndReportsLiveStatusAndPendingCount()
     {
         var vaultDir = Path.Combine(_tempRoot, "sync-lock-vault");

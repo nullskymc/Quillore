@@ -81,10 +81,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-outline-item:hover {
   background: var(--hover);
   color: var(--text);
+}
+.notion-outline-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 .notion-outline-item.level-1 {
   font-weight: 600;
@@ -132,11 +136,14 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
-  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-workspace .nt-btn:hover {
   background: var(--hover);
   color: var(--text);
+}
+.notion-workspace .nt-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .notion-workspace .nt-btn.nt-bold {
   font-weight: 750;
@@ -226,11 +233,8 @@
 }
 
 /* Slash & Wiki Popover */
-.notion-workspace .notion-popover {
-  position: absolute;
-  left: 20px;
-  right: 20px;
-  bottom: 12px;
+.notion-popover {
+  width: min(340px, calc(100vw - 24px));
   max-width: 340px;
   max-height: 260px;
   z-index: var(--z-popover);
@@ -256,14 +260,14 @@
   font-family: var(--mono);
   font-size: 10px;
 }
-.notion-workspace .notion-popover-list {
+.notion-popover-list {
   overflow-y: auto;
   padding: 4px;
   display: flex;
   flex-direction: column;
   gap: 1px;
 }
-.notion-workspace .notion-popover-item {
+.notion-popover-item {
   width: 100%;
   display: flex;
   align-items: center;
@@ -271,12 +275,16 @@
   padding: 6px 8px;
   border-radius: var(--radius-2);
   text-align: left;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
-.notion-workspace .notion-popover-item.active,
-.notion-workspace .notion-popover-item:hover {
+.notion-popover-item.active,
+.notion-popover-item:hover {
   background: var(--selected-row);
 }
-.notion-workspace .notion-popover-badge {
+.notion-popover-item:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.notion-popover-badge {
   flex: none;
   min-width: 28px;
   height: 24px;
@@ -290,19 +298,19 @@
   display: inline-grid;
   place-items: center;
 }
-.notion-workspace .notion-popover-item.active .notion-popover-badge {
+.notion-popover-item.active .notion-popover-badge {
   background: var(--accent);
   color: var(--on-accent);
   box-shadow: none;
 }
-.notion-workspace .notion-popover-copy {
+.notion-popover-copy {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
 }
-.notion-workspace .notion-popover-title {
+.notion-popover-title {
   font-size: 12.5px;
   font-weight: 550;
   color: var(--text);
@@ -310,14 +318,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.notion-workspace .notion-popover-desc {
+.notion-popover-desc {
   font-size: 11px;
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.notion-workspace .notion-popover-empty {
+.notion-popover-empty {
   padding: 14px 10px;
   text-align: center;
   font-size: 12px;
@@ -427,10 +435,14 @@
   border-radius: var(--radius-1);
   font-size: 11px;
   color: var(--text-2);
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-workspace .notion-copy-btn:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+.notion-workspace .notion-copy-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .notion-workspace .notion-copy-btn.copied {
   color: var(--ok);
@@ -496,7 +508,7 @@
 
 @media (forced-colors: active) {
   .notion-outline-popover,
-  .notion-workspace .notion-popover {
+  .notion-popover {
     border: 1px solid CanvasText;
   }
   .notion-popover-head {
@@ -514,8 +526,8 @@
     border: 1px solid ButtonText;
   }
   .notion-outline-item:hover,
-  .notion-workspace .notion-popover-item.active,
-  .notion-workspace .notion-popover-item:hover,
+  .notion-popover-item.active,
+  .notion-popover-item:hover,
   .notion-workspace .notes-pill.active,
   .notion-workspace .nt-btn.nt-page-btn {
     border: 1px solid Highlight;
@@ -526,6 +538,15 @@
   .notion-workspace .notion-copy-btn:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notion-outline-item:active:not(:disabled),
+  .notion-workspace .nt-btn:active:not(:disabled),
+  .notion-popover-item:active:not(:disabled),
+  .notion-workspace .notion-copy-btn:active:not(:disabled) {
+    transform: none;
   }
 }
 

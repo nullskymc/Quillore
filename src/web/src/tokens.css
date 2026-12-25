@@ -92,10 +92,12 @@
   --ease-exit-snappy: cubic-bezier(0.65, 0, 0.4, 1);
   --ease-move: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-spring-snappy: linear(0, 0.086, 0.289, 0.525, 0.729, 0.878, 0.969, 1.012, 1.023, 1.018, 1.008, 1.001, 0.998, 0.998, 0.999, 1, 1);
+  --ease-linear: linear;
   --dur-fast: 120ms;
   --dur-basic: 160ms;
   --dur-moderate: 220ms;
-  --dur-relaxed: 280ms;
+  --dur-spin: 900ms;
+  --dur-ambient: 1100ms;
 
   /* Layout & spacing */
   --bar-h: 52px;
@@ -230,7 +232,6 @@
     --dur-fast: 0.01ms;
     --dur-basic: 0.01ms;
     --dur-moderate: 0.01ms;
-    --dur-relaxed: 0.01ms;
   }
 
   *,
@@ -240,5 +241,11 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+@keyframes quillore-spin {
+  to {
+    transform: rotate(360deg);
   }
 }

@@ -202,6 +202,15 @@ test("tokens.css defines required semantic tokens and main.tsx imports it before
     "--z-popover",
     "--z-menu",
     "--z-submenu",
+    "--ease-enter-snappy",
+    "--ease-move",
+    "--ease-spring-snappy",
+    "--ease-linear",
+    "--dur-fast",
+    "--dur-basic",
+    "--dur-moderate",
+    "--dur-spin",
+    "--dur-ambient",
   ]
   for (const token of requiredTokens) {
     assert.match(tokensCss, new RegExp(`${token}\\s*:`), `tokens.css must define ${token}`)
@@ -489,4 +498,138 @@ test("TSX components do not use static inline style={{...}} overrides", () => {
   }
 
   assert.deepEqual(violations, [], `Found static inline style objects:\n${violations.join("\n")}`)
+})
+
+function extractKeyframesBlocks(source: string): Array<{ name: string; body: string; index: number }> {
+  const results: Array<{ name: string; body: string; index: number }> = []
+  const marker = /@keyframes\s+([a-zA-Z0-9_-]+)\s*\{/g
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(source)) !== null) {
+    const openBraceIdx = match.index + match[0].length - 1
+    let depth = 1
+    let i = openBraceIdx + 1
+    while (i < source.length && depth > 0) {
+      const ch = source[i]
+      if (ch === "{") depth += 1
+      else if (ch === "}") depth -= 1
+      i += 1
+    }
+    if (depth === 0) {
+      results.push({
+        name: match[1],
+        body: source.slice(openBraceIdx + 1, i - 1),
+        index: match.index,
+      })
+    }
+  }
+  return results
+}
+
+test("all motion tokens defined in tokens.css are referenced across web stylesheets", () => {
+  const tokensClean = stripCssComments(fs.readFileSync(TOKENS_CSS_PATH, "utf8"))
+  const motionTokens = new Set<string>()
+  for (const match of tokensClean.matchAll(/(--(?:dur|ease)-[a-zA-Z0-9_-]+)\s*:/g)) {
+    motionTokens.add(match[1])
+  }
+  assert.ok(motionTokens.size > 0, "tokens.css must define --dur-* and --ease-* motion tokens")
+
+  const cssFiles = walkFiles(WEB_SRC_DIR, ".css")
+  const referenced = new Set<string>()
+  for (const file of cssFiles) {
+    if (file === TOKENS_CSS_PATH) continue
+    const clean = stripCssComments(fs.readFileSync(file, "utf8"))
+    for (const match of clean.matchAll(/var\(\s*(--(?:dur|ease)-[a-zA-Z0-9_-]+)/g)) {
+      referenced.add(match[1])
+    }
+  }
+
+  const unused = [...motionTokens].filter((token) => !referenced.has(token)).sort()
+  assert.deepEqual(
+    unused,
+    [],
+    `Found unused motion tokens in src/web/src/tokens.css:\n${unused.join("\n")}`,
+  )
+})
+
+test("all transition and animation declarations outside tokens.css use --dur-* and --ease-* tokens without hardcoded durations", () => {
+  const cssFiles = walkFiles(WEB_SRC_DIR, ".css")
+  const violations: string[] = []
+  const rawDurationPattern = /(?:^|[\s,(])(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)\b/i
+  const durTokenPattern = /\bvar\(\s*--dur-[a-zA-Z0-9_-]+\s*\)/
+  const easeTokenPattern = /\bvar\(\s*--ease-[a-zA-Z0-9_-]+\s*\)/
+  const keywordOnly = /^(?:none|inherit|initial|unset)$/i
+
+  for (const file of cssFiles) {
+    if (file === TOKENS_CSS_PATH) continue
+    const rel = path.relative(WEB_SRC_DIR, file)
+    const clean = stripCssComments(fs.readFileSync(file, "utf8"))
+    const declRe =
+      /(?:^|[;{\s])(transition|transition-duration|transition-timing-function|animation|animation-duration|animation-timing-function)\s*:\s*([^;{}]+)/g
+    for (const match of clean.matchAll(declRe)) {
+      const prop = match[1]
+      const rawValue = match[2].trim()
+      const normalized = rawValue.replace(/\s+/g, " ")
+      if (keywordOnly.test(normalized)) continue
+      const line = lineNumberAt(clean, match.index ?? 0)
+
+      if (prop === "transition" || prop === "animation") {
+        if (rawDurationPattern.test(normalized)) {
+          violations.push(
+            `${rel}:${line} hardcodes duration in ${prop}: ${normalized} — use var(--dur-*) from src/web/src/tokens.css`,
+          )
+          continue
+        }
+        const layers = splitCssTopLevelComma(normalized)
+        for (const layer of layers) {
+          if (keywordOnly.test(layer.trim())) continue
+          if (!durTokenPattern.test(layer) || !easeTokenPattern.test(layer)) {
+            violations.push(
+              `${rel}:${line} ${prop} layer "${layer}" must reference both var(--dur-*) and var(--ease-*) from src/web/src/tokens.css`,
+            )
+          }
+        }
+      } else if (prop === "transition-duration" || prop === "animation-duration") {
+        if (normalized === "0") continue
+        if (rawDurationPattern.test(normalized) || !durTokenPattern.test(normalized)) {
+          violations.push(
+            `${rel}:${line} uses untokenized ${prop}: ${normalized} — use var(--dur-*) from src/web/src/tokens.css`,
+          )
+        }
+      } else if (prop === "transition-timing-function" || prop === "animation-timing-function") {
+        if (!easeTokenPattern.test(normalized)) {
+          violations.push(
+            `${rel}:${line} uses untokenized ${prop}: ${normalized} — use var(--ease-*) from src/web/src/tokens.css`,
+          )
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found hardcoded or untokenized CSS motion declarations:\n${violations.join("\n")}`,
+  )
+})
+
+test("only one shared 360-degree spin @keyframes definition exists across web stylesheets", () => {
+  const cssFiles = walkFiles(WEB_SRC_DIR, ".css")
+  const spinKeyframes: string[] = []
+  const spinRotationPattern = /rotate\(\s*-?(?:360deg|1turn)\s*\)/i
+
+  for (const file of cssFiles) {
+    const rel = path.relative(WEB_SRC_DIR, file)
+    const clean = stripCssComments(fs.readFileSync(file, "utf8"))
+    for (const block of extractKeyframesBlocks(clean)) {
+      if (spinRotationPattern.test(block.body)) {
+        spinKeyframes.push(`${rel}:${lineNumberAt(clean, block.index)} @keyframes ${block.name}`)
+      }
+    }
+  }
+
+  assert.equal(
+    spinKeyframes.length,
+    1,
+    `Expected exactly 1 shared 360-degree spin @keyframes definition, found ${spinKeyframes.length}:\n${spinKeyframes.join("\n")}`,
+  )
 })

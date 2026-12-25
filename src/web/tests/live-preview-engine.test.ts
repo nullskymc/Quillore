@@ -7,7 +7,7 @@ if (typeof globalThis.window === "undefined") {
   ;(globalThis as unknown as { window: Record<string, unknown> }).window = {}
 }
 
-const { LivePreviewEngine } = await import("../src/markdown/live-preview-engine.ts")
+const { LiveEditorController, LivePreviewEngine } = await import("../src/markdown/live-preview-engine.ts")
 const {
   CheckboxWidget,
   HrWidget,
@@ -580,3 +580,47 @@ test("table creation, extension, breakage, multi-cursor edits, and full replace 
   }).state
   assertMatchesFullBuild(engine, field, state, "full document replacement")
 })
+
+test("LiveEditorController.getCoordsAtPos reads active caret or explicit clamped pos and handles null", () => {
+  const requested: number[] = []
+  const state = EditorState.create({
+    doc: "Hello /world",
+    selection: { anchor: 7 },
+  })
+  let coordsResult: { left: number; top: number; right: number; bottom: number } | null = {
+    left: 142,
+    top: 210,
+    right: 144,
+    bottom: 228,
+  }
+  const mockView = {
+    state,
+    coordsAtPos(pos: number) {
+      requested.push(pos)
+      return coordsResult
+    },
+  } as unknown as EditorView
+
+  const ctrl = new LiveEditorController(mockView)
+
+  // Default pos uses current caret head (7)
+  assert.deepEqual(ctrl.getCoordsAtPos(), {
+    left: 142,
+    top: 210,
+    right: 144,
+    bottom: 228,
+    width: 2,
+    height: 18,
+  })
+  assert.deepEqual(requested, [7])
+
+  // Explicit pos is clamped to [0, doc.length]
+  ctrl.getCoordsAtPos(-5)
+  ctrl.getCoordsAtPos(999)
+  assert.deepEqual(requested, [7, 0, state.doc.length])
+
+  // Null coords from CodeMirror propagates as null
+  coordsResult = null
+  assert.equal(ctrl.getCoordsAtPos(6), null)
+})
+

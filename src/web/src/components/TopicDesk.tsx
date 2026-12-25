@@ -8,7 +8,7 @@ import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { formatShortcut } from "../lib/platform"
-import { collectionName, includeSubcollections, isVirtualCollection, itemsFor, sortLibraryItems, splitPaperTitle } from "../library"
+import { collectionName, getCollator, includeSubcollections, isVirtualCollection, itemsFor, matchesDeskFilter, sortLibraryItems } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
 import { collectionsSignal, itemsSignal, libraryError, libraryPhase } from "../library-data"
 import { refreshLibrary } from "../load-library"
@@ -39,7 +39,9 @@ import {
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
+  setSidebarDrawerOpen,
   setSortBy,
+  sidebarDrawerOpen,
   sortBy,
   sortDir,
   toggleDeskInspector,
@@ -97,17 +99,7 @@ function filterDeskItems(items: LibraryItem[]): LibraryItem[] {
   const needle = deskFilterText.value.trim().toLowerCase()
   if (!needle) return scoped
 
-  return scoped.filter((item) => {
-    const parts = splitPaperTitle(item.title)
-    return (
-      (parts.shortName?.toLowerCase().includes(needle) ?? false) ||
-      item.title.toLowerCase().includes(needle) ||
-      item.authors.some((a) => a.toLowerCase().includes(needle)) ||
-      item.venue.toLowerCase().includes(needle) ||
-      item.tags.some((tag) => tag.toLowerCase().includes(needle)) ||
-      item.abstract.toLowerCase().includes(needle)
-    )
-  })
+  return scoped.filter((item) => matchesDeskFilter(item, needle))
 }
 
 function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
@@ -147,9 +139,9 @@ function groupDeskItems(items: LibraryItem[], mode: GroupByMode): DeskGroup[] {
       byTag.set(tag, list)
     }
   }
-  const loc = intlLocale()
+  const locCollator = getCollator(intlLocale())
   const groups: DeskGroup[] = [...byTag.entries()]
-    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], loc))
+    .sort((a, b) => b[1].length - a[1].length || locCollator.compare(a[0], b[0]))
     .map(([tag, groupItems]) => ({ id: `tag-${tag}`, label: `# ${tag}`, items: groupItems }))
   if (untagged.length > 0) {
     groups.push({ id: "tag-none", label: t("groupUntagged"), items: untagged })
@@ -249,6 +241,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
+  const scrollTopRafRef = useRef<number | null>(null)
+  const pendingScrollTopRef = useRef(0)
   const workspaceRef = useRef<HTMLDivElement>(null)
   const searchSeqRef = useRef(0)
 
@@ -424,10 +418,27 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     })
   }, [])
 
+  useEffect(
+    () => () => {
+      if (scrollTopRafRef.current !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(scrollTopRafRef.current)
+        } else if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollTopRafRef.current)
+        } else {
+          window.clearTimeout(scrollTopRafRef.current)
+        }
+        scrollTopRafRef.current = null
+      }
+    },
+    [],
+  )
+
   useLayoutEffect(() => {
     const el = scrollRef.current
-    if (el && browseScrollTop.value > 0) {
-      el.scrollTop = browseScrollTop.value
+    const savedScrollTop = browseScrollTop.peek()
+    if (el && savedScrollTop > 0) {
+      el.scrollTop = savedScrollTop
     }
   }, [])
 
@@ -578,7 +589,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     )
   }
 
-  const sidebarCollapsed = focusMode.value
+  const sidebarCollapsed = focusMode.value || isNarrowViewport
+  const sidebarDrawerVisible = isNarrowViewport && sidebarDrawerOpen.value
   const hasBatchBar = visibleSelectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
@@ -594,11 +606,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
               {sidebarCollapsed ? (
                 <AccessibleIconButton
                   size="1"
-                  variant="ghost"
-                  color="gray"
+                  variant={sidebarDrawerVisible ? "soft" : "ghost"}
+                  color={sidebarDrawerVisible ? "indigo" : "gray"}
+                  aria-expanded={isNarrowViewport ? sidebarDrawerVisible : undefined}
                   title={t("showSidebarShortcut")}
                   label={t("showSidebar")}
-                  onClick={() => (focusMode.value = false)}
+                  onClick={() => {
+                    if (isNarrowViewport) {
+                      setSidebarDrawerOpen(true)
+                    } else {
+                      focusMode.value = false
+                    }
+                  }}
                 >
                   <SidebarIcon size={15} />
                 </AccessibleIconButton>
@@ -833,7 +852,19 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             ref={scrollRef}
             className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
             onScroll={(event) => {
-              browseScrollTop.value = event.currentTarget.scrollTop
+              pendingScrollTopRef.current = event.currentTarget.scrollTop
+              if (scrollTopRafRef.current === null) {
+                const flushScrollTop = () => {
+                  scrollTopRafRef.current = null
+                  browseScrollTop.value = pendingScrollTopRef.current
+                }
+                scrollTopRafRef.current =
+                  typeof window.requestAnimationFrame === "function"
+                    ? window.requestAnimationFrame(flushScrollTop)
+                    : typeof requestAnimationFrame === "function"
+                      ? requestAnimationFrame(flushScrollTop)
+                      : window.setTimeout(flushScrollTop, 0)
+              }
             }}
           >
             <div className="desk-body-inner">

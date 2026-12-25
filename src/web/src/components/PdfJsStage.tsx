@@ -1,3 +1,4 @@
+import { memo } from "preact/compat"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { DEFAULT_HIGHLIGHT_COLOR, ZOTERO_COLORS } from "../annotation-geometry"
@@ -6,6 +7,8 @@ import { showEditToast } from "../edit-state"
 import { locale, t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
+import type { AnchorRectLike } from "./anchored-position"
+import { AnchoredPopover } from "./AnchoredPopover"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import { getScrollBehavior } from "../lib/motion"
 import {
@@ -17,6 +20,7 @@ import {
 } from "../lib/pdfController"
 import {
   applyTextLayerFindHighlights,
+  arePageSetsEqual,
   clampScale,
   clientRectsToPdfPointRectsWithViewport,
   computeDisplayDimensions,
@@ -24,6 +28,7 @@ import {
   computeFitPageScale,
   computeFitWidthScale,
   computeRenderWindow,
+  computeSelectionAnchorBox,
   createNavigationHistory,
   extractPdfPageTexts,
   findMatchesAcrossPages,
@@ -34,6 +39,7 @@ import {
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
   recordHistoryJump,
+  resolveSelectionAnchorRect,
   shouldCommitFitScale,
   stepHistoryBack,
   stepHistoryForward,
@@ -44,6 +50,7 @@ import {
   type PdfOutlineItem,
   type PdfPageTextEntry,
   type PdfSearchMatch,
+  type SelectionAnchorBox,
 } from "../lib/pdfJsHelpers"
 import type { PaperTone, PdfDisplayMode, PdfFindResult, PdfStateEvent, PdfZoomMode } from "../types"
 
@@ -74,35 +81,50 @@ export async function executeCreateHighlight(options: {
   clearSelection?: () => void
   clearPendingSelection: () => void
 }): Promise<PdfAnnotation | null> {
-  const create = options.create ?? createAnnotation
-  const notifyError = options.notifyError ?? showEditToast
+  if (!options.attachmentKey || options.pendingSelection.rects.length === 0) {
+    return null
+  }
+  const notifyError = options.notifyError ?? ((message: string) => showEditToast(message, undefined, 3600))
   const clearSelection = options.clearSelection ?? (() => window.getSelection()?.removeAllRanges())
+  let notified = false
+  const notify = (message: string) => {
+    notified = true
+    notifyError(message)
+  }
+  const payload = {
+    attachmentKey: options.attachmentKey,
+    parentItemKey: options.parentItemKey,
+    color: options.color,
+    pageIndex: options.pendingSelection.pageNum - 1,
+    pageLabel: String(options.pendingSelection.pageNum),
+    text: options.pendingSelection.text,
+    rects: options.pendingSelection.rects,
+    pageHeight: options.pendingSelection.pageHeight,
+  }
   try {
-    const created = await create({
-      attachmentKey: options.attachmentKey,
-      parentItemKey: options.parentItemKey,
-      color: options.color,
-      pageIndex: options.pendingSelection.pageNum - 1,
-      pageLabel: String(options.pendingSelection.pageNum),
-      text: options.pendingSelection.text,
-      rects: options.pendingSelection.rects,
-      pageHeight: options.pendingSelection.pageHeight,
-    })
-    if (!created) {
-      notifyError(t("operationFailed"))
-      return null
-    }
+    const createPromise = options.create
+      ? options.create(payload)
+      : createAnnotation(payload, { notifyError: notify })
     if (options.onSelectRect && options.pendingSelection.rects.length > 0) {
       options.onSelectRect(options.pendingSelection.pageNum - 1, options.pendingSelection.rects[0], options.pendingSelection.text)
     }
     clearSelection()
     options.clearPendingSelection()
+    const created = await createPromise
+    if (!created) {
+      if (!notified) notify(t("operationFailed"))
+      return null
+    }
     return created
   } catch (error) {
-    notifyError(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    if (!notified) {
+      notify(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    }
     return null
   }
 }
+
+export { computeSelectionAnchorBox, resolveSelectionAnchorRect, type SelectionAnchorBox }
 
 export const SELECTION_CHANGE_DEBOUNCE_MS = 80
 
@@ -111,6 +133,7 @@ export type PendingSelection = {
   text: string
   rects: [number, number, number, number][]
   pageHeight: number
+  anchorBox?: SelectionAnchorBox | null
 }
 
 type PageDimensions = {
@@ -133,6 +156,8 @@ function highlightTextLayerMatches(
   applyTextLayerFindHighlights(container, query, activeIndexInPage)
 }
 
+const EMPTY_ANNOTATIONS: readonly PdfAnnotation[] = Object.freeze([])
+
 export type PdfJsPageProps = {
   pdfjs: any
   doc: any
@@ -141,7 +166,7 @@ export type PdfJsPageProps = {
   rotation: 0 | 90 | 180 | 270
   shouldRender: boolean
   defaultDims: PageDimensions
-  annotations: PdfAnnotation[]
+  annotations: readonly PdfAnnotation[]
   focusedAnnotationKey: string | null
   findQuery: string
   activeMatchIndexInPage: number | null
@@ -162,7 +187,7 @@ function isFocusInsideHighlightBar(highlightBarRef?: { current: HTMLDivElement |
   return Boolean(typeof active.closest === "function" && active.closest(".pdf-js-highlight-bar"))
 }
 
-export function PdfJsPage({
+export const PdfJsPage = memo(function PdfJsPage({
   pdfjs,
   doc,
   pageNum,
@@ -186,7 +211,7 @@ export function PdfJsPage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
-  const [rendered, setRendered] = useState(false)
+  const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
   const effectiveRotation = computeEffectiveRotation(dims.intrinsicRotation, rotation)
@@ -195,8 +220,8 @@ export function PdfJsPage({
   const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
+    setTextLayerReady(false)
     if (!shouldRender || !doc || !pdfjs) {
-      setRendered(false)
       setActiveViewport(null)
       return
     }
@@ -242,7 +267,6 @@ export function PdfJsPage({
         renderTask = page.render(renderParams)
         await renderTask!.promise
         if (cancelled) return
-        setRendered(true)
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -257,9 +281,8 @@ export function PdfJsPage({
             viewport,
           })
           await textLayerInstance!.render()
-          if (!cancelled && findQuery.trim()) {
-            highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-          }
+          if (cancelled) return
+          setTextLayerReady(true)
         }
       } catch (err: any) {
         if (err?.name === "RenderingCancelledException") return
@@ -283,9 +306,9 @@ export function PdfJsPage({
 
   useEffect(() => {
     const textEl = textLayerRef.current
-    if (!textEl || !rendered) return
+    if (!textEl || !textLayerReady) return
     highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-  }, [findQuery, activeMatchIndexInPage, rendered])
+  }, [findQuery, activeMatchIndexInPage, textLayerReady])
 
   const captureSelection = useCallback(
     (source: "pointer" | "keyboard" | "selectionchange") => {
@@ -323,21 +346,25 @@ export function PdfJsPage({
         width: r.width,
         height: r.height,
       }))
+      const pageW = hostRect.width || viewportWidth
+      const pageH = hostRect.height || viewportHeight
       const pdfRects = clientRectsToPdfPointRectsWithViewport(
         rawRects,
         activeViewport,
-        hostRect.width || viewportWidth,
-        hostRect.height || viewportHeight,
+        pageW,
+        pageH,
       )
       if (pdfRects.length === 0) {
         onSelectionCaptured(null)
         return
       }
+      const anchorBox = computeSelectionAnchorBox(rawRects, pageW, pageH)
       onSelectionCaptured({
         pageNum,
         text,
         rects: pdfRects,
         pageHeight: dims.pdfHeight,
+        anchorBox,
       })
     },
     [
@@ -407,9 +434,14 @@ export function PdfJsPage({
     }
   }
 
+  const slotRef = useCallback(
+    (el: HTMLDivElement | null) => registerSlot(pageNum, el),
+    [registerSlot, pageNum],
+  )
+
   return (
     <div
-      ref={(el) => registerSlot(pageNum, el)}
+      ref={slotRef}
       className="pdf-js-page-slot"
       data-page={pageNum}
       style={{ width: viewportWidth + "px", height: viewportHeight + "px" }}
@@ -468,7 +500,7 @@ export function PdfJsPage({
       )}
     </div>
   )
-}
+})
 
 function OutlineTree({
   items,
@@ -517,7 +549,7 @@ function OutlineTree({
 export type PdfHighlightBarProps = {
   barRef?: { current: HTMLDivElement | null }
   selectedColor: string
-  savingHighlight: boolean
+  savingHighlight?: boolean
   onSelectColor: (color: string) => void
   onCreateHighlight: () => void
   onDismiss: () => void
@@ -526,7 +558,7 @@ export type PdfHighlightBarProps = {
 export function PdfHighlightBar({
   barRef,
   selectedColor,
-  savingHighlight,
+  savingHighlight = false,
   onSelectColor,
   onCreateHighlight,
   onDismiss,
@@ -592,6 +624,7 @@ export function PdfJsStage({
   const partialPageTextsRef = useRef<PdfPageTextEntry[]>([])
   const pageTextListenersRef = useRef<Set<(entries: PdfPageTextEntry[]) => void>>(new Set())
   const textExtractPromiseRef = useRef<Promise<PdfPageTextEntry[]> | null>(null)
+  const docGenerationRef = useRef(0)
   const docAbortRef = useRef<AbortController | null>(null)
   const activeMatchRef = useRef<PdfSearchMatch | null>(null)
   const docRef = useRef<any>(null)
@@ -636,7 +669,6 @@ export function PdfJsStage({
 
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null)
   const [selectedColor, setSelectedColor] = useState<string>(initialHighlightColor || ZOTERO_COLORS[0])
-  const [savingHighlight, setSavingHighlight] = useState(false)
 
   const stateRef = useRef({
     status,
@@ -691,6 +723,7 @@ export function PdfJsStage({
       }
       setCurrentPage(clamped)
       setVisiblePages((prev) => {
+        if (prev.has(clamped)) return prev
         const next = new Set(prev)
         next.add(clamped)
         return next
@@ -711,7 +744,13 @@ export function PdfJsStage({
         return
       }
       const match = list.find((a) => a.key === key)
-      if (!match) return
+      if (!match) {
+        pendingAnnotationKeyRef.current = key
+        return
+      }
+      if (pendingAnnotationKeyRef.current === key) {
+        pendingAnnotationKeyRef.current = null
+      }
       const targetPage = match.pageIndex + 1
       scrollToPage(targetPage, getScrollBehavior("smooth"), { recordHistory: true })
       setFocusedAnnotationKey(key)
@@ -730,6 +769,17 @@ export function PdfJsStage({
     },
     [scrollToPage],
   )
+
+  // Replay pending annotation focus once the document is ready and annotations contain the key
+  useEffect(() => {
+    if (status !== "ready") return
+    const key = pendingAnnotationKeyRef.current
+    if (!key) return
+    if (!annotations.some((a) => a.key === key)) return
+    pendingAnnotationKeyRef.current = null
+    const frameId = requestAnimationFrame(() => focusAnnotationByKey(key))
+    return () => cancelAnimationFrame(frameId)
+  }, [status, annotations, focusAnnotationByKey])
 
   // Register unified PdfController for this PdfJsStage instance
   useEffect(() => {
@@ -807,6 +857,7 @@ export function PdfJsStage({
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
     let cancelled = false
+    docGenerationRef.current += 1
     const abortController = new AbortController()
     docAbortRef.current = abortController
     setStatus("loading")
@@ -908,11 +959,6 @@ export function PdfJsStage({
               slotElementsRef.current.get(targetClamped)?.scrollIntoView({ behavior: "auto", block: "start" })
             })
           }
-          if (pendingAnnotationKeyRef.current) {
-            const key = pendingAnnotationKeyRef.current
-            pendingAnnotationKeyRef.current = null
-            requestAnimationFrame(() => focusAnnotationByKey(key))
-          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -924,15 +970,19 @@ export function PdfJsStage({
 
     return () => {
       cancelled = true
+      docGenerationRef.current += 1
       abortController.abort()
       if (docAbortRef.current === abortController) {
         docAbortRef.current = null
       }
+      pendingPageRef.current = null
+      pendingAnnotationKeyRef.current = null
+      pageTextsRef.current = null
       pageTextListenersRef.current.clear()
       partialPageTextsRef.current = []
       textExtractPromiseRef.current = null
       if (docRef.current) {
-        void docRef.current.destroy()
+        void docRef.current.destroy?.()
         docRef.current = null
       }
     }
@@ -1022,7 +1072,7 @@ export function PdfJsStage({
         }
         const vis = new Set<number>(intersectionRatiosRef.current.keys())
         if (vis.size > 0) {
-          setVisiblePages(vis)
+          setVisiblePages((prev) => (arePageSetsEqual(prev, vis) ? prev : vis))
           const active = pickActivePage(intersectionRatiosRef.current, stateRef.current.currentPage)
           setCurrentPage(active)
         }
@@ -1086,18 +1136,21 @@ export function PdfJsStage({
         return { promise: textExtractPromiseRef.current, unsubscribe }
       }
 
+      const generation = docGenerationRef.current
       const signal = docAbortRef.current?.signal
+      const isCurrent = () =>
+        !signal?.aborted && docGenerationRef.current === generation && docRef.current === doc
       const promise = extractPdfPageTexts(doc, {
         signal,
         onProgress: (entries) => {
-          if (signal?.aborted || docRef.current !== doc) return
+          if (!isCurrent()) return
           partialPageTextsRef.current = entries
           for (const listener of pageTextListenersRef.current) {
             listener(entries)
           }
         },
       }).then((entries) => {
-        if (signal?.aborted || docRef.current !== doc) return []
+        if (!isCurrent()) return []
         pageTextsRef.current = entries
         partialPageTextsRef.current = []
         if (textExtractPromiseRef.current === promise) {
@@ -1239,27 +1292,22 @@ export function PdfJsStage({
     }
   }, [pendingSelection, restoreTextLayerFocus])
 
-  const handleCreateHighlight = async (colorOverride?: string) => {
-    if (!pendingSelection || savingHighlight) return
+  const handleCreateHighlight = (colorOverride?: string) => {
+    if (!pendingSelection) return
     const targetPageNum = pendingSelection.pageNum
     const focusWasInBar = isFocusInsideHighlightBar(highlightBarRef)
     const chosenColor = colorOverride || selectedColor
     if (colorOverride) setSelectedColor(colorOverride)
-    setSavingHighlight(true)
-    try {
-      const created = await executeCreateHighlight({
-        attachmentKey,
-        parentItemKey,
-        color: chosenColor,
-        pendingSelection,
-        onSelectRect,
-        clearPendingSelection: () => setPendingSelection(null),
-      })
-      if (created && focusWasInBar) {
-        restoreTextLayerFocus(targetPageNum)
-      }
-    } finally {
-      setSavingHighlight(false)
+    void executeCreateHighlight({
+      attachmentKey,
+      parentItemKey,
+      color: chosenColor,
+      pendingSelection,
+      onSelectRect,
+      clearPendingSelection: () => setPendingSelection(null),
+    })
+    if (focusWasInBar) {
+      restoreTextLayerFocus(targetPageNum)
     }
   }
 
@@ -1292,6 +1340,63 @@ export function PdfJsStage({
     return map
   }, [annotations])
 
+  const getHighlightAnchorRect = useCallback((): AnchorRectLike | null => {
+    if (!pendingSelection) return null
+    const slotEl = slotElementsRef.current.get(pendingSelection.pageNum)
+    if (!slotEl) return null
+    const slotDomRect = slotEl.getBoundingClientRect()
+    const slotRect: AnchorRectLike = {
+      left: slotDomRect.left,
+      top: slotDomRect.top,
+      right: slotDomRect.right,
+      bottom: slotDomRect.bottom,
+      width: slotDomRect.width,
+      height: slotDomRect.height,
+    }
+    const viewportEl = viewportRef.current
+    const viewportRect: AnchorRectLike | null = viewportEl
+      ? (() => {
+          const r = viewportEl.getBoundingClientRect()
+          return {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          }
+        })()
+      : null
+
+    let liveRangeRect: AnchorRectLike | null = null
+    if (typeof window !== "undefined" && typeof window.getSelection === "function") {
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0)
+        if (slotEl.contains(range.commonAncestorContainer)) {
+          const r = range.getBoundingClientRect()
+          if (r.width > 0 || r.height > 0) {
+            liveRangeRect = {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+            }
+          }
+        }
+      }
+    }
+
+    return resolveSelectionAnchorRect({
+      slotRect,
+      viewportRect,
+      anchorBox: pendingSelection.anchorBox,
+      liveRangeRect,
+    })
+  }, [pendingSelection, scale, rotation])
+
   const activeMatch = activeMatchIdx >= 0 && activeMatchIdx < matches.length ? matches[activeMatchIdx] : null
 
   return (
@@ -1303,16 +1408,27 @@ export function PdfJsStage({
       data-auto-crop="false"
       data-area-select="false"
     >
-      {pendingSelection ? (
+      <AnchoredPopover
+        open={Boolean(pendingSelection)}
+        onClose={() => setPendingSelection(null)}
+        getAnchorRect={getHighlightAnchorRect}
+        side="top"
+        align="center"
+        offset={8}
+        padding={8}
+        className="pdf-js-highlight-bar-portal"
+        role="presentation"
+        autoFocusOnOpen={false}
+        restoreFocusOnClose={false}
+      >
         <PdfHighlightBar
           barRef={highlightBarRef}
           selectedColor={selectedColor}
-          savingHighlight={savingHighlight}
-          onSelectColor={(color) => void handleCreateHighlight(color)}
-          onCreateHighlight={() => void handleCreateHighlight()}
+          onSelectColor={(color) => handleCreateHighlight(color)}
+          onCreateHighlight={() => handleCreateHighlight()}
           onDismiss={dismissPendingSelection}
         />
-      ) : null}
+      </AnchoredPopover>
 
       {status === "error" ? (
         <div className="pdf-status-inline" role="alert" lang={errorMsg && locale.value === "zh" ? "en" : undefined}>{errorMsg || t("pdfRenderError")}</div>
@@ -1358,7 +1474,7 @@ export function PdfJsStage({
                   rotation={rotation}
                   shouldRender={renderedPages.has(p)}
                   defaultDims={pageDimsRef.current.get(p) ?? defaultDims}
-                  annotations={annotationsByPage.get(p) ?? []}
+                  annotations={annotationsByPage.get(p) ?? EMPTY_ANNOTATIONS}
                   focusedAnnotationKey={focusedAnnotationKey}
                   findQuery={findQuery}
                   activeMatchIndexInPage={activeMatch?.page === p ? activeMatch.indexInPage : null}

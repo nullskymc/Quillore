@@ -39,7 +39,7 @@ import {
   studioPdfState,
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
-import { invokePdfController } from "../lib/pdfController"
+import { activePdfController, getPdfController, invokePdfController } from "../lib/pdfController"
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { annotations } from "../annotations-state"
 import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
@@ -307,6 +307,7 @@ export function PdfView({
   const nativeAvailable = bridgeAvailable()
   const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
   const nativePdfActive = nativeAvailable && !usePdfJs
+  const activeController = activePdfController.value ?? getPdfController({ nativeBridgeAvailable: nativeAvailable })
   const [PdfJsStageMod, setPdfJsStageMod] = useState<typeof PdfJsStageComponent | null>(null)
   const [pdfJsLoadError, setPdfJsLoadError] = useState<unknown | null>(null)
   const [pdfJsImportAttempt, setPdfJsImportAttempt] = useState(0)
@@ -352,12 +353,6 @@ export function PdfView({
       studioPdfState.value = DEFAULT_STUDIO_PDF_STATE
     }
   }, [])
-
-  useEffect(() => {
-    if (!notice) return
-    const timer = window.setTimeout(() => setNotice(""), 3200)
-    return () => window.clearTimeout(timer)
-  }, [notice])
 
   useEffect(() => {
     if (!attachment) return
@@ -530,19 +525,19 @@ export function PdfView({
   }, [phase, attachment?.key, nativePdfActive])
 
   useEffect(() => {
-    if (phase !== "ready" || !initialPage) return
+    if (phase !== "ready" || !initialPage || !activeController) return
     // One-shot: consume the jump so a later reopen or the same deep link again
     // does not snap back to this page.
     readerPage.value = null
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(initialPage))
-  }, [initialPage, attachment?.key, phase])
+  }, [initialPage, attachment?.key, phase, activeController])
 
   useEffect(() => {
     const annKey = pendingAnnotationKey.value
-    if (phase !== "ready" || !annKey) return
+    if (phase !== "ready" || !annKey || !activeController) return
     pendingAnnotationKey.value = null
     void invokePdfController("focusAnnotation", (ctrl) => ctrl.focusAnnotation(annKey))
-  }, [pendingAnnotationKey.value, attachment?.key, phase])
+  }, [pendingAnnotationKey.value, attachment?.key, phase, activeController])
 
   useEffect(() => {
     const onOpenFind = () => {
@@ -734,7 +729,31 @@ export function PdfView({
 
   return (
     <div className="pdf-view">
-      {notice ? <div className="pdf-inline-notice" role="alert">{notice}</div> : null}
+      {notice ? (
+        <div
+          className="pdf-inline-notice"
+          role="alert"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault()
+              event.stopPropagation()
+              setNotice("")
+            }
+          }}
+        >
+          <span className="pdf-inline-notice-text">{notice}</span>
+          <AccessibleIconButton
+            size="1"
+            variant="ghost"
+            color="gray"
+            className="pdf-inline-notice-close"
+            label={t("close")}
+            onClick={() => setNotice("")}
+          >
+            <CloseIcon size={12} />
+          </AccessibleIconButton>
+        </div>
+      ) : null}
       {findOpen ? (
         <div className="pdf-find-bar" role="search">
           <TextField.Root

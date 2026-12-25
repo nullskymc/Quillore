@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { h, options, render } from "preact"
 import {
   applyTextLayerFindHighlights,
+  arePageSetsEqual,
   clampScale,
   clientRectsToPdfPointRects,
   clientRectsToPdfPointRectsWithViewport,
@@ -9,6 +11,7 @@ import {
   computeEffectiveRotation,
   computeFitWidthScale,
   computeRenderWindow,
+  computeSelectionAnchorBox,
   createBoundedPool,
   DEFAULT_PDF_WORKER_CONCURRENCY,
   extractPdfPageTexts,
@@ -24,6 +27,7 @@ import {
   pickActivePage,
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
+  resolveSelectionAnchorRect,
   shouldCommitFitScale,
   stepMatchIndex,
   stepScale,
@@ -332,6 +336,405 @@ test("applyTextLayerFindHighlights updates DOM span classes, skips markedContent
   for (const s of [wrapper, s0, s1, s2, s3]) {
     assert.equal(s.classes.has("pdf-js-find-match"), false)
     assert.equal(s.classes.has("pdf-js-find-match-active"), false)
+  }
+})
+
+test("arePageSetsEqual compares set identity, sizes, and page membership accurately", () => {
+  const emptyA = new Set<number>()
+  const emptyB = new Set<number>()
+  assert.equal(arePageSetsEqual(emptyA, emptyA), true)
+  assert.equal(arePageSetsEqual(emptyA, emptyB), true)
+
+  const pages = new Set<number>([1, 2, 3])
+  assert.equal(arePageSetsEqual(pages, pages), true)
+  assert.equal(arePageSetsEqual(pages, new Set<number>([3, 1, 2])), true)
+
+  // Different sizes
+  assert.equal(arePageSetsEqual(pages, new Set<number>([1, 2])), false)
+  assert.equal(arePageSetsEqual(new Set<number>([1, 2]), pages), false)
+  assert.equal(arePageSetsEqual(emptyA, new Set<number>([1])), false)
+
+  // Same size, mismatched page numbers
+  assert.equal(arePageSetsEqual(new Set<number>([1, 2, 3]), new Set<number>([1, 2, 4])), false)
+  assert.equal(arePageSetsEqual(new Set<number>([2]), new Set<number>([5])), false)
+})
+
+function buildMinimalMultiPagePdf(pageCount: number): Uint8Array {
+  const kids: string[] = []
+  for (let i = 0; i < pageCount; i += 1) {
+    kids.push(`${3 + i} 0 R`)
+  }
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    `2 0 obj\n<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${pageCount} >>\nendobj\n`,
+  ]
+  for (let i = 0; i < pageCount; i += 1) {
+    objects.push(
+      `${3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n`,
+    )
+  }
+  let pdf = "%PDF-1.4\n"
+  const offsets = [0]
+  for (const obj of objects) {
+    offsets.push(pdf.length)
+    pdf += obj
+  }
+  const xrefPos = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (let i = 1; i < offsets.length; i += 1) {
+    pdf += String(offsets[i]).padStart(10, "0") + " 00000 n \n"
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`
+  return new Uint8Array(Buffer.from(pdf, "ascii"))
+}
+
+test("PdfJsStage bails out on unchanged threshold events, memoizes PdfJsPage, and cleans up slots on attachment switch", async () => {
+  class MiniNode {
+    nodeType: number
+    parentNode: MiniElement | null = null
+    childNodes: MiniNode[] = []
+    constructor(nodeType: number) {
+      this.nodeType = nodeType
+    }
+    get firstChild(): MiniNode | null {
+      return this.childNodes[0] ?? null
+    }
+    get lastChild(): MiniNode | null {
+      return this.childNodes[this.childNodes.length - 1] ?? null
+    }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null
+      const idx = this.parentNode.childNodes.indexOf(this)
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+    }
+    get previousSibling(): MiniNode | null {
+      if (!this.parentNode) return null
+      const idx = this.parentNode.childNodes.indexOf(this)
+      return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null
+    }
+    get textContent(): string {
+      if (this instanceof MiniText) return this.data
+      return this.childNodes.map((child) => child.textContent).join("")
+    }
+    set textContent(value: string) {
+      for (const child of this.childNodes) child.parentNode = null
+      this.childNodes = value ? [new MiniText(value)] : []
+      if (this.childNodes[0] && this instanceof MiniElement) {
+        this.childNodes[0].parentNode = this
+      }
+    }
+  }
+
+  class MiniText extends MiniNode {
+    data: string
+    constructor(data: string) {
+      super(3)
+      this.data = String(data)
+    }
+    get nodeValue(): string {
+      return this.data
+    }
+    set nodeValue(value: string) {
+      this.data = String(value)
+    }
+  }
+
+  class MiniElement extends MiniNode {
+    tagName: string
+    nodeName: string
+    namespaceURI = "http://www.w3.org/1999/xhtml"
+    attributes = new Map<string, string>()
+    dataset: Record<string, string> = {}
+    style: Record<string, unknown> = { setProperty() {} }
+    clientWidth = 800
+    clientHeight = 1000
+    private _innerHTML = ""
+    constructor(tagName: string) {
+      super(1)
+      this.tagName = tagName.toUpperCase()
+      this.nodeName = this.tagName
+    }
+    get className(): string {
+      return this.attributes.get("class") ?? ""
+    }
+    set className(value: string) {
+      if (value) this.attributes.set("class", String(value))
+      else this.attributes.delete("class")
+    }
+    get innerHTML(): string {
+      return this._innerHTML
+    }
+    set innerHTML(value: string) {
+      this._innerHTML = String(value)
+      for (const child of this.childNodes) child.parentNode = null
+      this.childNodes = []
+    }
+    setAttribute(name: string, value: string): void {
+      const str = String(value)
+      this.attributes.set(name, str)
+      if (name.startsWith("data-")) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase())
+        this.dataset[key] = str
+      }
+    }
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null
+    }
+    removeAttribute(name: string): void {
+      this.attributes.delete(name)
+      if (name.startsWith("data-")) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase())
+        delete this.dataset[key]
+      }
+    }
+    appendChild<T extends MiniNode>(node: T): T {
+      if (node.parentNode) node.parentNode.removeChild(node)
+      node.parentNode = this
+      this.childNodes.push(node)
+      return node
+    }
+    insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
+      if (!ref) return this.appendChild(node)
+      if (node.parentNode) node.parentNode.removeChild(node)
+      const idx = this.childNodes.indexOf(ref)
+      if (idx < 0) return this.appendChild(node)
+      node.parentNode = this
+      this.childNodes.splice(idx, 0, node)
+      return node
+    }
+    removeChild<T extends MiniNode>(node: T): T {
+      const idx = this.childNodes.indexOf(node)
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1)
+        node.parentNode = null
+      }
+      return node
+    }
+    remove(): void {
+      this.parentNode?.removeChild(this)
+    }
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    scrollIntoView(): void {}
+    querySelector(): null {
+      return null
+    }
+    querySelectorAll(): never[] {
+      return []
+    }
+    getContext(): null {
+      return null
+    }
+  }
+
+  type MockIOEntry = { target: MiniElement; isIntersecting: boolean; intersectionRatio: number }
+  const observerInstances: MockIntersectionObserver[] = []
+  class MockIntersectionObserver {
+    callback: (entries: MockIOEntry[], observer: MockIntersectionObserver) => void
+    observed = new Set<MiniElement>()
+    constructor(callback: (entries: MockIOEntry[], observer: MockIntersectionObserver) => void) {
+      this.callback = callback
+      observerInstances.push(this)
+    }
+    observe(el: MiniElement): void {
+      this.observed.add(el)
+    }
+    unobserve(el: MiniElement): void {
+      this.observed.delete(el)
+    }
+    disconnect(): void {
+      this.observed.clear()
+    }
+    trigger(entries: MockIOEntry[]): void {
+      this.callback(entries, this)
+    }
+  }
+
+  class MockResizeObserver {
+    observe(): void {}
+    disconnect(): void {}
+  }
+
+  const g = globalThis as Record<string, unknown>
+  const prevGlobals = {
+    __QUILLORE_DEV_PDF__: g.__QUILLORE_DEV_PDF__,
+    document: g.document,
+    window: g.window,
+    IntersectionObserver: g.IntersectionObserver,
+    ResizeObserver: g.ResizeObserver,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+    fetch: g.fetch,
+  }
+  let prevRenderHook: ((vnode: unknown) => void) | undefined
+  let hookInstalled = false
+
+  const pdf50 = buildMinimalMultiPagePdf(50)
+  const pdf3 = buildMinimalMultiPagePdf(3)
+
+  g.__QUILLORE_DEV_PDF__ = false
+  g.document = {
+    documentElement: new MiniElement("html"),
+    body: new MiniElement("body"),
+    activeElement: null,
+    createElement: (tag: string) => new MiniElement(tag),
+    createElementNS: (_ns: string, tag: string) => new MiniElement(tag),
+    createTextNode: (data: string) => new MiniText(data),
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  g.window = {
+    devicePixelRatio: 1,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    getSelection: () => null,
+  }
+  g.IntersectionObserver = MockIntersectionObserver
+  g.ResizeObserver = MockResizeObserver
+  g.requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0)
+  g.cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) => clearTimeout(id)
+  g.fetch = async (input: string | URL) => {
+    const url = String(input)
+    const bytes = url.includes("DOC-3") ? pdf3 : pdf50
+    return new Response(bytes, { status: 200 })
+  }
+
+  const { setAssetBase } = await import("../src/lib/assetUrl.ts")
+  setAssetBase("http://127.0.0.1")
+
+  const container = new MiniElement("div")
+  try {
+    const { PdfJsStage } = await import("../src/components/PdfJsStage.tsx")
+
+    let stageRenders = 0
+    const renderedPageNumbers: number[] = []
+    prevRenderHook = (options as Record<string, unknown>).__r as ((vnode: unknown) => void) | undefined
+    hookInstalled = true
+    ;(options as Record<string, unknown>).__r = (vnode: { type?: unknown; props?: { pageNum?: number } }) => {
+      if (typeof vnode.type === "function") {
+        if (vnode.type.name === "PdfJsStage") {
+          stageRenders += 1
+        } else if (vnode.type.name === "PdfJsPage" && typeof vnode.props?.pageNum === "number") {
+          renderedPageNumbers.push(vnode.props.pageNum)
+        }
+      }
+      if (prevRenderHook) prevRenderHook(vnode)
+    }
+
+    render(
+      h(PdfJsStage, {
+        attachmentKey: "DOC-50",
+        initialPage: 1,
+        scale: 1,
+        findQuery: "",
+        annotations: [],
+        onStateChange: () => {},
+        onFindResult: () => {},
+      }),
+      container as unknown as Element,
+    )
+
+    // Wait for 50-page PDF to load and register all slots in IntersectionObserver
+    for (let i = 0; i < 60; i += 1) {
+      const latest = observerInstances[observerInstances.length - 1]
+      if (latest && latest.observed.size === 50) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    await new Promise((r) => setTimeout(r, 40))
+
+    const io50 = observerInstances[observerInstances.length - 1]
+    assert.ok(io50, "IntersectionObserver should be created for ready PDF")
+    assert.equal(io50.observed.size, 50)
+
+    const slotsByPage = new Map<number, MiniElement>()
+    for (const el of io50.observed) {
+      slotsByPage.set(Number(el.dataset.page), el)
+    }
+
+    // Establish initial visible set {1, 2} with page 1 active
+    io50.trigger([
+      { target: slotsByPage.get(1)!, isIntersecting: true, intersectionRatio: 0.9 },
+      { target: slotsByPage.get(2)!, isIntersecting: true, intersectionRatio: 0.1 },
+    ])
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1. Repeated threshold callbacks with identical visible page set {1, 2} and active page 1
+    // must bail out completely: 0 PdfJsStage renders and 0 PdfJsPage renders.
+    stageRenders = 0
+    renderedPageNumbers.length = 0
+    for (const ratio of [0.75, 0.5, 0.75, 0.9, 1.0, 0.85]) {
+      io50.trigger([
+        { target: slotsByPage.get(1)!, isIntersecting: true, intersectionRatio: ratio },
+        { target: slotsByPage.get(2)!, isIntersecting: true, intersectionRatio: 0.25 },
+      ])
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.equal(stageRenders, 0, "Unchanged visiblePages thresholds must not re-render PdfJsStage")
+    assert.equal(renderedPageNumbers.length, 0, "Unchanged visiblePages thresholds must not re-render any PdfJsPage")
+
+    // 2. Transient empty intersection (vis.size === 0) must preserve visiblePages without re-rendering
+    io50.trigger([
+      { target: slotsByPage.get(1)!, isIntersecting: false, intersectionRatio: 0 },
+      { target: slotsByPage.get(2)!, isIntersecting: false, intersectionRatio: 0 },
+    ])
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(stageRenders, 0, "Transient empty intersection must not clear visiblePages or re-render PdfJsStage")
+    assert.equal(renderedPageNumbers.length, 0)
+
+    // 3. Shifting visible pages to {3, 4} re-renders PdfJsStage once and skips unaffected pages (6..50)
+    io50.trigger([
+      { target: slotsByPage.get(3)!, isIntersecting: true, intersectionRatio: 0.8 },
+      { target: slotsByPage.get(4)!, isIntersecting: true, intersectionRatio: 0.2 },
+    ])
+    await new Promise((r) => setTimeout(r, 25))
+    assert.equal(stageRenders, 1, "Shifting visiblePages should re-render PdfJsStage once")
+    const uniqueRendered = new Set(renderedPageNumbers)
+    assert.ok(uniqueRendered.has(1), "Page 1 should re-render when leaving render window")
+    assert.ok(uniqueRendered.has(4), "Page 4 should re-render when entering render window")
+    assert.ok(uniqueRendered.has(5), "Page 5 should re-render when entering render window")
+    for (let p = 6; p <= 50; p += 1) {
+      assert.equal(uniqueRendered.has(p), false, `Unaffected page ${p} must be skipped by memo(PdfJsPage)`)
+    }
+
+    // 4. Switching attachmentKey unmounts old PdfJsPage slots via slotRef(null) so no stale DOM nodes remain
+    const observerCountBeforeSwitch = observerInstances.length
+    render(
+      h(PdfJsStage, {
+        attachmentKey: "DOC-3",
+        initialPage: 1,
+        scale: 1,
+        findQuery: "",
+        annotations: [],
+        onStateChange: () => {},
+        onFindResult: () => {},
+      }),
+      container as unknown as Element,
+    )
+    for (let i = 0; i < 60; i += 1) {
+      if (observerInstances.length > observerCountBeforeSwitch && observerInstances[observerInstances.length - 1]!.observed.size === 3) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const io3 = observerInstances[observerInstances.length - 1]!
+    assert.equal(io3.observed.size, 3, "Switching attachmentKey must clear stale slot refs and observe only new pages")
+    for (const el of io3.observed) {
+      const p = Number(el.dataset.page)
+      assert.notEqual(el, slotsByPage.get(p), `Page ${p} slot after attachmentKey switch must be a fresh DOM node`)
+    }
+  } finally {
+    render(null, container as unknown as Element)
+    if (hookInstalled) {
+      ;(options as Record<string, unknown>).__r = prevRenderHook
+    }
+    setAssetBase(null)
+    for (const [key, value] of Object.entries(prevGlobals)) {
+      if (value === undefined) delete g[key]
+      else g[key] = value
+    }
   }
 })
 
@@ -1317,3 +1720,82 @@ test("reconcileActiveMatchIndex preserves stepped match across progressive batch
   // Empty matches returns -1
   assert.equal(reconcileActiveMatchIndex(activeMatch, []), -1)
 })
+
+test("computeSelectionAnchorBox and resolveSelectionAnchorRect anchor highlight bar to live or projected selection and hide out-of-viewport", () => {
+
+  // Computes normalized 0..1 union box across multi-line client rects
+  const anchorBox = computeSelectionAnchorBox(
+    [
+      { left: 100, top: 200, width: 300, height: 20 },
+      { left: 80, top: 224, width: 220, height: 20 },
+      { left: 0, top: 0, width: 0, height: 0 }, // degenerate ignored
+    ],
+    800,
+    1000,
+  )
+  assert.deepEqual(anchorBox, {
+    left: 0.1, // 80 / 800
+    top: 0.2, // 200 / 1000
+    right: 0.5, // 400 / 800
+    bottom: 0.244, // 244 / 1000
+  })
+
+  assert.equal(computeSelectionAnchorBox([], 800, 1000), null)
+  assert.equal(computeSelectionAnchorBox([{ left: 0, top: 0, width: 0, height: 0 }], 800, 1000), null)
+
+  const viewportRect = { left: 0, top: 50, right: 900, bottom: 750, width: 900, height: 700 }
+  const slotRect = { left: 50, top: 100, right: 850, bottom: 1100, width: 800, height: 1000 }
+
+  // Projects normalized anchorBox into live viewport coordinates when no live DOM range is active
+  const projected = resolveSelectionAnchorRect({
+    slotRect,
+    viewportRect,
+    anchorBox,
+    liveRangeRect: null,
+  })
+  assert.deepEqual(projected, {
+    left: 130,
+    top: 300,
+    right: 450,
+    bottom: 344,
+    width: 320,
+    height: 44,
+  })
+
+  // Prefers live Range.getBoundingClientRect() when non-empty
+  const liveRect = { left: 135, top: 302, right: 448, bottom: 342, width: 313, height: 40 }
+  assert.deepEqual(
+    resolveSelectionAnchorRect({
+      slotRect,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: liveRect,
+    }),
+    liveRect,
+  )
+
+  // Returns null when the selection scrolls above the visible PDF viewport
+  const scrolledAboveSlot = { left: 50, top: -400, right: 850, bottom: 600, width: 800, height: 1000 }
+  assert.equal(
+    resolveSelectionAnchorRect({
+      slotRect: scrolledAboveSlot,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: null,
+    }),
+    null,
+  )
+
+  // Returns null when the selection scrolls below the visible PDF viewport
+  const scrolledBelowSlot = { left: 50, top: 600, right: 850, bottom: 1600, width: 800, height: 1000 }
+  assert.equal(
+    resolveSelectionAnchorRect({
+      slotRect: scrolledBelowSlot,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: null,
+    }),
+    null,
+  )
+})
+
