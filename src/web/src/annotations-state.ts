@@ -1,6 +1,7 @@
 import { signal } from "@preact/signals"
 import { ZOTERO_COLORS } from "./annotation-geometry"
 import { bridgeAvailable, BridgeCallError, callBridge, callCoreRpc } from "./bridge"
+import { showEditToast } from "./edit-state"
 import { t } from "./i18n"
 import type { AttachmentDownloadEvent } from "./types"
 
@@ -62,6 +63,25 @@ function sortAnnotations(list: PdfAnnotation[]): PdfAnnotation[] {
 
 let loadAnnotationsSeq = 0
 let activeAttachmentKey = ""
+let tempAnnotationSeq = 0
+const pendingAnnotations = new Map<string, { attachmentKey: string; annotation: PdfAnnotation }>()
+
+function nextTempAnnotationKey(): string {
+  tempAnnotationSeq += 1
+  return `TEMP-ANN-${tempAnnotationSeq}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
+}
+
+function mergePendingAnnotations(attachmentKey: string, list: PdfAnnotation[]): PdfAnnotation[] {
+  if (pendingAnnotations.size === 0) return sortAnnotations(list)
+  const existingKeys = new Set(list.map((a) => a.key))
+  const pendingForAttachment: PdfAnnotation[] = []
+  for (const entry of pendingAnnotations.values()) {
+    if (entry.attachmentKey === attachmentKey && !existingKeys.has(entry.annotation.key)) {
+      pendingForAttachment.push(entry.annotation)
+    }
+  }
+  return sortAnnotations(pendingForAttachment.length > 0 ? [...list, ...pendingForAttachment] : list)
+}
 
 export async function loadAnnotations(attachmentKey: string): Promise<void> {
   const seq = ++loadAnnotationsSeq
@@ -75,7 +95,8 @@ export async function loadAnnotations(attachmentKey: string): Promise<void> {
     const result = (await callBridge("annotations.list", { attachmentKey })) as unknown[] | { annotations?: unknown[] }
     if (!isCurrent()) return
     const rawList = Array.isArray(result) ? result : (result?.annotations ?? [])
-    annotations.value = sortAnnotations(rawList.map(normalize).filter((item): item is PdfAnnotation => item !== null))
+    const normalized = rawList.map(normalize).filter((item): item is PdfAnnotation => item !== null)
+    annotations.value = mergePendingAnnotations(attachmentKey, normalized)
     return
   }
   let remote: PdfAnnotation[] = []
@@ -94,7 +115,7 @@ export async function loadAnnotations(attachmentKey: string): Promise<void> {
     }
   }
   if (!isCurrent()) return
-  annotations.value = sortAnnotations(remote)
+  annotations.value = mergePendingAnnotations(attachmentKey, remote)
 }
 
 export function parseDownloadEvent(payload: unknown): AttachmentDownloadEvent | null {
@@ -135,45 +156,86 @@ export async function materializeAttachment(attachmentKey: string): Promise<{ at
   throw new BridgeCallError(t("devCannotDownload"))
 }
 
-export async function createAnnotation(input: {
-  attachmentKey: string
-  parentItemKey: string
-  color: string
-  pageIndex: number
-  pageLabel?: string
-  text: string
-  rects: [number, number, number, number][]
-  pageHeight?: number
-}): Promise<PdfAnnotation | null> {
+export async function createAnnotation(
+  input: {
+    attachmentKey: string
+    parentItemKey: string
+    color: string
+    pageIndex: number
+    pageLabel?: string
+    text: string
+    rects: [number, number, number, number][]
+    pageHeight?: number
+  },
+  options?: {
+    notifyError?: (message: string) => void
+  },
+): Promise<PdfAnnotation | null> {
   if (!input.attachmentKey || input.rects.length === 0) return null
   if (bridgeAvailable()) {
-    const created = await callCoreRpc("annotations.create", {
-      attachmentKey: input.attachmentKey,
-      parentItemKey: input.parentItemKey,
-      annotationType: "highlight",
+    const tempKey = nextTempAnnotationKey()
+    const tempAnnotation: PdfAnnotation = {
+      key: tempKey,
+      type: "highlight",
       color: input.color,
       pageIndex: input.pageIndex,
-      pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
-      text: input.text,
-      comment: null,
       rects: input.rects,
-      textOffset: 0,
-      pageHeight: input.pageHeight ?? null,
-    })
-    const normalized = normalize(created)
-    if (normalized) {
-      if (!activeAttachmentKey || activeAttachmentKey === input.attachmentKey) {
-        annotations.value = sortAnnotations([
-          ...annotations.value.filter((a) => a.key !== normalized.key),
-          normalized,
-        ])
-      }
-      return normalized
+      text: input.text,
+      comment: "",
+      pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
+      syncState: "dirty",
+      updatedAt: Date.now(),
+      sortIndex: String(input.pageIndex).padStart(5, "0") + "|000000|00000",
     }
+    pendingAnnotations.set(tempKey, { attachmentKey: input.attachmentKey, annotation: tempAnnotation })
     if (!activeAttachmentKey || activeAttachmentKey === input.attachmentKey) {
-      await loadAnnotations(input.attachmentKey)
+      annotations.value = sortAnnotations([...annotations.value, tempAnnotation])
     }
-    return null
+
+    try {
+      const created = await callCoreRpc("annotations.create", {
+        attachmentKey: input.attachmentKey,
+        parentItemKey: input.parentItemKey,
+        annotationType: "highlight",
+        color: input.color,
+        pageIndex: input.pageIndex,
+        pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
+        text: input.text,
+        comment: null,
+        rects: input.rects,
+        textOffset: 0,
+        pageHeight: input.pageHeight ?? null,
+      })
+      pendingAnnotations.delete(tempKey)
+      const normalized = normalize(created)
+      const isSameAttachment = !activeAttachmentKey || activeAttachmentKey === input.attachmentKey
+      if (normalized) {
+        if (isSameAttachment) {
+          annotations.value = sortAnnotations([
+            ...annotations.value.filter((a) => a.key !== tempKey && a.key !== normalized.key),
+            normalized,
+          ])
+        }
+        return normalized
+      }
+      if (isSameAttachment) {
+        annotations.value = annotations.value.filter((a) => a.key !== tempKey)
+        await loadAnnotations(input.attachmentKey)
+      }
+      return null
+    } catch (error) {
+      pendingAnnotations.delete(tempKey)
+      if (annotations.value.some((a) => a.key === tempKey)) {
+        annotations.value = annotations.value.filter((a) => a.key !== tempKey)
+      }
+      const message = error instanceof Error && error.message.trim() ? error.message : t("operationFailed")
+      if (options?.notifyError) {
+        options.notifyError(message)
+      } else {
+        showEditToast(message, undefined, 3600)
+      }
+      return null
+    }
   }
   const local: PdfAnnotation = {
     key: "LOCAL-" + Math.random().toString(36).slice(2, 10).toUpperCase(),
@@ -188,6 +250,8 @@ export async function createAnnotation(input: {
     updatedAt: Date.now(),
     sortIndex: String(input.pageIndex).padStart(5, "0") + "|000000|00000",
   }
-  annotations.value = sortAnnotations([...annotations.value, local])
+  if (!activeAttachmentKey || activeAttachmentKey === input.attachmentKey) {
+    annotations.value = sortAnnotations([...annotations.value, local])
+  }
   return local
 }

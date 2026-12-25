@@ -73,32 +73,45 @@ export async function executeCreateHighlight(options: {
   clearSelection?: () => void
   clearPendingSelection: () => void
 }): Promise<PdfAnnotation | null> {
-  const create = options.create ?? createAnnotation
-  const notifyError = options.notifyError ?? showEditToast
+  if (!options.attachmentKey || options.pendingSelection.rects.length === 0) {
+    return null
+  }
+  const notifyError = options.notifyError ?? ((message: string) => showEditToast(message, undefined, 3600))
   const clearSelection = options.clearSelection ?? (() => window.getSelection()?.removeAllRanges())
+  let notified = false
+  const notify = (message: string) => {
+    notified = true
+    notifyError(message)
+  }
+  const payload = {
+    attachmentKey: options.attachmentKey,
+    parentItemKey: options.parentItemKey,
+    color: options.color,
+    pageIndex: options.pendingSelection.pageNum - 1,
+    pageLabel: String(options.pendingSelection.pageNum),
+    text: options.pendingSelection.text,
+    rects: options.pendingSelection.rects,
+    pageHeight: options.pendingSelection.pageHeight,
+  }
   try {
-    const created = await create({
-      attachmentKey: options.attachmentKey,
-      parentItemKey: options.parentItemKey,
-      color: options.color,
-      pageIndex: options.pendingSelection.pageNum - 1,
-      pageLabel: String(options.pendingSelection.pageNum),
-      text: options.pendingSelection.text,
-      rects: options.pendingSelection.rects,
-      pageHeight: options.pendingSelection.pageHeight,
-    })
-    if (!created) {
-      notifyError(t("operationFailed"))
-      return null
-    }
+    const createPromise = options.create
+      ? options.create(payload)
+      : createAnnotation(payload, { notifyError: notify })
     if (options.onSelectRect && options.pendingSelection.rects.length > 0) {
       options.onSelectRect(options.pendingSelection.pageNum - 1, options.pendingSelection.rects[0], options.pendingSelection.text)
     }
     clearSelection()
     options.clearPendingSelection()
+    const created = await createPromise
+    if (!created) {
+      if (!notified) notify(t("operationFailed"))
+      return null
+    }
     return created
   } catch (error) {
-    notifyError(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    if (!notified) {
+      notify(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    }
     return null
   }
 }
@@ -484,7 +497,6 @@ export function PdfJsStage({
 
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null)
   const [selectedColor, setSelectedColor] = useState<string>(initialHighlightColor || ZOTERO_COLORS[0])
-  const [savingHighlight, setSavingHighlight] = useState(false)
 
   const stateRef = useRef({
     status,
@@ -1061,23 +1073,18 @@ export function PdfJsStage({
     return () => onRegisterFindStepper(null)
   }, [onRegisterFindStepper, stepFind])
 
-  const handleCreateHighlight = async (colorOverride?: string) => {
-    if (!pendingSelection || savingHighlight) return
+  const handleCreateHighlight = (colorOverride?: string) => {
+    if (!pendingSelection) return
     const chosenColor = colorOverride || selectedColor
     if (colorOverride) setSelectedColor(colorOverride)
-    setSavingHighlight(true)
-    try {
-      await executeCreateHighlight({
-        attachmentKey,
-        parentItemKey,
-        color: chosenColor,
-        pendingSelection,
-        onSelectRect,
-        clearPendingSelection: () => setPendingSelection(null),
-      })
-    } finally {
-      setSavingHighlight(false)
-    }
+    void executeCreateHighlight({
+      attachmentKey,
+      parentItemKey,
+      color: chosenColor,
+      pendingSelection,
+      onSelectRect,
+      clearPendingSelection: () => setPendingSelection(null),
+    })
   }
 
   const registerSlot = useCallback((pageNum: number, el: HTMLDivElement | null) => {
@@ -1130,16 +1137,14 @@ export function PdfJsStage({
             className="pdf-js-swatch-group"
             label={t("highlightColorPickerAria")}
             selectedColor={selectedColor}
-            disabled={savingHighlight}
-            onSelect={(color) => void handleCreateHighlight(color)}
+            onSelect={(color) => handleCreateHighlight(color)}
           />
           <button
             type="button"
             className="pdf-js-btn is-active"
-            disabled={savingHighlight}
-            onClick={() => void handleCreateHighlight()}
+            onClick={() => handleCreateHighlight()}
           >
-            {savingHighlight ? t("saving") : t("pdfHighlightAction")}
+            {t("pdfHighlightAction")}
           </button>
         </div>
       ) : null}
