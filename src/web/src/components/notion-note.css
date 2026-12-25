@@ -119,9 +119,13 @@
   white-space: nowrap;
   transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
-.notion-workspace .nt-btn:hover {
+.notion-workspace .nt-btn:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+.notion-workspace .nt-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .notion-workspace .nt-btn.nt-bold {
   font-weight: 750;
@@ -139,7 +143,7 @@
   color: var(--accent-text);
   font-variant-numeric: tabular-nums;
 }
-.notion-workspace .nt-btn.nt-page-btn:hover {
+.notion-workspace .nt-btn.nt-page-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 .notion-workspace .nt-sep {
@@ -359,6 +363,15 @@
 }
 .notion-workspace .notion-error-state {
   box-shadow: inset 0 0 0 1px var(--danger-border);
+}
+.notion-workspace .notion-loading-state {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 20px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
 }
 
 /* Footer status bar */

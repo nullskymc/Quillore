@@ -29,6 +29,7 @@ import {
 } from "./LiveMarkdownEditor"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
+import { NoteEditorSkeleton } from "./LoadingSkeletons"
 import { compactNoteLabel } from "./note-label"
 import "../markdown/markdown.css"
 import "./notion-note.css"
@@ -1021,15 +1022,35 @@ export function NotionNoteEditor({
         </div>
       </div>
 
-      {!viewingAnnotations && noteLoadState === "ready" ? (
-        <div className="notion-toolbar" role="toolbar" aria-label={t("formattingToolbarAria")}>
-          <ToolbarActionButton className="nt-btn" label={t("fmtHeading1")} onClick={() => prefixCurrentLine("# ")}>
+      {!viewingAnnotations ? (
+        <div
+          className="notion-toolbar"
+          role="toolbar"
+          aria-label={t("formattingToolbarAria")}
+          aria-disabled={noteLoadState !== "ready" ? true : undefined}
+        >
+          <ToolbarActionButton
+            className="nt-btn"
+            label={t("fmtHeading1")}
+            disabled={noteLoadState !== "ready"}
+            onClick={() => prefixCurrentLine("# ")}
+          >
             H1
           </ToolbarActionButton>
-          <ToolbarActionButton className="nt-btn" label={t("fmtHeading2")} onClick={() => prefixCurrentLine("## ")}>
+          <ToolbarActionButton
+            className="nt-btn"
+            label={t("fmtHeading2")}
+            disabled={noteLoadState !== "ready"}
+            onClick={() => prefixCurrentLine("## ")}
+          >
             H2
           </ToolbarActionButton>
-          <ToolbarActionButton className="nt-btn" label={t("fmtHeading3")} onClick={() => prefixCurrentLine("### ")}>
+          <ToolbarActionButton
+            className="nt-btn"
+            label={t("fmtHeading3")}
+            disabled={noteLoadState !== "ready"}
+            onClick={() => prefixCurrentLine("### ")}
+          >
             H3
           </ToolbarActionButton>
           <span className="nt-sep" aria-hidden="true" />
@@ -1037,6 +1058,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-bold"
             label={t("fmtBold")}
             title={t("fmtBoldTitle")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => wrapSelection("**", "**", t("notePlaceholderBold"))}
           >
             B
@@ -1045,6 +1067,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-italic"
             label={t("fmtItalic")}
             title={t("fmtItalicTitle")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => wrapSelection("*", "*", t("notePlaceholderItalic"))}
           >
             I
@@ -1053,6 +1076,7 @@ export function NotionNoteEditor({
             className="nt-btn nt-strike"
             label={t("fmtStrikethrough")}
             title={t("fmtStrikethroughTitle")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => wrapSelection("~~", "~~", t("notePlaceholderStrikeShort"))}
           >
             S
@@ -1061,6 +1085,7 @@ export function NotionNoteEditor({
             className="nt-btn mono"
             label={t("fmtInlineCode")}
             title={t("fmtInlineCodeTitle")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => wrapSelection("`", "`", "code")}
           >
             {"</>"}
@@ -1069,6 +1094,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtBulletList")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => prefixCurrentLine("- ")}
           >
             •
@@ -1076,6 +1102,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtNumberedList")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => prefixCurrentLine("1. ")}
           >
             1.
@@ -1083,6 +1110,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtChecklist")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => prefixCurrentLine("- [ ] ")}
           >
             ☑
@@ -1090,6 +1118,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtQuote")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => prefixCurrentLine("> ")}
           >
             ❝
@@ -1098,6 +1127,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtMathBlock")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => insertBlockSnippet("$$\n\n$$", 3)}
           >
             Σ
@@ -1105,6 +1135,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtCodeBlock")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => insertBlockSnippet("```python\n\n```", 10)}
           >
             {t("noteToolbarCode")}
@@ -1112,6 +1143,7 @@ export function NotionNoteEditor({
           <ToolbarActionButton
             className="nt-btn"
             label={t("fmtTable")}
+            disabled={noteLoadState !== "ready"}
             onClick={() => insertBlockSnippet(t("noteToolbarTableSnippet"), 2)}
           >
             {t("noteToolbarTable")}
@@ -1120,6 +1152,7 @@ export function NotionNoteEditor({
             className="nt-btn mono"
             label={t("fmtCitePaper")}
             title={t("fmtCitePaperTitle")}
+            disabled={noteLoadState !== "ready"}
             onClick={openWikiTriggerFromToolbar}
           >
             {"[[]]"}
@@ -1128,6 +1161,7 @@ export function NotionNoteEditor({
             <ToolbarActionButton
               className="nt-btn nt-page-btn"
               label={t("fmtInsertPageLink", currentPage)}
+              disabled={noteLoadState !== "ready"}
               onClick={insertPageRef}
             >
               ↗ p.{currentPage}
@@ -1146,12 +1180,7 @@ export function NotionNoteEditor({
         {viewingAnnotations ? (
           annotationsSurface
         ) : noteLoadState === "loading" ? (
-          <div className="notion-empty-state notion-loading-state" role="status" aria-live="polite">
-            <div className="notion-empty-title">{t("loadingStatus")}</div>
-            <p className="notion-empty-desc">
-              {t("noteLoadingDesc")}
-            </p>
-          </div>
+          <NoteEditorSkeleton label={t("loadingStatus")} description={t("noteLoadingDesc")} />
         ) : noteLoadState === "error" ? (
           <div className="notion-empty-state notion-error-state" role="alert">
             <div className="notion-empty-title">{t("noteLoadErrorTitle")}</div>

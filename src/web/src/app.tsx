@@ -21,6 +21,7 @@ import { EditToast } from "./components/EditToast"
 import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
+import { LibraryBootSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
 import { Onboarding } from "./components/Onboarding"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
@@ -593,8 +594,8 @@ export function App() {
     shell = <Onboarding preview={preview} onDone={() => setGate("main")} />
   } else if (gate === "boot") {
     shell = (
-      <div className="library-gate">
-        <p className="reader-empty-title">{t("openingLibrary")}</p>
+      <div className="library-gate library-gate-skeleton">
+        <LibraryBootSkeleton label={t("openingLibrary")} />
       </div>
     )
   } else if (startupInfo.standalone) {
@@ -613,8 +614,8 @@ export function App() {
           ) : ReaderMod ? (
             <ReaderMod standalone />
           ) : (
-            <div className="library-gate">
-              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            <div className="library-gate library-gate-skeleton">
+              <StandaloneReaderSkeleton label={t("loadingStatus")} />
             </div>
           )}
         </div>

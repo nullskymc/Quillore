@@ -20,6 +20,7 @@ import {
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { RadioGroup } from "./AriaPrimitives"
 import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import { CommandPaletteSearchSkeleton } from "./LoadingSkeletons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
 
 type QuickAction = {
@@ -376,7 +377,7 @@ export function CommandPalette() {
 
         <div className="palette-results scroll" ref={listRef}>
           {loading && entries.length === 0 ? (
-            <div className="palette-empty" role="status">{t("commandPaletteSearching")}</div>
+            <CommandPaletteSearchSkeleton label={t("commandPaletteSearching")} />
           ) : error ? (
             <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (

@@ -417,6 +417,29 @@
 
 .pdf-js-canvas {
   display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease-out;
+}
+
+.pdf-js-canvas.is-rendered {
+  opacity: 1;
+}
+
+.pdf-js-canvas.is-swapping {
+  opacity: 0.92;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-js-canvas {
+    transition: none;
+  }
+
+  .pdf-js-canvas.is-swapping {
+    opacity: 1;
+  }
 }
 
 .pdf-js-annotation-layer {
