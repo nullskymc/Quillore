@@ -1347,7 +1347,7 @@ public sealed class RpcDispatcher : IDisposable
 
     private async Task<string> EnsureAttachmentDownloadedAsync(VaultDatabase db, string attachmentKey, CancellationToken ct = default)
     {
-        var (rel, remoteKey, providerId, expectedSha256) = db.GetAttachmentBlobInfo(attachmentKey);
+        var (rel, remoteKey, providerId, expectedSha256, remoteBackend) = db.GetAttachmentBlobInfo(attachmentKey);
         if (string.IsNullOrEmpty(rel)) throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
         var localPath = db.ResolveSafePath(rel);
         if (File.Exists(localPath))
@@ -1362,12 +1362,16 @@ public sealed class RpcDispatcher : IDisposable
         var objectKey = !string.IsNullOrWhiteSpace(remoteKey) ? remoteKey : rel;
         BlobObjectKey.Validate(objectKey);
 
+        var gatedProviderId = AttachmentFileSync.MatchesActiveBackend(remoteBackend, blobStore.BackendKind)
+            ? providerId
+            : null;
+
         BlobDescriptor descriptor;
         try
         {
             descriptor = await blobStore.GetToFileAsync(
                 objectKey,
-                providerId,
+                gatedProviderId,
                 localPath,
                 expectedSha256: expectedSha256,
                 ct: ct).ConfigureAwait(false);

@@ -721,46 +721,81 @@ public sealed class GoogleDriveClient : IDisposable
         BlobObjectKey.Validate(objectKey);
 
         var fileId = NonEmpty(providerId);
+        var usedExplicitProviderId = !string.IsNullOrEmpty(fileId);
         string? remoteSha256 = null;
-        if (string.IsNullOrEmpty(fileId))
+        if (!usedExplicitProviderId)
         {
             var found = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
-            if (found is null || string.IsNullOrEmpty(found.ProviderId))
+            if (found is null || string.IsNullOrWhiteSpace(found.ProviderId))
                 throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
             fileId = found.ProviderId;
             remoteSha256 = found.Sha256;
         }
 
-        using var resp = await SendWithAuthRetryAsync(
+        HttpResponseMessage? resp = await SendWithAuthRetryAsync(
             token =>
             {
-                var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId)}?alt=media");
+                var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId!)}?alt=media");
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 return req;
             },
             HttpCompletionOption.ResponseHeadersRead,
             ct).ConfigureAwait(false);
 
-        if (resp.StatusCode == HttpStatusCode.NotFound)
-            throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
-        resp.EnsureSuccessStatusCode();
+        try
+        {
+            if (resp.StatusCode == HttpStatusCode.NotFound && usedExplicitProviderId)
+            {
+                resp.Dispose();
+                resp = null;
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        var (actualSha256, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
-            stream,
-            destinationPath,
-            objectKey,
-            expectedSha256: expectedSha256,
-            remoteSha256: remoteSha256,
-            ct: ct).ConfigureAwait(false);
+                var found = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
+                if (found is null
+                    || string.IsNullOrWhiteSpace(found.ProviderId)
+                    || string.Equals(found.ProviderId, fileId, StringComparison.Ordinal))
+                {
+                    throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
+                }
 
-        return new BlobDescriptor(
-            ObjectKey: objectKey,
-            SizeBytes: sizeBytes,
-            Etag: null,
-            Sha256: actualSha256,
-            ProviderId: fileId,
-            ModifiedAt: null);
+                fileId = found.ProviderId;
+                remoteSha256 = found.Sha256;
+
+                resp = await SendWithAuthRetryAsync(
+                    token =>
+                    {
+                        var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId)}?alt=media");
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                        return req;
+                    },
+                    HttpCompletionOption.ResponseHeadersRead,
+                    ct).ConfigureAwait(false);
+            }
+
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                throw new FileNotFoundException($"Google Drive file not found: {objectKey}");
+            resp.EnsureSuccessStatusCode();
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var (actualSha256, sizeBytes) = await BlobFileHelper.WriteVerifiedAtomicAsync(
+                stream,
+                destinationPath,
+                objectKey,
+                expectedSha256: expectedSha256,
+                remoteSha256: remoteSha256,
+                ct: ct).ConfigureAwait(false);
+
+            return new BlobDescriptor(
+                ObjectKey: objectKey,
+                SizeBytes: sizeBytes,
+                Etag: null,
+                Sha256: actualSha256,
+                ProviderId: fileId!,
+                ModifiedAt: null);
+        }
+        finally
+        {
+            resp?.Dispose();
+        }
     }
 
     public async Task<BlobDescriptor?> StatFileAsync(string objectKey, string? providerId = null, CancellationToken ct = default)

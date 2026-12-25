@@ -2176,4 +2176,196 @@ public sealed class GoogleDriveClientTests : IDisposable
         Assert.Equal("root-cached-500", cachedStore.Get(GoogleDriveClient.Service, "rootFolderId"));
         Assert.DoesNotContain((GoogleDriveClient.Service, "rootFolderId"), cachedStore.DeletedKeys);
     }
+
+    [Fact]
+    public async Task DownloadFileToPathAsync_WhenExplicitProviderIdReturns404_FallsBackOnceToObjectKeyAndReturnsRefreshedProviderId()
+    {
+        var store = CreateSignedInStore();
+        var payload = Encoding.UTF8.GetBytes("refreshed-drive-content");
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+        var objectKey = "library/ITEM1/paper.pdf";
+        var destPath = Path.Combine(_tempDir, "fallback-success.pdf");
+        var requestLog = new List<string>();
+
+        using var http = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestLog.Add($"{req.Method} {path}");
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/stale-drive-id")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new
+                        {
+                            files = new[]
+                            {
+                                new
+                                {
+                                    id = "fresh-drive-id",
+                                    name = "paper.pdf",
+                                    size = payload.Length.ToString(),
+                                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha },
+                                },
+                            },
+                        }),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/fresh-drive-id")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        var descriptor = await client.DownloadFileToPathAsync("stale-drive-id", objectKey, destPath, expectedSha256: sha);
+
+        Assert.Equal("fresh-drive-id", descriptor.ProviderId);
+        Assert.Equal(sha, descriptor.Sha256);
+        Assert.Equal(payload.Length, descriptor.SizeBytes);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(destPath));
+        Assert.Equal(
+            new[]
+            {
+                "GET /drive/v3/files/stale-drive-id",
+                "GET /drive/v3/files",
+                "GET /drive/v3/files/fresh-drive-id",
+            },
+            requestLog);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("same_id")]
+    [InlineData("retry_404")]
+    public async Task DownloadFileToPathAsync_WhenFallbackCannotRecover_ThrowsFileNotFoundException(string scenario)
+    {
+        var store = CreateSignedInStore();
+        var objectKey = "library/ITEM2/missing.pdf";
+        var destPath = Path.Combine(_tempDir, $"fallback-fail-{scenario}.pdf");
+        var listCalls = 0;
+        var freshDownloadCalls = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/stale-id")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                listCalls++;
+                object filesPayload = scenario switch
+                {
+                    "empty" => new { files = Array.Empty<object>() },
+                    "same_id" => new { files = new[] { new { id = "stale-id", name = "missing.pdf" } } },
+                    "retry_404" => new { files = new[] { new { id = "fresh-but-404", name = "missing.pdf" } } },
+                    _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(filesPayload), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/fresh-but-404")
+            {
+                freshDownloadCalls++;
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        await Assert.ThrowsAsync<FileNotFoundException>(
+            () => client.DownloadFileToPathAsync("stale-id", objectKey, destPath));
+
+        Assert.Equal(1, listCalls);
+        Assert.Equal(scenario == "retry_404" ? 1 : 0, freshDownloadCalls);
+        Assert.False(File.Exists(destPath));
+    }
+
+    [Fact]
+    public async Task DownloadFileToPathAsync_WhenProviderIdIsNullAndDownloadReturns404_DoesNotRunSecondStatLookup()
+    {
+        var store = CreateSignedInStore();
+        var objectKey = "library/ITEM3/gone.pdf";
+        var destPath = Path.Combine(_tempDir, "null-provider-404.pdf");
+        var listCalls = 0;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files")
+            {
+                listCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[{"id":"resolved-id","name":"gone.pdf"}]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Get && path == "/drive/v3/files/resolved-id")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        await Assert.ThrowsAsync<FileNotFoundException>(
+            () => client.DownloadFileToPathAsync(null, objectKey, destPath));
+
+        Assert.Equal(1, listCalls);
+    }
+
+    [Fact]
+    public async Task DownloadFileToPathAsync_WhenExplicitProviderIdReturnsNon404OrIntegrityError_DoesNotFallback()
+    {
+        var store = CreateSignedInStore();
+        var objectKey = "library/ITEM4/err.pdf";
+        var listCalls = 0;
+
+        using var errorHttp = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/drive/v3/files")
+                listCalls++;
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }));
+
+        var errorClient = new GoogleDriveClient(store, errorHttp);
+        await Assert.ThrowsAsync<HttpRequestException>(
+            () => errorClient.DownloadFileToPathAsync("file-500", objectKey, Path.Combine(_tempDir, "err-500.pdf")));
+        Assert.Equal(0, listCalls);
+
+        using var corruptHttp = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/drive/v3/files")
+                listCalls++;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(Encoding.UTF8.GetBytes("corrupted-bytes")),
+            };
+        }));
+
+        var corruptClient = new GoogleDriveClient(store, corruptHttp);
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => corruptClient.DownloadFileToPathAsync(
+                "file-corrupt",
+                objectKey,
+                Path.Combine(_tempDir, "err-corrupt.pdf"),
+                expectedSha256: new string('0', 64)));
+        Assert.Equal(0, listCalls);
+    }
 }
