@@ -1974,6 +1974,13 @@ button.tag {
   background: var(--drawer-backdrop);
   animation: drawerBackdropIn var(--dur-basic) var(--ease-enter-snappy);
 }
+.drawer-inline-host {
+  display: contents;
+}
+.drawer-backdrop[hidden],
+.drawer-inline-host[hidden] {
+  display: none;
+}
 .desk-inspector.is-drawer {
   position: absolute;
   top: 0;
