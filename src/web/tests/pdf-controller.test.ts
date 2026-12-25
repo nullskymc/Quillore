@@ -4,15 +4,31 @@ import path from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 
-// Minimal window stub so bridge.ts can initialize outside a browser DOM.
+// Minimal window & rAF stubs so bridge.ts and preact/hooks initialize outside a browser DOM.
+if (typeof (globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ === "undefined") {
+  ;(globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ = false
+}
 if (typeof (globalThis as { window?: unknown }).window === "undefined") {
   ;(globalThis as { window?: unknown }).window = {
+    devicePixelRatio: 1,
+    location: { search: "" },
+    addEventListener: () => {},
+    removeEventListener: () => {},
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    getSelection: () => null,
   }
 }
+if (typeof (globalThis as Record<string, unknown>).requestAnimationFrame === "undefined") {
+  ;(globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0)
+  ;(globalThis as Record<string, unknown>).cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) => clearTimeout(id)
+}
+
+const { effect } = await import("@preact/signals")
+const { h, render } = await import("preact")
 
 const {
+  activePdfController,
   clearActivePdfController,
   createNativePdfController,
   createPdfJsController,
@@ -25,6 +41,7 @@ const {
 const {
   computeFitPageScale,
   createNavigationHistory,
+  extractDocumentPageTexts,
   MAX_PDF_SCALE,
   MIN_PDF_SCALE,
   normalizeRotation,
@@ -232,5 +249,390 @@ test("Reader.tsx, app.tsx, and NotionNoteEditor.tsx do not call unsupported pdf.
       false,
       `${rel} must route PDF commands through PdfController instead of calling callBridge("pdf.*") directly`,
     )
+  }
+})
+
+test("activePdfController signal reacts to setActivePdfController and clearActivePdfController", () => {
+  setActivePdfController(null)
+  const observed: Array<string | null> = []
+  const dispose = effect(() => {
+    observed.push(activePdfController.value ? activePdfController.value.kind : null)
+  })
+
+  const noop = () => {}
+  const first = createPdfJsController({
+    goToPage: noop,
+    zoom: noop,
+    setViewOptions: noop,
+    focusAnnotation: noop,
+    goBack: noop,
+    goForward: noop,
+  })
+  const second = createPdfJsController({
+    goToPage: noop,
+    zoom: noop,
+    setViewOptions: noop,
+    focusAnnotation: noop,
+    goBack: noop,
+    goForward: noop,
+  })
+
+  try {
+    assert.equal(activePdfController.value, null)
+    setActivePdfController(first)
+    assert.equal(activePdfController.value, first)
+
+    setActivePdfController(second)
+    assert.equal(activePdfController.value, second)
+
+    // Clearing a stale controller must not reset activePdfController.
+    clearActivePdfController(first)
+    assert.equal(activePdfController.value, second)
+
+    clearActivePdfController(second)
+    assert.equal(activePdfController.value, null)
+
+    assert.deepEqual(observed, [null, "pdfjs", "pdfjs", null])
+  } finally {
+    dispose()
+    setActivePdfController(null)
+  }
+})
+
+test("extractDocumentPageTexts returns empty array when superseded before getPage, during getTextContent, or on destroy error", async () => {
+  // 1. Superseded before getPage(2)
+  let generation = 1
+  const requestedPages1: number[] = []
+  const doc1 = {
+    numPages: 3,
+    async getPage(p: number) {
+      requestedPages1.push(p)
+      return {
+        async getTextContent() {
+          if (p === 1) generation += 1
+          return { items: [{ str: `Page ${p}` }] }
+        },
+      }
+    },
+  }
+  const gen1 = generation
+  const res1 = await extractDocumentPageTexts(doc1, () => generation === gen1)
+  assert.deepEqual(res1, [])
+  assert.deepEqual(requestedPages1, [1])
+
+  // 2. Superseded while getTextContent() is in flight
+  let activeDoc: unknown = null
+  let resolveText!: (value: { items: Array<{ str?: string }> }) => void
+  const doc2 = {
+    numPages: 2,
+    async getPage() {
+      return {
+        getTextContent() {
+          return new Promise<{ items: Array<{ str?: string }> }>((resolve) => {
+            resolveText = resolve
+          })
+        },
+      }
+    },
+  }
+  activeDoc = doc2
+  const gen2 = 10
+  let currentGen2 = gen2
+  const pending = extractDocumentPageTexts(doc2, () => currentGen2 === gen2 && activeDoc === doc2)
+  await new Promise((r) => setTimeout(r, 0))
+  currentGen2 += 1
+  activeDoc = null
+  resolveText({ items: [{ str: "Late page 1 text" }] })
+  assert.deepEqual(await pending, [])
+
+  // 3. Destroyed-document error after generation change returns [] instead of empty strings
+  let currentGen3 = 20
+  const gen3 = currentGen3
+  const doc3 = {
+    numPages: 2,
+    async getPage(p: number) {
+      if (p === 2) {
+        currentGen3 += 1
+        throw new Error("Worker was destroyed")
+      }
+      return {
+        async getTextContent() {
+          return { items: [{ str: "Page 1" }] }
+        },
+      }
+    },
+  }
+  const res3 = await extractDocumentPageTexts(doc3, () => currentGen3 === gen3)
+  assert.deepEqual(res3, [])
+
+  // 4. Current document extracts all pages cleanly
+  const doc4 = {
+    numPages: 2,
+    async getPage(p: number) {
+      return {
+        async getTextContent() {
+          return { items: [{ str: `Hello` }, { str: `page ${p}` }] }
+        },
+      }
+    },
+  }
+  const res4 = await extractDocumentPageTexts(doc4, () => true)
+  assert.deepEqual(res4, [
+    { page: 1, text: "Hello page 1" },
+    { page: 2, text: "Hello page 2" },
+  ])
+})
+
+test("PdfJsPage applies latest Find highlights only after textLayerInstance.render resolves without re-rendering canvas", async () => {
+  class FakeNode {
+    nodeType: number
+    parentNode: FakeElement | null = null
+    childNodes: FakeNode[] = []
+    constructor(nodeType: number) {
+      this.nodeType = nodeType
+    }
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null
+    }
+    get nextSibling(): FakeNode | null {
+      if (!this.parentNode) return null
+      const i = this.parentNode.childNodes.indexOf(this)
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null
+    }
+    get textContent(): string {
+      if (this instanceof FakeText) return this.data
+      return this.childNodes.map((c) => c.textContent).join("")
+    }
+    set textContent(v: string) {
+      this.childNodes = v ? [new FakeText(v)] : []
+    }
+  }
+  class FakeText extends FakeNode {
+    data: string
+    constructor(data: string) {
+      super(3)
+      this.data = String(data)
+    }
+    get nodeValue(): string {
+      return this.data
+    }
+    set nodeValue(v: string) {
+      this.data = String(v)
+    }
+  }
+  class FakeElement extends FakeNode {
+    tagName: string
+    nodeName: string
+    namespaceURI = "http://www.w3.org/1999/xhtml"
+    width = 0
+    height = 0
+    attributes = new Map<string, string>()
+    style: Record<string, unknown> = {
+      setProperty(name: string, value: string) {
+        this[name] = value
+      },
+      removeProperty(name: string) {
+        delete this[name]
+      },
+    }
+    classes = new Set<string>()
+    constructor(tagName: string) {
+      super(1)
+      this.tagName = tagName.toUpperCase()
+      this.nodeName = this.tagName
+    }
+    get className(): string {
+      return [...this.classes].join(" ")
+    }
+    set className(v: string) {
+      this.classes = new Set(String(v).split(/\s+/).filter(Boolean))
+    }
+    get innerHTML(): string {
+      return ""
+    }
+    set innerHTML(_v: string) {
+      for (const c of this.childNodes) c.parentNode = null
+      this.childNodes = []
+    }
+    get classList() {
+      return {
+        contains: (token: string) => this.classes.has(token),
+        add: (...tokens: string[]) => {
+          for (const t of tokens) this.classes.add(t)
+        },
+        remove: (...tokens: string[]) => {
+          for (const t of tokens) this.classes.delete(t)
+        },
+      }
+    }
+    setAttribute(name: string, value: string) {
+      if (name === "class") this.className = value
+      else this.attributes.set(name, String(value))
+    }
+    removeAttribute(name: string) {
+      if (name === "class") this.classes.clear()
+      else this.attributes.delete(name)
+    }
+    appendChild<T extends FakeNode>(node: T): T {
+      if (node.parentNode) node.parentNode.removeChild(node)
+      node.parentNode = this
+      this.childNodes.push(node)
+      return node
+    }
+    insertBefore<T extends FakeNode>(node: T, ref: FakeNode | null): T {
+      if (node.parentNode) node.parentNode.removeChild(node)
+      node.parentNode = this
+      const idx = ref ? this.childNodes.indexOf(ref) : -1
+      if (idx < 0) this.childNodes.push(node)
+      else this.childNodes.splice(idx, 0, node)
+      return node
+    }
+    removeChild<T extends FakeNode>(node: T): T {
+      const idx = this.childNodes.indexOf(node)
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1)
+        node.parentNode = null
+      }
+      return node
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    getContext() {
+      return {}
+    }
+    querySelector(sel: string): FakeElement | null {
+      return this.querySelectorAll(sel)[0] ?? null
+    }
+    querySelectorAll(sel: string): FakeElement[] {
+      const target = sel.toUpperCase()
+      const out: FakeElement[] = []
+      const walk = (node: FakeNode) => {
+        for (const child of node.childNodes) {
+          if (child instanceof FakeElement) {
+            if (child.tagName === target) out.push(child)
+            walk(child)
+          }
+        }
+      }
+      walk(this)
+      return out
+    }
+    scrollIntoView() {}
+  }
+
+  const prevDocument = (globalThis as Record<string, unknown>).document
+  ;(globalThis as Record<string, unknown>).document = {
+    createElement: (tag: string) => new FakeElement(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => new FakeText(text),
+  }
+
+  const { PdfJsPage } = await import("../src/components/PdfJsStage.tsx")
+  const container = new FakeElement("div")
+
+  let canvasRenderCalls = 0
+  let resolveTextLayer!: () => void
+  const createdSpans: FakeElement[] = []
+
+  const fakePdfJs = {
+    TextLayer: class {
+      private host: FakeElement
+      constructor(opts: { container: FakeElement }) {
+        this.host = opts.container
+      }
+      render() {
+        return new Promise<void>((resolve) => {
+          resolveTextLayer = () => {
+            for (const text of ["Alpha", "Beta", "Beta"]) {
+              const span = new FakeElement("span")
+              span.textContent = text
+              this.host.appendChild(span)
+              createdSpans.push(span)
+            }
+            resolve()
+          }
+        })
+      }
+      cancel() {}
+    },
+  }
+
+  const fakeDoc = {
+    async getPage() {
+      return {
+        rotate: 0,
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 612 * scale,
+          height: 792 * scale,
+          scale,
+          convertToPdfPoint: (x: number, y: number) => [x, y],
+        }),
+        render: () => {
+          canvasRenderCalls += 1
+          return { cancel() {}, promise: Promise.resolve() }
+        },
+        getTextContent: async () => ({ items: [{ str: "Alpha" }, { str: "Beta" }, { str: "Beta" }] }),
+      }
+    },
+  }
+
+  const baseProps = {
+    pdfjs: fakePdfJs,
+    doc: fakeDoc,
+    pageNum: 1,
+    scale: 1,
+    rotation: 0 as const,
+    shouldRender: true,
+    defaultDims: { pdfWidth: 612, pdfHeight: 792, intrinsicRotation: 0 as const },
+    annotations: [],
+    focusedAnnotationKey: null,
+    onMeasured: () => {},
+    onSelectionCaptured: () => {},
+    registerSlot: () => {},
+  }
+
+  try {
+    // Initial render starts with query="alpha", activeMatchIndexInPage=0
+    render(
+      h(PdfJsPage, { ...baseProps, findQuery: "alpha", activeMatchIndexInPage: 0 }),
+      container as unknown as Element,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(canvasRenderCalls, 1)
+    assert.equal(typeof resolveTextLayer, "function")
+
+    // User changes Find query and active match while textLayerInstance.render() is still in flight
+    render(
+      h(PdfJsPage, { ...baseProps, findQuery: "beta", activeMatchIndexInPage: 1 }),
+      container as unknown as Element,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    // Typing in Find must not re-render the PDF canvas
+    assert.equal(canvasRenderCalls, 1)
+
+    // Complete text layer render -> reactive highlight effect runs with latest query ("beta") & index (1)
+    resolveTextLayer()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(createdSpans.length, 3)
+    assert.equal(createdSpans[0].classes.has("pdf-js-find-match"), false)
+    assert.equal(createdSpans[1].classes.has("pdf-js-find-match"), true)
+    assert.equal(createdSpans[1].classes.has("pdf-js-find-match-active"), false)
+    assert.equal(createdSpans[2].classes.has("pdf-js-find-match"), true)
+    assert.equal(createdSpans[2].classes.has("pdf-js-find-match-active"), true)
+
+    // Clearing findQuery removes all Find highlight classes
+    render(
+      h(PdfJsPage, { ...baseProps, findQuery: "", activeMatchIndexInPage: null }),
+      container as unknown as Element,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    for (const span of createdSpans) {
+      assert.equal(span.classes.has("pdf-js-find-match"), false)
+      assert.equal(span.classes.has("pdf-js-find-match-active"), false)
+    }
+    assert.equal(canvasRenderCalls, 1)
+  } finally {
+    render(null, container as unknown as Element)
+    ;(globalThis as Record<string, unknown>).document = prevDocument
   }
 })

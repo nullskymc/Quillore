@@ -24,9 +24,9 @@ import {
   computeFitWidthScale,
   computeRenderWindow,
   createNavigationHistory,
+  extractDocumentPageTexts,
   findMatchesAcrossPages,
   FIT_RESIZE_DEBOUNCE_MS,
-  joinPageTextItems,
   normalizePdfOutline,
   normalizeRotation,
   pickActivePage,
@@ -146,7 +146,7 @@ type PdfJsPageProps = {
   registerSlot: (pageNum: number, el: HTMLDivElement | null) => void
 }
 
-function PdfJsPage({
+export function PdfJsPage({
   pdfjs,
   doc,
   pageNum,
@@ -166,7 +166,7 @@ function PdfJsPage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
-  const [rendered, setRendered] = useState(false)
+  const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
   const effectiveRotation = computeEffectiveRotation(dims.intrinsicRotation, rotation)
@@ -175,8 +175,8 @@ function PdfJsPage({
   const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
+    setTextLayerReady(false)
     if (!shouldRender || !doc || !pdfjs) {
-      setRendered(false)
       setActiveViewport(null)
       return
     }
@@ -222,7 +222,6 @@ function PdfJsPage({
         renderTask = page.render(renderParams)
         await renderTask!.promise
         if (cancelled) return
-        setRendered(true)
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -237,9 +236,8 @@ function PdfJsPage({
             viewport,
           })
           await textLayerInstance!.render()
-          if (!cancelled && findQuery.trim()) {
-            highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-          }
+          if (cancelled) return
+          setTextLayerReady(true)
         }
       } catch (err: any) {
         if (err?.name === "RenderingCancelledException") return
@@ -263,9 +261,9 @@ function PdfJsPage({
 
   useEffect(() => {
     const textEl = textLayerRef.current
-    if (!textEl || !rendered) return
+    if (!textEl || !textLayerReady) return
     highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
-  }, [findQuery, activeMatchIndexInPage, rendered])
+  }, [findQuery, activeMatchIndexInPage, textLayerReady])
 
   const handleMouseUp = () => {
     const host = wrapRef.current
@@ -437,6 +435,7 @@ export function PdfJsStage({
   const pageDimsRef = useRef<Map<number, PageDimensions>>(new Map())
   const pageTextsRef = useRef<PdfPageTextEntry[] | null>(null)
   const textExtractPromiseRef = useRef<Promise<PdfPageTextEntry[]> | null>(null)
+  const docGenerationRef = useRef(0)
   const docRef = useRef<any>(null)
   const pdfjsRef = useRef<any>(null)
   const pendingPageRef = useRef<number | null>(null)
@@ -554,7 +553,13 @@ export function PdfJsStage({
         return
       }
       const match = list.find((a) => a.key === key)
-      if (!match) return
+      if (!match) {
+        pendingAnnotationKeyRef.current = key
+        return
+      }
+      if (pendingAnnotationKeyRef.current === key) {
+        pendingAnnotationKeyRef.current = null
+      }
       const targetPage = match.pageIndex + 1
       scrollToPage(targetPage, "smooth", { recordHistory: true })
       setFocusedAnnotationKey(key)
@@ -573,6 +578,17 @@ export function PdfJsStage({
     },
     [scrollToPage],
   )
+
+  // Replay pending annotation focus once the document is ready and annotations contain the key
+  useEffect(() => {
+    if (status !== "ready") return
+    const key = pendingAnnotationKeyRef.current
+    if (!key) return
+    if (!annotations.some((a) => a.key === key)) return
+    pendingAnnotationKeyRef.current = null
+    const frameId = requestAnimationFrame(() => focusAnnotationByKey(key))
+    return () => cancelAnimationFrame(frameId)
+  }, [status, annotations, focusAnnotationByKey])
 
   // Register unified PdfController for this PdfJsStage instance
   useEffect(() => {
@@ -650,6 +666,7 @@ export function PdfJsStage({
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
     let cancelled = false
+    docGenerationRef.current += 1
     setStatus("loading")
     setErrorMsg("")
     setPageCount(0)
@@ -741,11 +758,6 @@ export function PdfJsStage({
               slotElementsRef.current.get(targetClamped)?.scrollIntoView({ behavior: "auto", block: "start" })
             })
           }
-          if (pendingAnnotationKeyRef.current) {
-            const key = pendingAnnotationKeyRef.current
-            pendingAnnotationKeyRef.current = null
-            requestAnimationFrame(() => focusAnnotationByKey(key))
-          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -757,6 +769,11 @@ export function PdfJsStage({
 
     return () => {
       cancelled = true
+      docGenerationRef.current += 1
+      pendingPageRef.current = null
+      pendingAnnotationKeyRef.current = null
+      pageTextsRef.current = null
+      textExtractPromiseRef.current = null
       if (docRef.current) {
         void docRef.current.destroy()
         docRef.current = null
@@ -888,20 +905,11 @@ export function PdfJsStage({
     if (textExtractPromiseRef.current) return textExtractPromiseRef.current
     const doc = docRef.current
     if (!doc) return []
+    const generation = docGenerationRef.current
+    const isCurrent = () => docGenerationRef.current === generation && docRef.current === doc
     const promise = (async () => {
-      const entries: PdfPageTextEntry[] = []
-      for (let p = 1; p <= doc.numPages; p += 1) {
-        try {
-          const page = await doc.getPage(p)
-          const content = await page.getTextContent()
-          const text = joinPageTextItems(
-            (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
-          )
-          entries.push({ page: p, text })
-        } catch {
-          entries.push({ page: p, text: "" })
-        }
-      }
+      const entries = await extractDocumentPageTexts(doc, isCurrent)
+      if (!isCurrent()) return []
       pageTextsRef.current = entries
       return entries
     })()
