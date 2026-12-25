@@ -765,7 +765,7 @@ export function PaperRowList({
       ? scrollRef.current.clientHeight
       : DEFAULT_VIEWPORT_HEIGHT,
   )
-  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.peek() ?? 0)
 
   const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
     const initial = computeVirtualWindow(
@@ -1597,7 +1597,7 @@ export function MinimalPaperGrid({
       ? scrollRef.current.clientHeight
       : DEFAULT_VIEWPORT_HEIGHT,
   )
-  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.value ?? 0)
+  const scrollTopRef = useRef<number>(scrollRef?.current?.scrollTop ?? browseScrollTop.peek() ?? 0)
 
   const [windowRange, setWindowRange] = useState<{ startIndex: number; endIndex: number }>(() => {
     const initial = computeVirtualWindow(
