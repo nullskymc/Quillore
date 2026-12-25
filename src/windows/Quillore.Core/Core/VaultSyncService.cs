@@ -302,13 +302,7 @@ public static class VaultSyncService
         }
 
         var cachePolicy = FirstNonEmpty(db.GetSyncState("cache_policy"), "on_demand");
-        var maxCacheGb = double.TryParse(
-            db.GetSyncState("max_cache_gb"),
-            NumberStyles.Float,
-            CultureInfo.InvariantCulture,
-            out var parsedGb)
-            ? parsedGb
-            : 0.0;
+        var maxCacheGb = InvariantNumberFormat.ReadMaxCacheGb(db, normalizeLegacy: !opts.DryRun) ?? 0.0;
 
         if (opts.DryRun)
         {

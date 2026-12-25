@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Quillore.Windows.Core;
 using Quillore.Windows.Core.Search;
@@ -232,7 +233,11 @@ public sealed class RpcDispatcher : IDisposable
                     if (p.TryGetProperty("cachePolicy", out var cp) && cp.ValueKind == JsonValueKind.String)
                         lease.Db.SetSyncState("cache_policy", cp.GetString() ?? "on_demand");
                     if (p.TryGetProperty("maxCacheGB", out var mc))
-                        lease.Db.SetSyncState("max_cache_gb", mc.ValueKind == JsonValueKind.Number ? mc.GetDouble().ToString() : "");
+                        lease.Db.SetSyncState(
+                            InvariantNumberFormat.MaxCacheGbSyncStateKey,
+                            mc.ValueKind == JsonValueKind.Number
+                                ? InvariantNumberFormat.FormatDouble(mc.GetDouble())
+                                : "");
                     if (p.TryGetProperty("localBlobPath", out var lp))
                     {
                         var rawPath = lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
@@ -1407,7 +1412,7 @@ public sealed class RpcDispatcher : IDisposable
         var pendingLegacyLocalBlobPath = LocalBlobSettings.GetPendingLegacyPath(_credentials, db);
         var tokenSet = !string.IsNullOrEmpty(PostgresSyncSettings.GetStaticToken(_credentials, endpoint));
         var authMode = _google.HasRefreshToken ? "google" : (tokenSet ? "token" : "none");
-        double? maxGb = double.TryParse(db.GetSyncState("max_cache_gb"), out var g) ? g : null;
+        double? maxGb = InvariantNumberFormat.ReadMaxCacheGb(db, normalizeLegacy: true);
         return new
         {
             activeBlobBackend = NullIfEmpty(db.GetSyncState("blob_backend")) ?? "none",
@@ -1566,19 +1571,24 @@ public sealed class RpcDispatcher : IDisposable
             ? el.GetString()!.Trim()
             : null;
 
-    private static int? ReadOptionalInt(JsonElement p, string name)
+    internal static int? ReadOptionalInt(JsonElement p, string name)
     {
         if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty(name, out var el)) return null;
         if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var val)) return val;
-        if (el.ValueKind == JsonValueKind.String && int.TryParse(el.GetString(), out var parsed)) return parsed;
+        if (el.ValueKind == JsonValueKind.String
+            && int.TryParse(el.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
         return null;
     }
 
-    private static double? ReadOptionalDouble(JsonElement p, string name)
+    internal static double? ReadOptionalDouble(JsonElement p, string name)
     {
         if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty(name, out var el)) return null;
         if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var val)) return val;
-        if (el.ValueKind == JsonValueKind.String && double.TryParse(el.GetString(), out var parsed)) return parsed;
+        if (el.ValueKind == JsonValueKind.String
+            && double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+            && double.IsFinite(parsed))
+            return parsed;
         return null;
     }
 

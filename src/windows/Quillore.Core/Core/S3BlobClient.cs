@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -551,8 +552,8 @@ public sealed class S3BlobClient : IDisposable
         var targetUri = new Uri(baseUri, $"{Uri.EscapeDataString(bucket)}/{escapedKey}");
 
         var now = DateTime.UtcNow;
-        var amzDate = now.ToString("yyyyMMddTHHmmssZ");
-        var dateStamp = now.ToString("yyyyMMdd");
+        var amzDate = now.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
+        var dateStamp = now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         var payloadHash = HexHash(bodyBytes ?? Array.Empty<byte>());
         var host = targetUri.IsDefaultPort ? targetUri.Host : $"{targetUri.Host}:{targetUri.Port}";
 
