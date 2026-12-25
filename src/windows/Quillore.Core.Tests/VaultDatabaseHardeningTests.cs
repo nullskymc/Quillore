@@ -1107,4 +1107,300 @@ INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES ($k, $f1, 10
         Assert.Equal(0, db.CountConflicts());
         Assert.False(File.Exists(path1));
     }
+
+    [Theory]
+    [InlineData("notes.conflict-1.md", true)]
+    [InlineData("notes.conflict-20260101.md", true)]
+    [InlineData("notes.conflict-2026-01-01T12-30-00Z.md", true)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("notes.conflict-.md", false)]
+    [InlineData("notes.conflict-   .md", false)]
+    [InlineData("paper.pdf", false)]
+    [InlineData("notes.md", false)]
+    [InlineData("../OtherItem/paper.pdf", false)]
+    [InlineData(@"..\OtherItem\paper.pdf", false)]
+    [InlineData("sub/notes.conflict-1.md", false)]
+    [InlineData(@"sub\notes.conflict-1.md", false)]
+    [InlineData("notes.conflict-1.md:ads", false)]
+    [InlineData("notes.conflict-1:ads.md", false)]
+    [InlineData("notes.conflict-a..b.md", false)]
+    [InlineData(@"C:\notes.conflict-1.md", false)]
+    [InlineData("notes.conflict-1\0.md", false)]
+    public void IsValidNoteConflictFileName_AcceptsOnlyBareConflictMarkdownFiles(string? fileName, bool expected)
+    {
+        Assert.Equal(expected, VaultDatabase.IsValidNoteConflictFileName(fileName));
+    }
+
+    [Fact]
+    public void ResolveConflict_RejectsMalformedAndTraversalFilenames_WithoutTouchingFilesOrNotes()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-reject-malformed"));
+
+        using var itemADoc = JsonDocument.Parse("""{"title":"Target Paper A","kind":"journalArticle"}""");
+        var itemA = GetStringProp(db.CreateItem(itemADoc.RootElement), "key");
+        using var itemBDoc = JsonDocument.Parse("""{"title":"Sibling Paper B","kind":"journalArticle"}""");
+        var itemB = GetStringProp(db.CreateItem(itemBDoc.RootElement), "key");
+
+        using var noteDoc = JsonDocument.Parse($$"""{"itemKey":"{{itemA}}","markdown":"# Original Local Note\nMust survive"}""");
+        db.SaveNote(noteDoc.RootElement);
+
+        var folderA = db.ResolveSafePath(db.GetItemFolderRelPath(itemA)!);
+        var folderB = db.ResolveSafePath(db.GetItemFolderRelPath(itemB)!);
+        Directory.CreateDirectory(folderA);
+        Directory.CreateDirectory(folderB);
+
+        var siblingPdfInA = Path.Combine(folderA, "paper.pdf");
+        var siblingPdfInB = Path.Combine(folderB, "paper.pdf");
+        var subDirInA = Path.Combine(folderA, "sub");
+        Directory.CreateDirectory(subDirInA);
+        var nestedConflict = Path.Combine(subDirInA, "notes.conflict-1.md");
+        var validConflict = Path.Combine(folderA, "notes.conflict-20260101.md");
+
+        File.WriteAllText(siblingPdfInA, "PDF-A-CONTENT");
+        File.WriteAllText(siblingPdfInB, "PDF-B-CONTENT");
+        File.WriteAllText(nestedConflict, "NESTED-CONFLICT-CONTENT");
+        File.WriteAllText(validConflict, "VALID-CONFLICT-CONTENT");
+
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = "INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES ($k, $fn, 100);";
+            ins.Parameters.AddWithValue("$k", itemA);
+            ins.Parameters.AddWithValue("$fn", "notes.conflict-20260101.md");
+            ins.ExecuteNonQuery();
+        }
+
+        var folderBName = Path.GetFileName(folderB);
+        var invalidFileNames = new[]
+        {
+            $"../{folderBName}/paper.pdf",
+            $@"..\{folderBName}\paper.pdf",
+            "paper.pdf",
+            "notes.conflict-1.md:ads",
+            "sub/notes.conflict-1.md",
+            @"sub\notes.conflict-1.md",
+            "notes.conflict-.md",
+            "notes.conflict-1\0.md",
+        };
+
+        foreach (var badFileName in invalidFileNames)
+        {
+            foreach (var strategy in new[] { "keepRemote", "keepLocal", "merged" })
+            {
+                var ex = Assert.Throws<RpcException>(() =>
+                    db.ResolveConflict($"note:{itemA}:{badFileName}", strategy, "# Should Not Apply"));
+                Assert.Equal("invalidFormat", ex.Category);
+            }
+        }
+
+        // All files on disk must be untouched.
+        Assert.Equal("PDF-A-CONTENT", File.ReadAllText(siblingPdfInA));
+        Assert.Equal("PDF-B-CONTENT", File.ReadAllText(siblingPdfInB));
+        Assert.Equal("NESTED-CONFLICT-CONTENT", File.ReadAllText(nestedConflict));
+        Assert.Equal("VALID-CONFLICT-CONTENT", File.ReadAllText(validConflict));
+
+        // Existing note and note_conflicts row in SQLite must be untouched.
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemA);
+            Assert.Equal("# Original Local Note\nMust survive", cmd.ExecuteScalar() as string);
+        }
+        Assert.Equal(1, db.CountConflicts());
+    }
+
+    [Fact]
+    public void ResolveConflict_RejectsSymlinkConflictFileInsideItemFolder_AndListConflictsPrunesIt()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-symlink"));
+
+        using var itemADoc = JsonDocument.Parse("""{"title":"Symlink Item A","kind":"journalArticle"}""");
+        var itemA = GetStringProp(db.CreateItem(itemADoc.RootElement), "key");
+        using var itemBDoc = JsonDocument.Parse("""{"title":"Symlink Item B","kind":"journalArticle"}""");
+        var itemB = GetStringProp(db.CreateItem(itemBDoc.RootElement), "key");
+
+        using var noteDoc = JsonDocument.Parse($$"""{"itemKey":"{{itemA}}","markdown":"# Original Note"}""");
+        db.SaveNote(noteDoc.RootElement);
+
+        var folderA = db.ResolveSafePath(db.GetItemFolderRelPath(itemA)!);
+        var folderB = db.ResolveSafePath(db.GetItemFolderRelPath(itemB)!);
+        Directory.CreateDirectory(folderA);
+        Directory.CreateDirectory(folderB);
+
+        var targetPdf = Path.Combine(folderB, "paper.pdf");
+        File.WriteAllText(targetPdf, "PROTECTED-TARGET");
+
+        var symlinkName = "notes.conflict-symlink.md";
+        var symlinkPath = Path.Combine(folderA, symlinkName);
+        try
+        {
+            File.CreateSymbolicLink(symlinkPath, targetPdf);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return; // Symlink creation requires elevated privileges on some Windows environments.
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = "INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES ($k, $fn, 100);";
+            ins.Parameters.AddWithValue("$k", itemA);
+            ins.Parameters.AddWithValue("$fn", symlinkName);
+            ins.ExecuteNonQuery();
+        }
+
+        var ex = Assert.Throws<RpcException>(() =>
+            db.ResolveConflict($"note:{itemA}:{symlinkName}", "keepRemote", null));
+        Assert.Equal("invalidFormat", ex.Category);
+
+        Assert.Equal("PROTECTED-TARGET", File.ReadAllText(targetPdf));
+        Assert.True(File.Exists(symlinkPath));
+
+        // ListConflicts must also reject and prune the symlinked conflict row.
+        Assert.Empty(db.ListConflicts());
+        Assert.Equal(0, db.CountConflicts());
+    }
+
+    [Fact]
+    public void ResolveConflict_ValidConflictFile_SucceedsForAllStrategiesAndDeletesOnlyTargetFile()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-valid"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"Valid Conflict Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+
+        using var noteDoc = JsonDocument.Parse($$"""{"itemKey":"{{itemKey}}","markdown":"# Initial Local"}""");
+        db.SaveNote(noteDoc.RootElement);
+
+        var folderPath = db.ResolveSafePath(db.GetItemFolderRelPath(itemKey)!);
+        Directory.CreateDirectory(folderPath);
+
+        var siblingPdf = Path.Combine(folderPath, "paper.pdf");
+        File.WriteAllText(siblingPdf, "KEEP-PDF");
+
+        // 1. keepLocal deletes only the targeted conflict file and preserves local note + other conflict files.
+        var fileLocal = "notes.conflict-20260101.md";
+        var fileRemote = "notes.conflict-20260102.md";
+        var fileMerge = "notes.conflict-20260103.md";
+        File.WriteAllText(Path.Combine(folderPath, fileLocal), "<!-- quillore-conflict: remote -->\nRemote 1");
+        File.WriteAllText(Path.Combine(folderPath, fileRemote), "<!-- quillore-conflict: remote -->\n# Remote Winner");
+        File.WriteAllText(Path.Combine(folderPath, fileMerge), "<!-- quillore-conflict: remote -->\nRemote 3");
+
+        db.ResolveConflict($"note:{itemKey}:{fileLocal}", "keepLocal", null);
+        Assert.False(File.Exists(Path.Combine(folderPath, fileLocal)));
+        Assert.True(File.Exists(Path.Combine(folderPath, fileRemote)));
+        Assert.True(File.Exists(Path.Combine(folderPath, fileMerge)));
+        Assert.True(File.Exists(siblingPdf));
+
+        // 2. keepRemote applies remote content and deletes only fileRemote.
+        db.ResolveConflict($"note:{itemKey}:{fileRemote}", "keepRemote", null);
+        Assert.False(File.Exists(Path.Combine(folderPath, fileRemote)));
+        Assert.True(File.Exists(Path.Combine(folderPath, fileMerge)));
+        Assert.True(File.Exists(siblingPdf));
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            Assert.Equal("# Remote Winner", cmd.ExecuteScalar() as string);
+        }
+
+        // 3. merged applies mergedContent and deletes only fileMerge.
+        db.ResolveConflict($"note:{itemKey}:{fileMerge}", "merged", "# Final Merged");
+        Assert.False(File.Exists(Path.Combine(folderPath, fileMerge)));
+        Assert.True(File.Exists(siblingPdf));
+        using (var conn = db.OpenReadConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT markdown FROM notes WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            Assert.Equal("# Final Merged", cmd.ExecuteScalar() as string);
+        }
+    }
+
+    [Fact]
+    public void ResolveConflict_EmptyFilename_DeletesOnlyConflictFilesInsideItemFolder()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-empty-filename"));
+
+        using var itemADoc = JsonDocument.Parse("""{"title":"Empty Filename Paper A","kind":"journalArticle"}""");
+        var itemA = GetStringProp(db.CreateItem(itemADoc.RootElement), "key");
+        using var itemBDoc = JsonDocument.Parse("""{"title":"Empty Filename Paper B","kind":"journalArticle"}""");
+        var itemB = GetStringProp(db.CreateItem(itemBDoc.RootElement), "key");
+
+        var folderA = db.ResolveSafePath(db.GetItemFolderRelPath(itemA)!);
+        var folderB = db.ResolveSafePath(db.GetItemFolderRelPath(itemB)!);
+        Directory.CreateDirectory(folderA);
+        Directory.CreateDirectory(folderB);
+
+        var conflictA1 = Path.Combine(folderA, "notes.conflict-20260101.md");
+        var conflictA2 = Path.Combine(folderA, "notes.conflict-20260102.md");
+        var siblingPdfA = Path.Combine(folderA, "paper.pdf");
+        var localNotesA = Path.Combine(folderA, "notes.md");
+        var conflictB = Path.Combine(folderB, "notes.conflict-20260101.md");
+
+        File.WriteAllText(conflictA1, "Conflict A1");
+        File.WriteAllText(conflictA2, "Conflict A2");
+        File.WriteAllText(siblingPdfA, "PDF-A");
+        File.WriteAllText(localNotesA, "# Local");
+        File.WriteAllText(conflictB, "Conflict B");
+
+        db.ResolveConflict($"note:{itemA}:", "merged", "# Resolved Flag-Only");
+
+        Assert.False(File.Exists(conflictA1));
+        Assert.False(File.Exists(conflictA2));
+        Assert.True(File.Exists(siblingPdfA));
+        Assert.True(File.Exists(localNotesA));
+        Assert.True(File.Exists(conflictB));
+    }
+
+    [Fact]
+    public void ListConflicts_PrunesInvalidAndTraversalIndexedRowsUsingSharedValidator()
+    {
+        using var db = new VaultDatabase(NewVaultDir("list-conflicts-prune-invalid"));
+
+        using var itemDoc = JsonDocument.Parse("""{"title":"List Prune Paper","kind":"journalArticle"}""");
+        var itemKey = GetStringProp(db.CreateItem(itemDoc.RootElement), "key");
+        var folderPath = db.ResolveSafePath(db.GetItemFolderRelPath(itemKey)!);
+        Directory.CreateDirectory(folderPath);
+
+        var validFile = "notes.conflict-20260101.md";
+        File.WriteAllText(Path.Combine(folderPath, validFile), "Valid remote content");
+        File.WriteAllText(Path.Combine(folderPath, "paper.pdf"), "PDF");
+
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = @"
+INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES
+    ($k, $valid, 100),
+    ($k, '../Other/paper.pdf', 101),
+    ($k, 'paper.pdf', 102),
+    ($k, 'notes.conflict-1.md:ads', 103),
+    ($k, 'notes.conflict-.md', 104),
+    ($k, 'sub/notes.conflict-1.md', 105);";
+            ins.Parameters.AddWithValue("$k", itemKey);
+            ins.Parameters.AddWithValue("$valid", validFile);
+            ins.ExecuteNonQuery();
+        }
+
+        var listed = db.ListConflicts();
+        Assert.Single(listed);
+        Assert.Equal($"note:{itemKey}:{validFile}", listed[0].id);
+
+        // Only the valid row should remain in note_conflicts after stale-row pruning.
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM note_conflicts WHERE item_key = $k";
+        cmd.Parameters.AddWithValue("$k", itemKey);
+        Assert.Equal(1L, Convert.ToInt64(cmd.ExecuteScalar()));
+    }
 }
