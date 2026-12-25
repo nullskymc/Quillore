@@ -516,15 +516,14 @@ public enum AttachmentFileSync {
         affectedItemKeys: inout Set<String>
     ) async throws -> Bool {
         let limit = Int64((maxCacheGB * 1_000_000_000).rounded())
-        var rows = try AttachmentCatalog.fetch(library)
+        let rows = try AttachmentCatalog.fetch(library)
         var total = try localPDFBytes(rows, vaultRoot: vaultRoot)
         guard total > max(limit, 0) else { return false }
-        let victims = rows.sorted(by: AttachmentCatalog.olderFirst).filter { row in
-            evictionCandidate(row, vaultRoot: vaultRoot)
-        }
+        let ordered = rows.sorted(by: AttachmentCatalog.olderFirst)
         var mutated = false
-        for victim in victims {
+        for victim in ordered {
             if total <= max(limit, 0) { break }
+            guard evictionCandidate(victim, vaultRoot: vaultRoot) else { continue }
             let file = try VaultLayout(root: vaultRoot).url(relativePath: victim.relPath)
             let size = (try? AttachmentBytes.fileSize(file)) ?? victim.sizeBytes ?? 0
             if dryRun {
@@ -542,7 +541,6 @@ public enum AttachmentFileSync {
             if !victim.parentItemKey.isEmpty {
                 affectedItemKeys.insert(victim.parentItemKey)
             }
-            rows.removeAll { $0.key == victim.key }
         }
         return mutated
     }

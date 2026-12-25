@@ -95,6 +95,13 @@ public interface IBlobStore
 /// </summary>
 public static class BlobFileHelper
 {
+    private static readonly AsyncLocal<Action<string, long>?> s_fileHashObserver = new();
+
+    internal static void SetFileHashObserver(Action<string, long>? observer)
+    {
+        s_fileHashObserver.Value = observer;
+    }
+
     public static (string Sha256, long SizeBytes, long MtimeMillis) ComputeFileDigestAndMetadata(string filePath)
     {
         var info = new FileInfo(filePath);
@@ -106,6 +113,7 @@ public static class BlobFileHelper
         var hash = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
         info.Refresh();
         var mtimeMs = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+        s_fileHashObserver.Value?.Invoke(filePath, info.Length);
         return (hash, info.Length, mtimeMs);
     }
 
