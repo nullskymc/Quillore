@@ -7,6 +7,7 @@ import { locale, t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { getPdfAssetBase } from "../lib/assetUrl"
+import { getScrollBehavior } from "../lib/motion"
 import {
   clearActivePdfController,
   createPdfJsController,
@@ -676,7 +677,7 @@ export function PdfJsStage({
   const scrollToPage = useCallback(
     (
       targetPage: number,
-      behavior: ScrollBehavior = "smooth",
+      behavior: ScrollBehavior = getScrollBehavior("smooth"),
       opts?: { recordHistory?: boolean },
     ) => {
       const { pageCount: total, currentPage: fromPage } = stateRef.current
@@ -696,7 +697,7 @@ export function PdfJsStage({
       })
       const el = slotElementsRef.current.get(clamped)
       if (el) {
-        el.scrollIntoView({ behavior, block: "start" })
+        el.scrollIntoView({ behavior: getScrollBehavior(behavior), block: "start" })
       }
     },
     [],
@@ -712,7 +713,7 @@ export function PdfJsStage({
       const match = list.find((a) => a.key === key)
       if (!match) return
       const targetPage = match.pageIndex + 1
-      scrollToPage(targetPage, "smooth", { recordHistory: true })
+      scrollToPage(targetPage, getScrollBehavior("smooth"), { recordHistory: true })
       setFocusedAnnotationKey(key)
       if (focusTimerRef.current !== null) {
         window.clearTimeout(focusTimerRef.current)
@@ -724,7 +725,7 @@ export function PdfJsStage({
       requestAnimationFrame(() => {
         const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key
         const el = viewportRef.current?.querySelector<HTMLElement>(`[data-annotation-key="${escaped}"]`)
-        el?.scrollIntoView({ behavior: "smooth", block: "center" })
+        el?.scrollIntoView({ behavior: getScrollBehavior("smooth"), block: "center" })
       })
     },
     [scrollToPage],
@@ -734,7 +735,7 @@ export function PdfJsStage({
   useEffect(() => {
     const controller = createPdfJsController({
       goToPage: (page) => {
-        scrollToPage(page, "smooth", { recordHistory: true })
+        scrollToPage(page, getScrollBehavior("smooth"), { recordHistory: true })
       },
       zoom: (command: PdfZoomCommand) => {
         if ("action" in command) {
@@ -783,14 +784,14 @@ export function PdfJsStage({
         const stepped = stepHistoryBack(hist, curr)
         if (stepped.targetPage === null) return
         setNavHistory(stepped.history)
-        scrollToPage(stepped.targetPage, "smooth", { recordHistory: false })
+        scrollToPage(stepped.targetPage, getScrollBehavior("smooth"), { recordHistory: false })
       },
       goForward: () => {
         const { navHistory: hist, currentPage: curr } = stateRef.current
         const stepped = stepHistoryForward(hist, curr)
         if (stepped.targetPage === null) return
         setNavHistory(stepped.history)
-        scrollToPage(stepped.targetPage, "smooth", { recordHistory: false })
+        scrollToPage(stepped.targetPage, getScrollBehavior("smooth"), { recordHistory: false })
       },
     })
     setActivePdfController(controller)

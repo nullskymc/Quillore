@@ -224,3 +224,21 @@
     --status-bound: Highlight;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-basic: 0.01ms;
+    --dur-moderate: 0.01ms;
+    --dur-relaxed: 0.01ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
