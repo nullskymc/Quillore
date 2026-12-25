@@ -928,6 +928,27 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     [InlineData(@"C:\vault\payload.gadget")]
     [InlineData(@"C:\vault\payload.vb")]
     [InlineData(@"C:\vault\payload.vba")]
+    [InlineData(@"C:\vault\payload.search-ms")]
+    [InlineData(@"C:\vault\payload.SEARCH-MS")]
+    [InlineData(@"C:\vault\payload.appinstaller")]
+    [InlineData(@"C:\vault\payload.rdp")]
+    [InlineData(@"C:\vault\payload.docm")]
+    [InlineData(@"C:\vault\payload.xlsm")]
+    [InlineData(@"C:\vault\payload.pptm")]
+    [InlineData(@"C:\vault\payload.iqy")]
+    [InlineData(@"C:\vault\payload.slk")]
+    [InlineData(@"C:\vault\payload.psc1")]
+    [InlineData(@"C:\vault\payload.theme")]
+    [InlineData(@"C:\vault\payload.diagcfg")]
+    [InlineData(@"C:\vault\payload.mht")]
+    [InlineData(@"C:\vault\payload.svg")]
+    [InlineData(@"C:\vault\payload.html")]
+    [InlineData(@"C:\vault\payload.htm")]
+    [InlineData(@"C:\vault\payload.xml")]
+    [InlineData(@"C:\vault\payload.unknownext")]
+    [InlineData(@"C:\vault\payload.custom123")]
+    [InlineData(@"C:\vault\payload.search-ms.")]
+    [InlineData(@"C:\vault\payload.docm   ")]
     [InlineData(@"C:\vault\payload.cmd.")]
     [InlineData(@"C:\vault\payload.bat   ")]
     [InlineData(@"C:\vault\payload.exe. . ")]
@@ -953,6 +974,13 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
     [InlineData(@"C:\vault\README.md")]
     [InlineData(@"C:\vault\diagram.png")]
     [InlineData(@"C:\vault\manuscript.docx")]
+    [InlineData(@"C:\vault\results.xlsx")]
+    [InlineData(@"C:\vault\slides.pptx")]
+    [InlineData(@"C:\vault\citations.bib")]
+    [InlineData(@"C:\vault\table.csv")]
+    [InlineData(@"C:\vault\book.epub")]
+    [InlineData(@"C:\vault\lecture.mp3")]
+    [InlineData(@"C:\vault\talk.mp4")]
     [InlineData("/tmp/vault/paper.pdf")]
     public void SafeFileOpenPolicy_AllowsSafeDocumentExtensions(string path)
     {
@@ -968,10 +996,14 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         var unsafeTarget = Path.Combine(linkDir, "runner.cmd");
         File.WriteAllText(unsafeTarget, "@echo test\r\n");
 
+        var searchMsTarget = Path.Combine(linkDir, "query.search-ms");
+        File.WriteAllText(searchMsTarget, "<persistedQuery />\r\n");
+
         var safeTarget = Path.Combine(linkDir, "real.pdf");
         File.WriteAllText(safeTarget, "%PDF-1.4\n");
 
         var linkToUnsafe = Path.Combine(linkDir, "disguised.pdf");
+        var linkToSearchMs = Path.Combine(linkDir, "disguised-search.pdf");
         var linkToSafe = Path.Combine(linkDir, "safe-link.pdf");
         var danglingToUnsafe = Path.Combine(linkDir, "dangling.pdf");
         var loopA = Path.Combine(linkDir, "loop-a.pdf");
@@ -980,6 +1012,7 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         try
         {
             File.CreateSymbolicLink(linkToUnsafe, unsafeTarget);
+            File.CreateSymbolicLink(linkToSearchMs, searchMsTarget);
             File.CreateSymbolicLink(linkToSafe, safeTarget);
             File.CreateSymbolicLink(danglingToUnsafe, Path.Combine(linkDir, "missing.bat"));
             File.CreateSymbolicLink(loopA, loopB);
@@ -997,6 +1030,7 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         }
 
         Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToUnsafe));
+        Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToSearchMs));
         Assert.False(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(linkToSafe));
         Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(danglingToUnsafe));
         Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(loopA));
@@ -1025,6 +1059,54 @@ VALUES ('item', $k, 'upsert', 'tok1', '{""title"":""Local""}', 'conflict:version
         Assert.Empty(_host.OpenedLocalFiles);
         Assert.Single(_host.RevealedPaths);
         Assert.EndsWith("inert_marker.cmd", _host.RevealedPaths[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AttachmentsOpen_RevealsDisguisedNonAllowlistedAttachmentsInsteadOfLaunching()
+    {
+        var itemKey = (await CallOkAsync("items.create", new { title = "Allowlist Attachment Policy Paper" }))
+            .GetProperty("itemKey").GetString()!;
+
+        var stagingDir = Path.Combine(_tempRoot, "staging-non-allowlisted");
+        Directory.CreateDirectory(stagingDir);
+
+        var probes = new[]
+        {
+            "inert.search-ms",
+            "inert.appinstaller",
+            "inert.rdp",
+            "inert.docm",
+            "inert.xlsm",
+            "inert.pptm",
+            "inert.iqy",
+            "inert.slk",
+            "inert.psc1",
+            "inert.theme",
+            "inert.diagcfg",
+            "inert.mht",
+            "inert.unknownext",
+        };
+
+        for (var i = 0; i < probes.Length; i++)
+        {
+            var probeName = probes[i];
+            var probePath = Path.Combine(stagingDir, probeName);
+            File.WriteAllText(probePath, "inert test payload\n");
+            Assert.True(SafeFileOpenPolicy.ShouldRevealInsteadOfOpen(probePath));
+
+            _host.NextFilePaths = new[] { probePath };
+            var addRes = await CallOkAsync("attachments.addFile", new { itemKey });
+            var attachmentKey = addRes.GetProperty("attachmentKey").GetString()!;
+            await CallOkAsync("attachments.rename", new { attachmentKey, title = "Notes.pdf" });
+
+            var openRes = await CallOkAsync("attachments.open", new { attachmentKey });
+            Assert.False(openRes.GetProperty("opened").GetBoolean());
+            Assert.True(openRes.GetProperty("revealed").GetBoolean());
+            Assert.Equal("file", openRes.GetProperty("kind").GetString());
+            Assert.Empty(_host.OpenedLocalFiles);
+            Assert.Equal(i + 1, _host.RevealedPaths.Count);
+            Assert.EndsWith(probeName, _host.RevealedPaths[i], StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]
