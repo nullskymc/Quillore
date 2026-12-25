@@ -39,7 +39,9 @@ import {
   setDeskInspectorRatio,
   setDeskView,
   setGroupBy,
+  setSidebarDrawerOpen,
   setSortBy,
+  sidebarDrawerOpen,
   sortBy,
   sortDir,
   toggleDeskInspector,
@@ -591,7 +593,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     )
   }
 
-  const sidebarCollapsed = focusMode.value
+  const sidebarCollapsed = focusMode.value || isNarrowViewport
+  const sidebarDrawerVisible = isNarrowViewport && sidebarDrawerOpen.value
   const hasBatchBar = visibleSelectedItemKeys.value.length > 0
   const searchPlaceholder =
     collectionKey === "all"
@@ -607,11 +610,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
               {sidebarCollapsed ? (
                 <AccessibleIconButton
                   size="1"
-                  variant="ghost"
-                  color="gray"
+                  variant={sidebarDrawerVisible ? "soft" : "ghost"}
+                  color={sidebarDrawerVisible ? "indigo" : "gray"}
+                  aria-expanded={isNarrowViewport ? sidebarDrawerVisible : undefined}
                   title={t("showSidebarShortcut")}
                   label={t("showSidebar")}
-                  onClick={() => (focusMode.value = false)}
+                  onClick={() => {
+                    if (isNarrowViewport) {
+                      setSidebarDrawerOpen(true)
+                    } else {
+                      focusMode.value = false
+                    }
+                  }}
                 >
                   <SidebarIcon size={15} />
                 </AccessibleIconButton>

@@ -14,18 +14,28 @@ import {
   clampSidebarWidth,
   isCompanionDrawerViewport,
   isDeskDrawerViewport,
+  isNarrowViewportWidth,
 } from "../src/lib/viewport.ts"
 
-test("viewport drawer breakpoints are exclusive with 640px stacked reflow: (640, 1060] desk and (640, 900] companion", () => {
+test("viewport drawer breakpoints: (0, 1060] desk drawer, (0, 640] narrow sidebar drawer, and (640, 900] companion", () => {
   assert.equal(NARROW_STACKED_BREAKPOINT, 640)
 
   assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT), true)
   assert.equal(isDeskDrawerViewport(800), true)
   assert.equal(isDeskDrawerViewport(NARROW_STACKED_BREAKPOINT + 1), true)
-  assert.equal(isDeskDrawerViewport(NARROW_STACKED_BREAKPOINT), false)
-  assert.equal(isDeskDrawerViewport(500), false)
+  assert.equal(isDeskDrawerViewport(NARROW_STACKED_BREAKPOINT), true)
+  assert.equal(isDeskDrawerViewport(500), true)
+  assert.equal(isDeskDrawerViewport(320), true)
+  assert.equal(isDeskDrawerViewport(1), true)
+  assert.equal(isDeskDrawerViewport(0), false)
+  assert.equal(isDeskDrawerViewport(-10), false)
   assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT + 1), false)
   assert.equal(isDeskDrawerViewport(1400), false)
+
+  assert.equal(isNarrowViewportWidth(320), true)
+  assert.equal(isNarrowViewportWidth(640), true)
+  assert.equal(isNarrowViewportWidth(641), false)
+  assert.equal(isNarrowViewportWidth(0), false)
 
   assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT), true)
   assert.equal(isCompanionDrawerViewport(720), true)
@@ -130,6 +140,28 @@ test("narrow drawer toggles and transitions do not overwrite persisted localStor
   assert.equal(state.isDeskInspectorVisible(), true)
   assert.equal(state.sidebarWidth.value, 380)
   assert.equal(storage.get("quillore.sidebarWidth"), "380")
+
+  // Narrow sidebar drawer starts closed, preserves desktop focusMode, and closes on collection selection
+  state.focusMode.value = false
+  state.setSidebarDrawerMode(true)
+  assert.equal(state.sidebarDrawerMode.value, true)
+  assert.equal(state.sidebarDrawerOpen.value, false)
+  assert.equal(state.focusMode.value, false)
+
+  state.toggleSidebar()
+  assert.equal(state.sidebarDrawerOpen.value, true)
+  assert.equal(state.focusMode.value, false)
+
+  state.selectCollection("starred")
+  assert.equal(state.sidebarDrawerOpen.value, false)
+  assert.equal(state.focusMode.value, false)
+
+  // Returning to wide desktop restores desktop focusMode cleanly
+  state.setSidebarDrawerOpen(true)
+  state.setSidebarDrawerMode(false)
+  assert.equal(state.sidebarDrawerMode.value, false)
+  assert.equal(state.sidebarDrawerOpen.value, false)
+  assert.equal(state.focusMode.value, false)
 
   // Enter narrow companion drawer mode -> starts closed, toggle opens/closes without clobbering localStorage
   state.setCompanionDrawerMode(true)
