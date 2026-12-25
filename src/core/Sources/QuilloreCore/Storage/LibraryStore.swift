@@ -107,66 +107,110 @@ public final class LibraryStore: Sendable {
         }
     }
 
+    static let sqliteInChunkSize = 500
+
     static func refreshSearchIndex(_ db: Database, itemKey: String) throws {
-        try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [itemKey])
-        guard let row = try Row.fetchOne(
-            db,
-            sql: "SELECT title, creators_json, abstract FROM items WHERE zotero_key = ?",
-            arguments: [itemKey]
-        ) else {
-            return
-        }
-        let rawTitle: String = row["title"]
-        let creatorsJSON: String = row["creators_json"]
-        let rawAbstract: String = (row["abstract"] as String?) ?? ""
-        let rawCreators = LibraryCreator.parse(creatorsJSON).map(\.displayName).joined(separator: " ")
-        let rawNoteTexts = try String.fetchAll(
-            db,
-            sql: "SELECT markdown FROM notes WHERE parent_item_key = ? ORDER BY updated_at, zotero_key",
-            arguments: [itemKey]
-        )
-        let annotationRows = try Row.fetchAll(
-            db,
-            sql: "SELECT text, comment FROM annotations WHERE parent_item_key = ? ORDER BY page_index, zotero_key",
-            arguments: [itemKey]
-        )
-        var noteParts = rawNoteTexts
-        for ann in annotationRows {
-            if let annText = ann["text"] as String?, !annText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                noteParts.append(annText)
-            }
-            if let annComment = ann["comment"] as String?, !annComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                noteParts.append(annComment)
-            }
-        }
-        let rawNotes = noteParts.joined(separator: "\n")
-        let rawTags = try String.fetchAll(
-            db,
-            sql: "SELECT tag_name FROM item_tags WHERE item_key = ? ORDER BY tag_name",
-            arguments: [itemKey]
-        ).joined(separator: " ")
+        try refreshSearchIndices(db, itemKeys: [itemKey])
+    }
 
-        let title = SearchTextTokenizer.tokenizeForIndex(rawTitle)
-        let creators = SearchTextTokenizer.tokenizeForIndex(rawCreators)
-        let abstract = SearchTextTokenizer.tokenizeForIndex(rawAbstract)
-        let notes = SearchTextTokenizer.tokenizeForIndex(rawNotes)
-        let tags = SearchTextTokenizer.tokenizeForIndex(rawTags)
+    static func refreshSearchIndices(_ db: Database, itemKeys: Set<String>) throws {
+        guard !itemKeys.isEmpty else { return }
 
-        try db.execute(
+        let sortedKeys = itemKeys.sorted()
+        let insertStatement = try db.makeStatement(
             sql: """
             INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
             VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            arguments: [itemKey, title, creators, abstract, notes, tags]
+            """
         )
+
+        var offset = 0
+        while offset < sortedKeys.count {
+            let end = min(offset + sqliteInChunkSize, sortedKeys.count)
+            let chunk = Array(sortedKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let keyArgs = StatementArguments(chunk)
+
+            try db.execute(
+                sql: "DELETE FROM fts_items WHERE item_key IN (\(placeholders))",
+                arguments: keyArgs
+            )
+
+            let itemRows = try Row.fetchAll(
+                db,
+                sql: "SELECT zotero_key, title, creators_json, abstract FROM items WHERE zotero_key IN (\(placeholders)) ORDER BY zotero_key",
+                arguments: keyArgs
+            )
+            guard !itemRows.isEmpty else {
+                offset = end
+                continue
+            }
+
+            let noteRows = try Row.fetchAll(
+                db,
+                sql: "SELECT parent_item_key, markdown FROM notes WHERE parent_item_key IN (\(placeholders)) ORDER BY parent_item_key, updated_at, zotero_key",
+                arguments: keyArgs
+            )
+            var notePartsByItem: [String: [String]] = [:]
+            for row in noteRows {
+                let parentKey: String = row["parent_item_key"]
+                let markdown: String = row["markdown"]
+                notePartsByItem[parentKey, default: []].append(markdown)
+            }
+
+            let annotationRows = try Row.fetchAll(
+                db,
+                sql: "SELECT parent_item_key, text, comment FROM annotations WHERE parent_item_key IN (\(placeholders)) ORDER BY parent_item_key, page_index, zotero_key",
+                arguments: keyArgs
+            )
+            for ann in annotationRows {
+                let parentKey: String = ann["parent_item_key"]
+                if let annText = ann["text"] as String?, !annText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    notePartsByItem[parentKey, default: []].append(annText)
+                }
+                if let annComment = ann["comment"] as String?, !annComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    notePartsByItem[parentKey, default: []].append(annComment)
+                }
+            }
+
+            let tagRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, tag_name FROM item_tags WHERE item_key IN (\(placeholders)) ORDER BY item_key, tag_name",
+                arguments: keyArgs
+            )
+            var tagsByItem: [String: [String]] = [:]
+            for row in tagRows {
+                let itemKey: String = row["item_key"]
+                let tagName: String = row["tag_name"]
+                tagsByItem[itemKey, default: []].append(tagName)
+            }
+
+            for row in itemRows {
+                let itemKey: String = row["zotero_key"]
+                let rawTitle: String = row["title"]
+                let creatorsJSON: String = row["creators_json"]
+                let rawAbstract: String = (row["abstract"] as String?) ?? ""
+                let rawCreators = LibraryCreator.parse(creatorsJSON).map(\.displayName).joined(separator: " ")
+                let rawNotes = (notePartsByItem[itemKey] ?? []).joined(separator: "\n")
+                let rawTags = (tagsByItem[itemKey] ?? []).joined(separator: " ")
+
+                let title = SearchTextTokenizer.tokenizeForIndex(rawTitle)
+                let creators = SearchTextTokenizer.tokenizeForIndex(rawCreators)
+                let abstract = SearchTextTokenizer.tokenizeForIndex(rawAbstract)
+                let notes = SearchTextTokenizer.tokenizeForIndex(rawNotes)
+                let tags = SearchTextTokenizer.tokenizeForIndex(rawTags)
+
+                try insertStatement.execute(arguments: [itemKey, title, creators, abstract, notes, tags])
+            }
+
+            offset = end
+        }
     }
 
     public static func refreshAllSearchIndices(_ db: Database) throws {
         try db.execute(sql: "DELETE FROM fts_items")
         let keys = try String.fetchAll(db, sql: "SELECT zotero_key FROM items ORDER BY zotero_key")
-        for key in keys {
-            try refreshSearchIndex(db, itemKey: key)
-        }
+        try refreshSearchIndices(db, itemKeys: Set(keys))
     }
 
     static func markDirty(_ db: Database, entityType: String, entityKey: String, table: String, payload: String, now: Int64) throws {

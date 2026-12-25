@@ -1,4 +1,5 @@
 import type { ComponentChildren, JSX, RefObject } from "preact"
+import { createPortal } from "preact/compat"
 import { useRef } from "preact/hooks"
 import { useModalFocus } from "./ModalDialog"
 import { useAnimatedPresence, type PresenceState } from "./useAnimatedPresence"
@@ -54,6 +55,7 @@ function SlideOverDrawerSurface({
 
   const handleRef = useModalFocus({
     open: open && asDrawer,
+    kind: "drawer",
     rootRef: backdropRef,
     dialogRef: activePanelRef,
     initialFocusRef,
@@ -69,7 +71,7 @@ function SlideOverDrawerSurface({
   const activePanelClassName = asDrawer ? panelClassName : (inlinePanelClassName ?? panelClassName)
   const isClosing = asDrawer && presenceState === "closing"
 
-  return (
+  const surface = (
     <div
       ref={backdropRef}
       className={rootClassName}
@@ -103,6 +105,17 @@ function SlideOverDrawerSurface({
       </aside>
     </div>
   )
+
+  const portalTarget =
+    asDrawer && typeof document !== "undefined"
+      ? (typeof document.querySelector === "function" ? document.querySelector(".radix-themes") : null) ?? document.body
+      : null
+
+  if (portalTarget) {
+    return createPortal(surface, portalTarget)
+  }
+
+  return surface
 }
 
 export function SlideOverDrawer({

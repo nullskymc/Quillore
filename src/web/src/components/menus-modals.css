@@ -197,6 +197,7 @@
   max-height: min(740px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   background: var(--raised);
   box-shadow: var(--shadow-modal);
