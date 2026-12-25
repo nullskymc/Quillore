@@ -817,16 +817,6 @@ button.tag {
   .paper > h1 { font-size: 26px; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .app, .chev, .segment, .icon-btn, .tool-btn,
-  .desk-inspector.is-drawer, .companion-pane.is-drawer, .drawer-backdrop {
-    transition: none;
-    animation: none;
-  }
-  ::view-transition-old(root),
-  ::view-transition-new(root) { animation: none; }
-}
-
 /* ---------- shared modal & onboarding controls ---------- */
 
 .settings-launch { margin-left: auto; flex: none; }
@@ -973,11 +963,6 @@ button.tag {
 
 .ob-actions .tool-btn:disabled {
   opacity: 0.45;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .settings-primary { filter: none; }
-  .ob-card { animation: none; }
 }
 
 /* ---------- PDF reader ---------- */
@@ -4027,6 +4012,38 @@ html[data-titlebar-overlay="true"] {
     background: Highlight;
     border: 1px solid CanvasText;
     box-shadow: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app,
+  .chev,
+  .segment,
+  .icon-btn,
+  .tool-btn,
+  .desk-inspector.is-drawer,
+  .companion-pane.is-drawer,
+  .drawer-backdrop {
+    transition: none;
+    animation: none;
+  }
+
+  .settings-primary {
+    filter: none;
+  }
+
+  .ob-card,
+  .palette-backdrop,
+  .palette-sheet,
+  .sync-dot.syncing,
+  .sync-now.spinning svg,
+  .spin {
+    animation: none;
+  }
+
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
   }
 }
 
