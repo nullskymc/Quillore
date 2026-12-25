@@ -327,3 +327,707 @@ test("applyTextLayerFindHighlights updates DOM span classes, skips markedContent
     assert.equal(s.classes.has("pdf-js-find-match-active"), false)
   }
 })
+
+// ---------------------------------------------------------------------------
+// Preact DOM tests for PdfJsPage text layer role, keyboard selection & Escape
+// ---------------------------------------------------------------------------
+
+class MiniNode {
+  nodeType: number
+  parentNode: MiniElement | null = null
+  childNodes: MiniNode[] = []
+
+  constructor(nodeType: number) {
+    this.nodeType = nodeType
+  }
+
+  get firstChild(): MiniNode | null {
+    return this.childNodes[0] ?? null
+  }
+
+  get lastChild(): MiniNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null
+  }
+
+  get nextSibling(): MiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+  }
+
+  get previousSibling(): MiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null
+  }
+
+  get textContent(): string {
+    if (this instanceof MiniText) return this.data
+    return this.childNodes.map((child) => child.textContent).join("")
+  }
+
+  set textContent(value: string) {
+    for (const child of this.childNodes) child.parentNode = null
+    this.childNodes = value ? [new MiniText(value)] : []
+    if (this.childNodes[0] && this instanceof MiniElement) {
+      this.childNodes[0].parentNode = this
+    }
+  }
+
+  contains(other: unknown): boolean {
+    if (!other) return false
+    if (other === this) return true
+    let cur = (other as MiniNode).parentNode
+    while (cur) {
+      if (cur === this) return true
+      cur = cur.parentNode
+    }
+    return false
+  }
+}
+
+class MiniText extends MiniNode {
+  data: string
+  constructor(data: string) {
+    super(3)
+    this.data = data
+  }
+}
+
+class MiniElement extends MiniNode {
+  tagName: string
+  nodeName: string
+  ownerDocument: MiniDocument
+  attrs = new Map<string, string>()
+  dataset: Record<string, string> = {}
+  style: Record<string, unknown> = {
+    setProperty: (k: string, v: string) => {
+      this.style[k] = v
+    },
+  }
+  listeners = new Map<string, Set<(event: any) => void>>()
+  onclick: unknown = null
+  onkeydown: unknown = null
+  onkeyup: unknown = null
+  onmousedown: unknown = null
+  onmouseup: unknown = null
+  classList = {
+    contains: (token: string) => this._className.split(/\s+/).includes(token),
+    add: (...tokens: string[]) => {
+      const set = new Set(this._className.split(/\s+/).filter(Boolean))
+      for (const tok of tokens) set.add(tok)
+      this.className = [...set].join(" ")
+    },
+    remove: (...tokens: string[]) => {
+      const set = new Set(this._className.split(/\s+/).filter(Boolean))
+      for (const tok of tokens) set.delete(tok)
+      this.className = [...set].join(" ")
+    },
+  }
+  tabIndex = -1
+  disabled = false
+  type = ""
+  width = 0
+  height = 0
+  rect = { left: 0, top: 0, width: 612, height: 792 }
+  private _className = ""
+
+  constructor(tagName: string, ownerDocument: MiniDocument) {
+    super(1)
+    this.tagName = tagName.toUpperCase()
+    this.nodeName = this.tagName
+    this.ownerDocument = ownerDocument
+  }
+
+  get className(): string {
+    return this._className
+  }
+
+  set className(value: string) {
+    this._className = String(value ?? "")
+    this.attrs.set("class", this._className)
+  }
+
+  set innerHTML(value: string) {
+    for (const child of this.childNodes) child.parentNode = null
+    this.childNodes = []
+    if (value) {
+      this.appendChild(new MiniText(value))
+    }
+  }
+
+  get innerHTML(): string {
+    return this.textContent
+  }
+
+  appendChild<T extends MiniNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    child.parentNode = this
+    this.childNodes.push(child)
+    return child
+  }
+
+  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    child.parentNode = this
+    if (!ref) {
+      this.childNodes.push(child)
+      return child
+    }
+    const idx = this.childNodes.indexOf(ref)
+    if (idx === -1) this.childNodes.push(child)
+    else this.childNodes.splice(idx, 0, child)
+    return child
+  }
+
+  removeChild<T extends MiniNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child)
+    if (idx !== -1) this.childNodes.splice(idx, 1)
+    child.parentNode = null
+    return child
+  }
+
+  setAttribute(name: string, value: string): void {
+    const key = name.toLowerCase()
+    const str = String(value)
+    this.attrs.set(key, str)
+    if (key === "class") this._className = str
+    if (key === "tabindex") this.tabIndex = Number(str)
+    if (key === "disabled") this.disabled = true
+    if (key.startsWith("data-")) {
+      const prop = key.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      this.dataset[prop] = str
+    }
+  }
+
+  getAttribute(name: string): string | null {
+    const key = name.toLowerCase()
+    if (key === "class") return this._className || null
+    if (key === "tabindex") return this.attrs.get(key) ?? (this.tabIndex >= 0 ? String(this.tabIndex) : null)
+    return this.attrs.get(key) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    const key = name.toLowerCase()
+    this.attrs.delete(key)
+    if (key === "class") this._className = ""
+    if (key === "disabled") this.disabled = false
+  }
+
+  addEventListener(type: string, fn: (event: any) => void): void {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(fn)
+  }
+
+  removeEventListener(type: string, fn: (event: any) => void): void {
+    this.listeners.get(type)?.delete(fn)
+  }
+
+  dispatchEvent(event: {
+    type: string
+    bubbles?: boolean
+    key?: string
+    shiftKey?: boolean
+    altKey?: boolean
+    ctrlKey?: boolean
+    metaKey?: boolean
+    defaultPrevented?: boolean
+    preventDefault?: () => void
+    stopPropagation?: () => void
+  }): boolean {
+    let stopped = false
+    const ev = {
+      defaultPrevented: false,
+      target: this,
+      currentTarget: this,
+      preventDefault() {
+        this.defaultPrevented = true
+      },
+      stopPropagation() {
+        stopped = true
+      },
+      ...event,
+    }
+    let cur: MiniElement | null = this
+    while (cur) {
+      ev.currentTarget = cur
+      for (const fn of cur.listeners.get(ev.type) ?? []) {
+        fn.call(cur, ev)
+      }
+      if (stopped || ev.bubbles === false) break
+      cur = cur.parentNode
+    }
+    return !ev.defaultPrevented
+  }
+
+  focus(): void {
+    this.ownerDocument.activeElement = this
+  }
+
+  getBoundingClientRect() {
+    return this.rect
+  }
+
+  getContext() {
+    return {}
+  }
+
+  matchesSelector(selector: string): boolean {
+    if (selector.startsWith(".")) {
+      const cls = selector.slice(1)
+      return this._className.split(/\s+/).includes(cls)
+    }
+    if (selector === "button:not(:disabled)") {
+      return this.tagName === "BUTTON" && !this.disabled
+    }
+    if (selector === "button") {
+      return this.tagName === "BUTTON"
+    }
+    return this.tagName === selector.toUpperCase()
+  }
+
+  closest(selector: string): MiniElement | null {
+    let cur: MiniElement | null = this
+    while (cur) {
+      if (cur.matchesSelector(selector)) return cur
+      cur = cur.parentNode
+    }
+    return null
+  }
+
+  querySelector(selector: string): MiniElement | null {
+    for (const child of this.childNodes) {
+      if (child instanceof MiniElement) {
+        if (child.matchesSelector(selector)) return child
+        const nested = child.querySelector(selector)
+        if (nested) return nested
+      }
+    }
+    return null
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    const out: MiniElement[] = []
+    const walk = (node: MiniElement) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MiniElement) {
+          if (child.matchesSelector(selector)) out.push(child)
+          walk(child)
+        }
+      }
+    }
+    walk(this)
+    return out
+  }
+}
+
+class MiniDocument {
+  activeElement: MiniElement | null = null
+  listeners = new Map<string, Set<(event: any) => void>>()
+  documentElement: MiniElement & { lang?: string }
+  body: MiniElement
+
+  constructor() {
+    this.documentElement = new MiniElement("html", this)
+    this.body = new MiniElement("body", this)
+    this.documentElement.appendChild(this.body)
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, this)
+  }
+
+  createElementNS(_ns: string, tag: string): MiniElement {
+    return new MiniElement(tag, this)
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text)
+  }
+
+  addEventListener(type: string, fn: (event: any) => void): void {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(fn)
+  }
+
+  removeEventListener(type: string, fn: (event: any) => void): void {
+    this.listeners.get(type)?.delete(fn)
+  }
+
+  dispatchEvent(event: { type: string }): void {
+    for (const fn of this.listeners.get(event.type) ?? []) {
+      fn(event)
+    }
+  }
+}
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+function makeMockPdfDoc() {
+  const viewport = {
+    width: 612,
+    height: 792,
+    scale: 1,
+    convertToViewportRectangle: ([x1, y1, x2, y2]: [number, number, number, number]): [number, number, number, number] => [
+      x1,
+      792 - y2,
+      x2,
+      792 - y1,
+    ],
+    convertToPdfPoint: (vx: number, vy: number): [number, number] => [vx, 792 - vy],
+  }
+  return {
+    getPage: async () => ({
+      rotate: 0,
+      getViewport: () => viewport,
+      render: () => ({ cancel: () => {}, promise: Promise.resolve() }),
+      getTextContent: async () => ({ items: [{ str: "Attention is all you need." }] }),
+    }),
+  }
+}
+
+function makeMockPdfJs() {
+  return {
+    TextLayer: class {
+      container: MiniElement
+      constructor(opts: { container: MiniElement }) {
+        this.container = opts.container
+      }
+      async render() {
+        const span = this.container.ownerDocument.createElement("span")
+        span.textContent = "Attention is all you need."
+        this.container.appendChild(span)
+      }
+    },
+  }
+}
+
+if (typeof (globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ === "undefined") {
+  ;(globalThis as Record<string, unknown>).__QUILLORE_DEV_PDF__ = ""
+}
+if (typeof (globalThis as Record<string, unknown>).requestAnimationFrame === "undefined") {
+  ;(globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0)
+  ;(globalThis as Record<string, unknown>).cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) =>
+    clearTimeout(id)
+}
+
+test("PdfJsPage exposes role=region with aria-label on text layer, captures keyboard selections, and scopes selectionchange", async () => {
+  const doc = new MiniDocument()
+  let currentSelection: {
+    isCollapsed: boolean
+    rangeCount: number
+    anchorNode: MiniNode | null
+    toString: () => string
+    getRangeAt: (idx: number) => {
+      commonAncestorContainer: MiniNode
+      getClientRects: () => Array<{ left: number; top: number; width: number; height: number }>
+    }
+    removeAllRanges: () => void
+  } | null = null
+
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  const prevWin = (globalThis as Record<string, unknown>).window
+  const prevNode = (globalThis as Record<string, unknown>).Node
+
+  ;(globalThis as Record<string, unknown>).document = doc
+  ;(globalThis as Record<string, unknown>).Node = MiniNode
+  ;(globalThis as Record<string, unknown>).window = {
+    devicePixelRatio: 1,
+    localStorage: { getItem: () => "en", setItem: () => {} },
+    getSelection: () => currentSelection,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  }
+
+  try {
+    const { h, render } = await import("preact")
+    const { languagePref, t } = await import("../src/i18n.ts")
+    const { PdfJsPage, SELECTION_CHANGE_DEBOUNCE_MS } = await import("../src/components/PdfJsStage.tsx")
+    const prevLang = languagePref.value
+    languagePref.value = "en"
+
+    const root = doc.createElement("div")
+    doc.body.appendChild(root)
+
+    const captured: Array<{ pageNum: number; text: string } | null> = []
+    const pdfDoc = makeMockPdfDoc()
+    const pdfjs = makeMockPdfJs()
+
+    const renderTwoPages = (pendingPage: number | null) => {
+      render(
+        h("div", null, [
+          h(PdfJsPage, {
+            key: "p1",
+            pdfjs,
+            doc: pdfDoc,
+            pageNum: 1,
+            scale: 1,
+            rotation: 0,
+            shouldRender: true,
+            defaultDims: { pdfWidth: 612, pdfHeight: 792, intrinsicRotation: 0 },
+            annotations: [],
+            focusedAnnotationKey: null,
+            findQuery: "",
+            activeMatchIndexInPage: null,
+            hasPendingSelection: pendingPage === 1,
+            onMeasured: () => {},
+            onSelectionCaptured: (sel) => captured.push(sel ? { pageNum: sel.pageNum, text: sel.text } : null),
+            registerSlot: () => {},
+          }),
+          h(PdfJsPage, {
+            key: "p2",
+            pdfjs,
+            doc: pdfDoc,
+            pageNum: 2,
+            scale: 1,
+            rotation: 0,
+            shouldRender: true,
+            defaultDims: { pdfWidth: 612, pdfHeight: 792, intrinsicRotation: 0 },
+            annotations: [],
+            focusedAnnotationKey: null,
+            findQuery: "",
+            activeMatchIndexInPage: null,
+            hasPendingSelection: pendingPage === 2,
+            onMeasured: () => {},
+            onSelectionCaptured: (sel) => captured.push(sel ? { pageNum: sel.pageNum, text: sel.text } : null),
+            registerSlot: () => {},
+          }),
+        ]),
+        root as unknown as Element,
+      )
+    }
+
+    renderTwoPages(null)
+    await flushMicrotasks()
+
+    const textLayers = root.querySelectorAll(".pdf-js-text-layer")
+    assert.equal(textLayers.length, 2)
+    assert.equal(textLayers[0]!.getAttribute("role"), "region")
+    assert.equal(textLayers[0]!.getAttribute("aria-label"), t("pdfPageTextAria", 1))
+    assert.equal(textLayers[0]!.tabIndex, 0)
+    assert.equal(textLayers[1]!.getAttribute("role"), "region")
+    assert.equal(textLayers[1]!.getAttribute("aria-label"), t("pdfPageTextAria", 2))
+
+    // Focus page 2 text layer and simulate keyboard selection with Shift+ArrowRight
+    const page2Span = textLayers[1]!.querySelector("span")!
+    textLayers[1]!.focus()
+    currentSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: page2Span,
+      toString: () => "Attention is all",
+      getRangeAt: () => ({
+        commonAncestorContainer: page2Span,
+        getClientRects: () => [{ left: 72, top: 100, width: 160, height: 16 }],
+      }),
+      removeAllRanges: () => {
+        currentSelection = null
+      },
+    }
+
+    textLayers[1]!.dispatchEvent({ type: "keyup", key: "ArrowRight", shiftKey: true, bubbles: true })
+    assert.deepEqual(captured, [{ pageNum: 2, text: "Attention is all" }])
+    // Focus must remain in the text layer while extending a Shift selection
+    assert.equal(doc.activeElement, textLayers[1])
+
+    // Re-render with page 2 owning pendingSelection and verify debounced document selectionchange
+    // updates from page 2 without inactive page 1 overwriting it.
+    renderTwoPages(2)
+    await flushMicrotasks()
+    captured.length = 0
+    currentSelection = {
+      ...currentSelection,
+      toString: () => "Attention is all you need.",
+    }
+    doc.dispatchEvent({ type: "selectionchange" })
+    await new Promise((resolve) => setTimeout(resolve, SELECTION_CHANGE_DEBOUNCE_MS + 40))
+    assert.deepEqual(captured, [{ pageNum: 2, text: "Attention is all you need." }])
+
+    // Moving focus into .pdf-js-highlight-bar must NOT clear pendingSelection even if selection collapses
+    captured.length = 0
+    const toolbar = doc.createElement("div")
+    toolbar.className = "pdf-js-highlight-bar"
+    const toolbarBtn = doc.createElement("button")
+    toolbar.appendChild(toolbarBtn)
+    doc.body.appendChild(toolbar)
+    toolbarBtn.focus()
+    currentSelection = {
+      ...currentSelection,
+      isCollapsed: true,
+      rangeCount: 0,
+      toString: () => "",
+    }
+    doc.dispatchEvent({ type: "selectionchange" })
+    await new Promise((resolve) => setTimeout(resolve, SELECTION_CHANGE_DEBOUNCE_MS + 40))
+    assert.deepEqual(captured, [])
+
+    render(null, root as unknown as Element)
+    languagePref.value = prevLang
+  } finally {
+    ;(globalThis as Record<string, unknown>).document = prevDoc
+    ;(globalThis as Record<string, unknown>).window = prevWin
+    ;(globalThis as Record<string, unknown>).Node = prevNode
+  }
+})
+
+test("PdfHighlightBar is keyboard reachable via Tab, preserves pointer clicks, and Escape dismisses pendingSelection with focus restoration", async () => {
+  const doc = new MiniDocument()
+  let selectionCleared = false
+
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  const prevWin = (globalThis as Record<string, unknown>).window
+  const prevNode = (globalThis as Record<string, unknown>).Node
+
+  ;(globalThis as Record<string, unknown>).document = doc
+  ;(globalThis as Record<string, unknown>).Node = MiniNode
+  ;(globalThis as Record<string, unknown>).window = {
+    devicePixelRatio: 1,
+    localStorage: { getItem: () => "en", setItem: () => {} },
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: null,
+      toString: () => "Selected text",
+      getRangeAt: () => ({ commonAncestorContainer: doc.body, getClientRects: () => [] }),
+      removeAllRanges: () => {
+        selectionCleared = true
+      },
+    }),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  }
+
+  try {
+    const { h, render } = await import("preact")
+    const { useRef, useState } = await import("preact/hooks")
+    const { PdfHighlightBar, PdfJsPage } = await import("../src/components/PdfJsStage.tsx")
+
+    const root = doc.createElement("div")
+    doc.body.appendChild(root)
+
+    const clickedColors: string[] = []
+    let createClicks = 0
+    const pdfDoc = makeMockPdfDoc()
+    const pdfjs = makeMockPdfJs()
+
+    function Harness() {
+      const barRef = useRef<HTMLDivElement | null>(null)
+      const slotRef = useRef<HTMLDivElement | null>(null)
+      const [pending, setPending] = useState<{
+        pageNum: number
+        text: string
+        rects: [number, number, number, number][]
+        pageHeight: number
+      } | null>({
+        pageNum: 1,
+        text: "Selected text",
+        rects: [[72, 676, 232, 692]],
+        pageHeight: 792,
+      })
+
+      const dismiss = () => {
+        setPending(null)
+        window.getSelection?.()?.removeAllRanges?.()
+        slotRef.current?.querySelector<HTMLElement>(".pdf-js-text-layer")?.focus()
+      }
+
+      const focusBar = () => {
+        const btn = barRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+        if (!btn) return false
+        btn.focus()
+        return true
+      }
+
+      return h("div", null, [
+        pending
+          ? h(PdfHighlightBar, {
+              barRef,
+              selectedColor: "#ffd400",
+              savingHighlight: false,
+              onSelectColor: (c) => clickedColors.push(c),
+              onCreateHighlight: () => {
+                createClicks += 1
+              },
+              onDismiss: dismiss,
+            })
+          : null,
+        h(PdfJsPage, {
+          pdfjs,
+          doc: pdfDoc,
+          pageNum: 1,
+          scale: 1,
+          rotation: 0,
+          shouldRender: true,
+          defaultDims: { pdfWidth: 612, pdfHeight: 792, intrinsicRotation: 0 },
+          annotations: [],
+          focusedAnnotationKey: null,
+          findQuery: "",
+          activeMatchIndexInPage: null,
+          hasPendingSelection: Boolean(pending),
+          highlightBarRef: barRef,
+          onMeasured: () => {},
+          onSelectionCaptured: setPending,
+          onFocusHighlightBar: focusBar,
+          onDismissSelection: dismiss,
+          registerSlot: (_p, el) => {
+            slotRef.current = el
+          },
+        }),
+      ])
+    }
+
+    render(h(Harness, null), root as unknown as Element)
+    await flushMicrotasks()
+
+    const textLayer = root.querySelector(".pdf-js-text-layer")!
+    const highlightBar = root.querySelector(".pdf-js-highlight-bar")!
+    assert.ok(highlightBar, "highlight bar should be rendered while pendingSelection is active")
+
+    const barButtons = highlightBar.querySelectorAll("button")
+    assert.ok(barButtons.length >= 2, "highlight bar should render color swatches and highlight button")
+
+    // Pressing Tab from active page moves focus to the first button in the highlight toolbar
+    textLayer.focus()
+    const tabAllowed = textLayer.dispatchEvent({ type: "keydown", key: "Tab", bubbles: true })
+    assert.equal(tabAllowed, false, "Tab should be intercepted to focus the highlight toolbar")
+    assert.equal(doc.activeElement, barButtons[0])
+
+    // Pointer mousedown + click on swatch and highlight button remain functional
+    const mousedownAllowed = barButtons[0]!.dispatchEvent({ type: "mousedown", bubbles: true })
+    assert.equal(mousedownAllowed, false, "mousedown on toolbar preserves active text selection")
+    barButtons[0]!.dispatchEvent({ type: "click", bubbles: true })
+    assert.equal(clickedColors.length, 1)
+
+    const highlightBtn = barButtons[barButtons.length - 1]!
+    highlightBtn.dispatchEvent({ type: "click", bubbles: true })
+    assert.equal(createClicks, 1)
+
+    // Pressing Escape inside the highlight bar dismisses pendingSelection and restores focus to the text layer
+    barButtons[0]!.focus()
+    const escAllowed = barButtons[0]!.dispatchEvent({ type: "keydown", key: "Escape", bubbles: true })
+    assert.equal(escAllowed, false, "Escape should be handled by the highlight toolbar")
+    await flushMicrotasks()
+
+    assert.equal(root.querySelector(".pdf-js-highlight-bar"), null, "Escape should dismiss pendingSelection")
+    assert.equal(selectionCleared, true)
+    assert.equal(doc.activeElement, textLayer, "Escape should restore focus to the active text layer")
+
+    render(null, root as unknown as Element)
+  } finally {
+    ;(globalThis as Record<string, unknown>).document = prevDoc
+    ;(globalThis as Record<string, unknown>).window = prevWin
+    ;(globalThis as Record<string, unknown>).Node = prevNode
+  }
+})
