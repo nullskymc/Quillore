@@ -43,10 +43,14 @@ export function useNarrowViewport(): boolean {
   return narrow
 }
 
+export function isNarrowViewportWidth(width: number): boolean {
+  return Number.isFinite(width) && width > 0 && width <= NARROW_STACKED_BREAKPOINT
+}
+
 export function isDeskDrawerViewport(width: number): boolean {
   return (
     Number.isFinite(width) &&
-    width > NARROW_STACKED_BREAKPOINT &&
+    width > 0 &&
     width <= DESK_INSPECTOR_DRAWER_BREAKPOINT
   )
 }

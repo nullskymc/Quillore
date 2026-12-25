@@ -53,22 +53,36 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const deskSearch = extractBlock(narrowBlock, ".desk-search {")
   assert.match(deskSearch, /min-width:\s*0/)
 
-  const deskWorkspace = extractBlock(narrowBlock, ".desk-workspace {")
-  assert.match(deskWorkspace, /flex-direction:\s*column/)
-  assert.match(deskWorkspace, /overflow-y:\s*auto/)
+  // Narrow viewport keeps desk-main-col uncollapsed and routes inspector through SlideOverDrawer
+  assert.doesNotMatch(narrowBlock, /\.desk-workspace\s*\{/)
+  assert.doesNotMatch(narrowBlock, /\.desk-main-col\s*\{/)
+  assert.doesNotMatch(narrowBlock, /\.desk-inspector\s*\{[\s\S]*?position:\s*static/)
+  assert.doesNotMatch(narrowBlock, /\.sidebar\s*\{[\s\S]*?max-height:\s*36vh/)
 
   const deskInspectorResizer = extractBlock(narrowBlock, ".desk-inspector-resizer {")
   assert.match(deskInspectorResizer, /display:\s*none/)
 
-  const deskInspector = extractBlock(narrowBlock, ".desk-inspector {")
-  assert.match(deskInspector, /position:\s*static/)
-  assert.match(deskInspector, /width:\s*100%/)
-  assert.match(deskInspector, /min-width:\s*0/)
-  assert.match(deskInspector, /max-width:\s*100%/)
-  assert.match(deskInspector, /box-shadow:\s*none/)
+  const deskInspectorDrawer = extractBlock(narrowBlock, ".desk-inspector.is-drawer {")
+  assert.match(deskInspectorDrawer, /width:\s*min\(420px,\s*100%\)/)
+
+  const paperRowTitles = extractBlock(narrowBlock, ".paper-row-title-line,\n  .paper-row-title-btn {")
+  assert.match(paperRowTitles, /white-space:\s*normal/)
+  assert.match(paperRowTitles, /overflow-wrap:\s*anywhere/)
+
+  const paperRowAuthor = extractBlock(narrowBlock, ".paper-row-author {")
+  assert.match(paperRowAuthor, /white-space:\s*normal/)
+  assert.match(paperRowAuthor, /overflow-wrap:\s*anywhere/)
+
+  const notesPillScroll = extractBlock(narrowBlock, ".notes-pill-scroll {")
+  assert.match(notesPillScroll, /flex-wrap:\s*wrap/)
+  assert.match(notesPillScroll, /overflow-x:\s*visible/)
+
+  const notesPillTablist = extractBlock(narrowBlock, ".notes-pill-tablist {")
+  assert.match(notesPillTablist, /flex-wrap:\s*wrap/)
 
   const studioTopbar = extractBlock(narrowBlock, ".studio-topbar {")
   assert.match(studioTopbar, /flex-wrap:\s*wrap/)
+  assert.match(studioTopbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
 
   const studioBody = extractBlock(narrowBlock, ".studio-body {")
   assert.match(studioBody, /flex-direction:\s*column/)
@@ -84,9 +98,9 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(companionPane, /box-shadow:\s*none/)
 })
 
-test("styles.css scopes 1060px desk drawer media query to (min-width: 641px) and (max-width: 1060px)", () => {
-  assert.doesNotMatch(stylesCss, /@media\s*\(max-width:\s*1060px\)/)
-  const drawerBand = extractBlock(stylesCss, "@media (min-width: 641px) and (max-width: 1060px)")
+test("styles.css applies 1060px desk drawer media query down to the narrowest supported width", () => {
+  assert.doesNotMatch(stylesCss, /@media\s*\(min-width:\s*641px\)\s*and\s*\(max-width:\s*1060px\)/)
+  const drawerBand = extractBlock(stylesCss, "@media (max-width: 1060px)")
   assert.match(drawerBand, /\.desk-inspector\s*\{[\s\S]*?position:\s*absolute/)
   assert.match(drawerBand, /\.desk-inspector-resizer\s*\{[\s\S]*?display:\s*none/)
 })
@@ -158,7 +172,8 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.match(slideOverDrawerTsx, /role="dialog"/)
   assert.match(slideOverDrawerTsx, /aria-modal="true"/)
 
-  // TopicDesk and Reader route drawers through SlideOverDrawer
+  // App, TopicDesk, and Reader route drawers through SlideOverDrawer
+  assert.match(appTsx, /<SlideOverDrawer[\s\S]*?panelClassName="sidebar-drawer-panel"/)
   assert.match(topicDeskTsx, /<SlideOverDrawer[\s\S]*?panelClassName="desk-inspector is-drawer"/)
   assert.match(readerTsx, /<SlideOverDrawer[\s\S]*?panelClassName="companion-pane is-drawer"/)
 
@@ -226,8 +241,18 @@ test("styles.css routes header insets through CSS variables across platforms and
   const studio900Topbar = extractBlock(studio900Block, ".studio-topbar {")
   assert.match(studio900Topbar, /padding:\s*6px\s+var\(--titlebar-inset-end\)\s+6px\s+var\(--titlebar-inset-start\)/)
 
+  const studio720Block = extractBlock(stylesCss.slice(studio720Idx), "@media (max-width: 720px)")
+  const studio720Topbar = extractBlock(studio720Block, ".studio-topbar {")
+  assert.match(studio720Topbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+
   const narrow640Block = extractBlock(stylesCss, "@media (max-width: 640px)")
   const narrowSidebarBar = extractBlock(narrow640Block, ".sidebar-bar {")
-  assert.match(narrowSidebarBar, /padding-left:\s*12px/)
-  assert.match(narrowSidebarBar, /padding-right:\s*12px/)
+  assert.match(narrowSidebarBar, /padding-left:\s*max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+  assert.match(narrowSidebarBar, /padding-right:\s*max\(12px,\s*var\(--titlebar-inset-end\)\)/)
+
+  const narrowDeskHeader = extractBlock(narrow640Block, ".desk-header {")
+  assert.match(narrowDeskHeader, /padding:\s*8px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+8px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
+
+  const narrowDeskTrafficPad = extractBlock(narrow640Block, ".desk-header.traffic-pad {")
+  assert.match(narrowDeskTrafficPad, /padding-left:\s*max\(12px,\s*var\(--titlebar-inset-start\)\)/)
 })

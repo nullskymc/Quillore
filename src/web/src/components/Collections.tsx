@@ -583,7 +583,13 @@ function SidebarTagPanel() {
   )
 }
 
-export function Collections() {
+export function Collections({
+  inDrawer = false,
+  onCloseDrawer,
+}: {
+  inDrawer?: boolean
+  onCloseDrawer?: () => void
+} = {}) {
   const revision = vaultRevision.value
   void openCollections.value
   void selectedCollectionKey.value
@@ -641,7 +647,13 @@ export function Collections() {
           color="gray"
           title={t("hideSidebarShortcut")}
           label={t("hideSidebar")}
-          onClick={() => (focusMode.value = true)}
+          onClick={() => {
+            if (inDrawer) {
+              onCloseDrawer?.()
+            } else {
+              focusMode.value = true
+            }
+          }}
         >
           <SidebarIcon size={15} />
         </AccessibleIconButton>

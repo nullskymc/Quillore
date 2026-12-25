@@ -13,6 +13,7 @@ import {
   SIDEBAR_WIDTH_MIN,
   isCompanionDrawerViewport,
   isDeskDrawerViewport,
+  isNarrowViewportWidth,
 } from "./lib/viewport"
 
 export {
@@ -288,6 +289,9 @@ export function setDeskDrawerMode(narrow: boolean): void {
 }
 
 export function setDeskDrawerOpen(next: boolean): void {
+  if (next && sidebarDrawerMode.value) {
+    sidebarDrawerOpen.value = false
+  }
   deskDrawerOpen.value = next
 }
 
@@ -302,7 +306,11 @@ function setDeskInspectorOpen(next: boolean): void {
 
 export function toggleDeskInspector(): void {
   if (deskDrawerMode.value) {
-    deskDrawerOpen.value = !deskDrawerOpen.value
+    const next = !deskDrawerOpen.value
+    if (next && sidebarDrawerMode.value) {
+      sidebarDrawerOpen.value = false
+    }
+    deskDrawerOpen.value = next
     return
   }
   setDeskInspectorOpen(!deskInspectorOpen.value)
@@ -431,12 +439,38 @@ function parseSyncStatus(payload: unknown): SyncStatus | null {
 }
 
 export const focusMode = signal(false)
+export const sidebarDrawerMode = signal<boolean>(
+  typeof window !== "undefined" ? isNarrowViewportWidth(window.innerWidth) : false,
+)
+export const sidebarDrawerOpen = signal<boolean>(false)
 export const settingsOpen = signal(false)
 export const settingsInitialSection = signal<string | null>(null)
 export const accountStatus = signal<GoogleDriveStatus | null>(null)
 export const conflictsModalOpen = signal(false)
 
+export function setSidebarDrawerMode(narrow: boolean): void {
+  if (sidebarDrawerMode.value === narrow) return
+  sidebarDrawerMode.value = narrow
+  sidebarDrawerOpen.value = false
+}
+
+export function setSidebarDrawerOpen(next: boolean): void {
+  if (next && deskDrawerMode.value) {
+    deskDrawerOpen.value = false
+  }
+  sidebarDrawerOpen.value = next
+}
+
+export function toggleSidebar(): void {
+  if (sidebarDrawerMode.value) {
+    setSidebarDrawerOpen(!sidebarDrawerOpen.value)
+    return
+  }
+  focusMode.value = !focusMode.value
+}
+
 export function openSettings(section?: string): void {
+  sidebarDrawerOpen.value = false
   settingsInitialSection.value = section ?? null
   settingsOpen.value = true
 }
@@ -461,6 +495,9 @@ export function selectCollection(key: string): void {
     selectedCollectionKey.value = key
     clearDeskSelection()
     deskYearFilter.value = null
+    if (sidebarDrawerOpen.value) {
+      sidebarDrawerOpen.value = false
+    }
   })
 }
 
