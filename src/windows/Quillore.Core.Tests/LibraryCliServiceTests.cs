@@ -34,10 +34,28 @@ public sealed class LibraryCliServiceTests : IDisposable
     [Theory]
     [InlineData("1706.03762", "1706.03762")]
     [InlineData("arXiv:1706.03762v7", "1706.03762")]
+    [InlineData("arxiv: 2301.12345v1", "2301.12345")]
     [InlineData("https://arxiv.org/abs/2301.12345v2", "2301.12345")]
+    [InlineData("https://arxiv.org/pdf/2301.12345v2.pdf", "2301.12345")]
+    [InlineData("https://arxiv.org/html/2301.12345v1", "2301.12345")]
+    [InlineData("arxiv.org/abs/2301.12345", "2301.12345")]
+    [InlineData("arxiv.org/pdf/2301.12345v2.pdf", "2301.12345")]
+    [InlineData("https://arxiv.org/pdf/hep-th/9901001v2.pdf", "hep-th/9901001")]
     [InlineData("hep-th/9901001", "hep-th/9901001")]
     [InlineData("arXiv:hep-th/9901001v2", "hep-th/9901001")]
     [InlineData("cs.LG/0102003", "cs.LG/0102003")]
+    [InlineData("10.48550/arXiv.2301.12345", "2301.12345")]
+    [InlineData("10.48550/arXiv.2301.12345v2", "2301.12345")]
+    [InlineData("https://doi.org/10.48550/arXiv.2301.12345", "2301.12345")]
+    [InlineData("doi:10.48550/arXiv.hep-th/9901001", "hep-th/9901001")]
+    [InlineData("10.1145/3544548.3580919", null)]
+    [InlineData("10.1109/TPAMI.2023.3245678", null)]
+    [InlineData("https://doi.org/10.1145/3544548.3580919", null)]
+    [InlineData("https://doi.org/10.1109/TPAMI.2023.3245678", null)]
+    [InlineData("doi:10.1145/3544548.3580919", null)]
+    [InlineData(@"C:\papers\2023.12345\paper", null)]
+    [InlineData("/tmp/papers/2023.12345/draft", null)]
+    [InlineData("2301.12345.pdf", null)]
     [InlineData("not-an-arxiv-id", null)]
     [InlineData("", null)]
     public void NormalizeArxivId_HandlesModernAndLegacyFormats(string raw, string? expected)
@@ -477,6 +495,135 @@ VALUES ('ATTESC02', $ik, 'secret.pdf', 'application/pdf', $rel, 'present', 'impo
 
         var leftover = Directory.GetFiles(Path.GetTempPath(), "quillore-2405.00001-*.pdf");
         Assert.Empty(leftover);
+    }
+
+    [Theory]
+    [InlineData("10.1145/3544548.3580919", "10.1145/3544548.3580919", "ACM Sample Paper")]
+    [InlineData("10.1109/TPAMI.2023.3245678", "10.1109/tpami.2023.3245678", "IEEE Sample Paper")]
+    public async Task IngestAsync_PublisherDois_RouteToCrossrefInsteadOfArxiv(
+        string sourceDoi,
+        string expectedNormalizedDoi,
+        string expectedTitle)
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var requestedUris = new List<string>();
+        var crossrefJson = JsonSerializer.Serialize(new
+        {
+            message = new
+            {
+                title = new[] { expectedTitle },
+                author = new[] { new { given = "Ada", family = "Lovelace" } },
+                published = new Dictionary<string, object> { ["date-parts"] = new[] { new[] { 2023 } } },
+                URL = $"https://doi.org/{expectedNormalizedDoi}",
+                type = "journal-article",
+            },
+        });
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri!.AbsoluteUri;
+            requestedUris.Add(uri);
+            if (uri.StartsWith("https://api.crossref.org/works/", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(crossrefJson, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: sourceDoi,
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            ct: CancellationToken.None);
+
+        Assert.Single(requestedUris);
+        Assert.StartsWith("https://api.crossref.org/works/", requestedUris[0], StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(requestedUris, u => u.Contains("arxiv.org", StringComparison.OrdinalIgnoreCase));
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.Equal(expectedNormalizedDoi, doc.RootElement.GetProperty("doi").GetString());
+        Assert.Equal(expectedTitle, doc.RootElement.GetProperty("title").GetString());
+        Assert.False(doc.RootElement.GetProperty("deduplicated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task IngestAsync_DataCiteArxivDoi_RoutesToArxivInsteadOfCrossref()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string atomXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>DataCite ArXiv Preprint</title>
+    <summary>Abstract text.</summary>
+    <published>2024-05-01T00:00:00Z</published>
+    <author><name>Alan Turing</name></author>
+  </entry>
+</feed>
+""";
+        var requestedUris = new List<string>();
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri!.AbsoluteUri;
+            requestedUris.Add(uri);
+            if (uri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "10.48550/arXiv.2405.00001",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: true,
+            http: http,
+            ct: CancellationToken.None);
+
+        Assert.Single(requestedUris);
+        Assert.Contains("export.arxiv.org/api/query", requestedUris[0], StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(requestedUris, u => u.Contains("crossref.org", StringComparison.OrdinalIgnoreCase));
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.Equal("2405.00001", doc.RootElement.GetProperty("arxiv_id").GetString());
+        Assert.Equal("DataCite ArXiv Preprint", doc.RootElement.GetProperty("Title").GetString());
+    }
+
+    [Theory]
+    [InlineData(@"C:\missing\2023.32456\paper")]
+    [InlineData("/missing/2023.32456/paper")]
+    public void ReadItem_MissingPathWithEmbeddedArxivDigits_ThrowsPdfNotFound(string missingPath)
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var ex = Assert.Throws<CliErrorException>(() => LibraryCliService.ReadItem(
+            db,
+            idOrPath: missingPath,
+            pagesSpec: null,
+            includeOutline: false,
+            includeNotes: false,
+            includeAnnotations: false,
+            maxChars: 12000));
+
+        Assert.Equal(4, ex.ExitCode);
+        Assert.Contains("PDF not found", ex.Message);
     }
 
     private sealed class StubHttpMessageHandler : HttpMessageHandler
