@@ -141,6 +141,7 @@ export function NotionNoteEditor({
   usePendingPdfExcerpts({
     item,
     noteLoadState,
+    activeTargetKey: creatingNew ? "__new__" : (activeNote?.key ?? null),
     applyExcerptToActiveNote,
     onBeforeApply: () => setViewingAnnotations(false),
   })
