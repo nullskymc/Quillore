@@ -645,8 +645,8 @@ test("Reader exposes descriptive zoom menu label, menu trigger states, and discl
       assert.ok(zoomBtn, "Expected zoom menu button in Reader")
       assert.equal(zoomBtn.getAttribute("aria-haspopup"), "menu")
       assert.equal(zoomBtn.getAttribute("aria-expanded"), "false")
-      assert.equal(zoomBtn.getAttribute("aria-label"), `${t("viewAndPaperMenu")} (125%)`)
-      assert.ok(zoomBtn.getAttribute("aria-label")!.includes("125%"))
+      assert.equal(zoomBtn.getAttribute("aria-label"), `125% — ${t("viewAndPaperMenu")}`)
+      assert.ok(zoomBtn.getAttribute("aria-label")!.startsWith("125%"))
 
       const attachmentBtn = buttons.find((b) => b.textContent.includes("Main Paper"))
       assert.ok(attachmentBtn, "Expected attachment picker button in Reader")
