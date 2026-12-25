@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, restoreItems, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
+import { figureUrl } from "../lib/assetUrl"
 import { formatShortcut } from "../lib/platform"
 import { abbreviateVenue, authorFull, bibtex, citeKey, primaryExternalEntry, primaryPdf } from "../library"
 import { applyLibraryDelta } from "../load-library"
@@ -290,7 +291,7 @@ export function DeskInspector({
               }}
             >
               <img
-                src={`quillore://figure/${item.coverAnnotationKey}`}
+                src={figureUrl(item.coverAnnotationKey)}
                 alt={item.title}
                 loading="lazy"
               />

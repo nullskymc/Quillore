@@ -55,11 +55,22 @@ export function canonicalFigureUrl(annotationKey: string): string {
   return DEFAULT_ASSET_BASE + "figure/" + annotationKey
 }
 
+const FIGURE_PREFIX = DEFAULT_ASSET_BASE + "figure/"
+
 /** Image source for an annotation figure crop, using the active asset base (or host-injected __QUILLORE_ASSET_BASE__). */
 export function figureUrl(annotationKey: string): string {
   const base = getPdfAssetBase()
   if (base === DEFAULT_ASSET_BASE) return canonicalFigureUrl(annotationKey)
   return base + "/figure/" + annotationKey
+}
+
+/**
+ * Remaps a canonical quillore://figure/<key> image source to the active asset base.
+ * External, data:, relative, and non-figure URLs are returned unchanged.
+ */
+export function resolveFigureSrc(src: string): string {
+  if (!src.startsWith(FIGURE_PREFIX)) return src
+  return figureUrl(src.slice(FIGURE_PREFIX.length))
 }
 
 /** Wiki-link target for [[citeKey]]. */
