@@ -2971,11 +2971,29 @@ button.tag {
 .pdf-inline-notice {
   position: relative;
   z-index: var(--z-base);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 6px 12px;
   background: var(--danger-surface);
   color: var(--text);
   font-size: 12px;
   border-bottom: 0.5px solid var(--hairline);
+}
+.pdf-inline-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pdf-inline-notice-close {
+  flex: none;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  color: var(--text-3);
+}
+.pdf-inline-notice-close:hover {
+  color: var(--text);
 }
 
 /* Companion Pane (Full-Height, Resizable) */
