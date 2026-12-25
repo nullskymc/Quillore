@@ -516,13 +516,30 @@ test("portaled .notion-outline-popover styles are unscoped from .notion-workspac
     ".notion-workspace .notion-outline-item",
     ".notion-workspace .notion-popover-head",
     ".notion-workspace .notion-popover-kbd",
+    ".notion-workspace .notion-popover {",
+    ".notion-workspace .notion-popover-list",
+    ".notion-workspace .notion-popover-item",
+    ".notion-workspace .notion-popover-badge",
   ]) {
     assert.equal(
       notionNoteCss.includes(forbidden),
       false,
-      `Expected ${forbidden} to be unscoped so portaled outline popovers render properly`,
+      `Expected ${forbidden} to be unscoped so portaled popovers render properly`,
     )
   }
+
+  const notionPopover = extractBlock(notionNoteCss, "\n.notion-popover {")
+  assert.doesNotMatch(notionPopover, /position:\s*absolute/)
+  assert.doesNotMatch(notionPopover, /(^|\n)\s*left\s*:/)
+  assert.doesNotMatch(notionPopover, /(^|\n)\s*right\s*:/)
+  assert.doesNotMatch(notionPopover, /(^|\n)\s*bottom\s*:/)
+
+  const annotationsCss = readFileSync(resolve(WEB_SRC, "components", "annotations.css"), "utf8")
+  const highlightBar = extractBlock(annotationsCss, "\n.pdf-js-highlight-bar {")
+  assert.doesNotMatch(highlightBar, /position:\s*absolute/)
+  assert.doesNotMatch(highlightBar, /(^|\n)\s*top\s*:/)
+  assert.doesNotMatch(highlightBar, /(^|\n)\s*left\s*:/)
+  assert.doesNotMatch(highlightBar, /transform\s*:/)
 })
 
 test("tokens.css, styles.css, and component stylesheets enforce forced-colors surface borders with system colors", () => {
@@ -810,7 +827,7 @@ test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light
 
   const activeBadge = extractBlock(
     notionNoteCss,
-    ".notion-workspace .notion-popover-item.active .notion-popover-badge {",
+    ".notion-popover-item.active .notion-popover-badge {",
   )
   assert.match(activeBadge, /background:\s*var\(--accent\)/)
   assert.match(activeBadge, /color:\s*var\(--on-accent\)/)

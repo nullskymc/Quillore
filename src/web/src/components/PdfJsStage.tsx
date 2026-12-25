@@ -6,6 +6,8 @@ import { showEditToast } from "../edit-state"
 import { locale, t } from "../i18n"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
+import type { AnchorRectLike } from "./anchored-position"
+import { AnchoredPopover } from "./AnchoredPopover"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import { getScrollBehavior } from "../lib/motion"
 import {
@@ -24,6 +26,7 @@ import {
   computeFitPageScale,
   computeFitWidthScale,
   computeRenderWindow,
+  computeSelectionAnchorBox,
   createNavigationHistory,
   extractPdfPageTexts,
   findMatchesAcrossPages,
@@ -34,6 +37,7 @@ import {
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
   recordHistoryJump,
+  resolveSelectionAnchorRect,
   shouldCommitFitScale,
   stepHistoryBack,
   stepHistoryForward,
@@ -44,6 +48,7 @@ import {
   type PdfOutlineItem,
   type PdfPageTextEntry,
   type PdfSearchMatch,
+  type SelectionAnchorBox,
 } from "../lib/pdfJsHelpers"
 import type { PaperTone, PdfDisplayMode, PdfFindResult, PdfStateEvent, PdfZoomMode } from "../types"
 
@@ -104,6 +109,8 @@ export async function executeCreateHighlight(options: {
   }
 }
 
+export { computeSelectionAnchorBox, resolveSelectionAnchorRect, type SelectionAnchorBox }
+
 export const SELECTION_CHANGE_DEBOUNCE_MS = 80
 
 export type PendingSelection = {
@@ -111,6 +118,7 @@ export type PendingSelection = {
   text: string
   rects: [number, number, number, number][]
   pageHeight: number
+  anchorBox?: SelectionAnchorBox | null
 }
 
 type PageDimensions = {
@@ -323,21 +331,25 @@ export function PdfJsPage({
         width: r.width,
         height: r.height,
       }))
+      const pageW = hostRect.width || viewportWidth
+      const pageH = hostRect.height || viewportHeight
       const pdfRects = clientRectsToPdfPointRectsWithViewport(
         rawRects,
         activeViewport,
-        hostRect.width || viewportWidth,
-        hostRect.height || viewportHeight,
+        pageW,
+        pageH,
       )
       if (pdfRects.length === 0) {
         onSelectionCaptured(null)
         return
       }
+      const anchorBox = computeSelectionAnchorBox(rawRects, pageW, pageH)
       onSelectionCaptured({
         pageNum,
         text,
         rects: pdfRects,
         pageHeight: dims.pdfHeight,
+        anchorBox,
       })
     },
     [
@@ -1292,6 +1304,63 @@ export function PdfJsStage({
     return map
   }, [annotations])
 
+  const getHighlightAnchorRect = useCallback((): AnchorRectLike | null => {
+    if (!pendingSelection) return null
+    const slotEl = slotElementsRef.current.get(pendingSelection.pageNum)
+    if (!slotEl) return null
+    const slotDomRect = slotEl.getBoundingClientRect()
+    const slotRect: AnchorRectLike = {
+      left: slotDomRect.left,
+      top: slotDomRect.top,
+      right: slotDomRect.right,
+      bottom: slotDomRect.bottom,
+      width: slotDomRect.width,
+      height: slotDomRect.height,
+    }
+    const viewportEl = viewportRef.current
+    const viewportRect: AnchorRectLike | null = viewportEl
+      ? (() => {
+          const r = viewportEl.getBoundingClientRect()
+          return {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          }
+        })()
+      : null
+
+    let liveRangeRect: AnchorRectLike | null = null
+    if (typeof window !== "undefined" && typeof window.getSelection === "function") {
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0)
+        if (slotEl.contains(range.commonAncestorContainer)) {
+          const r = range.getBoundingClientRect()
+          if (r.width > 0 || r.height > 0) {
+            liveRangeRect = {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+            }
+          }
+        }
+      }
+    }
+
+    return resolveSelectionAnchorRect({
+      slotRect,
+      viewportRect,
+      anchorBox: pendingSelection.anchorBox,
+      liveRangeRect,
+    })
+  }, [pendingSelection, scale, rotation])
+
   const activeMatch = activeMatchIdx >= 0 && activeMatchIdx < matches.length ? matches[activeMatchIdx] : null
 
   return (
@@ -1303,7 +1372,19 @@ export function PdfJsStage({
       data-auto-crop="false"
       data-area-select="false"
     >
-      {pendingSelection ? (
+      <AnchoredPopover
+        open={Boolean(pendingSelection)}
+        onClose={() => setPendingSelection(null)}
+        getAnchorRect={getHighlightAnchorRect}
+        side="top"
+        align="center"
+        offset={8}
+        padding={8}
+        className="pdf-js-highlight-bar-portal"
+        role="presentation"
+        autoFocusOnOpen={false}
+        restoreFocusOnClose={false}
+      >
         <PdfHighlightBar
           barRef={highlightBarRef}
           selectedColor={selectedColor}
@@ -1312,7 +1393,7 @@ export function PdfJsStage({
           onCreateHighlight={() => void handleCreateHighlight()}
           onDismiss={dismissPendingSelection}
         />
-      ) : null}
+      </AnchoredPopover>
 
       {status === "error" ? (
         <div className="pdf-status-inline" role="alert" lang={errorMsg && locale.value === "zh" ? "en" : undefined}>{errorMsg || t("pdfRenderError")}</div>

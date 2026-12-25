@@ -9,6 +9,7 @@ import {
   computeEffectiveRotation,
   computeFitWidthScale,
   computeRenderWindow,
+  computeSelectionAnchorBox,
   createBoundedPool,
   DEFAULT_PDF_WORKER_CONCURRENCY,
   extractPdfPageTexts,
@@ -24,6 +25,7 @@ import {
   pickActivePage,
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
+  resolveSelectionAnchorRect,
   shouldCommitFitScale,
   stepMatchIndex,
   stepScale,
@@ -1317,3 +1319,82 @@ test("reconcileActiveMatchIndex preserves stepped match across progressive batch
   // Empty matches returns -1
   assert.equal(reconcileActiveMatchIndex(activeMatch, []), -1)
 })
+
+test("computeSelectionAnchorBox and resolveSelectionAnchorRect anchor highlight bar to live or projected selection and hide out-of-viewport", () => {
+
+  // Computes normalized 0..1 union box across multi-line client rects
+  const anchorBox = computeSelectionAnchorBox(
+    [
+      { left: 100, top: 200, width: 300, height: 20 },
+      { left: 80, top: 224, width: 220, height: 20 },
+      { left: 0, top: 0, width: 0, height: 0 }, // degenerate ignored
+    ],
+    800,
+    1000,
+  )
+  assert.deepEqual(anchorBox, {
+    left: 0.1, // 80 / 800
+    top: 0.2, // 200 / 1000
+    right: 0.5, // 400 / 800
+    bottom: 0.244, // 244 / 1000
+  })
+
+  assert.equal(computeSelectionAnchorBox([], 800, 1000), null)
+  assert.equal(computeSelectionAnchorBox([{ left: 0, top: 0, width: 0, height: 0 }], 800, 1000), null)
+
+  const viewportRect = { left: 0, top: 50, right: 900, bottom: 750, width: 900, height: 700 }
+  const slotRect = { left: 50, top: 100, right: 850, bottom: 1100, width: 800, height: 1000 }
+
+  // Projects normalized anchorBox into live viewport coordinates when no live DOM range is active
+  const projected = resolveSelectionAnchorRect({
+    slotRect,
+    viewportRect,
+    anchorBox,
+    liveRangeRect: null,
+  })
+  assert.deepEqual(projected, {
+    left: 130,
+    top: 300,
+    right: 450,
+    bottom: 344,
+    width: 320,
+    height: 44,
+  })
+
+  // Prefers live Range.getBoundingClientRect() when non-empty
+  const liveRect = { left: 135, top: 302, right: 448, bottom: 342, width: 313, height: 40 }
+  assert.deepEqual(
+    resolveSelectionAnchorRect({
+      slotRect,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: liveRect,
+    }),
+    liveRect,
+  )
+
+  // Returns null when the selection scrolls above the visible PDF viewport
+  const scrolledAboveSlot = { left: 50, top: -400, right: 850, bottom: 600, width: 800, height: 1000 }
+  assert.equal(
+    resolveSelectionAnchorRect({
+      slotRect: scrolledAboveSlot,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: null,
+    }),
+    null,
+  )
+
+  // Returns null when the selection scrolls below the visible PDF viewport
+  const scrolledBelowSlot = { left: 50, top: 600, right: 850, bottom: 1600, width: 800, height: 1000 }
+  assert.equal(
+    resolveSelectionAnchorRect({
+      slotRect: scrolledBelowSlot,
+      viewportRect,
+      anchorBox,
+      liveRangeRect: null,
+    }),
+    null,
+  )
+})
+
