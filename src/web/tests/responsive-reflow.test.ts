@@ -127,11 +127,17 @@ test("settings.css stacks settings modal into a single column with wrapping nav 
   assert.match(content, /padding:\s*12px/)
 })
 
-test("notion-note.css wraps note formatting toolbar below 640px", () => {
+test("notion-note.css wraps note formatting toolbar by default across all pane widths", () => {
+  const baseToolbar = extractBlock(notionNoteCss, ".notion-workspace .notion-toolbar {")
+  assert.match(baseToolbar, /flex-wrap:\s*wrap/)
+  assert.match(baseToolbar, /overflow-x:\s*visible/)
+  assert.match(baseToolbar, /row-gap:\s*4px/)
+  assert.doesNotMatch(baseToolbar, /overflow-x:\s*auto/)
+  assert.doesNotMatch(notionNoteCss, /\.notion-workspace\s+\.notion-toolbar::-webkit-scrollbar/)
+
   const narrowBlock = extractBlock(notionNoteCss, "@media (max-width: 640px)")
-  const toolbar = extractBlock(narrowBlock, ".notion-workspace .notion-toolbar {")
-  assert.match(toolbar, /flex-wrap:\s*wrap/)
-  assert.match(toolbar, /overflow-x:\s*visible/)
+  const narrowToolbar = extractBlock(narrowBlock, ".notion-workspace .notion-toolbar {")
+  assert.match(narrowToolbar, /padding:\s*5px\s+10px/)
 })
 
 test("menus-modals.css stacks modal grids to single column and tightens padding below 520px", () => {
@@ -159,23 +165,42 @@ test("layout components suppress inline width overrides on narrow viewports", ()
   assert.doesNotMatch(topicDeskTsx, /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/)
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
-  assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+  assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:\s*\{\s*"--companion-w":/)
+  assert.doesNotMatch(readerTsx, /<SlideOverDrawer[\s\S]*?panelStyle=/)
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
-  assert.match(companionPaneTsx, /style=\{width\s*!=\s*null\s*\?\s*\{\s*width:\s*`\$\{width\}px`\s*\}\s*:\s*undefined\}/)
+  assert.doesNotMatch(companionPaneTsx, /<aside\b/)
 })
 
 test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDeskInspectorVisible, and PdfView occludes on companion drawer", () => {
-  // SlideOverDrawer uses useModalFocus and handleBackdropMouseDown
+  // SlideOverDrawer uses useModalFocus and handleBackdropMouseDown, applying dialog ARIA only when asDrawer is true
   assert.match(slideOverDrawerTsx, /useModalFocus\(/)
+  assert.match(slideOverDrawerTsx, /open:\s*open\s*&&\s*asDrawer/)
   assert.match(slideOverDrawerTsx, /handleBackdropMouseDown\(/)
-  assert.match(slideOverDrawerTsx, /role="dialog"/)
-  assert.match(slideOverDrawerTsx, /aria-modal="true"/)
+  assert.match(slideOverDrawerTsx, /role=\{asDrawer\s*\?\s*"dialog"\s*:\s*undefined\}/)
+  assert.match(slideOverDrawerTsx, /aria-modal=\{asDrawer\s*\?\s*"true"\s*:\s*undefined\}/)
+  assert.match(slideOverDrawerTsx, /tabIndex=\{asDrawer\s*\?\s*-1\s*:\s*undefined\}/)
+  assert.match(slideOverDrawerTsx, /"drawer-inline-host"/)
+  assert.match(slideOverDrawerTsx, /hidden=\{!open\}/)
+
+  const inlineHost = extractBlock(stylesCss, ".drawer-inline-host {")
+  assert.match(inlineHost, /display:\s*contents/)
+  const hiddenHost = extractBlock(stylesCss, ".drawer-backdrop[hidden],\n.drawer-inline-host[hidden] {")
+  assert.match(hiddenHost, /display:\s*none/)
 
   // App, TopicDesk, and Reader route drawers through SlideOverDrawer
   assert.match(appTsx, /<SlideOverDrawer[\s\S]*?panelClassName="sidebar-drawer-panel"/)
   assert.match(topicDeskTsx, /<SlideOverDrawer[\s\S]*?panelClassName="desk-inspector is-drawer"/)
-  assert.match(readerTsx, /<SlideOverDrawer[\s\S]*?panelClassName="companion-pane is-drawer"/)
+  assert.match(
+    readerTsx,
+    /<SlideOverDrawer[\s\S]*?asDrawer=\{isCompanionDrawer\}[\s\S]*?keepMounted[\s\S]*?panelClassName="companion-pane is-drawer"[\s\S]*?inlinePanelClassName="companion-pane"/,
+  )
+  // Reader hosts CompanionPane in a single SlideOverDrawer slot (no conditional remount branch)
+  assert.equal((readerTsx.match(/<CompanionPane\b/g) ?? []).length, 1)
+  assert.equal((readerTsx.match(/<SlideOverDrawer\b/g) ?? []).length, 1)
+
+  // Reader delegates companion drag lifecycle and cleanup to usePaneResizeDrag
+  assert.match(readerTsx, /usePaneResizeDrag\(\{[\s\S]*?containerRef:\s*studioBodyRef[\s\S]*?cssVar:\s*"--companion-w"[\s\S]*?disabled:\s*!showCompanionResizer/)
 
   // Docked/stacked DeskInspector and CompanionPane omit dialog ARIA attributes
   assert.doesNotMatch(deskInspectorTsx, /role="dialog"|role=\{/)

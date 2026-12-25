@@ -653,7 +653,7 @@ public static class AttachmentFileSync
 
     private static bool Blank(string? value) => string.IsNullOrWhiteSpace(value);
 
-    private static bool MatchesActiveBackend(string? remoteBackend, string activeBackend) =>
+    internal static bool MatchesActiveBackend(string? remoteBackend, string activeBackend) =>
         !Blank(remoteBackend)
         && !Blank(activeBackend)
         && string.Equals(remoteBackend!.Trim(), activeBackend.Trim(), StringComparison.OrdinalIgnoreCase);

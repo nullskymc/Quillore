@@ -57,6 +57,7 @@ import { BatchActionBar } from "./BatchActionBar"
 import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
+import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
 import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { SlideOverDrawer } from "./SlideOverDrawer"
@@ -244,8 +245,9 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
+  const scrollTopRafRef = useRef<number | null>(null)
+  const pendingScrollTopRef = useRef(0)
   const workspaceRef = useRef<HTMLDivElement>(null)
-  const inspectorDragCleanupRef = useRef<(() => void) | null>(null)
   const searchSeqRef = useRef(0)
 
   const [backendHits, setBackendHits] = useState<SearchHit[] | null>(null)
@@ -420,77 +422,52 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     })
   }, [])
 
-  useEffect(() => () => inspectorDragCleanupRef.current?.(), [])
+  useEffect(
+    () => () => {
+      if (scrollTopRafRef.current !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(scrollTopRafRef.current)
+        } else if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollTopRafRef.current)
+        } else {
+          window.clearTimeout(scrollTopRafRef.current)
+        }
+        scrollTopRafRef.current = null
+      }
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     const el = scrollRef.current
-    if (el && browseScrollTop.value > 0) {
-      el.scrollTop = browseScrollTop.value
+    const savedScrollTop = browseScrollTop.peek()
+    if (el && savedScrollTop > 0) {
+      el.scrollTop = savedScrollTop
     }
   }, [])
 
-  const startInspectorResize = useCallback((event: PointerEvent): void => {
-    if (event.button !== 0) return
-    event.preventDefault()
-    inspectorDragCleanupRef.current?.()
-    const workspaceEl = workspaceRef.current
-    const resizerEl = event.currentTarget as HTMLElement | null
-    const containerWidth = workspaceEl?.getBoundingClientRect().width ?? 0
-    if (containerWidth <= 0) return
-    const startX = event.clientX
-    const startWidth = deskInspectorRatio.value * containerWidth
-    let latestRatio = deskInspectorRatio.value
-    let moved = false
-    let rafId = 0
-    workspaceEl?.classList.add("resizing")
-    resizerEl?.classList.add("active")
-    document.body.style.cursor = "col-resize"
-
-    const applyRatioStyle = (ratio: number) => {
-      workspaceEl?.style.setProperty("--desk-inspector-w", `${Math.round(ratio * 1000) / 10}%`)
-    }
-
-    const onMove = (moveEvent: PointerEvent) => {
+  const { onPointerDown: startInspectorResize } = usePaneResizeDrag({
+    containerRef: workspaceRef,
+    cssVar: "--desk-inspector-w",
+    disabled: !inspectorVisible || isDrawerMode,
+    initDrag: (_event, workspaceEl) => {
+      const containerWidth = workspaceEl.getBoundingClientRect().width
+      if (containerWidth <= 0) return null
+      const initialRatio = deskInspectorRatio.value
+      return {
+        initialValue: initialRatio,
+        state: { containerWidth, startWidth: initialRatio * containerWidth },
+      }
+    },
+    computeValue: (moveEvent, { startX, state }) => {
       const delta = startX - moveEvent.clientX
-      const raw = (startWidth + delta) / containerWidth
+      const raw = (state.startWidth + delta) / state.containerWidth
       const clamped = Math.min(DESK_INSPECTOR_RATIO_MAX, Math.max(DESK_INSPECTOR_RATIO_MIN, raw))
-      latestRatio = Math.round(clamped * 1000) / 1000
-      moved = true
-      if (!rafId) {
-        rafId = window.requestAnimationFrame(() => {
-          rafId = 0
-          applyRatioStyle(latestRatio)
-        })
-      }
-    }
-
-    const detach = () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId)
-        rafId = 0
-      }
-      window.removeEventListener("pointermove", onMove)
-      window.removeEventListener("pointerup", onEnd)
-      window.removeEventListener("pointercancel", onEnd)
-      document.body.style.cursor = ""
-      workspaceEl?.classList.remove("resizing")
-      resizerEl?.classList.remove("active")
-      inspectorDragCleanupRef.current = null
-    }
-
-    const onEnd = () => {
-      detach()
-      if (moved) {
-        applyRatioStyle(latestRatio)
-        setDeskInspectorRatio(latestRatio)
-      }
-    }
-
-    inspectorDragCleanupRef.current = detach
-    window.addEventListener("pointermove", onMove)
-    window.addEventListener("pointerup", onEnd)
-    window.addEventListener("pointercancel", onEnd)
-  }, [])
+      return Math.round(clamped * 1000) / 1000
+    },
+    formatValue: (ratio) => `${Math.round(ratio * 1000) / 10}%`,
+    onCommit: (ratio) => setDeskInspectorRatio(ratio),
+  })
 
   const sortLabel =
     currentSortBy === "year"
@@ -879,7 +856,19 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             ref={scrollRef}
             className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
             onScroll={(event) => {
-              browseScrollTop.value = event.currentTarget.scrollTop
+              pendingScrollTopRef.current = event.currentTarget.scrollTop
+              if (scrollTopRafRef.current === null) {
+                const flushScrollTop = () => {
+                  scrollTopRafRef.current = null
+                  browseScrollTop.value = pendingScrollTopRef.current
+                }
+                scrollTopRafRef.current =
+                  typeof window.requestAnimationFrame === "function"
+                    ? window.requestAnimationFrame(flushScrollTop)
+                    : typeof requestAnimationFrame === "function"
+                      ? requestAnimationFrame(flushScrollTop)
+                      : window.setTimeout(flushScrollTop, 0)
+              }
             }}
           >
             <div className="desk-body-inner">
