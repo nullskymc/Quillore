@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One relative symlink to materialize under `collections/`.
@@ -92,8 +93,47 @@ public struct VaultLayout: Sendable {
 
     public func url(relativePath: String) throws -> URL {
         try VaultPath.validateVaultRelativePath(relativePath)
-        return relativePath.split(separator: "/").reduce(root) { partial, component in
-            partial.appendingPathComponent(String(component), isDirectory: false)
+        let components = relativePath.split(separator: "/").map(String.init)
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+        let forbidAnySymlink = components.first?.lowercased() == "library"
+        var hopsRemaining = Self.maxSymlinkHops
+        _ = try resolveContainedPath(
+            components: components,
+            canonicalRoot: canonicalRoot,
+            canonicalRootPrefix: canonicalRootPrefix,
+            forbidAnySymlink: forbidAnySymlink,
+            originalRelativePath: relativePath,
+            hopsRemaining: &hopsRemaining
+        )
+        return components.reduce(root) { partial, component in
+            partial.appendingPathComponent(component, isDirectory: false)
+        }
+    }
+
+    /// Resolves a collection symlink path under `collections/` by validating lexical safety
+    /// and canonical containment of its parent directories without resolving or rejecting
+    /// the leaf symlink entry itself.
+    func collectionLinkURL(relativePath: String) throws -> URL {
+        try VaultPath.validateVaultRelativePath(relativePath)
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard components.count >= 2, components.first == "collections" else {
+            throw VaultLayoutError.pathEscapesVault(relativePath)
+        }
+        let parentComponents = Array(components.dropLast())
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+        var hopsRemaining = Self.maxSymlinkHops
+        _ = try resolveContainedPath(
+            components: parentComponents,
+            canonicalRoot: canonicalRoot,
+            canonicalRootPrefix: canonicalRootPrefix,
+            forbidAnySymlink: true,
+            originalRelativePath: relativePath,
+            hopsRemaining: &hopsRemaining
+        )
+        return components.reduce(root) { partial, component in
+            partial.appendingPathComponent(component, isDirectory: false)
         }
     }
 
@@ -124,22 +164,30 @@ public struct VaultLayout: Sendable {
     func reconcileCollectionSymlinks(desired: [String: String]) throws -> SymlinkDiffResult {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: collectionsDirectoryURL, withIntermediateDirectories: true)
+
+        var validatedDesired: [(path: String, linkURL: URL, target: String)] = []
+        validatedDesired.reserveCapacity(desired.count)
+        for (path, target) in desired {
+            let linkURL = try collectionLinkURL(relativePath: path)
+            try validateCollectionSymlinkTarget(target, forLinkRelativePath: path)
+            validatedDesired.append((path: path, linkURL: linkURL, target: target))
+        }
+
         var existing: [String: String] = [:]
         try collectSymlinks(at: collectionsDirectoryURL, relative: "collections", into: &existing)
         var added = 0
         var removed = 0
         for (path, target) in existing where desired[path] != target {
-            let linkURL = try url(relativePath: path)
+            let linkURL = try collectionLinkURL(relativePath: path)
             try fileManager.removeItem(at: linkURL)
             removed += 1
         }
-        for (path, target) in desired where existing[path] != target {
-            let linkURL = try url(relativePath: path)
-            try fileManager.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if (try? fileManager.destinationOfSymbolicLink(atPath: linkURL.storagePath)) != nil {
-                try fileManager.removeItem(at: linkURL)
+        for entry in validatedDesired where existing[entry.path] != entry.target {
+            try fileManager.createDirectory(at: entry.linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (try? fileManager.destinationOfSymbolicLink(atPath: entry.linkURL.storagePath)) != nil {
+                try fileManager.removeItem(at: entry.linkURL)
             }
-            try fileManager.createSymbolicLink(atPath: linkURL.storagePath, withDestinationPath: target)
+            try fileManager.createSymbolicLink(atPath: entry.linkURL.storagePath, withDestinationPath: entry.target)
             added += 1
         }
         try removeEmptyCollectionDirectories()
@@ -232,6 +280,150 @@ public struct VaultLayout: Sendable {
             planned.append(PlannedLink(components: components, fileName: fileName, symlinkTarget: target))
         }
         return planned
+    }
+
+    private static let maxSymlinkHops = 40
+
+    private var canonicalRootURL: URL {
+        root.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    private static func directoryPrefix(for url: URL) -> String {
+        let path = url.standardizedFileURL.storagePath
+        if path == "/" {
+            return "/"
+        }
+        return path.hasSuffix("/") ? path : path + "/"
+    }
+
+    private func resolveContainedPath(
+        components: [String],
+        canonicalRoot: URL,
+        canonicalRootPrefix: String,
+        forbidAnySymlink: Bool,
+        originalRelativePath: String,
+        hopsRemaining: inout Int
+    ) throws -> URL {
+        var current = canonicalRoot
+        for (index, component) in components.enumerated() {
+            let next = current.appendingPathComponent(component, isDirectory: false)
+            var info = stat()
+            if lstat(next.storagePath, &info) != 0 {
+                let err = errno
+                if err == ENOENT || err == ENOTDIR {
+                    var result = current
+                    for remaining in components[index...] {
+                        result.appendPathComponent(remaining, isDirectory: false)
+                    }
+                    let resultPath = result.standardizedFileURL.storagePath
+                    guard resultPath.hasPrefix(canonicalRootPrefix) else {
+                        throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                    }
+                    return result
+                }
+                throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+            }
+
+            if (info.st_mode & S_IFMT) == S_IFLNK {
+                if forbidAnySymlink {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+                guard hopsRemaining > 0 else {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+                hopsRemaining -= 1
+
+                let destination: String
+                do {
+                    destination = try FileManager.default.destinationOfSymbolicLink(atPath: next.storagePath)
+                } catch {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+                if destination.isEmpty || destination.utf8.contains(0) {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+
+                let targetURL: URL
+                if destination.hasPrefix("/") {
+                    targetURL = URL(fileURLWithPath: destination).standardizedFileURL
+                } else {
+                    let baseDirectory = URL(fileURLWithPath: current.storagePath, isDirectory: true)
+                    targetURL = URL(fileURLWithPath: destination, relativeTo: baseDirectory).standardizedFileURL
+                }
+                let targetPath = targetURL.storagePath
+                guard targetPath.hasPrefix(canonicalRootPrefix) else {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+
+                let targetRelative = String(targetPath.dropFirst(canonicalRootPrefix.count))
+                let targetComponents = targetRelative.split(separator: "/").map(String.init)
+                guard !targetComponents.isEmpty else {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+
+                let targetForbidsSymlink = targetComponents.first?.lowercased() == "library"
+                let resolvedTarget = try resolveContainedPath(
+                    components: targetComponents,
+                    canonicalRoot: canonicalRoot,
+                    canonicalRootPrefix: canonicalRootPrefix,
+                    forbidAnySymlink: targetForbidsSymlink,
+                    originalRelativePath: originalRelativePath,
+                    hopsRemaining: &hopsRemaining
+                )
+                let resolvedPath = resolvedTarget.standardizedFileURL.storagePath
+                guard resolvedPath.hasPrefix(canonicalRootPrefix) else {
+                    throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+                }
+                current = resolvedTarget
+                continue
+            }
+
+            current = next
+        }
+
+        let finalPath = current.standardizedFileURL.storagePath
+        guard finalPath.hasPrefix(canonicalRootPrefix) else {
+            throw VaultLayoutError.pathEscapesVault(originalRelativePath)
+        }
+        return current
+    }
+
+    private func validateCollectionSymlinkTarget(
+        _ target: String,
+        forLinkRelativePath linkRelativePath: String
+    ) throws {
+        if target.isEmpty {
+            throw VaultLayoutError.pathEscapesVault(target)
+        }
+        if target.hasPrefix("/") || target.hasPrefix("~") || target.contains("://") {
+            throw VaultLayoutError.absolutePathForbidden(target)
+        }
+        if target.utf8.contains(0) || target.contains("\\") {
+            throw VaultLayoutError.pathEscapesVault(target)
+        }
+
+        let linkComponents = linkRelativePath.split(separator: "/").map(String.init)
+        guard linkComponents.count >= 2, linkComponents.first == "collections" else {
+            throw VaultLayoutError.pathEscapesVault(linkRelativePath)
+        }
+
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+        let parentCanonical = linkComponents.dropLast().reduce(canonicalRoot) { partial, component in
+            partial.appendingPathComponent(component, isDirectory: true)
+        }
+        let baseDirectory = URL(fileURLWithPath: parentCanonical.storagePath, isDirectory: true)
+        let resolvedTarget = URL(fileURLWithPath: target, relativeTo: baseDirectory).standardizedFileURL
+        let resolvedTargetPath = resolvedTarget.storagePath
+        guard resolvedTargetPath.hasPrefix(canonicalRootPrefix) else {
+            throw VaultLayoutError.pathEscapesVault(target)
+        }
+
+        let targetRelativePath = String(resolvedTargetPath.dropFirst(canonicalRootPrefix.count))
+        guard !targetRelativePath.isEmpty else {
+            throw VaultLayoutError.pathEscapesVault(target)
+        }
+        _ = try url(relativePath: targetRelativePath)
     }
 
     private func disambiguatedLinkName(_ name: String, used: Set<String>) -> String {
