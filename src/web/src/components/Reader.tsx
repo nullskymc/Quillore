@@ -517,7 +517,8 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             color="gray"
             disabled={!pdfReady}
             title={t("viewAndPaperMenu")}
-            aria-label={`${t("viewAndPaperMenu")} (${zoomPercentLabel})`}
+            label={t("viewAndPaperMenu")}
+            visibleLabel={zoomPercentLabel}
             expanded={viewAndPaperMenu.expanded}
             controls={viewAndPaperMenu.controls}
             onClick={openViewAndPaperMenu}

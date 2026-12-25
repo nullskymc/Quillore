@@ -1136,7 +1136,6 @@ const MinimalCard = memo(function MinimalCard({
     <article
       role="gridcell"
       aria-colindex={colIndex + 1}
-      aria-labelledby={headingId}
       aria-current={focused ? "true" : undefined}
       data-paper-key={item.key}
       className={[
