@@ -137,7 +137,7 @@ public sealed class AutoExportBibStore
     /// <summary>
     /// Validates that <paramref name="outputPath"/> is a rooted local filesystem path with a
     /// <c>.bib</c> extension, rejects UNC/device paths and NTFS alternate data streams,
-    /// and refuses symlinks or reparse points (<see cref="FileAttributes.ReparsePoint"/>).
+    /// and refuses symlinks or link reparse points (allowing non-link cloud-filter placeholders).
     /// </summary>
     public static bool TryValidateOutputPath(string? outputPath, out string normalizedPath, out string error)
     {
@@ -244,40 +244,7 @@ public sealed class AutoExportBibStore
     {
         try
         {
-            var fileInfo = new FileInfo(fullPath);
-            if (fileInfo.LinkTarget is not null)
-            {
-                return true;
-            }
-        }
-        catch
-        {
-            // Fall through to directory / attribute checks.
-        }
-
-        try
-        {
-            var dirInfo = new DirectoryInfo(fullPath);
-            if (dirInfo.LinkTarget is not null)
-            {
-                return true;
-            }
-        }
-        catch
-        {
-            // Fall through to attribute check.
-        }
-
-        try
-        {
-            if (File.Exists(fullPath) || Directory.Exists(fullPath))
-            {
-                var attrs = File.GetAttributes(fullPath);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
-            }
+            return FileSystemSafety.IsLinkReparsePoint(fullPath);
         }
         catch (UnauthorizedAccessException)
         {
@@ -286,9 +253,8 @@ public sealed class AutoExportBibStore
         catch (IOException)
         {
             // Target does not exist or cannot be stat'd as a regular file.
+            return false;
         }
-
-        return false;
     }
 
     private static string? FindVaultPropertyKey(JsonObject map, string normalizedVaultKey)

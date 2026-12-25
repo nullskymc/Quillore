@@ -34,18 +34,24 @@ ALTER TABLE quillore.attachments ALTER COLUMN user_id DROP DEFAULT;
 ALTER TABLE quillore.notes       ALTER COLUMN user_id DROP DEFAULT;
 ALTER TABLE quillore.annotations ALTER COLUMN user_id DROP DEFAULT;
 
--- 4. Upgrade indexes to composite (user_id, seq)
+-- 4. Upgrade indexes to covering composite (user_id, seq) INCLUDE (zotero_key)
 DROP INDEX IF EXISTS quillore.idx_collections_seq;
 DROP INDEX IF EXISTS quillore.idx_items_seq;
 DROP INDEX IF EXISTS quillore.idx_attachments_seq;
 DROP INDEX IF EXISTS quillore.idx_notes_seq;
 DROP INDEX IF EXISTS quillore.idx_annotations_seq;
 
-CREATE INDEX IF NOT EXISTS idx_collections_user_seq ON quillore.collections(user_id, seq);
-CREATE INDEX IF NOT EXISTS idx_items_user_seq       ON quillore.items(user_id, seq);
-CREATE INDEX IF NOT EXISTS idx_attachments_user_seq ON quillore.attachments(user_id, seq);
-CREATE INDEX IF NOT EXISTS idx_notes_user_seq       ON quillore.notes(user_id, seq);
-CREATE INDEX IF NOT EXISTS idx_annotations_user_seq ON quillore.annotations(user_id, seq);
+DROP INDEX IF EXISTS quillore.idx_collections_user_seq;
+DROP INDEX IF EXISTS quillore.idx_items_user_seq;
+DROP INDEX IF EXISTS quillore.idx_attachments_user_seq;
+DROP INDEX IF EXISTS quillore.idx_notes_user_seq;
+DROP INDEX IF EXISTS quillore.idx_annotations_user_seq;
+
+CREATE INDEX IF NOT EXISTS idx_collections_user_seq ON quillore.collections(user_id, seq) INCLUDE (zotero_key);
+CREATE INDEX IF NOT EXISTS idx_items_user_seq       ON quillore.items(user_id, seq)       INCLUDE (zotero_key);
+CREATE INDEX IF NOT EXISTS idx_attachments_user_seq ON quillore.attachments(user_id, seq) INCLUDE (zotero_key);
+CREATE INDEX IF NOT EXISTS idx_notes_user_seq       ON quillore.notes(user_id, seq)       INCLUDE (zotero_key);
+CREATE INDEX IF NOT EXISTS idx_annotations_user_seq ON quillore.annotations(user_id, seq) INCLUDE (zotero_key);
 
 -- 5. JWT claim helpers
 CREATE OR REPLACE FUNCTION quillore.current_user_id()
@@ -134,54 +140,114 @@ DECLARE
     v_annotations JSONB := '[]'::jsonb;
 BEGIN
     WITH combined AS (
-        (SELECT 'collections' AS entity, c.seq, to_jsonb(c)  - 'user_id' AS row_data
+        (SELECT 'collections'::text AS entity, c.seq, c.zotero_key
          FROM quillore.collections c
          WHERE c.user_id = v_uid AND c.seq > v_since
          ORDER BY c.seq ASC
          LIMIT v_limit + 1)
         UNION ALL
-        (SELECT 'items'       AS entity, i.seq, to_jsonb(i)  - 'user_id' AS row_data
+        (SELECT 'items'::text       AS entity, i.seq, i.zotero_key
          FROM quillore.items i
          WHERE i.user_id = v_uid AND i.seq > v_since
          ORDER BY i.seq ASC
          LIMIT v_limit + 1)
         UNION ALL
-        (SELECT 'attachments' AS entity, a.seq, to_jsonb(a)  - 'user_id' AS row_data
+        (SELECT 'attachments'::text AS entity, a.seq, a.zotero_key
          FROM quillore.attachments a
          WHERE a.user_id = v_uid AND a.seq > v_since
          ORDER BY a.seq ASC
          LIMIT v_limit + 1)
         UNION ALL
-        (SELECT 'notes'       AS entity, n.seq, to_jsonb(n)  - 'user_id' AS row_data
+        (SELECT 'notes'::text       AS entity, n.seq, n.zotero_key
          FROM quillore.notes n
          WHERE n.user_id = v_uid AND n.seq > v_since
          ORDER BY n.seq ASC
          LIMIT v_limit + 1)
         UNION ALL
-        (SELECT 'annotations' AS entity, an.seq, to_jsonb(an) - 'user_id' AS row_data
+        (SELECT 'annotations'::text AS entity, an.seq, an.zotero_key
          FROM quillore.annotations an
          WHERE an.user_id = v_uid AND an.seq > v_since
          ORDER BY an.seq ASC
          LIMIT v_limit + 1)
     ),
-    page AS (
+    page AS MATERIALIZED (
         SELECT
             entity,
             seq,
-            row_data,
+            zotero_key,
             ROW_NUMBER() OVER (ORDER BY seq ASC, entity ASC) AS rn
         FROM combined
         ORDER BY seq ASC, entity ASC
         LIMIT v_limit + 1
+    ),
+    winning AS MATERIALIZED (
+        SELECT entity, seq, zotero_key
+        FROM page
+        WHERE rn <= v_limit
     )
     SELECT
-        COALESCE(MAX(seq) FILTER (WHERE rn <= v_limit), v_since),
-        COUNT(*) > v_limit,
-        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'collections'), '[]'::jsonb),
-        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'items'),       '[]'::jsonb),
-        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'attachments'), '[]'::jsonb),
-        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'notes'),       '[]'::jsonb),
-        COALESCE(jsonb_agg(row_data ORDER BY seq ASC) FILTER (WHERE rn <= v_limit AND entity = 'annotations'), '[]'::jsonb)
+        COALESCE((SELECT MAX(seq) FROM winning), v_since),
+        (SELECT COUNT(*) > v_limit FROM page),
+        COALESCE((
+            SELECT jsonb_agg(to_jsonb(c) - 'user_id' ORDER BY wk.seq ASC)
+            FROM (
+                SELECT w.seq, w.zotero_key
+                FROM winning w
+                WHERE w.entity = 'collections'
+                ORDER BY w.seq ASC
+                OFFSET 0
+            ) wk
+            JOIN quillore.collections c
+              ON c.user_id = v_uid AND c.zotero_key = wk.zotero_key
+        ), '[]'::jsonb),
+        COALESCE((
+            SELECT jsonb_agg(to_jsonb(i) - 'user_id' ORDER BY wk.seq ASC)
+            FROM (
+                SELECT w.seq, w.zotero_key
+                FROM winning w
+                WHERE w.entity = 'items'
+                ORDER BY w.seq ASC
+                OFFSET 0
+            ) wk
+            JOIN quillore.items i
+              ON i.user_id = v_uid AND i.zotero_key = wk.zotero_key
+        ), '[]'::jsonb),
+        COALESCE((
+            SELECT jsonb_agg(to_jsonb(a) - 'user_id' ORDER BY wk.seq ASC)
+            FROM (
+                SELECT w.seq, w.zotero_key
+                FROM winning w
+                WHERE w.entity = 'attachments'
+                ORDER BY w.seq ASC
+                OFFSET 0
+            ) wk
+            JOIN quillore.attachments a
+              ON a.user_id = v_uid AND a.zotero_key = wk.zotero_key
+        ), '[]'::jsonb),
+        COALESCE((
+            SELECT jsonb_agg(to_jsonb(n) - 'user_id' ORDER BY wk.seq ASC)
+            FROM (
+                SELECT w.seq, w.zotero_key
+                FROM winning w
+                WHERE w.entity = 'notes'
+                ORDER BY w.seq ASC
+                OFFSET 0
+            ) wk
+            JOIN quillore.notes n
+              ON n.user_id = v_uid AND n.zotero_key = wk.zotero_key
+        ), '[]'::jsonb),
+        COALESCE((
+            SELECT jsonb_agg(to_jsonb(an) - 'user_id' ORDER BY wk.seq ASC)
+            FROM (
+                SELECT w.seq, w.zotero_key
+                FROM winning w
+                WHERE w.entity = 'annotations'
+                ORDER BY w.seq ASC
+                OFFSET 0
+            ) wk
+            JOIN quillore.annotations an
+              ON an.user_id = v_uid AND an.zotero_key = wk.zotero_key
+        ), '[]'::jsonb)
     INTO
         v_next_seq,
         v_has_more,
@@ -189,8 +255,7 @@ BEGIN
         v_items,
         v_attachments,
         v_notes,
-        v_annotations
-    FROM page;
+        v_annotations;
 
     RETURN jsonb_build_object(
         'schemaVersion', 2,
