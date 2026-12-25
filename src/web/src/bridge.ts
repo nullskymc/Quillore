@@ -36,9 +36,22 @@ let annotationsChangedImpl = (_payload: unknown): void => {}
 let pdfShortcutImpl = (_payload: unknown): void => {}
 let pdfErrorImpl = (_payload: unknown): void => {}
 let pdfExcerptToNoteImpl = (_payload: unknown): void => {}
-let deepLinkImpl = (_payload: unknown): void => {}
+const MAX_PENDING_DEEP_LINKS = 32
+let deepLinkImpl: ((payload: unknown) => void) | null = null
+const pendingDeepLinks: unknown[] = []
 let ingestProgressImpl = (_payload: unknown): void => {}
 let externalFileDragImpl = (_payload: unknown): void => {}
+
+function dispatchDeepLink(payload: unknown): void {
+  if (deepLinkImpl) {
+    deepLinkImpl(payload)
+    return
+  }
+  if (pendingDeepLinks.length >= MAX_PENDING_DEEP_LINKS) {
+    pendingDeepLinks.shift()
+  }
+  pendingDeepLinks.push(payload)
+}
 
 export function setPdfStateListener(handler: (payload: unknown) => void): void {
   pdfStateImpl = handler
@@ -60,8 +73,13 @@ export function setPdfExcerptToNoteListener(handler: (payload: unknown) => void)
   pdfExcerptToNoteImpl = handler
 }
 
-export function setDeepLinkListener(handler: (payload: unknown) => void): void {
+export function setDeepLinkListener(handler: ((payload: unknown) => void) | null): void {
   deepLinkImpl = handler
+  if (!handler || pendingDeepLinks.length === 0) return
+  const queued = pendingDeepLinks.splice(0, pendingDeepLinks.length)
+  for (const payload of queued) {
+    handler(payload)
+  }
 }
 
 export function setIngestProgressListener(handler: (payload: unknown) => void): void {
@@ -260,7 +278,7 @@ window.quillore = {
       if (event === "pdf.shortcut") pdfShortcutImpl(payload)
       if (event === "pdf.error") pdfErrorImpl(payload)
       if (event === "pdf.excerptToNote") pdfExcerptToNoteImpl(payload)
-      if (event === "app.deepLink") deepLinkImpl(payload)
+      if (event === "app.deepLink") dispatchDeepLink(payload)
       if (event === "ingest.progress") ingestProgressImpl(payload)
       if (event === "window.externalFileDrag") externalFileDragImpl(payload)
       if (event === "window.state" && payload && typeof payload === "object") {
