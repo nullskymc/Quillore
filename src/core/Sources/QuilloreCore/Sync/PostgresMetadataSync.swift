@@ -232,13 +232,60 @@ public enum PostgresMetadataSync {
         let now = nowMillis(clock)
         let layout = VaultLayout(root: vaultRoot)
 
+        var localStateByRelPath: [String: String] = [:]
+        for att in changes.attachments where att.deleted_at == nil {
+            if localStateByRelPath[att.rel_path] == nil {
+                localStateByRelPath[att.rel_path] = localAttachmentState(layout: layout, relPath: att.rel_path)
+            }
+        }
+
         try store.database.write { db in
             var dirtyFTSItems: Set<String> = []
+
+            var referencedCollectionKeys: Set<String> = []
+            for item in changes.items where item.deleted_at == nil {
+                referencedCollectionKeys.formUnion(item.collection_keys)
+            }
+            var referencedItemKeys: Set<String> = []
+            var deletedAttachmentKeys: Set<String> = []
+            for att in changes.attachments {
+                if att.deleted_at != nil {
+                    deletedAttachmentKeys.insert(att.zotero_key)
+                } else {
+                    referencedItemKeys.insert(att.parent_item_key)
+                }
+            }
+            var deletedNoteKeys: Set<String> = []
+            for note in changes.notes {
+                if note.deleted_at != nil {
+                    deletedNoteKeys.insert(note.zotero_key)
+                } else {
+                    referencedItemKeys.insert(note.parent_item_key)
+                }
+            }
+            var referencedAttachmentKeys: Set<String> = []
+            var deletedAnnotationKeys: Set<String> = []
+            for ann in changes.annotations {
+                if ann.deleted_at != nil {
+                    deletedAnnotationKeys.insert(ann.zotero_key)
+                } else {
+                    referencedAttachmentKeys.insert(ann.attachment_key)
+                    referencedItemKeys.insert(ann.parent_item_key)
+                }
+            }
+
+            var existingCollections = try fetchExistingKeys(db, table: "collections", keys: referencedCollectionKeys)
+            var existingItems = try fetchExistingKeys(db, table: "items", keys: referencedItemKeys)
+            var existingAttachments = try fetchExistingKeys(db, table: "attachments", keys: referencedAttachmentKeys)
+            var attachmentParents = try fetchParentItemKeys(db, table: "attachments", keys: deletedAttachmentKeys)
+            var noteParents = try fetchParentItemKeys(db, table: "notes", keys: deletedNoteKeys)
+            var annotationParents = try fetchParentItemKeys(db, table: "annotations", keys: deletedAnnotationKeys)
 
             // 1. Collections
             for col in changes.collections {
                 if col.deleted_at != nil {
                     try db.execute(sql: "DELETE FROM collections WHERE zotero_key = ?", arguments: [col.zotero_key])
+                    existingCollections.remove(col.zotero_key)
                     counts.deleted += 1
                     didMutate = true
                 } else {
@@ -255,6 +302,7 @@ public enum PostgresMetadataSync {
                         """,
                         arguments: [col.zotero_key, col.parent_key, col.name, Int(col.seq), col.updated_at]
                     )
+                    existingCollections.insert(col.zotero_key)
                     counts.collections += 1
                     didMutate = true
                 }
@@ -263,8 +311,9 @@ public enum PostgresMetadataSync {
             // 2. Items
             for item in changes.items {
                 if item.deleted_at != nil {
-                    try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [item.zotero_key])
                     try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [item.zotero_key])
+                    existingItems.remove(item.zotero_key)
+                    dirtyFTSItems.insert(item.zotero_key)
                     counts.deleted += 1
                     didMutate = true
                 } else {
@@ -313,20 +362,14 @@ public enum PostgresMetadataSync {
                             Int(item.seq), item.created_at, item.updated_at,
                         ]
                     )
+                    existingItems.insert(item.zotero_key)
 
                     try db.execute(sql: "DELETE FROM collection_items WHERE item_key = ?", arguments: [item.zotero_key])
-                    for colKey in item.collection_keys {
-                        let exists = try Bool.fetchOne(
-                            db,
-                            sql: "SELECT 1 FROM collections WHERE zotero_key = ?",
-                            arguments: [colKey]
-                        ) ?? false
-                        if exists {
-                            try db.execute(
-                                sql: "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES (?, ?)",
-                                arguments: [colKey, item.zotero_key]
-                            )
-                        }
+                    for colKey in item.collection_keys where existingCollections.contains(colKey) {
+                        try db.execute(
+                            sql: "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES (?, ?)",
+                            arguments: [colKey, item.zotero_key]
+                        )
                     }
 
                     try db.execute(sql: "DELETE FROM item_tags WHERE item_key = ?", arguments: [item.zotero_key])
@@ -350,25 +393,17 @@ public enum PostgresMetadataSync {
             // 3. Attachments
             for att in changes.attachments {
                 if att.deleted_at != nil {
-                    if let parent = try String.fetchOne(
-                        db,
-                        sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?",
-                        arguments: [att.zotero_key]
-                    ) {
+                    if let parent = attachmentParents.removeValue(forKey: att.zotero_key) {
                         affectedItemKeys.insert(parent)
                     }
                     try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: [att.zotero_key])
+                    existingAttachments.remove(att.zotero_key)
                     counts.deleted += 1
                     didMutate = true
                 } else {
-                    let parentExists = try Bool.fetchOne(
-                        db,
-                        sql: "SELECT 1 FROM items WHERE zotero_key = ?",
-                        arguments: [att.parent_item_key]
-                    ) ?? false
-                    guard parentExists else { continue }
+                    guard existingItems.contains(att.parent_item_key) else { continue }
 
-                    let localState = localAttachmentState(layout: layout, relPath: att.rel_path)
+                    let localState = localStateByRelPath[att.rel_path] ?? "missing"
                     try db.execute(
                         sql: """
                         INSERT INTO attachments (
@@ -420,6 +455,8 @@ public enum PostgresMetadataSync {
                             Int(att.seq), att.updated_at,
                         ]
                     )
+                    existingAttachments.insert(att.zotero_key)
+                    attachmentParents[att.zotero_key] = att.parent_item_key
                     counts.attachments += 1
                     affectedItemKeys.insert(att.parent_item_key)
                     didMutate = true
@@ -429,11 +466,7 @@ public enum PostgresMetadataSync {
             // 4. Notes
             for note in changes.notes {
                 if note.deleted_at != nil {
-                    if let parent = try String.fetchOne(
-                        db,
-                        sql: "SELECT parent_item_key FROM notes WHERE zotero_key = ?",
-                        arguments: [note.zotero_key]
-                    ) {
+                    if let parent = noteParents.removeValue(forKey: note.zotero_key) {
                         dirtyFTSItems.insert(parent)
                         affectedItemKeys.insert(parent)
                     }
@@ -441,12 +474,7 @@ public enum PostgresMetadataSync {
                     counts.deleted += 1
                     didMutate = true
                 } else {
-                    let parentExists = try Bool.fetchOne(
-                        db,
-                        sql: "SELECT 1 FROM items WHERE zotero_key = ?",
-                        arguments: [note.parent_item_key]
-                    ) ?? false
-                    guard parentExists else { continue }
+                    guard existingItems.contains(note.parent_item_key) else { continue }
 
                     try db.execute(
                         sql: """
@@ -469,6 +497,7 @@ public enum PostgresMetadataSync {
                             Int(note.seq), note.updated_at,
                         ]
                     )
+                    noteParents[note.zotero_key] = note.parent_item_key
                     dirtyFTSItems.insert(note.parent_item_key)
                     affectedItemKeys.insert(note.parent_item_key)
                     didMutate = true
@@ -478,11 +507,7 @@ public enum PostgresMetadataSync {
             // 5. Annotations
             for ann in changes.annotations {
                 if ann.deleted_at != nil {
-                    if let parent = try String.fetchOne(
-                        db,
-                        sql: "SELECT parent_item_key FROM annotations WHERE zotero_key = ?",
-                        arguments: [ann.zotero_key]
-                    ) {
+                    if let parent = annotationParents.removeValue(forKey: ann.zotero_key) {
                         dirtyFTSItems.insert(parent)
                         affectedItemKeys.insert(parent)
                     }
@@ -490,17 +515,8 @@ public enum PostgresMetadataSync {
                     counts.deleted += 1
                     didMutate = true
                 } else {
-                    let attExists = try Bool.fetchOne(
-                        db,
-                        sql: "SELECT 1 FROM attachments WHERE zotero_key = ?",
-                        arguments: [ann.attachment_key]
-                    ) ?? false
-                    let itemExists = try Bool.fetchOne(
-                        db,
-                        sql: "SELECT 1 FROM items WHERE zotero_key = ?",
-                        arguments: [ann.parent_item_key]
-                    ) ?? false
-                    guard attExists, itemExists else { continue }
+                    guard existingAttachments.contains(ann.attachment_key),
+                          existingItems.contains(ann.parent_item_key) else { continue }
 
                     let positionText = encodeJSONString(ann.position_json, fallback: "{}")
                     try db.execute(
@@ -532,6 +548,7 @@ public enum PostgresMetadataSync {
                             Int(ann.seq), ann.updated_at,
                         ]
                     )
+                    annotationParents[ann.zotero_key] = ann.parent_item_key
                     dirtyFTSItems.insert(ann.parent_item_key)
                     affectedItemKeys.insert(ann.parent_item_key)
                     counts.annotations += 1
@@ -539,9 +556,7 @@ public enum PostgresMetadataSync {
                 }
             }
 
-            for itemKey in dirtyFTSItems {
-                try LibraryStore.refreshSearchIndex(db, itemKey: itemKey)
-            }
+            try LibraryStore.refreshSearchIndices(db, itemKeys: dirtyFTSItems)
 
             try db.execute(
                 sql: """
@@ -594,24 +609,13 @@ public enum PostgresMetadataSync {
             }
 
             // 2. Items
-            for row in try Row.fetchAll(db, sql: "SELECT * FROM items \(dirtyFilter) ORDER BY zotero_key") {
+            let itemRows = try Row.fetchAll(db, sql: "SELECT * FROM items \(dirtyFilter) ORDER BY zotero_key")
+            let dirtyItemKeys: [String] = itemRows.map { $0["zotero_key"] }
+            let (collectionsByItem, tagsByItem) = try fetchCollectionsAndTagsByItem(db, itemKeys: dirtyItemKeys)
+            for row in itemRows {
                 let key: String = row["zotero_key"]
-                let colKeys = try String.fetchAll(
-                    db,
-                    sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
-                    arguments: [key]
-                )
-                let tagRows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT tag_name, tag_type FROM item_tags WHERE item_key = ? ORDER BY tag_name",
-                    arguments: [key]
-                )
-                let tags: [VaultJSONValue] = tagRows.map { tr in
-                    .object([
-                        "name": .string(tr["tag_name"]),
-                        "type": .number(Double(tr["tag_type"] as Int)),
-                    ])
-                }
+                let colKeys = collectionsByItem[key] ?? []
+                let tags = tagsByItem[key] ?? []
                 let starredVal: Int = row["starred"] ?? 0
                 let payload: [String: VaultJSONValue] = [
                     "item_type": .string(row["item_type"]),
@@ -837,6 +841,92 @@ public enum PostgresMetadataSync {
     }
 
     // MARK: - Helpers
+
+    private static func fetchExistingKeys(_ db: Database, table: String, keys: Set<String>) throws -> Set<String> {
+        guard !keys.isEmpty else { return [] }
+        let sorted = keys.sorted()
+        var existing: Set<String> = []
+        var offset = 0
+        while offset < sorted.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, sorted.count)
+            let chunk = Array(sorted[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let found = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM \(table) WHERE zotero_key IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            existing.formUnion(found)
+            offset = end
+        }
+        return existing
+    }
+
+    private static func fetchParentItemKeys(_ db: Database, table: String, keys: Set<String>) throws -> [String: String] {
+        guard !keys.isEmpty else { return [:] }
+        let sorted = keys.sorted()
+        var parents: [String: String] = [:]
+        var offset = 0
+        while offset < sorted.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, sorted.count)
+            let chunk = Array(sorted[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT zotero_key, parent_item_key FROM \(table) WHERE zotero_key IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            for row in rows {
+                let key: String = row["zotero_key"]
+                let parent: String = row["parent_item_key"]
+                parents[key] = parent
+            }
+            offset = end
+        }
+        return parents
+    }
+
+    private static func fetchCollectionsAndTagsByItem(
+        _ db: Database,
+        itemKeys: [String]
+    ) throws -> (collections: [String: [String]], tags: [String: [VaultJSONValue]]) {
+        guard !itemKeys.isEmpty else { return ([:], [:]) }
+        var collectionsByItem: [String: [String]] = [:]
+        var tagsByItem: [String: [VaultJSONValue]] = [:]
+        var offset = 0
+        while offset < itemKeys.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, itemKeys.count)
+            let chunk = Array(itemKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let args = StatementArguments(chunk)
+
+            let colRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, collection_key FROM collection_items WHERE item_key IN (\(placeholders)) ORDER BY item_key, collection_key",
+                arguments: args
+            )
+            for row in colRows {
+                let itemKey: String = row["item_key"]
+                let colKey: String = row["collection_key"]
+                collectionsByItem[itemKey, default: []].append(colKey)
+            }
+
+            let tagRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, tag_name, tag_type FROM item_tags WHERE item_key IN (\(placeholders)) ORDER BY item_key, tag_name",
+                arguments: args
+            )
+            for row in tagRows {
+                let itemKey: String = row["item_key"]
+                tagsByItem[itemKey, default: []].append(.object([
+                    "name": .string(row["tag_name"]),
+                    "type": .number(Double(row["tag_type"] as Int)),
+                ]))
+            }
+            offset = end
+        }
+        return (collectionsByItem, tagsByItem)
+    }
 
     private static func pgEntityName(fromOutboxType entityType: String) -> String? {
         switch entityType {
