@@ -79,32 +79,45 @@ export async function executeCreateHighlight(options: {
   clearSelection?: () => void
   clearPendingSelection: () => void
 }): Promise<PdfAnnotation | null> {
-  const create = options.create ?? createAnnotation
-  const notifyError = options.notifyError ?? showEditToast
+  if (!options.attachmentKey || options.pendingSelection.rects.length === 0) {
+    return null
+  }
+  const notifyError = options.notifyError ?? ((message: string) => showEditToast(message, undefined, 3600))
   const clearSelection = options.clearSelection ?? (() => window.getSelection()?.removeAllRanges())
+  let notified = false
+  const notify = (message: string) => {
+    notified = true
+    notifyError(message)
+  }
+  const payload = {
+    attachmentKey: options.attachmentKey,
+    parentItemKey: options.parentItemKey,
+    color: options.color,
+    pageIndex: options.pendingSelection.pageNum - 1,
+    pageLabel: String(options.pendingSelection.pageNum),
+    text: options.pendingSelection.text,
+    rects: options.pendingSelection.rects,
+    pageHeight: options.pendingSelection.pageHeight,
+  }
   try {
-    const created = await create({
-      attachmentKey: options.attachmentKey,
-      parentItemKey: options.parentItemKey,
-      color: options.color,
-      pageIndex: options.pendingSelection.pageNum - 1,
-      pageLabel: String(options.pendingSelection.pageNum),
-      text: options.pendingSelection.text,
-      rects: options.pendingSelection.rects,
-      pageHeight: options.pendingSelection.pageHeight,
-    })
-    if (!created) {
-      notifyError(t("operationFailed"))
-      return null
-    }
+    const createPromise = options.create
+      ? options.create(payload)
+      : createAnnotation(payload, { notifyError: notify })
     if (options.onSelectRect && options.pendingSelection.rects.length > 0) {
       options.onSelectRect(options.pendingSelection.pageNum - 1, options.pendingSelection.rects[0], options.pendingSelection.text)
     }
     clearSelection()
     options.clearPendingSelection()
+    const created = await createPromise
+    if (!created) {
+      if (!notified) notify(t("operationFailed"))
+      return null
+    }
     return created
   } catch (error) {
-    notifyError(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    if (!notified) {
+      notify(error instanceof Error && error.message ? error.message : t("operationFailed"))
+    }
     return null
   }
 }
@@ -529,7 +542,7 @@ function OutlineTree({
 export type PdfHighlightBarProps = {
   barRef?: { current: HTMLDivElement | null }
   selectedColor: string
-  savingHighlight: boolean
+  savingHighlight?: boolean
   onSelectColor: (color: string) => void
   onCreateHighlight: () => void
   onDismiss: () => void
@@ -538,7 +551,7 @@ export type PdfHighlightBarProps = {
 export function PdfHighlightBar({
   barRef,
   selectedColor,
-  savingHighlight,
+  savingHighlight = false,
   onSelectColor,
   onCreateHighlight,
   onDismiss,
@@ -648,7 +661,6 @@ export function PdfJsStage({
 
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null)
   const [selectedColor, setSelectedColor] = useState<string>(initialHighlightColor || ZOTERO_COLORS[0])
-  const [savingHighlight, setSavingHighlight] = useState(false)
 
   const stateRef = useRef({
     status,
@@ -1251,27 +1263,22 @@ export function PdfJsStage({
     }
   }, [pendingSelection, restoreTextLayerFocus])
 
-  const handleCreateHighlight = async (colorOverride?: string) => {
-    if (!pendingSelection || savingHighlight) return
+  const handleCreateHighlight = (colorOverride?: string) => {
+    if (!pendingSelection) return
     const targetPageNum = pendingSelection.pageNum
     const focusWasInBar = isFocusInsideHighlightBar(highlightBarRef)
     const chosenColor = colorOverride || selectedColor
     if (colorOverride) setSelectedColor(colorOverride)
-    setSavingHighlight(true)
-    try {
-      const created = await executeCreateHighlight({
-        attachmentKey,
-        parentItemKey,
-        color: chosenColor,
-        pendingSelection,
-        onSelectRect,
-        clearPendingSelection: () => setPendingSelection(null),
-      })
-      if (created && focusWasInBar) {
-        restoreTextLayerFocus(targetPageNum)
-      }
-    } finally {
-      setSavingHighlight(false)
+    void executeCreateHighlight({
+      attachmentKey,
+      parentItemKey,
+      color: chosenColor,
+      pendingSelection,
+      onSelectRect,
+      clearPendingSelection: () => setPendingSelection(null),
+    })
+    if (focusWasInBar) {
+      restoreTextLayerFocus(targetPageNum)
     }
   }
 
@@ -1388,9 +1395,8 @@ export function PdfJsStage({
         <PdfHighlightBar
           barRef={highlightBarRef}
           selectedColor={selectedColor}
-          savingHighlight={savingHighlight}
-          onSelectColor={(color) => void handleCreateHighlight(color)}
-          onCreateHighlight={() => void handleCreateHighlight()}
+          onSelectColor={(color) => handleCreateHighlight(color)}
+          onCreateHighlight={() => handleCreateHighlight()}
           onDismiss={dismissPendingSelection}
         />
       </AnchoredPopover>
