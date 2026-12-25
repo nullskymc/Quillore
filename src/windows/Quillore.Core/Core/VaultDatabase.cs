@@ -14,7 +14,10 @@ public sealed class VaultDatabase : IDisposable
 {
     public string VaultRoot { get; }
     public string DbPath { get; }
-    private readonly SqliteConnection _conn;
+    public bool IsReadOnly { get; }
+    private readonly SqliteConnection? _writeConn;
+    private SqliteConnection _conn => _writeConn
+        ?? throw new InvalidOperationException("Cannot access write connection on a read-only VaultDatabase.");
     private readonly string _readConnectionString;
     private readonly object _lock = new();
     private readonly object _versionLock = new();
@@ -22,19 +25,12 @@ public sealed class VaultDatabase : IDisposable
     private long _localWriteGeneration;
     private volatile bool _disposed;
 
-    public VaultDatabase(string vaultRoot)
+    public VaultDatabase(string vaultRoot, bool readOnly = false)
     {
         VaultRoot = Path.GetFullPath(vaultRoot);
+        IsReadOnly = readOnly;
         var metaDir = Path.Combine(VaultRoot, ".quillore");
-        Directory.CreateDirectory(metaDir);
         DbPath = Path.Combine(metaDir, "library.sqlite");
-
-        var writeCs = new SqliteConnectionStringBuilder
-        {
-            DataSource = DbPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Default,
-        }.ToString();
 
         _readConnectionString = new SqliteConnectionStringBuilder
         {
@@ -43,11 +39,26 @@ public sealed class VaultDatabase : IDisposable
             Cache = SqliteCacheMode.Default,
         }.ToString();
 
-        _conn = new SqliteConnection(writeCs);
-        _conn.Open();
-        if (_conn.Handle is not null)
+        if (readOnly)
         {
-            SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, OnSqliteCommit, null);
+            using var probe = OpenReadConnection();
+            return;
+        }
+
+        Directory.CreateDirectory(metaDir);
+
+        var writeCs = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+        }.ToString();
+
+        _writeConn = new SqliteConnection(writeCs);
+        _writeConn.Open();
+        if (_writeConn.Handle is not null)
+        {
+            SQLitePCL.raw.sqlite3_commit_hook(_writeConn.Handle, OnSqliteCommit, null);
         }
         ApplySchema();
     }
@@ -99,12 +110,15 @@ public sealed class VaultDatabase : IDisposable
 
         lock (_lock)
         {
-            if (_conn.Handle is not null)
+            if (_writeConn is not null)
             {
-                SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, null, null);
+                if (_writeConn.Handle is not null)
+                {
+                    SQLitePCL.raw.sqlite3_commit_hook(_writeConn.Handle, null, null);
+                }
+                _writeConn.Dispose();
+                SqliteConnection.ClearPool(_writeConn);
             }
-            _conn.Dispose();
-            SqliteConnection.ClearPool(_conn);
         }
 
         using var readPoolProbe = new SqliteConnection(_readConnectionString);
