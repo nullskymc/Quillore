@@ -16,6 +16,7 @@ const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane
 const digestCardGridTsx = readFileSync(resolve(WEB_SRC, "components/DigestCardGrid.tsx"), "utf8")
 const pdfViewTsx = readFileSync(resolve(WEB_SRC, "components/PdfView.tsx"), "utf8")
 const slideOverDrawerTsx = readFileSync(resolve(WEB_SRC, "components/SlideOverDrawer.tsx"), "utf8")
+const conflictsModalTsx = readFileSync(resolve(WEB_SRC, "components/ConflictsModal.tsx"), "utf8")
 
 function extractBlock(css: string, startMarker: string): string {
   const idx = css.indexOf(startMarker)
@@ -255,4 +256,35 @@ test("styles.css routes header insets through CSS variables across platforms and
   const narrowSidebarBar = extractBlock(narrow640Block, ".sidebar-bar {")
   assert.match(narrowSidebarBar, /padding-left:\s*12px/)
   assert.match(narrowSidebarBar, /padding-right:\s*12px/)
+})
+
+test("ConflictsModal uses .modal-window surface, busy guard, and single-column narrow reflow below 640px", () => {
+  assert.match(conflictsModalTsx, /import\s+["']\.\/menus-modals\.css["']/)
+  assert.match(conflictsModalTsx, /dialogClassName="modal-window conflicts-modal"/)
+  assert.doesNotMatch(conflictsModalTsx, /\bmodal-panel\b/)
+  assert.match(conflictsModalTsx, /dismissDisabled=\{busy\}/)
+  assert.match(conflictsModalTsx, /aria-label=\{t\("close"\)\}[\s\S]*?disabled=\{busy\}/)
+
+  const desktopConflictsModal = extractBlock(stylesCss, ".modal-window.conflicts-modal {")
+  assert.match(desktopConflictsModal, /width:\s*min\(880px,\s*94vw\)/)
+
+  const narrowBlock = extractBlock(stylesCss, "@media (max-width: 640px)")
+
+  const narrowConflictsModal = extractBlock(narrowBlock, ".modal-window.conflicts-modal {")
+  assert.match(narrowConflictsModal, /width:\s*min\(100%,\s*calc\(100vw\s*-\s*20px\)\)/)
+  assert.match(narrowConflictsModal, /max-height:\s*calc\(100vh\s*-\s*20px\)/)
+
+  const narrowSplit = extractBlock(narrowBlock, ".conflicts-split {")
+  assert.match(narrowSplit, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+
+  const narrowList = extractBlock(narrowBlock, ".conflicts-list {")
+  assert.match(narrowList, /max-height:\s*/)
+  assert.match(narrowList, /border-right:\s*0/)
+  assert.match(narrowList, /border-bottom:\s*0\.5px\s+solid\s+var\(--hairline\)/)
+
+  const narrowDiffGrid = extractBlock(narrowBlock, ".conflict-diff-grid {")
+  assert.match(narrowDiffGrid, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+
+  const narrowActions = extractBlock(narrowBlock, ".conflict-actions {")
+  assert.match(narrowActions, /flex-wrap:\s*wrap/)
 })

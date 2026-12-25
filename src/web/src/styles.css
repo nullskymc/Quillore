@@ -3575,7 +3575,7 @@ a.wiki-link:hover {
   animation: quillore-spin 1s linear infinite;
 }
 
-.conflicts-modal {
+.modal-window.conflicts-modal {
   width: min(880px, 94vw);
   max-height: 84vh;
   display: flex;
@@ -4078,6 +4078,29 @@ html[data-titlebar-overlay="true"] {
   .companion-tabs {
     flex-wrap: wrap;
     padding: 6px 10px;
+  }
+
+  .modal-window.conflicts-modal {
+    width: min(100%, calc(100vw - 20px));
+    max-height: calc(100vh - 20px);
+  }
+  .conflicts-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .conflicts-list {
+    max-height: 28vh;
+    border-right: 0;
+    border-bottom: 0.5px solid var(--hairline);
+  }
+  .conflict-detail {
+    min-width: 0;
+  }
+  .conflict-diff-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .conflict-actions {
+    flex-wrap: wrap;
   }
 }
 
