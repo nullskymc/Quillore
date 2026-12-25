@@ -6,6 +6,7 @@ import { refreshLibrary } from "../load-library"
 import { conflictsModalOpen } from "../state"
 import { AlertIcon, CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
+import "./menus-modals.css"
 
 type SyncConflictEntry = {
   id: string
@@ -67,8 +68,6 @@ export function ConflictsModal() {
     if (active) setMergedDraft(active.localContent)
   }, [active?.id])
 
-  if (!open) return null
-
   async function resolve(strategy: "keepLocal" | "keepRemote" | "merged") {
     if (!active || busy || !bridgeAvailable()) return
     setBusy(true)
@@ -93,13 +92,19 @@ export function ConflictsModal() {
     }
   }
 
+  function closeModal() {
+    if (busy) return
+    conflictsModalOpen.value = false
+  }
+
   return (
     <ModalDialog
       open={open}
       backdropClassName="modal-backdrop"
-      dialogClassName="modal-panel conflicts-modal"
+      dialogClassName="modal-window conflicts-modal"
       ariaLabel={t("syncConflicts")}
-      onClose={() => (conflictsModalOpen.value = false)}
+      dismissDisabled={busy}
+      onClose={closeModal}
     >
         <header className="modal-head">
           <div className="conflicts-title-row">
@@ -110,7 +115,8 @@ export function ConflictsModal() {
             type="button"
             className="icon-btn"
             aria-label={t("close")}
-            onClick={() => (conflictsModalOpen.value = false)}
+            disabled={busy}
+            onClick={closeModal}
           >
             <CloseIcon size={14} />
           </button>

@@ -39,12 +39,15 @@ if (typeof globalThis.cancelAnimationFrame === "undefined") {
 
 const { languagePref, t } = await import("../src/i18n.ts")
 const { getBridgeTransport, setBridgeTransport } = await import("../src/bridge.ts")
-const { closeContextMenu } = await import("../src/components/ContextMenu.tsx")
+const { closeContextMenu, GlobalContextMenu, contextMenuOpen } = await import("../src/components/ContextMenu.tsx")
 const { DisclosureIconButton } = await import("../src/components/a11y/DisclosureIconButton.tsx")
 const { MenuTriggerButton, MenuTriggerIconButton } = await import("../src/components/a11y/MenuTriggerButton.tsx")
+const { AttachmentList } = await import("../src/components/AttachmentList.tsx")
+const { Collections } = await import("../src/components/Collections.tsx")
 const { ConflictsModal } = await import("../src/components/ConflictsModal.tsx")
 const { BatchActionBar } = await import("../src/components/BatchActionBar.tsx")
 const { DeskInspector } = await import("../src/components/DeskInspector.tsx")
+const { PaperRowList, MinimalPaperGrid } = await import("../src/components/DigestCardGrid.tsx")
 const { Reader } = await import("../src/components/Reader.tsx")
 const { collectionsSignal, itemsSignal } = await import("../src/library-data.ts")
 const {
@@ -218,7 +221,44 @@ class MiniElement extends MiniNode {
     }
   }
 
-  focus(): void {}
+  dispatchKeyDown(init: { key: string; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean }): {
+    defaultPrevented: boolean
+    propagationStopped: boolean
+  } {
+    let defaultPrevented = false
+    let propagationStopped = false
+    const ev = {
+      type: "keydown",
+      key: init.key,
+      shiftKey: Boolean(init.shiftKey),
+      ctrlKey: Boolean(init.ctrlKey),
+      metaKey: Boolean(init.metaKey),
+      altKey: Boolean(init.altKey),
+      isComposing: false,
+      target: this,
+      currentTarget: this as MiniElement | null,
+      preventDefault: () => {
+        defaultPrevented = true
+      },
+      stopPropagation: () => {
+        propagationStopped = true
+      },
+    }
+    let cur: MiniElement | null = this
+    while (cur && !propagationStopped) {
+      ev.currentTarget = cur
+      for (const listener of [...(cur.listeners.get("keydown") ?? [])]) {
+        listener.call(cur, ev)
+      }
+      cur = cur.parentNode
+    }
+    return { defaultPrevented, propagationStopped }
+  }
+
+  focus(): void {
+    const doc = (globalThis as Record<string, unknown>).document as { activeElement?: unknown } | undefined
+    if (doc) doc.activeElement = this
+  }
 
   getBoundingClientRect(): DOMRect {
     return {
@@ -251,6 +291,8 @@ class MiniElement extends MiniNode {
 
 function matchesSimpleSelector(el: MiniElement, selector: string): boolean {
   if (selector === "button" || selector === "aside") return el.localName === selector
+  if (selector === '[role="menu"]') return el.getAttribute("role") === "menu"
+  if (selector === '[role="menuitem"]') return el.getAttribute("role") === "menuitem"
   if (selector.startsWith(".")) {
     const cls = selector.slice(1)
     return el.className.split(/\s+/).includes(cls)
@@ -645,8 +687,8 @@ test("Reader exposes descriptive zoom menu label, menu trigger states, and discl
       assert.ok(zoomBtn, "Expected zoom menu button in Reader")
       assert.equal(zoomBtn.getAttribute("aria-haspopup"), "menu")
       assert.equal(zoomBtn.getAttribute("aria-expanded"), "false")
-      assert.equal(zoomBtn.getAttribute("aria-label"), `${t("viewAndPaperMenu")} (125%)`)
-      assert.ok(zoomBtn.getAttribute("aria-label")!.includes("125%"))
+      assert.equal(zoomBtn.getAttribute("aria-label"), `125% — ${t("viewAndPaperMenu")}`)
+      assert.ok(zoomBtn.getAttribute("aria-label")!.startsWith("125%"))
 
       const attachmentBtn = buttons.find((b) => b.textContent.includes("Main Paper"))
       assert.ok(attachmentBtn, "Expected attachment picker button in Reader")
@@ -693,4 +735,396 @@ test("TopicDesk uses MenuTriggerIconButton for filter menu and DisclosureIconBut
   assert.match(source, /<MenuTriggerIconButton[\s\S]*?onClick=\{openFilterMenu\}/)
   assert.match(source, /<DisclosureIconButton[\s\S]*?expanded=\{inspectorVisible\}[\s\S]*?onClick=\{toggleDeskInspector\}/)
   assert.doesNotMatch(source, /aria-pressed=\{inspectorVisible\}/)
+})
+
+test("Collections NavRow and SidebarTagPanel expose overflow triggers, support Shift+F10 and ContextMenu, and restore focus on Escape", async () => {
+  const prevItems = itemsSignal.value
+  const prevCols = collectionsSignal.value
+  const prevColKey = selectedCollectionKey.value
+  const prevLang = languagePref.value
+
+  const sampleItem = {
+    key: "col-item-1",
+    title: "DUET Paper",
+    authors: ["H. Lee"],
+    year: 2025,
+    venue: "NeurIPS",
+    kind: "conferencePaper",
+    tags: ["TTA"],
+    collectionKeys: ["col-tta"],
+    abstract: "",
+    doi: null,
+    arxiv: null,
+    url: "",
+    citeKey: "lee2025",
+    dateAdded: "2025-01-01",
+    dateModified: "2025-01-01",
+    starred: false,
+    readStatus: "unread",
+    recent: false,
+    trashedAt: null,
+    attachments: [],
+    notes: [],
+  } as unknown as (typeof itemsSignal.value)[number]
+
+  try {
+    languagePref.value = "en"
+    itemsSignal.value = [sampleItem]
+    collectionsSignal.value = [{ key: "col-tta", name: "Test-Time Adaptation", parentKey: null }]
+    selectedCollectionKey.value = "all"
+    closeContextMenu()
+
+    await withMiniDocument(async (root) => {
+      const rerender = () => {
+        render(h("div", null, h(Collections, null), h(GlobalContextMenu, null)), root as unknown as Element)
+      }
+      rerender()
+
+      // 1. User collection overflow button & ARIA attributes
+      const colMoreBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("collectionActionsAria", "Test-Time Adaptation"))
+      assert.ok(colMoreBtn, "Expected overflow button for user collection")
+      assert.equal(colMoreBtn.getAttribute("aria-haspopup"), "menu")
+      assert.equal(colMoreBtn.getAttribute("aria-expanded"), "false")
+      assert.equal(colMoreBtn.getAttribute("aria-controls"), null)
+
+      // "all" row also exposes an overflow button
+      const allMoreBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("collectionActionsAria", t("allPapers")))
+      assert.ok(allMoreBtn, "Expected overflow button for All Papers row")
+      assert.equal(allMoreBtn.getAttribute("aria-haspopup"), "menu")
+
+      // Click overflow button on collection -> opens menu with collection actions
+      colMoreBtn.focus()
+      colMoreBtn.click()
+      rerender()
+      await flush()
+
+      assert.equal(colMoreBtn.getAttribute("aria-expanded"), "true")
+      const menuId = colMoreBtn.getAttribute("aria-controls")
+      assert.ok(menuId, "Expected aria-controls when collection menu is open")
+      const menuItems = root.querySelectorAll('[role="menuitem"]').map((el) => el.textContent)
+      assert.ok(menuItems.includes(t("newSubcollectionDots")))
+      assert.ok(menuItems.includes(t("renameDots")))
+      assert.ok(menuItems.includes(t("bindAutoExportBib")))
+      assert.ok(menuItems.includes(t("deleteCollectionDots")))
+
+      // Escape restores focus to colMoreBtn
+      const activeInMenu = (globalThis as Record<string, unknown>).document as { activeElement: MiniElement }
+      activeInMenu.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(colMoreBtn.getAttribute("aria-expanded"), "false")
+      assert.equal(activeInMenu.activeElement, colMoreBtn)
+
+      // Shift+F10 on the collection nav-row button opens menu and restores focus to nav-row on Escape
+      const colRowBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("data-collection") === "col-tta")
+      assert.ok(colRowBtn, "Expected collection nav-row button")
+      colRowBtn.focus()
+      const shiftRes = colRowBtn.dispatchKeyDown({ key: "F10", shiftKey: true })
+      assert.equal(shiftRes.defaultPrevented, true)
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, true)
+      assert.equal(colMoreBtn.getAttribute("aria-expanded"), "true")
+
+      activeInMenu.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(activeInMenu.activeElement, colRowBtn)
+
+      // 2. SidebarTagPanel: open popover and verify tag overflow trigger + ContextMenu key
+      const tagsToggle = root.querySelectorAll(".tag-panel-toggle")[0]
+      assert.ok(tagsToggle, "Expected Tags panel toggle button")
+      tagsToggle.click()
+      rerender()
+      await flush()
+
+      const docBody = ((globalThis as Record<string, unknown>).document as { body: MiniElement }).body
+      const tagMoreBtn = docBody
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("tagActionsAria", "TTA"))
+      assert.ok(tagMoreBtn, "Expected overflow button for TTA tag")
+      assert.equal(tagMoreBtn.getAttribute("aria-haspopup"), "menu")
+      assert.equal(tagMoreBtn.getAttribute("aria-expanded"), "false")
+
+      const tagBtn = docBody.querySelectorAll(".tag-filter")[0]
+      assert.ok(tagBtn, "Expected .tag-filter button")
+      tagBtn.focus()
+      const ctxRes = tagBtn.dispatchKeyDown({ key: "ContextMenu" })
+      assert.equal(ctxRes.defaultPrevented, true)
+      rerender()
+      await flush()
+
+      assert.equal(contextMenuOpen.value, true)
+      assert.equal(tagMoreBtn.getAttribute("aria-expanded"), "true")
+      assert.ok(tagMoreBtn.getAttribute("aria-controls"))
+      const tagMenuItems = docBody.querySelectorAll('[role="menuitem"]').map((el) => el.textContent)
+      assert.ok(tagMenuItems.includes(t("renameTagAction")))
+      assert.ok(tagMenuItems.includes(t("mergeTagAction")))
+      assert.ok(tagMenuItems.includes(t("deleteTagAction")))
+
+      activeInMenu.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(activeInMenu.activeElement, tagBtn)
+    })
+  } finally {
+    closeContextMenu()
+    itemsSignal.value = prevItems
+    collectionsSignal.value = prevCols
+    selectedCollectionKey.value = prevColKey
+    languagePref.value = prevLang
+  }
+})
+
+test("AttachmentList exposes overflow triggers, supports Shift+F10 and ContextMenu, and restores focus on Escape", async () => {
+  const prevLang = languagePref.value
+  const sampleItem = {
+    key: "att-item-1",
+    title: "DUET Paper",
+    authors: ["H. Lee"],
+    year: 2025,
+    venue: "NeurIPS",
+    kind: "conferencePaper",
+    tags: [],
+    collectionKeys: [],
+    abstract: "",
+    doi: null,
+    arxiv: null,
+    url: "",
+    citeKey: "lee2025",
+    dateAdded: "2025-01-01",
+    dateModified: "2025-01-01",
+    starred: false,
+    readStatus: "unread",
+    recent: false,
+    trashedAt: null,
+    primaryAttachmentKey: "pdf-1",
+    attachments: [
+      {
+        key: "pdf-1",
+        title: "Full Text PDF",
+        filename: "paper.pdf",
+        contentType: "application/pdf",
+        kind: "pdf",
+        localState: "present",
+      },
+      {
+        key: "pdf-2",
+        title: "Appendix PDF",
+        filename: "appendix.pdf",
+        contentType: "application/pdf",
+        kind: "pdf",
+        localState: "present",
+      },
+    ],
+    notes: [],
+  } as unknown as (typeof itemsSignal.value)[number]
+
+  try {
+    languagePref.value = "en"
+    closeContextMenu()
+
+    await withMiniDocument(async (root) => {
+      const rerender = () => {
+        render(
+          h("div", null, h(AttachmentList, { item: sampleItem, mode: "desk" }), h(GlobalContextMenu, null)),
+          root as unknown as Element,
+        )
+      }
+      rerender()
+
+      const moreBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("attachmentActionsAria", "Appendix PDF"))
+      assert.ok(moreBtn, "Expected overflow button for Appendix PDF")
+      assert.equal(moreBtn.getAttribute("aria-haspopup"), "menu")
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "false")
+      assert.equal(moreBtn.getAttribute("aria-controls"), null)
+
+      moreBtn.focus()
+      moreBtn.click()
+      rerender()
+      await flush()
+
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "true")
+      assert.ok(moreBtn.getAttribute("aria-controls"))
+      const menuItems = root.querySelectorAll('[role="menuitem"]').map((el) => el.textContent)
+      assert.ok(menuItems.includes(t("attachSetPrimary")))
+      assert.ok(menuItems.includes(t("attachRename")))
+      assert.ok(menuItems.includes(t("revealInFinder")))
+      assert.ok(menuItems.includes(t("attachDelete")))
+
+      const doc = (globalThis as Record<string, unknown>).document as { activeElement: MiniElement }
+      doc.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(doc.activeElement, moreBtn)
+
+      // Shift+F10 on the attachment main button opens menu and restores focus on Escape
+      const attMainBtns = root.querySelectorAll(".att-row-main")
+      assert.equal(attMainBtns.length, 2)
+      attMainBtns[1]!.focus()
+      const shiftRes = attMainBtns[1]!.dispatchKeyDown({ key: "F10", shiftKey: true })
+      assert.equal(shiftRes.defaultPrevented, true)
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, true)
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "true")
+
+      doc.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(doc.activeElement, attMainBtns[1])
+    })
+  } finally {
+    closeContextMenu()
+    languagePref.value = prevLang
+  }
+})
+
+test("PaperRowList and MinimalPaperGrid expose overflow triggers, support Shift+F10 and ContextMenu, and restore focus on Escape", async () => {
+  const prevLang = languagePref.value
+  const sampleItem = {
+    key: "paper-1",
+    title: "DUET: Dual-Perspective Test-Time Adaptation",
+    authors: ["H. Lee", "M. Choi"],
+    year: 2025,
+    venue: "NeurIPS",
+    kind: "conferencePaper",
+    tags: ["TTA"],
+    collectionKeys: [],
+    abstract: "",
+    doi: null,
+    arxiv: null,
+    url: "",
+    citeKey: "lee2025duet",
+    dateAdded: "2025-01-01",
+    dateModified: "2025-01-01",
+    starred: false,
+    readStatus: "unread",
+    recent: false,
+    trashedAt: null,
+    attachments: [],
+    notes: [],
+  } as unknown as (typeof itemsSignal.value)[number]
+
+  try {
+    languagePref.value = "en"
+    closeContextMenu()
+
+    // PaperRowList
+    await withMiniDocument(async (root) => {
+      const rerender = () => {
+        render(
+          h(
+            "div",
+            null,
+            h(PaperRowList, {
+              groups: [{ id: "all", label: "All", items: [sampleItem] }],
+              orderedKeys: [sampleItem.key],
+            }),
+            h(GlobalContextMenu, null),
+          ),
+          root as unknown as Element,
+        )
+      }
+      rerender()
+
+      const moreBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("paperActionsAria", sampleItem.title))
+      assert.ok(moreBtn, "Expected overflow button in PaperRow")
+      assert.equal(moreBtn.getAttribute("aria-haspopup"), "menu")
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "false")
+      assert.equal(moreBtn.getAttribute("data-grid-col"), "4")
+
+      // Click overflow button -> opens paper context menu
+      moreBtn.focus()
+      moreBtn.click()
+      rerender()
+      await flush()
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "true")
+      assert.ok(moreBtn.getAttribute("aria-controls"))
+
+      const doc = (globalThis as Record<string, unknown>).document as { activeElement: MiniElement }
+      doc.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(doc.activeElement, moreBtn)
+
+      // Shift+F10 on title button opens menu and restores focus to title button
+      const titleBtn = root.querySelectorAll(".paper-row-title-btn")[0]!
+      titleBtn.focus()
+      const shiftRes = titleBtn.dispatchKeyDown({ key: "F10", shiftKey: true })
+      assert.equal(shiftRes.defaultPrevented, true)
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, true)
+      assert.equal(moreBtn.getAttribute("aria-expanded"), "true")
+
+      doc.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(doc.activeElement, titleBtn)
+    })
+
+    // MinimalPaperGrid
+    await withMiniDocument(async (root) => {
+      const rerender = () => {
+        render(
+          h(
+            "div",
+            null,
+            h(MinimalPaperGrid, {
+              groups: [{ id: "all", label: "All", items: [sampleItem] }],
+              orderedKeys: [sampleItem.key],
+            }),
+            h(GlobalContextMenu, null),
+          ),
+          root as unknown as Element,
+        )
+      }
+      rerender()
+
+      const cardMoreBtn = root
+        .querySelectorAll("button")
+        .find((b) => b.getAttribute("aria-label") === t("paperActionsAria", sampleItem.title))
+      assert.ok(cardMoreBtn, "Expected overflow button in MinimalCard")
+      assert.equal(cardMoreBtn.getAttribute("aria-haspopup"), "menu")
+      assert.equal(cardMoreBtn.getAttribute("aria-expanded"), "false")
+
+      const cardTitleBtn = root.querySelectorAll(".minimal-card-title-btn")[0]!
+      cardTitleBtn.focus()
+      const ctxRes = cardTitleBtn.dispatchKeyDown({ key: "ContextMenu" })
+      assert.equal(ctxRes.defaultPrevented, true)
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, true)
+      assert.equal(cardMoreBtn.getAttribute("aria-expanded"), "true")
+      assert.ok(cardMoreBtn.getAttribute("aria-controls"))
+
+      const doc = (globalThis as Record<string, unknown>).document as { activeElement: MiniElement }
+      doc.activeElement.dispatchKeyDown({ key: "Escape" })
+      rerender()
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assert.equal(doc.activeElement, cardTitleBtn)
+    })
+  } finally {
+    closeContextMenu()
+    languagePref.value = prevLang
+  }
 })

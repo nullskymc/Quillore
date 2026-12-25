@@ -1002,3 +1002,325 @@ test("root excerpt buffer opens Notes across desktop and drawer modes and flushe
     noteSaveQueue.reset()
   }
 })
+
+test("applyExcerptToActiveNote serializes behind in-flight new-note auto-save without creating duplicate notes", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  const item = makeItem({ key: "ITEM_NEW_EXCERPT", notes: [] })
+  itemsSignal.value = [item]
+
+  const pendingSaves: BridgeRequest[] = []
+  const transport = createMockTransport((req) => {
+    if (req.method === "notes.save") pendingSaves.push(req)
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const session = mountSession({ item })
+    await flushEffects()
+
+    session.current.startNewNote()
+    await flushEffects()
+
+    // First auto-save on a brand-new note is in flight (no noteKey yet).
+    session.current.scheduleSave("# Fresh Note\n\nHeading")
+    session.current.flushNoteNow()
+    await flushEffects()
+
+    assert.equal(pendingSaves.length, 1)
+    assert.equal((pendingSaves[0]?.params as Record<string, unknown>)?.noteKey, undefined)
+
+    // Quote an excerpt before the first save resolves.
+    const excerptPromise = session.current.applyExcerptToActiveNote("> Quoted during first save")
+    await flushEffects()
+
+    // Draft updates immediately, and NO second unkeyed notes.save is sent while the first is in flight.
+    assert.equal(session.current.noteDraft, "# Fresh Note\n\nHeading\n\n> Quoted during first save")
+    assert.equal(pendingSaves.length, 1)
+
+    // Resolve first save -> queue binds NOTE_CREATED and sends follow-up save WITH noteKey.
+    transport.respond(pendingSaves[0]!.id, {
+      noteKey: "NOTE_CREATED",
+      title: "Fresh Note",
+      updatedAt: "2026-12-24",
+    })
+    await flushEffects()
+
+    assert.equal(pendingSaves.length, 2)
+    assert.equal((pendingSaves[1]?.params as Record<string, unknown>)?.noteKey, "NOTE_CREATED")
+    assert.equal(
+      (pendingSaves[1]?.params as Record<string, unknown>)?.markdown,
+      "# Fresh Note\n\nHeading\n\n> Quoted during first save",
+    )
+
+    transport.respond(pendingSaves[1]!.id, {
+      noteKey: "NOTE_CREATED",
+      title: "Fresh Note",
+      updatedAt: "2026-12-24",
+    })
+    const saved = await excerptPromise
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+
+    assert.equal(saved?.key, "NOTE_CREATED")
+    assert.equal(session.current.activeNoteKey, "NOTE_CREATED")
+    assert.equal(session.current.creatingNew, false)
+    const updatedItem = itemsSignal.value.find((i) => i.key === item.key)
+    assert.equal(updatedItem?.notes.length, 1)
+    assert.equal(updatedItem?.notes[0]?.key, "NOTE_CREATED")
+    assert.equal(updatedItem?.notes[0]?.markdown, "# Fresh Note\n\nHeading\n\n> Quoted during first save")
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("typing via scheduleSave during an in-flight excerpt save preserves both excerpt and new keystrokes", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  const item = makeItem({ key: "ITEM_TYPING_RACE" })
+  itemsSignal.value = [item]
+
+  const pendingSaves: BridgeRequest[] = []
+  const transport = createMockTransport((req) => {
+    if (req.method === "notes.save") pendingSaves.push(req)
+  })
+  setBridgeTransport(transport)
+
+  const container = new MiniElement("div") as unknown as Element
+  let latest: SessionHandle | null = null
+  function FastDebounceHarness(props: { item: Item }) {
+    latest = useNoteSession({ item: props.item, viewingAnnotations: false, debounceMs: 20 })
+    return h("div", null, latest.noteDraft)
+  }
+
+  try {
+    render(h(FastDebounceHarness, { item }), container)
+    await flushEffects()
+    assert.ok(latest)
+
+    const excerptPromise = latest.applyExcerptToActiveNote("> In-flight quote")
+    await flushEffects()
+    assert.equal(pendingSaves.length, 1)
+    assert.equal(latest.noteDraft, "# First Note\n\nInitial text\n\n> In-flight quote")
+
+    // User keeps typing while the excerpt save is still in flight.
+    const typedDraft = `${latest.noteDraft}\n\nKeep typing right away`
+    latest.scheduleSave(typedDraft)
+    await flushEffects()
+    assert.equal(latest.noteDraft, typedDraft)
+
+    // Excerpt save resolves; must NOT overwrite the newer draft or cancel the pending auto-save.
+    transport.respond(pendingSaves[0]!.id, { noteKey: "NOTE1", updatedAt: "2026-12-24" })
+    const savedExcerpt = await excerptPromise
+    await flushEffects()
+
+    assert.equal(savedExcerpt?.key, "NOTE1")
+    assert.equal(latest.noteDraft, typedDraft)
+
+    // Wait for debounce timer to fire the follow-up auto-save.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    await flushEffects()
+
+    assert.equal(pendingSaves.length, 2)
+    assert.equal((pendingSaves[1]?.params as Record<string, unknown>)?.noteKey, "NOTE1")
+    assert.equal((pendingSaves[1]?.params as Record<string, unknown>)?.markdown, typedDraft)
+
+    transport.respond(pendingSaves[1]!.id, { noteKey: "NOTE1", updatedAt: "2026-12-24" })
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+
+    assert.equal(latest.noteDraft, typedDraft)
+    const updatedNote = itemsSignal.value.find((i) => i.key === item.key)?.notes.find((n) => n.key === "NOTE1")
+    assert.equal(updatedNote?.markdown, typedDraft)
+
+    render(null, container)
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("removeActiveNote cancels and drains an in-flight excerpt save without resurrecting the deleted note", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  const item = makeItem({ key: "ITEM_EXCERPT_DELETE" })
+  itemsSignal.value = [item]
+
+  const rpcOrder: string[] = []
+  const pendingSaves: BridgeRequest[] = []
+  const pendingDeletes: BridgeRequest[] = []
+  const transport = createMockTransport((req) => {
+    rpcOrder.push(req.method)
+    if (req.method === "notes.save") pendingSaves.push(req)
+    if (req.method === "notes.delete") pendingDeletes.push(req)
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const session = mountSession({ item })
+    await flushEffects()
+
+    const excerptPromise = session.current.applyExcerptToActiveNote("> Excerpt before delete")
+    await flushEffects()
+    assert.equal(pendingSaves.length, 1)
+
+    const deletePromise = session.current.removeActiveNote()
+    await flushEffects()
+    resolveConfirm(true)
+    await flushEffects()
+
+    // notes.delete must wait until the in-flight excerpt save drains.
+    assert.equal(pendingDeletes.length, 0)
+
+    transport.respond(pendingSaves[0]!.id, { noteKey: "NOTE1", updatedAt: "2026-12-24" })
+    const excerptResult = await excerptPromise
+    await flushEffects()
+
+    assert.equal(excerptResult, null)
+    assert.equal(pendingDeletes.length, 1)
+    assert.deepEqual(rpcOrder, ["notes.save", "notes.delete"])
+
+    transport.respond(pendingDeletes[0]!.id, { ok: true })
+    await deletePromise
+    await flushEffects()
+
+    const updatedItem = itemsSignal.value.find((i) => i.key === item.key)
+    assert.equal(updatedItem?.notes.some((n) => n.key === "NOTE1"), false)
+    assert.equal(session.current.activeNoteKey, "NOTE2")
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("usePendingPdfExcerpts retains failed excerpts, halts draining, rolls back untouched draft, and retries once without duplication", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  clearPendingPdfExcerpts()
+  focusedChildKey.value = null
+
+  const item = makeItem({ key: "ITEM_EXCERPT_FAIL" })
+  itemsSignal.value = [item]
+
+  enqueuePdfExcerpt({
+    annotationKey: "ANN_RETRY_1",
+    attachmentKey: "ATT_PDF_1",
+    pageLabel: "4",
+    type: "highlight",
+    text: "Must survive write failure",
+    asFormula: false,
+  })
+  assert.equal(pendingPdfExcerpts.value.length, 1)
+
+  let failSaves = true
+  const savePayloads: Array<Record<string, unknown>> = []
+  const transport = createMockTransport((req, t) => {
+    if (req.method === "notes.save") {
+      const params = (req.params ?? {}) as Record<string, unknown>
+      savePayloads.push(params)
+      if (failSaves) {
+        t.fail(req.id, { message: "Storage write failed" })
+      } else {
+        t.respond(req.id, { noteKey: params.noteKey ?? "NOTE1", updatedAt: "2026-12-24" })
+      }
+    }
+  })
+  setBridgeTransport(transport)
+
+  const container = new MiniElement("div") as unknown as Element
+  let latestSession: SessionHandle | null = null
+  function RetryHarness(props: { item: Item }) {
+    const session = useNoteSession({ item: props.item, viewingAnnotations: false })
+    usePendingPdfExcerpts({
+      item: props.item,
+      noteLoadState: session.noteLoadState,
+      activeTargetKey: session.creatingNew ? "__new__" : (session.activeNote?.key ?? null),
+      applyExcerptToActiveNote: session.applyExcerptToActiveNote,
+    })
+    latestSession = session
+    return h("div", null, session.noteDraft)
+  }
+
+  try {
+    render(h(RetryHarness, { item }), container)
+    await flushEffects(6)
+
+    // First attempt failed: draining halted, excerpt retained, error toast shown, optimistic append rolled back.
+    assert.equal(savePayloads.length, 1)
+    assert.equal(pendingPdfExcerpts.value.length, 1)
+    assert.equal(editToast.value?.message, "Storage write failed")
+    assert.equal(latestSession?.noteDraft, "# First Note\n\nInitial text")
+
+    // Re-enable writes and enqueue a second excerpt to trigger a retry drain on NOTE1.
+    failSaves = false
+    dismissEditToast()
+    enqueuePdfExcerpt({
+      annotationKey: "ANN_RETRY_2",
+      attachmentKey: "ATT_PDF_1",
+      pageLabel: "5",
+      type: "highlight",
+      text: "Second passage after recovery",
+      asFormula: false,
+    })
+    await flushEffects(8)
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+
+    assert.equal(pendingPdfExcerpts.value.length, 0)
+    assert.equal(savePayloads.length, 3)
+    const finalDraft = latestSession?.noteDraft ?? ""
+    const firstMatches = finalDraft.match(/Must survive write failure/g) ?? []
+    const secondMatches = finalDraft.match(/Second passage after recovery/g) ?? []
+    assert.equal(firstMatches.length, 1, `Expected failed excerpt once without duplication, got: ${finalDraft}`)
+    assert.equal(secondMatches.length, 1, `Expected second excerpt once, got: ${finalDraft}`)
+
+    render(null, container)
+  } finally {
+    clearPendingPdfExcerpts()
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("applyExcerptToActiveNote preserves offline local note creation fallback when bridge is unavailable", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+  setBridgeTransport(null)
+
+  const item = makeItem({ key: "ITEM_OFFLINE", notes: [] })
+  itemsSignal.value = [item]
+
+  try {
+    const session = mountSession({ item })
+    await flushEffects()
+
+    const saved = await session.current.applyExcerptToActiveNote("> Offline excerpt")
+    await flushEffects()
+
+    assert.ok(saved)
+    assert.equal(saved.markdown, "> Offline excerpt\n")
+    assert.equal(session.current.activeNoteKey, saved.key)
+    assert.equal(session.current.noteDraft, "> Offline excerpt\n")
+    const updatedItem = itemsSignal.value.find((i) => i.key === item.key)
+    assert.equal(updatedItem?.notes.length, 1)
+    assert.equal(updatedItem?.notes[0]?.key, saved.key)
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    noteSaveQueue.reset()
+  }
+})

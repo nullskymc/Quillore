@@ -46,7 +46,9 @@ export function commitOffscreenToLiveCanvas(
   const targetHeight = Math.max(1, offscreen.height)
   liveCanvas.width = targetWidth
   liveCanvas.height = targetHeight
-  ctx.drawImage(offscreen, 0, 0)
+  if (typeof ctx.drawImage === "function") {
+    ctx.drawImage(offscreen, 0, 0)
+  }
   releaseCanvasBuffer(offscreen)
   return true
 }

@@ -1,5 +1,27 @@
 /* ---------- Context Menu ---------- */
 
+@keyframes ctxMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ctxMenuOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
 .ctx-menu {
   position: fixed;
   z-index: var(--z-menu);
@@ -13,6 +35,15 @@
   box-shadow: var(--shadow-popover);
   font-family: var(--sans);
   user-select: none;
+}
+
+.ctx-menu[data-state="open"] {
+  animation: ctxMenuIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+
+.ctx-menu[data-state="closing"] {
+  pointer-events: none;
+  animation: ctxMenuOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .ctx-menu:focus {
@@ -39,6 +70,11 @@
   color: var(--text);
   text-align: left;
   cursor: default;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.ctx-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .ctx-item-label {
@@ -100,6 +136,46 @@
 
 /* ---------- Edit / Create Modals ---------- */
 
+@keyframes modalBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modalWindowIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modalWindowOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -112,16 +188,37 @@
   backdrop-filter: blur(2px);
 }
 
+.modal-backdrop[data-state="open"] {
+  animation: modalBackdropIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.modal-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: modalBackdropOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
 .modal-window {
   width: min(540px, calc(100vw - 48px));
   max-height: min(740px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-5);
   background: var(--raised);
   box-shadow: var(--shadow-modal);
   overflow: hidden;
   outline: none;
+}
+
+.modal-window[data-state="open"],
+.modal-panel[data-state="open"] {
+  animation: modalWindowIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.modal-window[data-state="closing"],
+.modal-panel[data-state="closing"] {
+  pointer-events: none;
+  animation: modalWindowOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .modal-window.compact {
@@ -176,6 +273,11 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.modal-seg-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .modal-seg-btn:hover:not(.active):not(:disabled) {
@@ -326,11 +428,16 @@
   color: var(--text-2);
   font-family: var(--mono);
   font-size: 11px;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .modal-example-chip:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+
+.modal-example-chip:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .modal-pdf-box {
@@ -403,6 +510,11 @@
   justify-content: center;
   gap: 6px;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.modal-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .modal-btn.secondary {
@@ -467,11 +579,16 @@
   color: var(--text);
   text-align: left;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .batch-tag-option:hover:not(:disabled),
 .batch-tag-option.active:not(:disabled) {
   background: var(--hover);
+}
+
+.batch-tag-option:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .modal-btn:disabled {
@@ -484,13 +601,7 @@
   border-radius: var(--radius-pill);
   border: 1.6px solid currentColor;
   border-right-color: transparent;
-  animation: modal-spin 0.7s linear infinite;
-}
-
-@keyframes modal-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: quillore-spin var(--dur-spin) var(--ease-linear) infinite;
 }
 
 @media (max-width: 520px) {
@@ -528,11 +639,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .modal-spinner {
+  .modal-spinner,
+  .ctx-menu[data-state],
+  .modal-backdrop[data-state],
+  .modal-window[data-state],
+  .modal-panel[data-state] {
     animation: none;
   }
   .modal-btn.primary,
   .modal-btn.danger {
     filter: none;
+  }
+  .ctx-item:active:not(:disabled),
+  .modal-seg-btn:active:not(:disabled),
+  .modal-example-chip:active:not(:disabled),
+  .modal-btn:active:not(:disabled),
+  .batch-tag-option:active:not(:disabled) {
+    transform: none;
   }
 }

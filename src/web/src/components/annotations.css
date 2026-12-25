@@ -170,7 +170,7 @@
 
 .ann-progress.indeterminate > span {
   width: 40%;
-  animation: ann-slide 1.1s ease-in-out infinite;
+  animation: ann-slide var(--dur-ambient) var(--ease-move) infinite;
 }
 
 .pdf-dl-meta {
@@ -215,11 +215,7 @@
 }
 
 .pdf-js-highlight-bar {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: var(--z-sticky);
+  z-index: var(--z-popover);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -420,7 +416,7 @@
   width: 100%;
   height: 100%;
   opacity: 0;
-  transition: opacity var(--dur-fast) ease-out;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .pdf-js-canvas.is-rendered {

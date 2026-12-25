@@ -1,16 +1,31 @@
 /* Scoped multi-attachment list styles (DeskInspector + CompanionPane) */
 .att-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   border-radius: var(--radius-3);
-  transition: background 140ms ease, box-shadow 140ms ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .att-list.att-drop-active {
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
   padding: 8px;
+}
+
+.att-list.att-drop-active::after {
+  opacity: 1;
 }
 
 .att-list .att-list-head {
@@ -83,7 +98,7 @@
   gap: 4px;
   border-radius: var(--radius-2);
   border: 1px solid transparent;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), border-color var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .att-list .att-row:hover {
@@ -107,6 +122,11 @@
   color: inherit;
   text-align: left;
   cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list .att-row-main:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .att-list .att-row-icon {
@@ -153,11 +173,30 @@
   color: var(--text-3);
 }
 
+.att-list .att-row-more {
+  flex-shrink: 0;
+  color: var(--text-3);
+  opacity: 0.65;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list .att-row:hover .att-row-more,
+.att-list .att-row:focus-within .att-row-more,
+.att-list .att-row-more:focus-visible,
+.att-list .att-row-more[aria-expanded="true"] {
+  opacity: 1;
+  color: var(--text);
+}
+
 .att-list .att-row-del {
   flex-shrink: 0;
   margin-right: 4px;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list .att-row-del:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .att-list .att-row:hover .att-row-del,
@@ -168,4 +207,15 @@
 .att-list .att-rename-input {
   flex: 1;
   margin: 4px 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .att-list,
+  .att-list::after {
+    transition: none;
+  }
+  .att-list .att-row-main:active:not(:disabled),
+  .att-list .att-row-del:active:not(:disabled) {
+    transform: none;
+  }
 }

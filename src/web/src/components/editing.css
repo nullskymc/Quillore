@@ -1,7 +1,43 @@
 .reader { position: relative; }
 
-.row[draggable="true"] { cursor: grab; }
-.row[draggable="true"]:active { cursor: grabbing; }
+.row[draggable="true"],
+.paper-row[draggable="true"],
+.minimal-card[draggable="true"] { cursor: grab; }
+.row[draggable="true"]:active,
+.paper-row[draggable="true"]:active,
+.minimal-card[draggable="true"]:active { cursor: grabbing; }
+
+.paper-row.dragging,
+.minimal-card.dragging {
+  opacity: 0.45;
+}
+
+.drag-preview-badge {
+  position: fixed;
+  top: -1000px;
+  left: -1000px;
+  z-index: var(--z-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  padding: 6px 12px;
+  border-radius: var(--radius-3);
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--accent-ring);
+  box-shadow: var(--shadow-popover);
+  font: 500 12px/1.3 var(--sans);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.drag-preview-badge.multi {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+}
 
 .nav-line.drop-target .nav-row {
   background: var(--accent-soft);
@@ -45,15 +81,45 @@
 }
 .tag-add.chip-add { min-height: var(--target-min, 24px); height: 24px; }
 
+@keyframes editPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes editPopOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
 .meta-anchor { position: relative; }
 .edit-pop {
   position: fixed;
   z-index: var(--z-popover);
   width: min(280px, calc(100vw - 16px));
   padding: 8px;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-4);
   background: var(--raised);
   box-shadow: var(--shadow-popover);
+}
+.edit-pop[data-state="open"] {
+  animation: editPopIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+.edit-pop[data-state="closing"] {
+  pointer-events: none;
+  animation: editPopOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .edit-field {
   width: 100%;
@@ -97,9 +163,38 @@
 .edit-tree button[disabled]:hover { background: none; }
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
+@keyframes editToastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes editToastOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+}
+
+.toast-layer {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-toast);
+  pointer-events: none;
+}
+
 .edit-toast {
   position: fixed;
-  z-index: var(--z-popover);
+  z-index: var(--z-toast);
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
@@ -108,11 +203,20 @@
   gap: 10px;
   max-width: min(440px, calc(100vw - 32px));
   padding: 8px 8px 8px 14px;
+  border: 1px solid var(--surface-border);
   border-radius: var(--radius-4);
   background: var(--raised);
   box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 13px;
+  pointer-events: auto;
+}
+.edit-toast[data-state="open"] {
+  animation: editToastIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+.edit-toast[data-state="closing"] {
+  pointer-events: none;
+  animation: editToastOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .edit-toast-text {
   overflow: hidden;
@@ -145,3 +249,10 @@
   color: var(--text-3);
 }
 .edit-toast-close:hover { color: var(--text); }
+
+@media (prefers-reduced-motion: reduce) {
+  .edit-pop[data-state],
+  .edit-toast[data-state] {
+    animation: none;
+  }
+}

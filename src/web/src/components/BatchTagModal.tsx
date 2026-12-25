@@ -13,12 +13,15 @@ import { itemsSignal } from "../library-data"
 import { FormField } from "./FormField"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 import "./menus-modals.css"
 
 const MAX_SUGGESTIONS = 12
 
 export function BatchTagModal(): JSX.Element | null {
   const keys = batchTagModalKeys.value
+  const activeKeys = keys && keys.length > 0 ? keys : null
+  const snapshotKeys = usePresenceSnapshot(activeKeys)
   const allItems = itemsSignal.value
   const [text, setText] = useState("")
   const [activeIndex, setActiveIndex] = useState(-1)
@@ -53,12 +56,12 @@ export function BatchTagModal(): JSX.Element | null {
     }
   }, [activeIndex, suggestions.length])
 
-  if (!keys || keys.length === 0) return null
+  if (!snapshotKeys) return null
 
   const displayError = localError || lastEditError.value || ""
 
   async function commitTag(rawTag: string): Promise<void> {
-    if (!keys || busy) return
+    if (!activeKeys || busy) return
     const trimmed = rawTag.trim()
     if (!trimmed) {
       setLocalError(t("newTagNamePlaceholder"))
@@ -67,7 +70,7 @@ export function BatchTagModal(): JSX.Element | null {
     setLocalError("")
     setBusy(true)
     try {
-      await batchOrganizeItems(keys, { addTags: [trimmed] }, t("batchTagAdded", trimmed))
+      await batchOrganizeItems(activeKeys, { addTags: [trimmed] }, t("batchTagAdded", trimmed))
       closeBatchTagModal()
     } finally {
       setBusy(false)
@@ -128,7 +131,7 @@ export function BatchTagModal(): JSX.Element | null {
       </header>
       <form className="modal-form" noValidate onSubmit={handleSubmit}>
         <div className="modal-body">
-          <div className="modal-parent-pill">{t("batchSelectedCount", keys.length)}</div>
+          <div className="modal-parent-pill">{t("batchSelectedCount", snapshotKeys.length)}</div>
           <FormField
             variant="modal"
             required

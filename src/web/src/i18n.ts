@@ -177,6 +177,7 @@ const zh = {
   expandCollection: "展开分类",
   dropMove: "移动",
   dropAdd: "添加",
+  dragPapersCount: "{0} 篇文献",
   tagFilterLabel: "标签筛选",
   tags: "标签",
   clearSelectedTagsTitle: "清除已选标签筛选",
@@ -961,11 +962,15 @@ const zh = {
   starPaperLabel: "星标「{0}」",
   unstarPaperLabel: "取消星标「{0}」",
   restorePaperLabel: "从回收站恢复「{0}」",
-  openPaperHitPageLabel: "打开「{0}」第 {1} 页",
+  openPaperHitPageLabel: "p.{1} — 打开「{0}」第 {1} 页",
   groupCollapsedAnnouncement: "已折叠分组「{0}」，包含 {1} 篇文献",
   groupExpandedAnnouncement: "已展开分组「{0}」，包含 {1} 篇文献",
   selectionCountAnnouncement: "已选择 {0} 篇文献",
   selectionClearedAnnouncement: "已取消所有选择",
+  collectionActionsAria: "「{0}」的更多操作",
+  tagActionsAria: "标签「{0}」的更多操作",
+  attachmentActionsAria: "附件「{0}」的更多操作",
+  paperActionsAria: "「{0}」的更多操作",
 } as const
 
 type MessageValue = string | (() => string)
@@ -1064,6 +1069,7 @@ const en: Record<MessageKey, MessageValue> = {
   expandCollection: "Expand collection",
   dropMove: "Move",
   dropAdd: "Add",
+  dragPapersCount: "{0} papers",
   tagFilterLabel: "Tag filters",
   tags: "Tags",
   clearSelectedTagsTitle: "Clear selected tag filters",
@@ -1848,12 +1854,16 @@ const en: Record<MessageKey, MessageValue> = {
   readPaperLabel: "Read {0}",
   starPaperLabel: "Star {0}",
   unstarPaperLabel: "Unstar {0}",
-  restorePaperLabel: "Restore {0} from Trash",
-  openPaperHitPageLabel: "Open {0} at page {1}",
+  restorePaperLabel: "Restore from Trash — {0}",
+  openPaperHitPageLabel: "p.{1} — Open {0} at page {1}",
   groupCollapsedAnnouncement: "Collapsed group {0}, {1} papers",
   groupExpandedAnnouncement: "Expanded group {0}, {1} papers",
   selectionCountAnnouncement: "{0} selected",
   selectionClearedAnnouncement: "Selection cleared",
+  collectionActionsAria: "More actions for {0}",
+  tagActionsAria: "More actions for tag {0}",
+  attachmentActionsAria: "More actions for {0}",
+  paperActionsAria: "More actions for {0}",
 }
 
 export function t(key: MessageKey, ...args: (string | number)[]): string {

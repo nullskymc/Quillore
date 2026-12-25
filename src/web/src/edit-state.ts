@@ -1,4 +1,4 @@
-import { computed, signal } from "@preact/signals"
+import { batch, computed, signal } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
 import { closeContextMenu } from "./components/ContextMenu"
 import { intlLocale, t } from "./i18n"
@@ -6,10 +6,12 @@ import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { announcePolite } from "./live-announcer"
 import { applyLibraryDelta, loadNoteBody, notePreviewFromMarkdown } from "./load-library"
+import { createDraftTargetId, noteSaveQueue, type NoteSaveOutcome } from "./lib/noteSaveQueue"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
 export const itemDragType = "application/x-quillore-item"
+export const itemsDragType = "application/x-quillore-items"
 
 type EditToastState = {
   message: string
@@ -24,6 +26,8 @@ type CollectionDrop = {
 }
 
 export const collectionDrop = signal<CollectionDrop | null>(null)
+export const activeDragItemKeys = signal<string[]>([])
+export const activeDragItemKeySet = computed<Set<string>>(() => new Set(activeDragItemKeys.value))
 
 type CollectionModalState =
   | { mode: "create"; parentKey: string | null }
@@ -169,6 +173,141 @@ type OrganizePatch = {
   removeTags?: string[]
 }
 
+export type OptimisticSnapshot = {
+  items: LibraryItem[]
+  collections: Collection[]
+  selectedCollectionKey: string
+  selectedTags: string[]
+  lastEditError: string | null
+}
+
+type OptimisticMutationOptions<TResult, TValue = void> = {
+  applyOptimistic: (snapshot: OptimisticSnapshot) => void
+  runBridge: () => Promise<TResult>
+  extractDelta?: (result: TResult) => unknown
+  onSuccess?: (result: TResult) => TValue
+  rollback?: (snapshot: OptimisticSnapshot) => void
+  offlineValue?: TValue
+  onErrorValue?: TValue
+  recordLastEditError?: boolean
+}
+
+function captureOptimisticSnapshot(): OptimisticSnapshot {
+  return {
+    items: itemsSignal.value,
+    collections: collectionsSignal.value,
+    selectedCollectionKey: selectedCollectionKey.value,
+    selectedTags: selectedTags.value,
+    lastEditError: lastEditError.value,
+  }
+}
+
+function restoreItemsSlice(
+  snapshotItems: LibraryItem[],
+  keys: Iterable<string>,
+  merge: (current: LibraryItem, previous: LibraryItem) => LibraryItem,
+): void {
+  const keySet = new Set(keys)
+  if (keySet.size === 0) return
+  const previousByKey = new Map<string, LibraryItem>()
+  for (const item of snapshotItems) {
+    if (keySet.has(item.key)) previousByKey.set(item.key, item)
+  }
+  if (previousByKey.size === 0) return
+  itemsSignal.value = itemsSignal.value.map((current) => {
+    const previous = previousByKey.get(current.key)
+    return previous ? merge(current, previous) : current
+  })
+}
+
+function restoreDeletedCollections(snapshotCollections: Collection[], removedKeys: Set<string>): void {
+  const currentByKey = new Map(collectionsSignal.value.map((col) => [col.key, col]))
+  const restored: Collection[] = []
+  const seen = new Set<string>()
+  for (const previous of snapshotCollections) {
+    const current = currentByKey.get(previous.key)
+    if (current) {
+      restored.push(current)
+      seen.add(previous.key)
+    } else if (removedKeys.has(previous.key)) {
+      restored.push(previous)
+      seen.add(previous.key)
+    }
+  }
+  for (const current of collectionsSignal.value) {
+    if (!seen.has(current.key)) restored.push(current)
+  }
+  collectionsSignal.value = restored
+}
+
+export async function runOptimisticMutation<TResult, TValue = void>(
+  options: OptimisticMutationOptions<TResult, TValue>,
+): Promise<TValue> {
+  const snapshot = captureOptimisticSnapshot()
+  batch(() => {
+    if (options.recordLastEditError) {
+      lastEditError.value = null
+    }
+    options.applyOptimistic(snapshot)
+  })
+  if (!bridgeAvailable()) {
+    return options.offlineValue as TValue
+  }
+  try {
+    const result = await options.runBridge()
+    const delta = options.extractDelta
+      ? options.extractDelta(result)
+      : (result as { delta?: unknown } | null | undefined)?.delta
+    if (delta !== undefined && delta !== null) {
+      applyLibraryDelta(delta)
+    }
+    if (options.onSuccess) {
+      return options.onSuccess(result)
+    }
+    return options.offlineValue as TValue
+  } catch (error) {
+    const message = errorText(error)
+    batch(() => {
+      if (options.rollback) {
+        options.rollback(snapshot)
+      } else {
+        itemsSignal.value = snapshot.items
+        collectionsSignal.value = snapshot.collections
+        selectedCollectionKey.value = snapshot.selectedCollectionKey
+        selectedTags.value = snapshot.selectedTags
+      }
+      lastEditError.value = options.recordLastEditError ? message : snapshot.lastEditError
+    })
+    showEditToast(message, undefined, 3600)
+    return options.onErrorValue as TValue
+  }
+}
+
+export function formatAppendedExcerpt(baseMarkdown: string, snippet: string): string | null {
+  const clean = snippet.trim()
+  if (!clean) return null
+  return baseMarkdown.trimEnd() ? `${baseMarkdown.trimEnd()}\n\n${clean}` : `${clean}\n`
+}
+
+export function saveLocalNoteFallback(
+  itemKey: string,
+  targetNoteKey: string | null,
+  markdown: string,
+): Note | null {
+  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!item) return null
+  const existing = targetNoteKey ? item.notes.find((note) => note.key === targetNoteKey) ?? null : null
+  const nextNote: Note = {
+    key: existing?.key ?? targetNoteKey ?? localNoteKey(),
+    title: noteTitle(markdown),
+    markdown,
+    preview: notePreviewFromMarkdown(markdown),
+    updatedAt: today(),
+  }
+  writeNote(item, existing?.key ?? null, nextNote)
+  return nextNote
+}
+
 /**
  * Appends a PDF excerpt or figure snippet to a note. `targetNoteKey` names the
  * note; null creates a new one. `baseMarkdown` is the editor's current text for
@@ -199,52 +338,77 @@ export async function appendExcerptToNote(
       return null
     }
   }
-  const resolvedBase = baseBody ?? ""
-  const nextMarkdown = resolvedBase.trimEnd() ? `${resolvedBase.trimEnd()}\n\n${clean}` : `${clean}\n`
+  const nextMarkdown = formatAppendedExcerpt(baseBody ?? "", clean)
+  if (!nextMarkdown) return null
 
-  if (!bridgeAvailable()) {
-    const nextNote: Note = {
-      key: existing?.key ?? localNoteKey(),
-      title: noteTitle(nextMarkdown),
-      markdown: nextMarkdown,
-      preview: notePreviewFromMarkdown(nextMarkdown),
-      updatedAt: today(),
-    }
-    writeNote(item, existing?.key ?? null, nextNote)
-    return nextNote
+  const tempKey = existing?.key ?? localNoteKey()
+  const optimisticNote: Note = {
+    key: tempKey,
+    title: noteTitle(nextMarkdown),
+    markdown: nextMarkdown,
+    preview: notePreviewFromMarkdown(nextMarkdown),
+    updatedAt: today(),
   }
 
-  try {
-    const params: Record<string, unknown> = { itemKey, markdown: nextMarkdown }
-    if (existing?.key) params.noteKey = existing.key
-    const result = (await callBridge("notes.save", params, 20000)) as {
-      noteKey?: unknown
-      key?: unknown
-      title?: unknown
-      preview?: unknown
-      updatedAt?: unknown
-    }
-    const key =
-      typeof result?.noteKey === "string" && result.noteKey
-        ? result.noteKey
-        : typeof result?.key === "string" && result.key
-          ? result.key
-          : existing?.key
-    if (!key) throw new BridgeCallError(t("noteMissingKey"))
-    const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
-    const nextNote: Note = {
-      key,
-      title: typeof result?.title === "string" && result.title.trim() ? result.title.trim() : noteTitle(nextMarkdown),
-      markdown: nextMarkdown,
-      preview: typeof result?.preview === "string" ? result.preview : notePreviewFromMarkdown(nextMarkdown),
-      updatedAt: typeof result?.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
-    }
-    writeNote(fresh, existing?.key ?? null, nextNote)
-    return nextNote
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-    return null
+  const resolvedNoteKey = existing?.key ?? null
+  const logicalId = resolvedNoteKey ?? createDraftTargetId()
+
+  const rollbackNote = (snapshot: OptimisticSnapshot) => {
+    restoreItemsSlice(snapshot.items, [itemKey], (current) => {
+      if (existing) {
+        const hasExisting = current.notes.some((note) => note.key === existing.key)
+        return {
+          ...current,
+          notes: hasExisting
+            ? current.notes.map((note) => (note.key === existing.key ? existing : note))
+            : [...current.notes, existing],
+        }
+      }
+      return {
+        ...current,
+        notes: current.notes.filter((note) => note.key !== tempKey),
+      }
+    })
   }
+
+  let capturedSnapshot: OptimisticSnapshot | null = null
+
+  return runOptimisticMutation<NoteSaveOutcome, Note | null>({
+    applyOptimistic: (snapshot) => {
+      capturedSnapshot = snapshot
+      const current = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
+      writeNote(current, existing?.key ?? null, optimisticNote)
+    },
+    offlineValue: optimisticNote,
+    runBridge: async () => {
+      const outcome = await noteSaveQueue.enqueue({
+        itemKey,
+        logicalId,
+        noteKey: resolvedNoteKey,
+        markdown: nextMarkdown,
+      })
+      if (!outcome.ok) {
+        throw outcome.error
+      }
+      if (!outcome.skipped && !outcome.note) {
+        throw new BridgeCallError(t("noteMissingKey"))
+      }
+      return outcome
+    },
+    onSuccess: (outcome) => {
+      if (!outcome.ok || outcome.skipped || !outcome.note) {
+        if (capturedSnapshot) {
+          rollbackNote(capturedSnapshot)
+        }
+        return null
+      }
+      const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
+      reconcileNote(fresh, tempKey, outcome.note)
+      return outcome.note
+    },
+    rollback: rollbackNote,
+    onErrorValue: null,
+  })
 }
 
 export const DEFAULT_TOAST_DURATION_MS = 2000
@@ -339,7 +503,123 @@ export function canDropOnCollection(key: string): boolean {
 
 export function dragCarriesItem(transfer: DataTransfer | null): boolean {
   if (!transfer) return false
-  return Array.from(transfer.types).includes(itemDragType)
+  const types = Array.from(transfer.types)
+  return types.includes(itemsDragType) || types.includes(itemDragType)
+}
+
+export function resolveDraggedItemKeys(
+  itemKey: string,
+  visibleSelectedKeys: readonly string[],
+  selectedKeySet: ReadonlySet<string>,
+): string[] {
+  const nonTrashedKeys = new Set<string>()
+  for (const item of itemsSignal.value) {
+    if (item.trashedAt == null) nonTrashedKeys.add(item.key)
+  }
+  if (!itemKey || !nonTrashedKeys.has(itemKey)) return []
+  if (!selectedKeySet.has(itemKey)) return [itemKey]
+
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const key of visibleSelectedKeys) {
+    if (!seen.has(key) && nonTrashedKeys.has(key)) {
+      seen.add(key)
+      result.push(key)
+    }
+  }
+  if (!seen.has(itemKey)) {
+    result.push(itemKey)
+  }
+  return result
+}
+
+export function readDraggedItemKeys(transfer: DataTransfer | null): string[] {
+  if (!transfer) return []
+  const rawMulti = transfer.getData(itemsDragType)
+  if (rawMulti) {
+    try {
+      const parsed: unknown = JSON.parse(rawMulti)
+      if (Array.isArray(parsed)) {
+        const seen = new Set<string>()
+        const keys: string[] = []
+        for (const entry of parsed) {
+          if (typeof entry === "string" && entry && !seen.has(entry)) {
+            seen.add(entry)
+            keys.push(entry)
+          }
+        }
+        if (keys.length > 0) return keys
+      }
+    } catch {
+      // Fall back to single-item MIME payload when JSON parsing fails.
+    }
+  }
+  const single = transfer.getData(itemDragType)
+  return single ? [single] : []
+}
+
+let activeDragPreviewEl: HTMLElement | null = null
+let activeDragPreviewCleanup: (() => void) | null = null
+
+function clearDragPreview(): void {
+  if (activeDragPreviewCleanup) {
+    activeDragPreviewCleanup()
+    activeDragPreviewCleanup = null
+  }
+  if (activeDragPreviewEl) {
+    activeDragPreviewEl.remove()
+    activeDragPreviewEl = null
+  }
+}
+
+export function startPaperDrag(
+  event: DragEvent,
+  item: LibraryItem,
+  visibleSelectedKeys: readonly string[],
+  selectedKeySet: ReadonlySet<string>,
+): string[] {
+  if (item.trashedAt != null || !event.dataTransfer) return []
+  const keys = resolveDraggedItemKeys(item.key, visibleSelectedKeys, selectedKeySet)
+  if (keys.length === 0) return []
+
+  clearDragPreview()
+
+  event.dataTransfer.setData(itemsDragType, JSON.stringify(keys))
+  event.dataTransfer.setData(itemDragType, item.key)
+  event.dataTransfer.effectAllowed = "copyMove"
+  activeDragItemKeys.value = keys
+
+  if (typeof document !== "undefined" && document.body && typeof event.dataTransfer.setDragImage === "function") {
+    const badge = document.createElement("div")
+    badge.className = keys.length > 1 ? "drag-preview-badge multi" : "drag-preview-badge"
+    badge.textContent = keys.length > 1 ? t("dragPapersCount", keys.length) : (item.title.trim() || t("paperFallback"))
+    document.body.appendChild(badge)
+    activeDragPreviewEl = badge
+    event.dataTransfer.setDragImage(badge, 16, 16)
+
+    const removeBadge = () => {
+      if (activeDragPreviewEl === badge) {
+        activeDragPreviewEl = null
+      }
+      activeDragPreviewCleanup = null
+      badge.remove()
+    }
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      const frameId = globalThis.requestAnimationFrame(removeBadge)
+      activeDragPreviewCleanup = () => globalThis.cancelAnimationFrame(frameId)
+    } else {
+      const timerId = globalThis.setTimeout(removeBadge, 0)
+      activeDragPreviewCleanup = () => globalThis.clearTimeout(timerId)
+    }
+  }
+
+  return keys
+}
+
+export function endPaperDrag(): void {
+  clearDragPreview()
+  if (collectionDrop.value !== null) collectionDrop.value = null
+  if (activeDragItemKeys.value.length > 0) activeDragItemKeys.value = []
 }
 
 export async function deleteNote(itemKey: string, noteKey: string): Promise<void> {
@@ -347,17 +627,17 @@ export async function deleteNote(itemKey: string, noteKey: string): Promise<void
   if (!item) return
   const removed = item.notes.find((note) => note.key === noteKey)
   if (!removed) return
-  replaceItem(itemKey, { ...item, notes: item.notes.filter((note) => note.key !== noteKey) })
-  if (!bridgeAvailable()) return
-  try {
-    await callBridge("notes.delete", { noteKey }, 20000)
-  } catch (error) {
-    const fresh = itemsSignal.value.find((entry) => entry.key === itemKey)
-    if (fresh && !fresh.notes.some((note) => note.key === noteKey)) {
-      replaceItem(itemKey, { ...fresh, notes: [...fresh.notes, removed] })
-    }
-    showEditToast(errorText(error), undefined, 3600)
-  }
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
+      replaceItem(itemKey, { ...item, notes: item.notes.filter((note) => note.key !== noteKey) })
+    },
+    runBridge: async () => (await callBridge("notes.delete", { noteKey }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current) =>
+        current.notes.some((note) => note.key === noteKey) ? current : { ...current, notes: [...current.notes, removed] },
+      )
+    },
+  })
 }
 
 export function addItemTag(itemKey: string, raw: string): void {
@@ -382,25 +662,68 @@ export function removeItemCollection(itemKey: string, collectionKey: string): vo
   void changeMembership(itemKey, { removeCollections: [collectionKey] }, { addCollections: [collectionKey] })
 }
 
-export function dropItemOnCollection(itemKey: string, collectionKey: string, move: boolean): void {
-  if (!itemKey || !canDropOnCollection(collectionKey)) return
-  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
-  if (!item) return
+export function dropItemsOnCollection(itemKeys: string[], collectionKey: string, move: boolean): void {
+  if (!canDropOnCollection(collectionKey)) return
+  const itemByKey = new Map<string, LibraryItem>()
+  for (const item of itemsSignal.value) {
+    if (item.trashedAt == null) itemByKey.set(item.key, item)
+  }
+  const seen = new Set<string>()
+  const validItems: LibraryItem[] = []
+  for (const key of itemKeys) {
+    if (!key || seen.has(key)) continue
+    const item = itemByKey.get(key)
+    if (!item) continue
+    seen.add(key)
+    validItems.push(item)
+  }
+  if (validItems.length === 0) return
+
   const source = selectedCollectionKey.value
-  const remove = move && canDropOnCollection(source) && source !== collectionKey ? [source] : []
-  const add = item.collectionKeys.includes(collectionKey) ? [] : [collectionKey]
-  if (add.length === 0 && remove.length === 0) {
-    showEditToast(item.collectionKeys.includes(collectionKey) ? t("alreadyInCollection") : t("noCollectionChange"))
+  const canMove = move && canDropOnCollection(source) && source !== collectionKey
+  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
+
+  if (validItems.length === 1) {
+    const item = validItems[0]!
+    const remove = canMove ? [source] : []
+    const add = item.collectionKeys.includes(collectionKey) ? [] : [collectionKey]
+    if (add.length === 0 && remove.length === 0) {
+      showEditToast(item.collectionKeys.includes(collectionKey) ? t("alreadyInCollection") : t("noCollectionChange"))
+      return
+    }
+    const message = remove.length > 0 ? t("movedToCollection", name) : t("addedToCollection", name)
+    void changeMembership(
+      item.key,
+      { addCollections: add, removeCollections: remove },
+      { addCollections: remove, removeCollections: add },
+      message,
+    )
     return
   }
-  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
+
+  const remove = canMove ? [source] : []
+  const anyAdd = validItems.some((item) => !item.collectionKeys.includes(collectionKey))
+  const anyRemove = canMove && validItems.some((item) => item.collectionKeys.includes(source))
+  if (!anyAdd && !anyRemove) {
+    showEditToast(
+      validItems.every((item) => item.collectionKeys.includes(collectionKey))
+        ? t("alreadyInCollection")
+        : t("noCollectionChange"),
+    )
+    return
+  }
+  const add = anyAdd ? [collectionKey] : []
   const message = remove.length > 0 ? t("movedToCollection", name) : t("addedToCollection", name)
-  void changeMembership(
-    itemKey,
+  void batchOrganizeItems(
+    validItems.map((item) => item.key),
     { addCollections: add, removeCollections: remove },
-    { addCollections: remove, removeCollections: add },
     message,
   )
+}
+
+export function dropItemOnCollection(itemKey: string, collectionKey: string, move: boolean): void {
+  if (!itemKey) return
+  dropItemsOnCollection([itemKey], collectionKey, move)
 }
 
 export async function createItem(payload: Record<string, unknown>): Promise<string | null> {
@@ -539,75 +862,76 @@ export async function updateItemState(
   const nextCover =
     patch.coverAnnotationKey !== undefined ? patch.coverAnnotationKey : (existing.coverAnnotationKey ?? null)
 
-  replaceItem(itemKey, {
-    ...existing,
-    starred: nextStarred,
-    readStatus: nextReadStatus,
-    effectiveReadStatus: nextReadStatus ?? existing.effectiveReadStatus,
-    coverAnnotationKey: nextCover,
+  return runOptimisticMutation<{ delta?: unknown }, boolean>({
+    applyOptimistic: () => {
+      replaceItem(itemKey, {
+        ...existing,
+        starred: nextStarred,
+        readStatus: nextReadStatus,
+        effectiveReadStatus: nextReadStatus ?? existing.effectiveReadStatus,
+        coverAnnotationKey: nextCover,
+      })
+    },
+    offlineValue: true,
+    onErrorValue: false,
+    runBridge: async () => {
+      const params: Record<string, unknown> = { itemKey }
+      if (patch.starred !== undefined) params.starred = patch.starred
+      if (patch.readStatus !== undefined) params.readStatus = patch.readStatus
+      if (patch.coverAnnotationKey !== undefined) params.coverAnnotationKey = patch.coverAnnotationKey
+      return (await callBridge("items.updateState", params, 20000)) as { delta?: unknown }
+    },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current, previous) => ({
+        ...current,
+        starred: previous.starred,
+        readStatus: previous.readStatus,
+        effectiveReadStatus: previous.effectiveReadStatus,
+        coverAnnotationKey: previous.coverAnnotationKey,
+      }))
+    },
   })
-
-  if (!bridgeAvailable()) return true
-  try {
-    const params: Record<string, unknown> = { itemKey }
-    if (patch.starred !== undefined) params.starred = patch.starred
-    if (patch.readStatus !== undefined) params.readStatus = patch.readStatus
-    if (patch.coverAnnotationKey !== undefined) params.coverAnnotationKey = patch.coverAnnotationKey
-    const result = (await callBridge("items.updateState", params, 20000)) as { delta?: unknown }
-    applyLibraryDelta(result?.delta)
-    return true
-  } catch (error) {
-    replaceItem(itemKey, existing)
-    showEditToast(errorText(error), undefined, 3600)
-    return false
-  }
 }
 
 export async function trashItems(itemKeys: string[]): Promise<void> {
   const keys = [...new Set(itemKeys.filter(Boolean))]
   if (keys.length === 0) return
   const now = Date.now()
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
-    clearDeskSelection()
-    showEditToast(t("movedToTrashCount", keys.length), () => {
-      void restoreItems(keys)
-    })
-    return
-  }
-  try {
-    const result = (await callBridge("items.trash", { itemKeys: keys }, 20000)) as { delta?: unknown }
-    clearDeskSelection()
-    if (!applyLibraryDelta(result?.delta)) {
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
       itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
-    }
-    showEditToast(t("movedToTrashCount", keys.length), () => {
-      void restoreItems(keys)
-    })
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      clearDeskSelection()
+      showEditToast(t("movedToTrashCount", keys.length), () => {
+        void restoreItems(keys)
+      })
+    },
+    runBridge: async () => (await callBridge("items.trash", { itemKeys: keys }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, keys, (current, previous) => ({
+        ...current,
+        trashedAt: previous.trashedAt,
+      }))
+    },
+  })
 }
 
 export async function restoreItems(itemKeys: string[]): Promise<void> {
   const keys = [...new Set(itemKeys.filter(Boolean))]
   if (keys.length === 0) return
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: null } : item))
-    clearDeskSelection()
-    showEditToast(t("restoredCount", keys.length))
-    return
-  }
-  try {
-    const result = (await callBridge("items.restore", { itemKeys: keys }, 20000)) as { delta?: unknown }
-    clearDeskSelection()
-    if (!applyLibraryDelta(result?.delta)) {
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
       itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: null } : item))
-    }
-    showEditToast(t("restoredCount", keys.length))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      clearDeskSelection()
+      showEditToast(t("restoredCount", keys.length))
+    },
+    runBridge: async () => (await callBridge("items.restore", { itemKeys: keys }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, keys, (current, previous) => ({
+        ...current,
+        trashedAt: previous.trashedAt,
+      }))
+    },
+  })
 }
 
 export async function purgeItems(itemKeys: string[], skipConfirm = false): Promise<void> {
@@ -649,30 +973,31 @@ export async function batchOrganizeItems(
 ): Promise<void> {
   const keys = [...new Set(itemKeys.filter(Boolean))]
   if (keys.length === 0) return
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? applyMembership(item, patch) : item))
-    if (successMessage) showEditToast(successMessage)
-    return
-  }
-  try {
-    const result = (await callBridge(
-      "items.batchOrganize",
-      {
-        itemKeys: keys,
-        addCollections: patch.addCollections ?? [],
-        removeCollections: patch.removeCollections ?? [],
-        addTags: patch.addTags ?? [],
-        removeTags: patch.removeTags ?? [],
-      },
-      30000,
-    )) as { delta?: unknown }
-    if (!applyLibraryDelta(result?.delta)) {
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
       itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? applyMembership(item, patch) : item))
-    }
-    if (successMessage) showEditToast(successMessage)
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      if (successMessage) showEditToast(successMessage)
+    },
+    runBridge: async () =>
+      (await callBridge(
+        "items.batchOrganize",
+        {
+          itemKeys: keys,
+          addCollections: patch.addCollections ?? [],
+          removeCollections: patch.removeCollections ?? [],
+          addTags: patch.addTags ?? [],
+          removeTags: patch.removeTags ?? [],
+        },
+        30000,
+      )) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, keys, (current, previous) => ({
+        ...current,
+        tags: previous.tags,
+        collectionKeys: previous.collectionKeys,
+      }))
+    },
+  })
 }
 
 export async function renameTagGlobal(fromTag: string, toTag: string): Promise<boolean> {
@@ -680,25 +1005,13 @@ export async function renameTagGlobal(fromTag: string, toTag: string): Promise<b
   const to = toTag.trim()
   if (!from || !to) return false
   if (from === to) return true
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.map((item) =>
-      item.tags.includes(from)
-        ? {
-            ...item,
-            tags: [...new Set(item.tags.map((entry) => (entry === from ? to : entry)))].sort((a, b) =>
-              a.localeCompare(b, intlLocale()),
-            ),
-          }
-        : item,
-    )
-    selectedTags.value = selectedTags.value.map((entry) => (entry === from ? to : entry))
-    showEditToast(t("tagRenamed"))
-    return true
-  }
-  try {
-    const result = (await callBridge("tags.rename", { from, to }, 20000)) as { delta?: unknown }
-    selectedTags.value = [...new Set(selectedTags.value.map((entry) => (entry === from ? to : entry)))]
-    if (!applyLibraryDelta(result?.delta)) {
+  let affectedKeys: string[] = []
+  return runOptimisticMutation<{ delta?: unknown }, boolean>({
+    recordLastEditError: true,
+    offlineValue: true,
+    onErrorValue: false,
+    applyOptimistic: (snapshot) => {
+      affectedKeys = snapshot.items.filter((item) => item.tags.includes(from)).map((item) => item.key)
       itemsSignal.value = itemsSignal.value.map((item) =>
         item.tags.includes(from)
           ? {
@@ -709,15 +1022,18 @@ export async function renameTagGlobal(fromTag: string, toTag: string): Promise<b
             }
           : item,
       )
-    }
-    showEditToast(t("tagRenamed"))
-    return true
-  } catch (error) {
-    const message = errorText(error)
-    lastEditError.value = message
-    showEditToast(message, undefined, 3600)
-    return false
-  }
+      selectedTags.value = [...new Set(selectedTags.value.map((entry) => (entry === from ? to : entry)))]
+      showEditToast(t("tagRenamed"))
+    },
+    runBridge: async () => (await callBridge("tags.rename", { from, to }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, affectedKeys, (current, previous) => ({
+        ...current,
+        tags: previous.tags,
+      }))
+      selectedTags.value = snapshot.selectedTags
+    },
+  })
 }
 
 export async function deleteTagGlobal(tag: string): Promise<void> {
@@ -733,26 +1049,25 @@ export async function deleteTagGlobal(tag: string): Promise<void> {
   ) {
     return
   }
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.map((item) =>
-      item.tags.includes(trimmed) ? { ...item, tags: item.tags.filter((entry) => entry !== trimmed) } : item,
-    )
-    selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
-    showEditToast(t("tagDeleted"))
-    return
-  }
-  try {
-    const result = (await callBridge("tags.delete", { tag: trimmed }, 20000)) as { delta?: unknown }
-    selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
-    if (!applyLibraryDelta(result?.delta)) {
+  let affectedKeys: string[] = []
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: (snapshot) => {
+      affectedKeys = snapshot.items.filter((item) => item.tags.includes(trimmed)).map((item) => item.key)
       itemsSignal.value = itemsSignal.value.map((item) =>
         item.tags.includes(trimmed) ? { ...item, tags: item.tags.filter((entry) => entry !== trimmed) } : item,
       )
-    }
-    showEditToast(t("tagDeleted"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      selectedTags.value = selectedTags.value.filter((entry) => entry !== trimmed)
+      showEditToast(t("tagDeleted"))
+    },
+    runBridge: async () => (await callBridge("tags.delete", { tag: trimmed }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, affectedKeys, (current, previous) => ({
+        ...current,
+        tags: previous.tags,
+      }))
+      selectedTags.value = snapshot.selectedTags
+    },
+  })
 }
 
 export async function ingestItem(
@@ -903,9 +1218,14 @@ export async function renameAttachmentItem(attachmentKey: string, title: string)
     showEditToast(t("runInApp"), undefined, 3200)
     return false
   }
-  try {
-    const result = (await callBridge("attachments.rename", { attachmentKey, title: trimmed })) as { delta?: unknown }
-    if (!applyLibraryDelta(result?.delta)) {
+  let affectedKeys: string[] = []
+  return runOptimisticMutation<{ delta?: unknown }, boolean>({
+    offlineValue: true,
+    onErrorValue: false,
+    applyOptimistic: (snapshot) => {
+      affectedKeys = snapshot.items
+        .filter((item) => item.attachments.some((att) => att.key === attachmentKey))
+        .map((item) => item.key)
       itemsSignal.value = itemsSignal.value.map((item) =>
         item.attachments.some((att) => att.key === attachmentKey)
           ? {
@@ -914,13 +1234,17 @@ export async function renameAttachmentItem(attachmentKey: string, title: string)
             }
           : item,
       )
-    }
-    showEditToast(t("attachRenamed"))
-    return true
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-    return false
-  }
+      showEditToast(t("attachRenamed"))
+    },
+    runBridge: async () =>
+      (await callBridge("attachments.rename", { attachmentKey, title: trimmed })) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, affectedKeys, (current, previous) => ({
+        ...current,
+        attachments: previous.attachments,
+      }))
+    },
+  })
 }
 
 export async function setPrimaryAttachmentItem(itemKey: string, attachmentKey: string): Promise<void> {
@@ -928,19 +1252,24 @@ export async function setPrimaryAttachmentItem(itemKey: string, attachmentKey: s
     showEditToast(t("runInApp"), undefined, 3200)
     return
   }
-  try {
-    const result = (await callBridge("attachments.setPrimary", { itemKey, attachmentKey })) as { delta?: unknown }
-    if (!applyLibraryDelta(result?.delta)) {
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
       const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
       if (existing) replaceItem(itemKey, { ...existing, primaryAttachmentKey: attachmentKey })
-    }
-    if (studioItemKey.value === itemKey) {
-      focusChild(attachmentKey)
-    }
-    showEditToast(t("attachPrimaryUpdated"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      if (studioItemKey.value === itemKey) {
+        focusChild(attachmentKey)
+      }
+      showEditToast(t("attachPrimaryUpdated"))
+    },
+    runBridge: async () =>
+      (await callBridge("attachments.setPrimary", { itemKey, attachmentKey })) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current, previous) => ({
+        ...current,
+        primaryAttachmentKey: previous.primaryAttachmentKey,
+      }))
+    },
+  })
 }
 
 export async function deleteAttachmentItem(attachmentKey: string): Promise<void> {
@@ -948,9 +1277,12 @@ export async function deleteAttachmentItem(attachmentKey: string): Promise<void>
     showEditToast(t("runInApp"), undefined, 3200)
     return
   }
-  try {
-    const result = (await callBridge("attachments.delete", { attachmentKey })) as { delta?: unknown }
-    if (!applyLibraryDelta(result?.delta)) {
+  let affectedKeys: string[] = []
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: (snapshot) => {
+      affectedKeys = snapshot.items
+        .filter((item) => item.attachments.some((att) => att.key === attachmentKey))
+        .map((item) => item.key)
       itemsSignal.value = itemsSignal.value.map((item) =>
         item.attachments.some((att) => att.key === attachmentKey)
           ? {
@@ -960,11 +1292,17 @@ export async function deleteAttachmentItem(attachmentKey: string): Promise<void>
             }
           : item,
       )
-    }
-    showEditToast(t("attachDeleted"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+      showEditToast(t("attachDeleted"))
+    },
+    runBridge: async () => (await callBridge("attachments.delete", { attachmentKey })) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, affectedKeys, (current, previous) => ({
+        ...current,
+        attachments: previous.attachments,
+        primaryAttachmentKey: previous.primaryAttachmentKey,
+      }))
+    },
+  })
 }
 
 export async function openAttachmentItem(attachmentKey: string): Promise<void> {
@@ -1044,30 +1382,26 @@ export async function renameCollection(collectionKey: string, name: string): Pro
     showEditToast(message, undefined, 3000)
     return false
   }
-  if (!bridgeAvailable()) {
-    collectionsSignal.value = collectionsSignal.value.map((entry) =>
-      entry.key === collectionKey ? { ...entry, name: trimmed } : entry,
-    )
-    showEditToast(t("collectionRenamed"))
-    return true
-  }
-  try {
-    const result = (await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)) as {
-      delta?: unknown
-    }
-    if (!applyLibraryDelta(result?.delta)) {
+  return runOptimisticMutation<{ delta?: unknown }, boolean>({
+    recordLastEditError: true,
+    offlineValue: true,
+    onErrorValue: false,
+    applyOptimistic: () => {
       collectionsSignal.value = collectionsSignal.value.map((entry) =>
         entry.key === collectionKey ? { ...entry, name: trimmed } : entry,
       )
-    }
-    showEditToast(t("collectionRenamed"))
-    return true
-  } catch (error) {
-    const message = errorText(error)
-    lastEditError.value = message
-    showEditToast(message, undefined, 3600)
-    return false
-  }
+      showEditToast(t("collectionRenamed"))
+    },
+    runBridge: async () =>
+      (await callBridge("collections.rename", { collectionKey, name: trimmed }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      const previous = snapshot.collections.find((entry) => entry.key === collectionKey)
+      if (!previous) return
+      collectionsSignal.value = collectionsSignal.value.map((entry) =>
+        entry.key === collectionKey ? previous : entry,
+      )
+    },
+  })
 }
 
 export async function deleteCollection(collectionKey: string): Promise<void> {
@@ -1084,31 +1418,38 @@ export async function deleteCollection(collectionKey: string): Promise<void> {
     return
   }
 
-  const removedKeys = collectDescendantKeys(collectionKey, collectionsSignal.value)
-  const shouldResetSelection = removedKeys.has(selectedCollectionKey.value)
+  let removedKeys = new Set<string>()
+  let shouldResetSelection = false
+  let affectedItemKeys: string[] = []
 
-  if (!bridgeAvailable()) {
-    collectionsSignal.value = collectionsSignal.value.filter((entry) => !removedKeys.has(entry.key))
-    itemsSignal.value = itemsSignal.value.map((item) =>
-      item.collectionKeys.some((key) => removedKeys.has(key))
-        ? { ...item, collectionKeys: item.collectionKeys.filter((key) => !removedKeys.has(key)) }
-        : item,
-    )
-    if (shouldResetSelection) selectCollection("all")
-    showEditToast(t("collectionDeleted"))
-    return
-  }
-
-  try {
-    const result = (await callBridge("collections.delete", { collectionKey }, 20000)) as { delta?: unknown }
-    if (shouldResetSelection) selectCollection("all")
-    if (!applyLibraryDelta(result?.delta)) {
-      applyLibraryDelta({ removeCollectionKeys: [...removedKeys] })
-    }
-    showEditToast(t("collectionDeleted"))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-  }
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: (snapshot) => {
+      removedKeys = collectDescendantKeys(collectionKey, snapshot.collections)
+      shouldResetSelection = removedKeys.has(snapshot.selectedCollectionKey)
+      affectedItemKeys = snapshot.items
+        .filter((item) => item.collectionKeys.some((key) => removedKeys.has(key)))
+        .map((item) => item.key)
+      collectionsSignal.value = collectionsSignal.value.filter((entry) => !removedKeys.has(entry.key))
+      itemsSignal.value = itemsSignal.value.map((item) =>
+        item.collectionKeys.some((key) => removedKeys.has(key))
+          ? { ...item, collectionKeys: item.collectionKeys.filter((key) => !removedKeys.has(key)) }
+          : item,
+      )
+      if (shouldResetSelection) selectCollection("all")
+      showEditToast(t("collectionDeleted"))
+    },
+    runBridge: async () => (await callBridge("collections.delete", { collectionKey }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreDeletedCollections(snapshot.collections, removedKeys)
+      restoreItemsSlice(snapshot.items, affectedItemKeys, (current, previous) => ({
+        ...current,
+        collectionKeys: previous.collectionKeys,
+      }))
+      if (shouldResetSelection && selectedCollectionKey.value === "all") {
+        selectedCollectionKey.value = snapshot.selectedCollectionKey
+      }
+    },
+  })
 }
 
 function collectDescendantKeys(rootKey: string, collections: Collection[]): Set<string> {
@@ -1134,39 +1475,37 @@ async function changeMembership(itemKey: string, patch: OrganizePatch, undo: Org
   const addTags = patch.addTags ?? []
   const removeTags = patch.removeTags ?? []
   if (addCollections.length + removeCollections.length + addTags.length + removeTags.length === 0) return
-  replaceItem(itemKey, applyMembership(before, patch))
-  if (!bridgeAvailable()) {
-    if (success) {
-      showEditToast(success, () => {
-        const current = itemsSignal.value.find((item) => item.key === itemKey)
-        if (current) replaceItem(itemKey, applyMembership(current, undo))
-      })
-    }
-    return
-  }
-  try {
-    const result = (await callBridge(
-      "items.organize",
-      { itemKey, addCollections, removeCollections, addTags, removeTags },
-      20000,
-    )) as { delta?: unknown }
-    if (result?.delta) applyLibraryDelta(result.delta)
-    if (success) {
-      showEditToast(success, () => {
-        void changeMembership(itemKey, undo, patch, t("undone"))
-      })
-    }
-  } catch (error) {
-    const fresh = itemsSignal.value.find((item) => item.key === itemKey)
-    if (fresh) {
-      replaceItem(itemKey, {
-        ...fresh,
-        tags: before.tags,
-        collectionKeys: before.collectionKeys,
-      })
-    }
-    showEditToast(errorText(error), undefined, 3600)
-  }
+
+  await runOptimisticMutation<{ delta?: unknown }>({
+    applyOptimistic: () => {
+      replaceItem(itemKey, applyMembership(before, patch))
+      if (success) {
+        if (!bridgeAvailable()) {
+          showEditToast(success, () => {
+            const current = itemsSignal.value.find((item) => item.key === itemKey)
+            if (current) replaceItem(itemKey, applyMembership(current, undo))
+          })
+        } else {
+          showEditToast(success, () => {
+            void changeMembership(itemKey, undo, patch, t("undone"))
+          })
+        }
+      }
+    },
+    runBridge: async () =>
+      (await callBridge(
+        "items.organize",
+        { itemKey, addCollections, removeCollections, addTags, removeTags },
+        20000,
+      )) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current, previous) => ({
+        ...current,
+        tags: previous.tags,
+        collectionKeys: previous.collectionKeys,
+      }))
+    },
+  })
 }
 
 function applyMembership(item: LibraryItem, patch: OrganizePatch): LibraryItem {
@@ -1187,6 +1526,24 @@ function writeNote(item: LibraryItem, previousKey: string | null, note: Note): v
   const notes = previousKey
     ? item.notes.map((entry) => (entry.key === previousKey ? note : entry))
     : [...item.notes.filter((entry) => entry.key !== note.key), note]
+  replaceItem(item.key, { ...item, notes })
+}
+
+function reconcileNote(item: LibraryItem, tempKey: string, note: Note): void {
+  const targetIndex = item.notes.findIndex((entry) => entry.key === tempKey || entry.key === note.key)
+  if (targetIndex < 0) {
+    replaceItem(item.key, { ...item, notes: [...item.notes, note] })
+    return
+  }
+  const notes: Note[] = []
+  for (let i = 0; i < item.notes.length; i += 1) {
+    const entry = item.notes[i]!
+    if (i === targetIndex) {
+      notes.push(note)
+    } else if (entry.key !== tempKey && entry.key !== note.key) {
+      notes.push(entry)
+    }
+  }
   replaceItem(item.key, { ...item, notes })
 }
 

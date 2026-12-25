@@ -1,6 +1,7 @@
 import { signal } from "@preact/signals"
 import type { TargetedEvent } from "preact"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { Fragment } from "preact"
 import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
@@ -11,12 +12,13 @@ import {
   deleteCollection,
   deleteTagGlobal,
   dragCarriesItem,
-  dropItemOnCollection,
-  itemDragType,
+  dropItemsOnCollection,
+  endPaperDrag,
   openAddItemModal,
   openCreateCollectionModal,
   openRenameCollectionModal,
   openTagModal,
+  readDraggedItemKeys,
   showEditToast,
 } from "../edit-state"
 import { formatItemCount, t, type MessageKey } from "../i18n"
@@ -48,7 +50,14 @@ import {
 } from "../state"
 import type { Collection, GoogleDriveStatus, SyncStatus } from "../types"
 import { isIdentifierTag } from "../venue-tags"
-import { openContextMenu } from "./ContextMenu"
+import {
+  getContextMenuTriggerState,
+  handleContextMenuKeyDown,
+  openContextMenu,
+  openContextMenuForElement,
+  toContextMenuId,
+  type ContextMenuItem,
+} from "./ContextMenu"
 import {
   BookOpenIcon,
   BooksIcon,
@@ -56,6 +65,7 @@ import {
   CloseIcon,
   FolderIcon,
   GearIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   SearchIcon,
   SidebarIcon,
@@ -67,7 +77,9 @@ import {
   UserIcon,
 } from "./Icons"
 
-const openCollections = signal<Record<string, boolean>>({})
+export const HOVER_EXPAND_DELAY_MS = 500
+
+export const openCollections = signal<Record<string, boolean>>({})
 
 type AutoExportBibRule = {
   collectionKey: string
@@ -318,36 +330,75 @@ function NavRow({
   const targeted = drop?.key === id
   const bibRule = autoExportBibRules.value.find((r) => r.collectionKey === id && r.enabled) ?? null
   const trashCount = id === "trash" ? trashedCount() : 0
+  const hoverExpandTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null)
+
+  const cancelHoverExpand = () => {
+    if (hoverExpandTimerRef.current !== null) {
+      globalThis.clearTimeout(hoverExpandTimerRef.current)
+      hoverExpandTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    if (open || !parent) cancelHoverExpand()
+  }, [open, parent])
+
+  useEffect(() => {
+    const onGlobalDragEnd = () => cancelHoverExpand()
+    window.addEventListener("dragend", onGlobalDragEnd)
+    window.addEventListener("drop", onGlobalDragEnd)
+    return () => {
+      window.removeEventListener("dragend", onGlobalDragEnd)
+      window.removeEventListener("drop", onGlobalDragEnd)
+      cancelHoverExpand()
+    }
+  }, [])
+  const hasMenu = Boolean(collection) || id === "all"
+  const menuId = toContextMenuId("collection-menu", id)
+  const menuTrigger = hasMenu ? getContextMenuTriggerState(menuId) : null
+
+  const buildNavMenuItems = (): ContextMenuItem[] => {
+    if (collection) {
+      return [
+        { type: "item", label: t("newSubcollectionDots"), onSelect: () => openCreateCollectionModal(collection.key) },
+        { type: "item", label: t("renameDots"), onSelect: () => openRenameCollectionModal(collection) },
+        {
+          type: "item",
+          label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+          onSelect: () => void toggleAutoExportBib(collection.key, Boolean(bibRule)),
+        },
+        { type: "separator" },
+        { type: "item", label: t("deleteCollectionDots"), danger: true, onSelect: () => void deleteCollection(collection.key) },
+      ]
+    }
+    if (id === "all") {
+      return [
+        {
+          type: "item",
+          label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+          onSelect: () => void toggleAutoExportBib("all", Boolean(bibRule)),
+        },
+      ]
+    }
+    return []
+  }
   return (
     <div
       className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
       style={{ paddingLeft: `${6 + depth * 14}px` }}
       onContextMenu={
-        collection
+        hasMenu
           ? (event) => {
-              openContextMenu(event, [
-                { type: "item", label: t("newSubcollectionDots"), onSelect: () => openCreateCollectionModal(collection.key) },
-                { type: "item", label: t("renameDots"), onSelect: () => openRenameCollectionModal(collection) },
-                {
-                  type: "item",
-                  label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
-                  onSelect: () => void toggleAutoExportBib(collection.key, Boolean(bibRule)),
-                },
-                { type: "separator" },
-                { type: "item", label: t("deleteCollectionDots"), danger: true, onSelect: () => void deleteCollection(collection.key) },
-              ])
+              openContextMenu(event, buildNavMenuItems(), { triggerId: menuId, menuId })
             }
-          : id === "all"
-            ? (event) => {
-                openContextMenu(event, [
-                  {
-                    type: "item",
-                    label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
-                    onSelect: () => void toggleAutoExportBib("all", Boolean(bibRule)),
-                  },
-                ])
-              }
-            : undefined
+          : undefined
+      }
+      onKeyDown={
+        hasMenu
+          ? (event) => {
+              handleContextMenuKeyDown(event, buildNavMenuItems, { triggerId: menuId, menuId })
+            }
+          : undefined
       }
       onDragOver={(event) => {
         if (!canDropOnCollection(id) || !dragCarriesItem(event.dataTransfer)) return
@@ -356,19 +407,28 @@ function NavRow({
         if (event.dataTransfer) event.dataTransfer.dropEffect = move ? "move" : "copy"
         const current = collectionDrop.value
         if (!current || current.key !== id || current.move !== move) collectionDrop.value = { key: id, move }
+        if (parent && !open && hoverExpandTimerRef.current === null) {
+          hoverExpandTimerRef.current = globalThis.setTimeout(() => {
+            hoverExpandTimerRef.current = null
+            if (openCollections.value[id] === false) {
+              openCollections.value = { ...openCollections.value, [id]: true }
+            }
+          }, HOVER_EXPAND_DELAY_MS)
+        }
       }}
       onDragLeave={(event) => {
         const next = event.relatedTarget
         if (next instanceof Node && event.currentTarget.contains(next)) return
+        cancelHoverExpand()
         if (collectionDrop.value?.key === id) collectionDrop.value = null
       }}
       onDrop={(event) => {
         if (!canDropOnCollection(id)) return
         event.preventDefault()
-        const transfer = event.dataTransfer
-        const itemKey = transfer?.getData(itemDragType) || ""
-        collectionDrop.value = null
-        dropItemOnCollection(itemKey, id, event.altKey)
+        cancelHoverExpand()
+        const itemKeys = readDraggedItemKeys(event.dataTransfer)
+        endPaperDrag()
+        dropItemsOnCollection(itemKeys, id, event.altKey)
       }}
     >
       {parent ? (
@@ -402,6 +462,26 @@ function NavRow({
           <span className="nav-count">{collectionCount(id)}</span>
         )}
       </button>
+      {hasMenu && menuTrigger ? (
+        <MenuTriggerIconButton
+          size="1"
+          variant="ghost"
+          color="gray"
+          className="nav-row-more"
+          label={t("collectionActionsAria", name)}
+          expanded={menuTrigger.expanded}
+          controls={menuTrigger.controls}
+          onClick={(event) => {
+            event.stopPropagation()
+            openContextMenuForElement(event.currentTarget as HTMLElement, buildNavMenuItems(), {
+              triggerId: menuId,
+              menuId,
+            })
+          }}
+        >
+          <MoreHorizontalIcon size={13} />
+        </MenuTriggerIconButton>
+      ) : null}
     </div>
   )
 }
@@ -542,27 +622,55 @@ function SidebarTagPanel() {
           ) : (
             filtered.map(({ tag, count }) => {
               const active = activeTags.includes(tag)
+              const tagMenuId = toContextMenuId("tag-menu", tag)
+              const tagMenuTrigger = getContextMenuTriggerState(tagMenuId)
+              const buildTagMenuItems = (): ContextMenuItem[] => [
+                { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
+                { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
+                { type: "separator" },
+                { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
+              ]
               return (
-                <button
+                <span
                   key={tag}
-                  type="button"
-                  className={active ? "tag-filter active" : "tag-filter"}
-                  style={{ "--tag-hue": tagHue(tag) }}
-                  aria-pressed={active}
-                  title={`${tag} (${formatItemCount(count)})`}
-                  onClick={() => toggleTagFilter(tag)}
+                  className="tag-filter-item"
                   onContextMenu={(event) => {
-                    openContextMenu(event, [
-                      { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
-                      { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
-                      { type: "separator" },
-                      { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
-                    ])
+                    openContextMenu(event, buildTagMenuItems(), { triggerId: tagMenuId, menuId: tagMenuId })
+                  }}
+                  onKeyDown={(event) => {
+                    handleContextMenuKeyDown(event, buildTagMenuItems, { triggerId: tagMenuId, menuId: tagMenuId })
                   }}
                 >
-                  <span className="tag-filter-name">{tag}</span>
-                  <span className="tag-filter-count">{count}</span>
-                </button>
+                  <button
+                    type="button"
+                    className={active ? "tag-filter active" : "tag-filter"}
+                    style={{ "--tag-hue": tagHue(tag) }}
+                    aria-pressed={active}
+                    title={`${tag} (${formatItemCount(count)})`}
+                    onClick={() => toggleTagFilter(tag)}
+                  >
+                    <span className="tag-filter-name">{tag}</span>
+                    <span className="tag-filter-count">{count}</span>
+                  </button>
+                  <MenuTriggerIconButton
+                    size="1"
+                    variant="ghost"
+                    color="gray"
+                    className="tag-filter-more"
+                    label={t("tagActionsAria", tag)}
+                    expanded={tagMenuTrigger.expanded}
+                    controls={tagMenuTrigger.controls}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      openContextMenuForElement(event.currentTarget as HTMLElement, buildTagMenuItems(), {
+                        triggerId: tagMenuId,
+                        menuId: tagMenuId,
+                      })
+                    }}
+                  >
+                    <MoreHorizontalIcon size={11} />
+                  </MenuTriggerIconButton>
+                </span>
               )
             })
           )}
@@ -583,7 +691,13 @@ function SidebarTagPanel() {
   )
 }
 
-export function Collections() {
+export function Collections({
+  inDrawer = false,
+  onCloseDrawer,
+}: {
+  inDrawer?: boolean
+  onCloseDrawer?: () => void
+} = {}) {
   const revision = vaultRevision.value
   void openCollections.value
   void selectedCollectionKey.value
@@ -591,6 +705,16 @@ export function Collections() {
   const version = shellVersion.value
   const phase = libraryPhase.value
   const count = collectionCount("all")
+
+  useEffect(() => {
+    const onDragFinish = () => endPaperDrag()
+    window.addEventListener("dragend", onDragFinish)
+    window.addEventListener("drop", onDragFinish)
+    return () => {
+      window.removeEventListener("dragend", onDragFinish)
+      window.removeEventListener("drop", onDragFinish)
+    }
+  }, [])
 
   useEffect(() => {
     if (!bridgeAvailable()) return
@@ -641,7 +765,13 @@ export function Collections() {
           color="gray"
           title={t("hideSidebarShortcut")}
           label={t("hideSidebar")}
-          onClick={() => (focusMode.value = true)}
+          onClick={() => {
+            if (inDrawer) {
+              onCloseDrawer?.()
+            } else {
+              focusMode.value = true
+            }
+          }}
         >
           <SidebarIcon size={15} />
         </AccessibleIconButton>

@@ -4,6 +4,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { childCollections } from "../library"
 import type { Collection } from "../types"
+import { modalStack, type ModalElementLike } from "./modal-focus"
+import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 import "./menus-modals.css"
 
 export type ContextMenuItem =
@@ -266,6 +268,96 @@ export function openContextMenu(
   openContextMenuAt(event.clientX, event.clientY, items, options)
 }
 
+export function toContextMenuId(prefix: string, rawKey: string): string {
+  const safe = Array.from(rawKey)
+    .map((ch) => (/^[a-zA-Z0-9_-]$/.test(ch) ? ch : `_${ch.codePointAt(0)?.toString(16) ?? "x"}_`))
+    .join("")
+  return `${prefix}-${safe || "item"}`
+}
+
+export function isContextMenuKeyEvent(event: KeyboardEvent): boolean {
+  if (event.isComposing) return false
+  if (event.key === "ContextMenu") return true
+  return (
+    (event.key === "F10" || event.key === "f10") &&
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  )
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false
+  const el = target as { tagName?: string; isContentEditable?: boolean }
+  const tag = el.tagName?.toUpperCase()
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true
+  return Boolean(el.isContentEditable)
+}
+
+export function getElementMenuAnchor(element: HTMLElement | null): { x: number; y: number } {
+  if (!element || typeof element.getBoundingClientRect !== "function") {
+    return { x: 8, y: 8 }
+  }
+  const rect = element.getBoundingClientRect()
+  return { x: rect.left, y: rect.bottom + 4 }
+}
+
+export function openContextMenuForElement(
+  element: HTMLElement,
+  items: ContextMenuItem[],
+  options?: OpenContextMenuOptions,
+): void {
+  const { x, y } = getElementMenuAnchor(element)
+  openContextMenuAt(x, y, items, {
+    ...options,
+    triggerElement: options?.triggerElement ?? element,
+  })
+}
+
+function resolveKeyboardTriggerElement(
+  event: KeyboardEvent,
+  explicitTrigger?: HTMLElement | null,
+): HTMLElement | null {
+  if (explicitTrigger) return explicitTrigger
+  const currentTarget = event.currentTarget as (HTMLElement & { contains?: (node: unknown) => boolean }) | null
+  const active =
+    typeof document !== "undefined"
+      ? (document.activeElement as (HTMLElement & { getBoundingClientRect?: () => DOMRect }) | null)
+      : null
+  if (
+    active &&
+    typeof active.focus === "function" &&
+    typeof active.getBoundingClientRect === "function" &&
+    (!currentTarget || typeof currentTarget.contains !== "function" || currentTarget.contains(active))
+  ) {
+    return active
+  }
+  const target = event.target as (HTMLElement & { getBoundingClientRect?: () => DOMRect }) | null
+  if (target && typeof target.focus === "function" && typeof target.getBoundingClientRect === "function") {
+    return target
+  }
+  return currentTarget
+}
+
+export function handleContextMenuKeyDown(
+  event: KeyboardEvent,
+  getItems: () => ContextMenuItem[],
+  options?: OpenContextMenuOptions,
+): boolean {
+  if (!isContextMenuKeyEvent(event)) return false
+  if (isEditableElement(event.target)) return false
+  event.preventDefault()
+  event.stopPropagation()
+  const triggerElement = resolveKeyboardTriggerElement(event, options?.triggerElement)
+  const { x, y } = getElementMenuAnchor(triggerElement)
+  openContextMenuAt(x, y, getItems(), {
+    ...options,
+    triggerElement,
+  })
+  return true
+}
+
 export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
   bridgeMenuSeq += 1
   const prev = menuState.value
@@ -274,9 +366,19 @@ export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
   if (!options?.restoreFocus) return
   const trigger = prev?.triggerElement
   if (!trigger || !trigger.isConnected) return
-  const active = typeof document !== "undefined" ? (document.activeElement as (Element & { closest?: (selector: string) => Element | null }) | null) : null
-  if (active && typeof active.closest === "function" && active.closest('[role="dialog"]')) {
+  const topBlocking = modalStack.getTopBlockingDialog()
+  if (topBlocking && !topBlocking.contains(trigger)) {
     return
+  }
+  const active =
+    typeof document !== "undefined"
+      ? (document.activeElement as (Element & { closest?: (selector: string) => Element | null }) | null)
+      : null
+  if (active && typeof active.closest === "function") {
+    const activeDialog = active.closest('[role="dialog"]') as { contains?: (node: unknown) => boolean } | null
+    if (activeDialog && (!activeDialog.contains || !activeDialog.contains(trigger))) {
+      return
+    }
   }
   trigger.focus()
 }
@@ -680,6 +782,8 @@ function Submenu({
 
 export function GlobalContextMenu(): JSX.Element | null {
   const current = menuState.value
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(current), { trackOcclusion: true })
+  const snapshot = usePresenceSnapshot(current, mounted)
   const rootRef = useRef<HTMLDivElement>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const focusedMenuRef = useRef<MenuState | null>(null)
@@ -691,7 +795,9 @@ export function GlobalContextMenu(): JSX.Element | null {
   useLayoutEffect(() => {
     setOpenSub(null)
     if (!current || !rootRef.current) {
-      setPos(null)
+      if (!mounted) {
+        setPos(null)
+      }
       setActiveIndex(-1)
       focusedMenuRef.current = null
       return
@@ -699,7 +805,7 @@ export function GlobalContextMenu(): JSX.Element | null {
     setActiveIndex(findFirstEnabledIndex(current.items))
     const rect = rootRef.current.getBoundingClientRect()
     setPos(clampRootPosition(current.x, current.y, rect.width, rect.height))
-  }, [current])
+  }, [current, mounted])
 
   useEffect(() => {
     if (!current || !pos || focusedMenuRef.current === current) return
@@ -712,6 +818,23 @@ export function GlobalContextMenu(): JSX.Element | null {
     }
   }, [current, pos])
 
+  useLayoutEffect(() => {
+    if (!current || !rootRef.current) return
+    const handle = modalStack.register({
+      kind: "menu",
+      rootEl: rootRef.current as unknown as ModalElementLike,
+      dialogEl: rootRef.current as unknown as ModalElementLike,
+      onClose: () => closeContextMenu({ restoreFocus: true }),
+      trapFocus: false,
+      inertSiblings: false,
+      autoFocus: false,
+      restoreFocusOnUnregister: false,
+    })
+    return () => {
+      handle.unregister()
+    }
+  }, [current])
+
   useEffect(() => {
     if (!current) return
     const handlePointerDown = (event: PointerEvent) => {
@@ -719,35 +842,24 @@ export function GlobalContextMenu(): JSX.Element | null {
       if (target && rootRef.current?.contains(target)) return
       closeContextMenu()
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        const target = event.target as Node | null
-        if (target && rootRef.current?.contains(target)) return
-        event.preventDefault()
-        event.stopPropagation()
-        closeContextMenu({ restoreFocus: true })
-      }
-    }
     const handleDismiss = () => {
       closeContextMenu()
     }
 
     window.addEventListener("pointerdown", handlePointerDown, true)
-    window.addEventListener("keydown", handleKeyDown, true)
     window.addEventListener("scroll", handleDismiss, true)
     window.addEventListener("resize", handleDismiss)
     window.addEventListener("blur", handleDismiss)
     return () => {
       window.clearTimeout(closeTimerRef.current)
       window.removeEventListener("pointerdown", handlePointerDown, true)
-      window.removeEventListener("keydown", handleKeyDown, true)
       window.removeEventListener("scroll", handleDismiss, true)
       window.removeEventListener("resize", handleDismiss)
       window.removeEventListener("blur", handleDismiss)
     }
   }, [current])
 
-  if (!current) return null
+  if (!mounted || !snapshot) return null
 
   const clearSubCloseTimer = () => {
     if (closeTimerRef.current) {
@@ -763,17 +875,19 @@ export function GlobalContextMenu(): JSX.Element | null {
     }, 120)
   }
 
+  const isClosing = state === "closing"
+
   const rootStyle = pos
     ? { left: `${pos.left}px`, top: `${pos.top}px` }
-    : { left: `${current.x}px`, top: `${current.y}px`, visibility: "hidden" as const }
+    : { left: `${snapshot.x}px`, top: `${snapshot.y}px`, visibility: "hidden" as const }
 
-  const openSubTarget = openSub ? current.items[openSub.index] : undefined
+  const openSubTarget = openSub ? snapshot.items[openSub.index] : undefined
   const openSubChildren = openSubTarget?.type === "item" ? openSubTarget.children : undefined
 
   const handleDismissMenu = () => closeContextMenu({ restoreFocus: true })
 
   const handleKeyDown = createMenuKeyDownHandler({
-    items: current.items,
+    items: snapshot.items,
     activeIndex,
     setActiveIndex,
     itemRefs,
@@ -788,15 +902,18 @@ export function GlobalContextMenu(): JSX.Element | null {
   return (
     <div
       ref={rootRef}
-      id={current.menuId ?? undefined}
+      id={snapshot.menuId ?? undefined}
       className="ctx-menu"
+      data-state={state}
+      aria-hidden={isClosing ? "true" : undefined}
       role="menu"
       tabIndex={-1}
       style={rootStyle}
+      onAnimationEnd={onAnimationEnd}
       onKeyDown={handleKeyDown}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {current.items.map((item, index) => {
+      {snapshot.items.map((item, index) => {
         if (item.type === "separator") {
           itemRefs.current[index] = null
           return <div key={`sep-${index}`} className="ctx-sep" role="separator" />

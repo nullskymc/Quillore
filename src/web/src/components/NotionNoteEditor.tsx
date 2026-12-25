@@ -1,6 +1,6 @@
 import { Button } from "@radix-ui/themes"
 import type { JSX } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -16,7 +16,7 @@ import {
   enterStudio,
 } from "../state"
 import type { LibraryItem } from "../types"
-import type { AnchorRectLike } from "./anchored-position"
+import { isRectVisibleInContainer, type AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
 import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
@@ -94,6 +94,7 @@ export function NotionNoteEditor({
   const [menuIndex, setMenuIndex] = useState(0)
 
   const liveEditorRef = useRef<LiveMarkdownEditorHandle>(null)
+  const bodyWrapRef = useRef<HTMLDivElement>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
   const outlineTriggerRef = useRef<HTMLButtonElement>(null)
   const firstOutlineItemRef = useRef<HTMLButtonElement>(null)
@@ -142,6 +143,7 @@ export function NotionNoteEditor({
   usePendingPdfExcerpts({
     item,
     noteLoadState,
+    activeTargetKey: creatingNew ? "__new__" : (activeNote?.key ?? null),
     applyExcerptToActiveNote,
     onBeforeApply: () => setViewingAnnotations(false),
   })
@@ -595,6 +597,20 @@ export function NotionNoteEditor({
 
   const slashOpen = trigger?.kind === "slash" && filteredSlash.length > 0
   const wikiOpen = trigger?.kind === "wiki"
+
+  const getCaretAnchorRect = useCallback((): AnchorRectLike | null => {
+    const ed = liveEditorRef.current
+    if (!ed || !trigger) return null
+    const sel = ed.getSelectionRange()
+    const rect = ed.getCoordsAtPos(sel.to) ?? ed.getCoordsAtPos(trigger.start)
+    if (!rect) return null
+    const container = bodyWrapRef.current
+    if (container) {
+      const bounds = container.getBoundingClientRect()
+      if (!isRectVisibleInContainer(rect, bounds)) return null
+    }
+    return rect
+  }, [trigger])
   const activeSlashIdx = slashOpen ? Math.min(menuIndex, filteredSlash.length - 1) : 0
   const activeWikiIdx = wikiOpen && filteredWikiItems.length > 0 ? Math.min(menuIndex, filteredWikiItems.length - 1) : 0
 
@@ -671,7 +687,7 @@ export function NotionNoteEditor({
         />
       ) : null}
 
-      <div className="notion-body-wrap">
+      <div ref={bodyWrapRef} className="notion-body-wrap">
         <LiveMarkdownEditor
           editorRef={liveEditorRef}
           value={docBody}
@@ -689,91 +705,113 @@ export function NotionNoteEditor({
           onWikiHover={(key, el) => handleLiveWikiHover(key, el)}
         />
 
-        {slashOpen ? (
-          <div className="notion-popover">
-            <div className="notion-popover-head">
-              <span>{t("noteSlashHeader")}</span>
-              <span className="notion-popover-kbd">↑↓ · Enter · Esc</span>
-            </div>
-            <div
-              id="notion-slash-listbox"
-              className="notion-popover-list"
-              role="listbox"
-              aria-label={t("noteSlashListboxAria")}
-            >
-              {filteredSlash.map((cmd, idx) => (
-                <button
-                  key={cmd.id}
-                  id={`notion-slash-option-${cmd.id}`}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === activeSlashIdx}
-                  className={idx === activeSlashIdx ? "notion-popover-item active" : "notion-popover-item"}
-                  onMouseDown={(e) => {
-                    e.preventDefault()
-                    applySlashCommand(cmd)
-                  }}
-                  onMouseEnter={() => setMenuIndex(idx)}
-                >
-                  <span className="notion-popover-badge">{cmd.badge}</span>
-                  <span className="notion-popover-copy">
-                    <span className="notion-popover-title">{cmd.title}</span>
-                    <span className="notion-popover-desc">{cmd.desc}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
+        <AnchoredPopover
+          open={slashOpen}
+          onClose={() => setTrigger(null)}
+          getAnchorRect={getCaretAnchorRect}
+          ignoreOutsideRefs={[bodyWrapRef]}
+          side="bottom"
+          align="start"
+          offset={6}
+          padding={8}
+          className="notion-popover"
+          role="presentation"
+          autoFocusOnOpen={false}
+          restoreFocusOnClose={false}
+        >
+          <div className="notion-popover-head">
+            <span>{t("noteSlashHeader")}</span>
+            <span className="notion-popover-kbd">↑↓ · Enter · Esc</span>
           </div>
-        ) : null}
+          <div
+            id="notion-slash-listbox"
+            className="notion-popover-list"
+            role="listbox"
+            aria-label={t("noteSlashListboxAria")}
+          >
+            {filteredSlash.map((cmd, idx) => (
+              <button
+                key={cmd.id}
+                id={`notion-slash-option-${cmd.id}`}
+                type="button"
+                role="option"
+                aria-selected={idx === activeSlashIdx}
+                className={idx === activeSlashIdx ? "notion-popover-item active" : "notion-popover-item"}
+                onMouseDown={(e) => {
+                  e.preventDefault()
+                  applySlashCommand(cmd)
+                }}
+                onMouseEnter={() => setMenuIndex(idx)}
+              >
+                <span className="notion-popover-badge">{cmd.badge}</span>
+                <span className="notion-popover-copy">
+                  <span className="notion-popover-title">{cmd.title}</span>
+                  <span className="notion-popover-desc">{cmd.desc}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </AnchoredPopover>
 
-        {wikiOpen ? (
-          <div className="notion-popover">
-            <div className="notion-popover-head">
-              <span>{t("noteWikiHeader")}</span>
-              <span className="notion-popover-kbd">↑↓ · Enter</span>
-            </div>
-            <div
-              id="notion-wiki-listbox"
-              className="notion-popover-list"
-              role="listbox"
-              aria-label={t("noteWikiListboxAria")}
-            >
-              {filteredWikiItems.length === 0 ? (
-                <div className="notion-popover-empty" role="presentation">
-                  {t("noteWikiEmpty")}
-                </div>
-              ) : (
-                filteredWikiItems.map((candidate, idx) => {
-                  const key = citeKey(candidate)
-                  return (
-                    <button
-                      key={candidate.key}
-                      id={`notion-wiki-option-${candidate.key}`}
-                      type="button"
-                      role="option"
-                      aria-selected={idx === activeWikiIdx}
-                      className={idx === activeWikiIdx ? "notion-popover-item active" : "notion-popover-item"}
-                      onMouseDown={(e) => {
-                        e.preventDefault()
-                        applyWikiSelection(candidate)
-                      }}
-                      onMouseEnter={() => setMenuIndex(idx)}
-                    >
-                      <span className="notion-popover-badge mono">[[</span>
-                      <span className="notion-popover-copy">
-                        <span className="notion-popover-title">{candidate.title}</span>
-                        <span className="notion-popover-desc">
-                          {key}
-                          {candidate.year > 0 ? ` · ${candidate.year}` : ""}
-                        </span>
-                      </span>
-                    </button>
-                  )
-                })
-              )}
-            </div>
+        <AnchoredPopover
+          open={wikiOpen}
+          onClose={() => setTrigger(null)}
+          getAnchorRect={getCaretAnchorRect}
+          ignoreOutsideRefs={[bodyWrapRef]}
+          side="bottom"
+          align="start"
+          offset={6}
+          padding={8}
+          className="notion-popover"
+          role="presentation"
+          autoFocusOnOpen={false}
+          restoreFocusOnClose={false}
+        >
+          <div className="notion-popover-head">
+            <span>{t("noteWikiHeader")}</span>
+            <span className="notion-popover-kbd">↑↓ · Enter</span>
           </div>
-        ) : null}
+          <div
+            id="notion-wiki-listbox"
+            className="notion-popover-list"
+            role="listbox"
+            aria-label={t("noteWikiListboxAria")}
+          >
+            {filteredWikiItems.length === 0 ? (
+              <div className="notion-popover-empty" role="presentation">
+                {t("noteWikiEmpty")}
+              </div>
+            ) : (
+              filteredWikiItems.map((candidate, idx) => {
+                const key = citeKey(candidate)
+                return (
+                  <button
+                    key={candidate.key}
+                    id={`notion-wiki-option-${candidate.key}`}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeWikiIdx}
+                    className={idx === activeWikiIdx ? "notion-popover-item active" : "notion-popover-item"}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      applyWikiSelection(candidate)
+                    }}
+                    onMouseEnter={() => setMenuIndex(idx)}
+                  >
+                    <span className="notion-popover-badge mono">[[</span>
+                    <span className="notion-popover-copy">
+                      <span className="notion-popover-title">{candidate.title}</span>
+                      <span className="notion-popover-desc">
+                        {key}
+                        {candidate.year > 0 ? ` · ${candidate.year}` : ""}
+                      </span>
+                    </span>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </AnchoredPopover>
       </div>
     </div>
   )

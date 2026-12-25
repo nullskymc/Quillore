@@ -1,3 +1,4 @@
+import { signal, type ReadonlySignal } from "@preact/signals"
 import { bridgeAvailable, callBridge } from "../bridge"
 import type { BridgeMethod, PaperTone, PdfDisplayMode } from "../types"
 import { selectPdfRenderMode } from "./pdfMode"
@@ -105,15 +106,22 @@ export function createPdfJsController(handlers: PdfJsControllerHandlers): PdfCon
 }
 
 const defaultNativeController = createNativePdfController()
-let registeredController: PdfController | null = null
+const activePdfControllerSignal = signal<PdfController | null>(null)
+
+/**
+ * Reactive controller-readiness signal that updates whenever
+ * `setActivePdfController` or `clearActivePdfController` changes the active
+ * registered controller.
+ */
+export const activePdfController: ReadonlySignal<PdfController | null> = activePdfControllerSignal
 
 export function setActivePdfController(controller: PdfController | null): void {
-  registeredController = controller
+  activePdfControllerSignal.value = controller
 }
 
 export function clearActivePdfController(controller: PdfController): void {
-  if (registeredController === controller) {
-    registeredController = null
+  if (activePdfControllerSignal.peek() === controller) {
+    activePdfControllerSignal.value = null
   }
 }
 
@@ -128,7 +136,8 @@ export function getPdfController(opts?: {
   platform?: string
   nativeBridgeAvailable?: boolean
 }): PdfController | null {
-  if (registeredController) return registeredController
+  const registered = activePdfControllerSignal.value
+  if (registered) return registered
   const hasBridge = opts?.nativeBridgeAvailable ?? bridgeAvailable()
   if (selectPdfRenderMode({ platform: opts?.platform, nativeBridgeAvailable: hasBridge }) === "native-pdfkit") {
     return defaultNativeController

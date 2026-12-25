@@ -108,8 +108,25 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
 
         var ip = ResolveHost(_config.Host);
         var listener = new TcpListener(ip, _config.Port);
-        listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        listener.Start();
+        if (OperatingSystem.IsWindows())
+        {
+            // Enforce SO_EXCLUSIVEADDRUSE on Winsock so another local process cannot
+            // hijack the port with SO_REUSEADDR and steal the static Bearer token.
+            listener.ExclusiveAddressUse = true;
+        }
+        // On non-Windows hosts, TcpListener already enables SO_REUSEADDR by default for
+        // TIME_WAIT restarts; explicitly setting SocketOptionName.ReuseAddress in .NET
+        // would also enable SO_REUSEPORT and permit duplicate active listeners.
+
+        try
+        {
+            listener.Start();
+        }
+        catch
+        {
+            listener.Stop();
+            throw;
+        }
 
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
         BoundPort = endpoint.Port;
