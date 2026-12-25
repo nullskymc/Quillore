@@ -42,12 +42,16 @@ public final class LibraryStore: Sendable {
         LibraryStoreCache.shared.evictAll()
     }
 
-    public init(vaultRoot: URL) throws {
+    public convenience init(vaultRoot: URL) throws {
+        try self.init(vaultRoot: vaultRoot, sqlObserver: nil)
+    }
+
+    internal init(vaultRoot: URL, sqlObserver: (@Sendable (String) -> Void)?) throws {
         self.vaultRoot = vaultRoot
         let databaseURL = vaultRoot
             .appendingPathComponent(".quillore", isDirectory: true)
             .appendingPathComponent("library.sqlite")
-        database = try DatabaseStore(path: databaseURL)
+        database = try DatabaseStore(path: databaseURL, sqlObserver: sqlObserver)
         try database.applySchema()
         try SyncConflictResolver.backfillIfNeeded(store: self)
     }

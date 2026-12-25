@@ -37,7 +37,7 @@
 
   /* Semantic status */
   --ok: #1e7a49;
-  --status-bound: #16a34a;
+  --status-bound: #15803d;
   --warn: #9e560e;
   --star: #a16b08;
   --star-hover: #8c5a00;
@@ -163,6 +163,7 @@
     --selected-nav: rgba(255, 255, 255, 0.10);
 
     --ok: #5cc28a;
+    --status-bound: #22c55e;
     --warn: #e69a4c;
     --star: #e5a928;
     --star-hover: #eab308;
@@ -218,5 +219,6 @@
     --accent: Highlight;
     --accent-text: Highlight;
     --accent-ring: Highlight;
+    --status-bound: Highlight;
   }
 }

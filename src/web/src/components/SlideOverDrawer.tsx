@@ -6,9 +6,12 @@ import { useModalFocus } from "./ModalDialog"
 export interface SlideOverDrawerProps {
   open: boolean
   onClose: () => void
+  asDrawer?: boolean
+  keepMounted?: boolean
   dismissDisabled?: boolean
   backdropClassName?: string
   panelClassName: string
+  inlinePanelClassName?: string
   panelStyle?: JSX.CSSProperties
   ariaLabel?: string
   ariaLabelledBy?: string
@@ -20,10 +23,13 @@ export interface SlideOverDrawerProps {
 }
 
 function SlideOverDrawerSurface({
+  open,
   onClose,
+  asDrawer = true,
   dismissDisabled = false,
   backdropClassName,
   panelClassName,
+  inlinePanelClassName,
   panelStyle,
   ariaLabel,
   ariaLabelledBy,
@@ -32,13 +38,13 @@ function SlideOverDrawerSurface({
   panelRef,
   onPanelKeyDown,
   children,
-}: Omit<SlideOverDrawerProps, "open">): JSX.Element {
+}: Omit<SlideOverDrawerProps, "keepMounted">): JSX.Element {
   const backdropRef = useRef<HTMLDivElement>(null)
   const internalPanelRef = useRef<HTMLElement>(null)
   const activePanelRef = panelRef ?? internalPanelRef
 
   const handleRef = useModalFocus({
-    open: true,
+    open: open && asDrawer,
     kind: "drawer",
     rootRef: backdropRef,
     dialogRef: activePanelRef,
@@ -47,26 +53,36 @@ function SlideOverDrawerSurface({
     dismissDisabled,
   })
 
-  const rootClassName = backdropClassName ? `drawer-backdrop ${backdropClassName}` : "drawer-backdrop"
+  const rootClassName = asDrawer
+    ? backdropClassName
+      ? `drawer-backdrop ${backdropClassName}`
+      : "drawer-backdrop"
+    : "drawer-inline-host"
+  const activePanelClassName = asDrawer ? panelClassName : (inlinePanelClassName ?? panelClassName)
 
   const surface = (
     <div
       ref={backdropRef}
       className={rootClassName}
-      onMouseDown={(event) => {
-        handleRef.current?.handleBackdropMouseDown(event)
-      }}
+      hidden={!open}
+      onMouseDown={
+        asDrawer
+          ? (event) => {
+              handleRef.current?.handleBackdropMouseDown(event)
+            }
+          : undefined
+      }
     >
       <aside
         ref={activePanelRef}
-        className={panelClassName}
+        className={activePanelClassName}
         style={panelStyle}
-        role="dialog"
-        aria-modal="true"
+        role={asDrawer ? "dialog" : undefined}
+        aria-modal={asDrawer ? "true" : undefined}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         aria-describedby={ariaDescribedBy}
-        tabIndex={-1}
+        tabIndex={asDrawer ? -1 : undefined}
         onKeyDown={onPanelKeyDown}
       >
         {children}
@@ -75,7 +91,7 @@ function SlideOverDrawerSurface({
   )
 
   const portalTarget =
-    typeof document !== "undefined"
+    asDrawer && typeof document !== "undefined"
       ? (typeof document.querySelector === "function" ? document.querySelector(".radix-themes") : null) ?? document.body
       : null
 
@@ -86,7 +102,11 @@ function SlideOverDrawerSurface({
   return surface
 }
 
-export function SlideOverDrawer({ open, ...rest }: SlideOverDrawerProps): JSX.Element | null {
-  if (!open) return null
-  return <SlideOverDrawerSurface {...rest} />
+export function SlideOverDrawer({ open, keepMounted = false, ...rest }: SlideOverDrawerProps): JSX.Element | null {
+  const hasOpenedRef = useRef(open)
+  if (open) {
+    hasOpenedRef.current = true
+  }
+  if (!open && (!keepMounted || !hasOpenedRef.current)) return null
+  return <SlideOverDrawerSurface open={open} {...rest} />
 }

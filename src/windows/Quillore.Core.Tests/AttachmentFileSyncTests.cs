@@ -399,6 +399,129 @@ INSERT INTO attachments (
     }
 
     [Fact]
+    public async Task RunAsync_EvictionHashesLazily_SkipsIneligibleOlderFilesAndDoesNotHashNewerFiles()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var payload = new byte[1000];
+        Array.Fill(payload, (byte)'L');
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+        var wrongSha = new string('0', 64);
+
+        string WriteLocal(string name)
+        {
+            var rel = $"library/{itemKey}/{name}";
+            var full = db.ResolveSafePath(rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllBytes(full, payload);
+            return rel;
+        }
+
+        // Order by (last_accessed_at NULL first, then ascending, then key ordinal):
+        // 1. ATTLAZ00 (null)  - present, remote-backed, but SHA-256 mismatch -> hashed and skipped
+        // 2. ATTLAZ01 (10)    - dirty, unbacked -> skipped without hashing in eviction
+        // 3. ATTLAZ02 (20)    - present, clean, remote-backed -> hashed and evicted
+        // 4. ATTLAZ03 (30)    - present, clean, remote-backed -> newer, must NOT be hashed
+        // 5. ATTLAZ04 (40)    - present, clean, remote-backed -> newer, must NOT be hashed
+        // 6. ATTLAZ05 (50)    - present, clean, remote-backed -> newer, must NOT be hashed
+        var relBadHash = WriteLocal("bad-hash.pdf");
+        var relDirty = WriteLocal("dirty.pdf");
+        var relOldClean = WriteLocal("old-clean.pdf");
+        var relNew1 = WriteLocal("new-1.pdf");
+        var relNew2 = WriteLocal("new-2.pdf");
+        var relNew3 = WriteLocal("new-3.pdf");
+
+        InsertAttachmentRow(db, "ATTLAZ00", itemKey, "bad-hash.pdf", relBadHash, "present",
+            remoteBackend: "s3", remoteObjectKey: relBadHash, sha256: wrongSha, sizeBytes: payload.LongLength, lastAccessedAt: null);
+        InsertAttachmentRow(db, "ATTLAZ01", itemKey, "dirty.pdf", relDirty, "dirty",
+            remoteBackend: null, remoteObjectKey: null, sha256: null, sizeBytes: payload.LongLength, lastAccessedAt: 10);
+        InsertAttachmentRow(db, "ATTLAZ02", itemKey, "old-clean.pdf", relOldClean, "present",
+            remoteBackend: "s3", remoteObjectKey: relOldClean, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 20);
+        InsertAttachmentRow(db, "ATTLAZ03", itemKey, "new-1.pdf", relNew1, "present",
+            remoteBackend: "s3", remoteObjectKey: relNew1, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 30);
+        InsertAttachmentRow(db, "ATTLAZ04", itemKey, "new-2.pdf", relNew2, "present",
+            remoteBackend: "s3", remoteObjectKey: relNew2, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 40);
+        InsertAttachmentRow(db, "ATTLAZ05", itemKey, "new-3.pdf", relNew3, "present",
+            remoteBackend: "s3", remoteObjectKey: relNew3, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 50);
+
+        foreach (var (key, rel) in new[]
+        {
+            ("ATTLAZ00", relBadHash),
+            ("ATTLAZ02", relOldClean),
+            ("ATTLAZ03", relNew1),
+            ("ATTLAZ04", relNew2),
+            ("ATTLAZ05", relNew3),
+        })
+        {
+            var (_, mtime) = BlobFileHelper.GetFileMetadata(db.ResolveSafePath(rel));
+            db.UpdateAttachmentLocalMetadata(key, payload.LongLength, mtime);
+        }
+
+        // Prevent dirty row from being uploaded if hash runs during upload phase
+        var store = new InMemoryBlobStore("s3")
+        {
+            FailPutPredicate = key => string.Equals(key, relDirty, StringComparison.Ordinal),
+        };
+        store.Objects[relBadHash] = payload;
+        store.Objects[relOldClean] = payload;
+        store.Objects[relNew1] = payload;
+        store.Objects[relNew2] = payload;
+        store.Objects[relNew3] = payload;
+
+        // Total = 6000 bytes, limit = 5200 bytes -> evicting 1 file (1000 bytes) brings total to 5000 <= 5200.
+        const double maxCacheGb = 0.0000052;
+        var hashedPaths = new ConcurrentBag<string>();
+        var fullBadHash = Path.GetFullPath(db.ResolveSafePath(relBadHash));
+        var fullOldClean = Path.GetFullPath(db.ResolveSafePath(relOldClean));
+        var fullNew1 = Path.GetFullPath(db.ResolveSafePath(relNew1));
+        var fullNew2 = Path.GetFullPath(db.ResolveSafePath(relNew2));
+        var fullNew3 = Path.GetFullPath(db.ResolveSafePath(relNew3));
+
+        BlobFileHelper.SetFileHashObserver((path, _) => hashedPaths.Add(Path.GetFullPath(path)));
+        try
+        {
+            // Dry-run must also stop hashing once total <= limit
+            var dryReport = await AttachmentFileSync.RunAsync(db, store, cachePolicy: "on_demand", maxCacheGb: maxCacheGb, dryRun: true);
+            Assert.Equal(1, dryReport.Evicted);
+            Assert.Contains(fullBadHash, hashedPaths);
+            Assert.Contains(fullOldClean, hashedPaths);
+            Assert.DoesNotContain(fullNew1, hashedPaths);
+            Assert.DoesNotContain(fullNew2, hashedPaths);
+            Assert.DoesNotContain(fullNew3, hashedPaths);
+            Assert.True(File.Exists(fullOldClean));
+
+            hashedPaths.Clear();
+
+            // Live run must evict ATTLAZ02, skip ATTLAZ00/ATTLAZ01, and never hash newer files
+            var liveReport = await AttachmentFileSync.RunAsync(db, store, cachePolicy: "on_demand", maxCacheGb: maxCacheGb, dryRun: false);
+            Assert.Equal(1, liveReport.Evicted);
+            Assert.Contains(fullBadHash, hashedPaths);
+            Assert.Contains(fullOldClean, hashedPaths);
+            Assert.DoesNotContain(fullNew1, hashedPaths);
+            Assert.DoesNotContain(fullNew2, hashedPaths);
+            Assert.DoesNotContain(fullNew3, hashedPaths);
+
+            Assert.False(File.Exists(fullOldClean));
+            Assert.Equal("missing", db.GetAttachmentLocalState("ATTLAZ02"));
+            Assert.True(File.Exists(fullBadHash));
+            Assert.Equal("present", db.GetAttachmentLocalState("ATTLAZ00"));
+            Assert.True(File.Exists(db.ResolveSafePath(relDirty)));
+            Assert.Equal("dirty", db.GetAttachmentLocalState("ATTLAZ01"));
+            Assert.True(File.Exists(fullNew1));
+            Assert.Equal("present", db.GetAttachmentLocalState("ATTLAZ03"));
+            Assert.True(File.Exists(fullNew2));
+            Assert.Equal("present", db.GetAttachmentLocalState("ATTLAZ04"));
+            Assert.True(File.Exists(fullNew3));
+            Assert.Equal("present", db.GetAttachmentLocalState("ATTLAZ05"));
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
+
+    [Fact]
     public async Task ProcessPendingDeletesAsync_DeletesOrphanedRemoteBlob_AndSkipsReferencedKey()
     {
         using var db = new VaultDatabase(_vaultDir);
