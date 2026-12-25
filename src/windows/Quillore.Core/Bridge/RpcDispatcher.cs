@@ -17,7 +17,7 @@ public sealed record RpcReplyEnvelope(string kind, RpcResponsePayload response);
 /// </summary>
 public sealed class RpcDispatcher : IDisposable
 {
-    public const string DefaultPgSyncUrl = "https://quillore-sync.nullskymc.site";
+    public const string DefaultPgSyncUrl = PostgresSyncSettings.DefaultEndpoint;
     public const string PgService = "com.nullskymc.quillore.postgres-sync";
     public const string S3Service = "com.nullskymc.quillore.s3";
 

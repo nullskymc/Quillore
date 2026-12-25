@@ -9,14 +9,14 @@ public enum GoogleDriveOAuth {
     public static let tokenEndpoint = URL(string: "https://oauth2.googleapis.com/token")!
     public static let revokeEndpoint = URL(string: "https://oauth2.googleapis.com/revoke")!
     /// Desktop OAuth client shipped with Quillore. Not a secret. Token exchange goes through the broker.
-    public static let builtInClientId = "337142059975-ci82cnocq9vj7b4knk4lebjnv4368l9v.apps.googleusercontent.com"
-    public static let brokerTokenEndpoint = URL(string: "https://quillore.nullskymc.site/oauth/google/token")!
-    public static let relayHost = "quillore.nullskymc.site"
+    public static let builtInClientId = QuilloreServiceDefaults.googleDriveBuiltInClientId
+    public static let brokerTokenEndpoint = QuilloreServiceDefaults.googleDriveBrokerTokenEndpoint
+    public static let relayHost = QuilloreServiceDefaults.googleDriveRelayHost
     /// Overrides only the built-in broker URL. Custom clients still talk to Google directly.
     public static let tokenEndpointEnvironmentVariable = "QUILLORE_GDRIVE_TOKEN_ENDPOINT"
     public static let defaultLoopbackTimeout: TimeInterval = 300
     public static let refreshLeeway: TimeInterval = 60
-    public static let rootFolderName = "QuilloreLibrary"
+    public static let rootFolderName = QuilloreServiceDefaults.googleDriveRootFolderName
     public static let rootPropertyKey = "quillore_root"
     public static let rootPropertyValue = "1"
 

@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "preact/hooks"
 import { callBridge } from "../../bridge"
 import { t } from "../../i18n"
 import { announcePolite } from "../../live-announcer"
+import { SERVICE_DEFAULTS } from "../../service-defaults.generated"
 import { accountStatus, syncStatus } from "../../state"
 import type { BlobSettings, GoogleDriveStatus } from "../../types"
 import { CloudIcon, EyeIcon, EyeSlashIcon, SyncIcon } from "../Icons"
@@ -16,8 +17,8 @@ import {
   StatusPill,
 } from "./SettingsPrimitives"
 
-const DRIVE_PRIVACY_URL = "https://quillore.nullskymc.site/privacy"
-const DEFAULT_PG_SYNC_URL = "https://quillore-sync.nullskymc.site"
+const DRIVE_PRIVACY_URL = SERVICE_DEFAULTS.googleDrive.privacyUrl
+const DEFAULT_PG_SYNC_URL = SERVICE_DEFAULTS.postgresSync.defaultEndpoint
 
 async function openTrusted(url: string): Promise<void> {
   await callBridge("system.openExternal", { url })
@@ -408,7 +409,7 @@ export function AccountSection({
             title={t("accountDriveAttachmentsTitle")}
             description={
               blob.activeBlobBackend === "gdrive"
-                ? `Google Drive · QuilloreLibrary`
+                ? `Google Drive · ${SERVICE_DEFAULTS.googleDrive.rootFolderName}`
                 : blob.activeBlobBackend === "local"
                   ? blob.localBlobPath || t("storageLocalDir")
                   : t("storageNoneTitle")
@@ -433,7 +434,7 @@ export function AccountSection({
                     void openTrusted(DRIVE_PRIVACY_URL)
                   }}
                 >
-                  quillore.nullskymc.site/privacy
+                  {DRIVE_PRIVACY_URL.replace(/^https?:\/\//, "")}
                 </a>
               }
             />

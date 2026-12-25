@@ -56,6 +56,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Verify service config sync
+        run: python3 scripts/sync-service-config.py --check
+
       - name: Run unit tests
         working-directory: src/server/oauth-broker
         run: python3 -m unittest test_broker.py -v

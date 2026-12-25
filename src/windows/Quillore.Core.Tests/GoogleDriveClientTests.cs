@@ -1704,4 +1704,24 @@ public sealed class GoogleDriveClientTests : IDisposable
         Assert.Null(store.Get(GoogleDriveClient.Service, "accountEmail"));
         Assert.Null(store.Get(GoogleDriveClient.Service, "accountName"));
     }
+
+    [Fact]
+    public void TokenEndpointForBuiltInMode_RespectsValidHttpOverrideAndFallsBackOtherwise()
+    {
+        Assert.Equal(
+            "https://broker.example.test/oauth/google/token",
+            GoogleDriveClient.TokenEndpointForBuiltInMode("  https://broker.example.test/oauth/google/token  "));
+        Assert.Equal(
+            GoogleDriveClient.BrokerTokenEndpoint,
+            GoogleDriveClient.TokenEndpointForBuiltInMode("ftp://invalid.example.test/token"));
+        Assert.Equal(
+            GoogleDriveClient.BrokerTokenEndpoint,
+            GoogleDriveClient.TokenEndpointForBuiltInMode("not-a-url"));
+        Assert.Equal(
+            GoogleDriveClient.BrokerTokenEndpoint,
+            GoogleDriveClient.TokenEndpointForBuiltInMode("   "));
+        Assert.Equal(
+            GoogleDriveClient.BrokerTokenEndpoint,
+            GoogleDriveClient.TokenEndpointForBuiltInMode(""));
+    }
 }

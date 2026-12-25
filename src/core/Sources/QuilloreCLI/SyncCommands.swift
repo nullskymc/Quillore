@@ -107,7 +107,7 @@ struct SyncPGConfigCommand: ParsableCommand {
         abstract: "Configure or clear the PostgreSQL/PostgREST metadata sync endpoint and JWT token."
     )
 
-    @Option(name: .long, help: "PostgreSQL/PostgREST sync endpoint URL (e.g. https://quillore-sync.nullskymc.site).")
+    @Option(name: .long, help: "PostgreSQL/PostgREST sync endpoint URL (e.g. https://sync.example.com).")
     var url: String?
 
     @Option(name: .long, help: "Bearer JWT token to store in credentials.")

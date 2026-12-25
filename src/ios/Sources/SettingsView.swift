@@ -51,7 +51,7 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    TextField("https://quillore-sync.nullskymc.site", text: $pgURL)
+                    TextField(PostgresSyncDefaults.defaultEndpoint, text: $pgURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

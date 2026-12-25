@@ -1,6 +1,7 @@
 import { computed, effect, signal } from "@preact/signals"
 import { bridgeAvailable, callBridge } from "./bridge"
 import { formatShortcut } from "./lib/platform"
+import { SERVICE_DEFAULTS } from "./service-defaults.generated"
 import type { AppLocale, LanguagePref } from "./types"
 
 const LANGUAGE_STORAGE_KEY = "quillore.language"
@@ -449,7 +450,7 @@ const zh = {
   ready: "已就绪",
   notReady: "尚未就绪",
   driveAccountTitle: "Google Drive 账户",
-  driveNote: "只申请 drive.file 权限，只能访问 Quillore 创建的文件。登录令牌经 quillore.nullskymc.site 中转，服务器不保存任何令牌。",
+  driveNote: `只申请 drive.file 权限，只能访问 Quillore 创建的文件。登录令牌经 ${SERVICE_DEFAULTS.googleDrive.relayHost} 中转，服务器不保存任何令牌。`,
   privacyPolicy: "隐私政策",
   driveReloginRequired: "已切换客户端，需要重新登录",
   driveAuthorizeInBrowser: "请在浏览器中完成授权",
@@ -1336,7 +1337,7 @@ const en: Record<MessageKey, MessageValue> = {
   ready: "Ready",
   notReady: "Not ready",
   driveAccountTitle: "Google Drive Account",
-  driveNote: "Requests only drive.file scope (access limited to files created by Quillore). Auth tokens relay through quillore.nullskymc.site without server-side storage.",
+  driveNote: `Requests only drive.file scope (access limited to files created by Quillore). Auth tokens relay through ${SERVICE_DEFAULTS.googleDrive.relayHost} without server-side storage.`,
   privacyPolicy: "Privacy Policy",
   driveReloginRequired: "Client changed; sign-in required",
   driveAuthorizeInBrowser: "Complete authorization in your browser",

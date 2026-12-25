@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t } from "../i18n"
+import { SERVICE_DEFAULTS } from "../service-defaults.generated"
 import { syncStatus } from "../state"
 import type {
   OnboardingInspection,
@@ -141,7 +142,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
       await callBridge("settings.saveBlobConfig", {
         activeBlobBackend: "gdrive",
         cachePolicy: "on_demand",
-        postgresSyncURL: "https://quillore-sync.nullskymc.site",
+        postgresSyncURL: SERVICE_DEFAULTS.postgresSync.defaultEndpoint,
       }, 15_000)
       void callBridge("sync.runNow", {}, 0).catch((reason) => {
         syncStatus.value = {
@@ -171,7 +172,7 @@ export function Onboarding({ preview, onDone }: { preview?: string | null; onDon
       await callBridge("settings.saveBlobConfig", {
         activeBlobBackend: "gdrive",
         cachePolicy: "on_demand",
-        postgresSyncURL: "https://quillore-sync.nullskymc.site",
+        postgresSyncURL: SERVICE_DEFAULTS.postgresSync.defaultEndpoint,
       }, 15_000)
       void callBridge("sync.runNow", {}, 0).catch((reason) => {
         syncStatus.value = {

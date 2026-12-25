@@ -1,7 +1,13 @@
 PACKAGE_PATH := src/core
 SIGN_IDENTITY ?= -
 
-.PHONY: test build-cli install-cli
+.PHONY: test build-cli install-cli sync-config check-config
+
+sync-config:
+	python3 scripts/sync-service-config.py
+
+check-config:
+	python3 scripts/sync-service-config.py --check
 
 test:
 	swift test --package-path $(PACKAGE_PATH)

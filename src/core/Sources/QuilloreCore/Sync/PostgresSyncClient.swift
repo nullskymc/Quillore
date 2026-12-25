@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Defaults
 
 public enum PostgresSyncDefaults {
-    public static let defaultEndpoint = "https://quillore-sync.nullskymc.site"
+    public static let defaultEndpoint = QuilloreServiceDefaults.postgresSyncDefaultEndpoint
 }
 
 // MARK: - Errors

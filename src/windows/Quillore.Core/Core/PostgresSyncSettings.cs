@@ -14,7 +14,7 @@ namespace Quillore.Windows.Core;
 public static class PostgresSyncSettings
 {
     public const string Service = "com.nullskymc.quillore.postgres-sync";
-    public const string DefaultEndpoint = "https://quillore-sync.nullskymc.site";
+    public const string DefaultEndpoint = ServiceDefaults.PostgresSyncDefaultEndpoint;
 
     private const string AccountEndpoint = "endpoint";
     private const string AccountLegacyJwt = "jwt";

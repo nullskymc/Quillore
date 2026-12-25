@@ -17,13 +17,29 @@ namespace Quillore.Windows.Core;
 public sealed class GoogleDriveClient : IDisposable
 {
     public const string Service = "com.nullskymc.quillore.gdrive";
-    public const string BuiltInClientId = "337142059975-ci82cnocq9vj7b4knk4lebjnv4368l9v.apps.googleusercontent.com";
-    public const string BrokerTokenEndpoint = "https://quillore.nullskymc.site/oauth/google/token";
+    public const string BuiltInClientId = ServiceDefaults.GoogleDriveBuiltInClientId;
+    public const string BrokerTokenEndpoint = ServiceDefaults.GoogleDriveBrokerTokenEndpoint;
     public const string GoogleTokenEndpoint = "https://oauth2.googleapis.com/token";
     public const string GoogleAuthEndpoint = "https://accounts.google.com/o/oauth2/v2/auth";
     public const string DriveFileScope = "https://www.googleapis.com/auth/drive.file";
-    public const string RelayHost = "quillore.nullskymc.site";
-    public const string RootFolderName = "QuilloreLibrary";
+    public const string RelayHost = ServiceDefaults.GoogleDriveRelayHost;
+    public const string RootFolderName = ServiceDefaults.GoogleDriveRootFolderName;
+    /// Overrides only the built-in broker URL. Custom clients still talk to Google directly.
+    public const string TokenEndpointEnvironmentVariable = "QUILLORE_GDRIVE_TOKEN_ENDPOINT";
+
+    /// Built-in broker address, unless <c>QUILLORE_GDRIVE_TOKEN_ENDPOINT</c> names an absolute http(s) URL.
+    public static string TokenEndpointForBuiltInMode(string? envOverride = null)
+    {
+        var raw = (envOverride ?? Environment.GetEnvironmentVariable(TokenEndpointEnvironmentVariable))?.Trim();
+        if (!string.IsNullOrEmpty(raw)
+            && Uri.TryCreate(raw, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            && !string.IsNullOrEmpty(uri.Host))
+        {
+            return raw;
+        }
+        return BrokerTokenEndpoint;
+    }
 
     private const int MaxAppPropertyBytes = 124;
     private const string ObjectKeyProperty = "quillore_object_key";
@@ -1669,7 +1685,7 @@ public sealed class GoogleDriveClient : IDisposable
         var storedSecret = (_credentials.Get(Service, AccClientSecret) ?? "").Trim();
         if (!string.IsNullOrEmpty(storedId) && storedId != BuiltInClientId)
             return (storedId, string.IsNullOrEmpty(storedSecret) ? null : storedSecret, GoogleTokenEndpoint, true);
-        return (BuiltInClientId, null, BrokerTokenEndpoint, false);
+        return (BuiltInClientId, null, TokenEndpointForBuiltInMode(), false);
     }
 
     private static int FindFreePort()

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { t, type MessageKey } from "../i18n"
 import { detectPlatform } from "../lib/platform"
+import { SERVICE_DEFAULTS } from "../service-defaults.generated"
 import { closeSettings, accountStatus, settingsInitialSection } from "../state"
 import type {
   BlobSettings,
@@ -113,7 +114,7 @@ export function SettingsPanel() {
     state: "signedOut",
     rootFolderReady: false,
     clientMode: "builtIn",
-    relayHost: "quillore.nullskymc.site",
+    relayHost: SERVICE_DEFAULTS.googleDrive.relayHost,
     clientSecretSet: false,
   })
   const [blob, setBlob] = useState<BlobSettings>({ activeBlobBackend: "none", cachePolicy: "full" })
