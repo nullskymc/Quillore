@@ -77,8 +77,8 @@ struct PaperDetailView: View {
                     } label: {
                         HStack {
                             Label(
-                                pdf.localState == "local" ? "Open PDF" : "Download & Open PDF",
-                                systemImage: pdf.localState == "local" ? "doc.text.fill" : "icloud.and.arrow.down"
+                                (pdf.localState == "present" || pdf.localState == "dirty") ? "Open PDF" : "Download & Open PDF",
+                                systemImage: (pdf.localState == "present" || pdf.localState == "dirty") ? "doc.text.fill" : "icloud.and.arrow.down"
                             )
                             Spacer()
                             if loadingPDF {

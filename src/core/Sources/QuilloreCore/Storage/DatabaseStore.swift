@@ -9,8 +9,9 @@ import GRDB
 public final class DatabaseStore: Sendable {
     /// Schema version 3 adds `note_conflicts` and `idx_notes_sync_state` for SQLite-indexed
     /// conflict counting. Schema version 4 adds `cache_versions` and chunk/trash generation
-    /// triggers so existing vaults from v1/v2/v3 migrate idempotently on open.
-    public static let schemaVersion: Int = 4
+    /// triggers so existing vaults from v1/v2/v3 migrate idempotently on open. Schema version 5
+    /// normalizes legacy `attachments.local_state = 'local'` rows to `'present'`.
+    public static let schemaVersion: Int = 5
 
     public let path: URL
     private let databaseQueue: DatabaseQueue
@@ -417,6 +418,7 @@ public final class DatabaseStore: Sendable {
             UPDATE cache_versions SET generation = generation + 1 WHERE name = 'chunks';
         END
         """,
+        "UPDATE attachments SET local_state = 'present' WHERE local_state = 'local'",
     ]
 }
 

@@ -364,6 +364,39 @@ final class StorageDatabaseTests: XCTestCase {
         }
     }
 
+    func testApplySchemaNormalizesLegacyLocalAttachmentStateToPresent() throws {
+        let databaseURL = try makeDatabaseURL()
+        let initial = try DatabaseStore(path: databaseURL)
+        try initial.applySchema()
+        try initial.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at)
+                VALUES ('ITM00001', 'preprint', 'Test Paper', 'library/2026_Test [ITM00001]', '{}', 1, 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (
+                    zotero_key, parent_item_key, filename, content_type, rel_path,
+                    local_state, zotero_link_mode, version, sync_state, updated_at
+                ) VALUES ('ATT00001', 'ITM00001', 'paper.pdf', 'application/pdf', 'library/2026_Test [ITM00001]/paper.pdf', 'local', 'imported_file', 1, 'synced', 1)
+                """
+            )
+            try db.execute(sql: "PRAGMA user_version = 4")
+        }
+
+        let upgraded = try DatabaseStore(path: databaseURL)
+        try upgraded.applySchema()
+
+        try upgraded.read { db in
+            let version = try Int.fetchOne(db, sql: "PRAGMA user_version")
+            let state = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00001'")
+            XCTAssertEqual(version, DatabaseStore.schemaVersion)
+            XCTAssertEqual(state, "present")
+        }
+    }
+
     func testLibraryStoreSharedCachesPerVaultAndSharesAcrossConcurrentCallers() async throws {
         let vaultRoot = try makeVaultRoot()
         let unstandardizedRoot = vaultRoot

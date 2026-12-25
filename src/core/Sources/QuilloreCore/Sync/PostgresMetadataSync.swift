@@ -31,6 +31,8 @@ public enum PostgresMetadataSync {
         let deviceID = try loadOrCreateDeviceID(store: store)
         var cursor = try loadLastSeq(store: store)
         var pulled = BlobMetadataPullCounts()
+        var affectedItemKeys: Set<String> = []
+        var didMutate = false
         var batches = 0
 
         while true {
@@ -52,18 +54,22 @@ public enum PostgresMetadataSync {
                     + c.annotations.filter { $0.deleted_at != nil }.count
                 )
             } else if pageCount > 0 || page.nextSeq > cursor {
-                let pagePulled = try applyPullPage(
+                let pageOutcome = try applyPullPage(
                     store: store,
                     vaultRoot: vaultRoot,
                     changes: c,
                     nextSeq: page.nextSeq,
                     clock: clock
                 )
-                pulled.collections += pagePulled.collections
-                pulled.items += pagePulled.items
-                pulled.attachments += pagePulled.attachments
-                pulled.annotations += pagePulled.annotations
-                pulled.deleted += pagePulled.deleted
+                pulled.collections += pageOutcome.counts.collections
+                pulled.items += pageOutcome.counts.items
+                pulled.attachments += pageOutcome.counts.attachments
+                pulled.annotations += pageOutcome.counts.annotations
+                pulled.deleted += pageOutcome.counts.deleted
+                affectedItemKeys.formUnion(pageOutcome.affectedItemKeys)
+                if pageOutcome.didMutate {
+                    didMutate = true
+                }
             }
 
             if page.nextSeq <= cursor {
@@ -73,6 +79,13 @@ public enum PostgresMetadataSync {
             if !page.hasMore {
                 break
             }
+        }
+
+        if !dryRun && didMutate {
+            _ = try VaultProjector(vaultRoot: vaultRoot).project(
+                store: store,
+                itemKeys: affectedItemKeys
+            )
         }
 
         return BlobMetadataSyncReport(
@@ -200,14 +213,22 @@ public enum PostgresMetadataSync {
 
     // MARK: - Apply Pull Page
 
+    private struct PullPageOutcome {
+        var counts: BlobMetadataPullCounts
+        var affectedItemKeys: Set<String>
+        var didMutate: Bool
+    }
+
     private static func applyPullPage(
         store: LibraryStore,
         vaultRoot: URL,
         changes: PostgresSyncChanges,
         nextSeq: Int64,
         clock: any SyncClock
-    ) throws -> BlobMetadataPullCounts {
+    ) throws -> PullPageOutcome {
         var counts = BlobMetadataPullCounts()
+        var affectedItemKeys: Set<String> = []
+        var didMutate = false
         let now = nowMillis(clock)
         let layout = VaultLayout(root: vaultRoot)
 
@@ -219,6 +240,7 @@ public enum PostgresMetadataSync {
                 if col.deleted_at != nil {
                     try db.execute(sql: "DELETE FROM collections WHERE zotero_key = ?", arguments: [col.zotero_key])
                     counts.deleted += 1
+                    didMutate = true
                 } else {
                     try db.execute(
                         sql: """
@@ -234,6 +256,7 @@ public enum PostgresMetadataSync {
                         arguments: [col.zotero_key, col.parent_key, col.name, Int(col.seq), col.updated_at]
                     )
                     counts.collections += 1
+                    didMutate = true
                 }
             }
 
@@ -243,6 +266,7 @@ public enum PostgresMetadataSync {
                     try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [item.zotero_key])
                     try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [item.zotero_key])
                     counts.deleted += 1
+                    didMutate = true
                 } else {
                     let creatorsText = encodeJSONString(item.creators_json, fallback: "[]")
                     let rawZoteroText = encodeJSONString(item.raw_zotero_json, fallback: "{}")
@@ -317,15 +341,25 @@ public enum PostgresMetadataSync {
                     }
 
                     dirtyFTSItems.insert(item.zotero_key)
+                    affectedItemKeys.insert(item.zotero_key)
                     counts.items += 1
+                    didMutate = true
                 }
             }
 
             // 3. Attachments
             for att in changes.attachments {
                 if att.deleted_at != nil {
+                    if let parent = try String.fetchOne(
+                        db,
+                        sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?",
+                        arguments: [att.zotero_key]
+                    ) {
+                        affectedItemKeys.insert(parent)
+                    }
                     try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: [att.zotero_key])
                     counts.deleted += 1
+                    didMutate = true
                 } else {
                     let parentExists = try Bool.fetchOne(
                         db,
@@ -355,7 +389,8 @@ public enum PostgresMetadataSync {
                             size_bytes = excluded.size_bytes,
                             page_count = excluded.page_count,
                             local_state = CASE
-                                WHEN attachments.local_state = 'local' THEN 'local'
+                                WHEN attachments.local_state = 'dirty' THEN 'dirty'
+                                WHEN attachments.local_state IN ('present', 'local') THEN 'present'
                                 ELSE excluded.local_state
                             END,
                             remote_backend = excluded.remote_backend,
@@ -386,6 +421,8 @@ public enum PostgresMetadataSync {
                         ]
                     )
                     counts.attachments += 1
+                    affectedItemKeys.insert(att.parent_item_key)
+                    didMutate = true
                 }
             }
 
@@ -398,9 +435,11 @@ public enum PostgresMetadataSync {
                         arguments: [note.zotero_key]
                     ) {
                         dirtyFTSItems.insert(parent)
+                        affectedItemKeys.insert(parent)
                     }
                     try db.execute(sql: "DELETE FROM notes WHERE zotero_key = ?", arguments: [note.zotero_key])
                     counts.deleted += 1
+                    didMutate = true
                 } else {
                     let parentExists = try Bool.fetchOne(
                         db,
@@ -431,6 +470,8 @@ public enum PostgresMetadataSync {
                         ]
                     )
                     dirtyFTSItems.insert(note.parent_item_key)
+                    affectedItemKeys.insert(note.parent_item_key)
+                    didMutate = true
                 }
             }
 
@@ -443,9 +484,11 @@ public enum PostgresMetadataSync {
                         arguments: [ann.zotero_key]
                     ) {
                         dirtyFTSItems.insert(parent)
+                        affectedItemKeys.insert(parent)
                     }
                     try db.execute(sql: "DELETE FROM annotations WHERE zotero_key = ?", arguments: [ann.zotero_key])
                     counts.deleted += 1
+                    didMutate = true
                 } else {
                     let attExists = try Bool.fetchOne(
                         db,
@@ -490,7 +533,9 @@ public enum PostgresMetadataSync {
                         ]
                     )
                     dirtyFTSItems.insert(ann.parent_item_key)
+                    affectedItemKeys.insert(ann.parent_item_key)
                     counts.annotations += 1
+                    didMutate = true
                 }
             }
 
@@ -508,7 +553,11 @@ public enum PostgresMetadataSync {
             )
         }
 
-        return counts
+        return PullPageOutcome(
+            counts: counts,
+            affectedItemKeys: affectedItemKeys,
+            didMutate: didMutate
+        )
     }
 
     // MARK: - Collect Local Mutations
@@ -773,11 +822,17 @@ public enum PostgresMetadataSync {
                 nextSeq: serverSeq,
                 clock: clock
             )
-            counts.collections += resolved.collections
-            counts.items += resolved.items
-            counts.attachments += resolved.attachments
-            counts.annotations += resolved.annotations
-            counts.deleted += resolved.deleted
+            counts.collections += resolved.counts.collections
+            counts.items += resolved.counts.items
+            counts.attachments += resolved.counts.attachments
+            counts.annotations += resolved.counts.annotations
+            counts.deleted += resolved.counts.deleted
+            if resolved.didMutate {
+                _ = try VaultProjector(vaultRoot: vaultRoot).project(
+                    store: store,
+                    itemKeys: resolved.affectedItemKeys
+                )
+            }
         }
     }
 
@@ -807,7 +862,7 @@ public enum PostgresMetadataSync {
         guard !relPath.isEmpty, let url = try? layout.url(relativePath: relPath) else {
             return "missing"
         }
-        return FileManager.default.fileExists(atPath: url.storagePath) ? "local" : "missing"
+        return FileManager.default.fileExists(atPath: url.storagePath) ? "present" : "missing"
     }
 
     private static func encodeJSONString(_ value: VaultJSONValue, fallback: String) -> String {

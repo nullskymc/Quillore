@@ -641,4 +641,94 @@ struct PostgresSyncTests {
             #expect(transport.exchangeCount == 1)
         }
     }
+
+    @Test("PostgresMetadataSync pull normalizes existing local attachments to present, preserves dirty/present, and projects symlinks")
+    func pullNormalizesLocalStateAndProjectsSymlinks() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("quillore-pg-symlink-\(UUID().uuidString)", isDirectory: true)
+        let vaultA = tempRoot.appendingPathComponent("vaultA", isDirectory: true)
+        let vaultB = tempRoot.appendingPathComponent("vaultB", isDirectory: true)
+        try fm.createDirectory(at: vaultA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultB, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let transport = MockPostgRESTTransport()
+        let client = try PostgresSyncClient(
+            endpoint: "https://quillore-sync.nullskymc.site",
+            token: "test-jwt-token",
+            transport: transport
+        )
+
+        let storeA = try LibraryStore(vaultRoot: vaultA)
+        let folder = "library/2026_Yao_TauBench [ITM00001]"
+        let relPath = "\(folder)/paper.pdf"
+        try storeA.database.write { db in
+            try db.execute(
+                sql: "INSERT INTO collections (zotero_key, name, version, sync_state, updated_at) VALUES ('COL00001', 'Benchmarks', 0, 'dirty', 1000)"
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO items (zotero_key, item_type, title, year, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+                VALUES ('ITM00001', 'conferencePaper', 'TauBench', 2026, '[{"creatorType":"author","firstName":"Shunyu","lastName":"Yao"}]', ?, '{}', 0, 'dirty', 1000, 1000)
+                """,
+                arguments: [folder]
+            )
+            try db.execute(
+                sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL00001', 'ITM00001')"
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, zotero_link_mode, version, sync_state, updated_at)
+                VALUES ('ATT00001', 'ITM00001', 'paper.pdf', 'application/pdf', ?, 'present', 'imported_file', 0, 'dirty', 1000)
+                """,
+                arguments: [relPath]
+            )
+        }
+        _ = try await PostgresMetadataSync.push(vaultRoot: vaultA, client: client)
+
+        // Pre-populate PDF on vaultB before first pull
+        let pdfURL = vaultB.appendingPathComponent(relPath)
+        try fm.createDirectory(at: pdfURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("%PDF-1.4\n".utf8).write(to: pdfURL)
+
+        let firstPull = try await PostgresMetadataSync.pull(vaultRoot: vaultB, client: client)
+        #expect(firstPull.pulled.attachments == 1)
+
+        let storeB = try LibraryStore(vaultRoot: vaultB)
+        let stateAfterFirstPull = try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00001'")
+        }
+        #expect(stateAfterFirstPull == "present")
+
+        let doctorAfterFirstPull = try VaultDoctor.run(vaultRoot: vaultB, keychain: InMemoryKeychain())
+        let symlinksCheck = doctorAfterFirstPull.checks.first { $0.name == "symlinks" }
+        #expect(symlinksCheck?.status == .ok, "Expected projected collection symlink, got: \(symlinksCheck?.message ?? "nil")")
+
+        // Subsequent pull must preserve 'dirty' and upgrade legacy 'local' to 'present'
+        try storeB.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'dirty' WHERE zotero_key = 'ATT00001'")
+        }
+        try storeA.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET last_read_page = 3, sync_state = 'dirty', updated_at = 2000 WHERE zotero_key = 'ATT00001'")
+        }
+        _ = try await PostgresMetadataSync.push(vaultRoot: vaultA, client: client)
+        _ = try await PostgresMetadataSync.pull(vaultRoot: vaultB, client: client)
+        let stateAfterDirtyPull = try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00001'")
+        }
+        #expect(stateAfterDirtyPull == "dirty")
+
+        try storeB.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET local_state = 'local' WHERE zotero_key = 'ATT00001'")
+        }
+        try storeA.database.write { db in
+            try db.execute(sql: "UPDATE attachments SET last_read_page = 4, sync_state = 'dirty', updated_at = 3000 WHERE zotero_key = 'ATT00001'")
+        }
+        _ = try await PostgresMetadataSync.push(vaultRoot: vaultA, client: client)
+        _ = try await PostgresMetadataSync.pull(vaultRoot: vaultB, client: client)
+        let stateAfterLegacyPull = try storeB.database.read { db in
+            try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00001'")
+        }
+        #expect(stateAfterLegacyPull == "present")
+    }
 }

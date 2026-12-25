@@ -113,8 +113,8 @@ struct LibraryView: View {
                                     }
                                     Spacer()
                                     if let pdf = item.attachments.first(where: { $0.contentType.contains("pdf") }) {
-                                        Image(systemName: pdf.localState == "local" ? "doc.fill" : "icloud.and.arrow.down")
-                                            .foregroundStyle(pdf.localState == "local" ? .blue : .secondary)
+                                        Image(systemName: (pdf.localState == "present" || pdf.localState == "dirty") ? "doc.fill" : "icloud.and.arrow.down")
+                                            .foregroundStyle((pdf.localState == "present" || pdf.localState == "dirty") ? .blue : .secondary)
                                     }
                                 }
                                 .font(.caption)
