@@ -1032,6 +1032,300 @@ button.tag {
 }
 .library-gate .settings-primary { margin-top: 8px; }
 
+/* Shared GPU-composited progressive loading skeletons */
+@keyframes skeleton-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  background: var(--skeleton-base);
+  border-radius: var(--radius-2);
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--skeleton-sheen) 50%,
+    transparent 100%
+  );
+  animation: skeleton-shimmer var(--dur-ambient) var(--ease-linear) infinite;
+}
+
+.skeleton-line {
+  height: 12px;
+  width: 100%;
+}
+
+.skeleton-line-title {
+  height: 22px;
+  width: 55%;
+}
+
+.skeleton-line-sm {
+  height: 10px;
+  width: 100%;
+}
+
+.skeleton-pill {
+  height: 18px;
+  width: 52px;
+  border-radius: var(--radius-pill);
+}
+
+.skeleton-circle {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.skeleton-w-full { width: 100%; }
+.skeleton-w-90 { width: 90%; }
+.skeleton-w-80 { width: 80%; }
+.skeleton-w-70 { width: 70%; }
+.skeleton-w-55 { width: 55%; }
+.skeleton-w-40 { width: 40%; }
+.skeleton-w-25 { width: 25%; }
+
+/* Boot & standalone reader skeleton shells */
+.library-gate.library-gate-skeleton {
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
+  gap: 0;
+  text-align: left;
+  background: var(--window);
+  overflow: hidden;
+}
+
+.boot-skeleton-shell {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.boot-skeleton-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 44px 14px 16px;
+  background: var(--sidebar);
+  border-right: 0.5px solid var(--hairline);
+}
+
+.boot-skeleton-sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.boot-skeleton-nav-row {
+  height: 26px;
+  border-radius: var(--radius-2);
+}
+
+.boot-skeleton-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--reader);
+}
+
+.boot-skeleton-header {
+  flex: none;
+  height: var(--bar-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.boot-skeleton-search {
+  height: 28px;
+  width: min(320px, 50%);
+  border-radius: var(--radius-2);
+}
+
+.boot-skeleton-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.boot-skeleton-btn {
+  height: 26px;
+  width: 68px;
+  border-radius: var(--radius-2);
+}
+
+.boot-skeleton-rows {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reader-skeleton-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--reader);
+}
+
+.reader-skeleton-topbar {
+  flex: none;
+  height: var(--bar-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 0.5px solid var(--hairline);
+  background: var(--chrome);
+}
+
+.reader-skeleton-title {
+  height: 16px;
+  width: min(280px, 45%);
+}
+
+.reader-skeleton-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 24px 16px;
+  background: var(--window);
+  overflow: hidden;
+}
+
+.reader-skeleton-page {
+  width: min(640px, 100%);
+  height: min(820px, 100%);
+  padding: 36px 40px;
+  background: var(--paper-surface);
+  box-shadow: var(--shadow-page);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.reader-skeleton-gap {
+  height: 10px;
+  flex: none;
+}
+
+/* Command palette search skeleton */
+.palette-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.palette-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-3);
+}
+
+.palette-skeleton-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-2);
+  flex: none;
+}
+
+.palette-skeleton-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* TopicDesk search skeletons */
+.desk-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.desk-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-2);
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.desk-skeleton-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.desk-skeleton-row-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.desk-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.desk-skeleton-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: var(--radius-3);
+  background: var(--raised);
+  box-shadow: var(--shadow-card);
+}
+
+.desk-skeleton-card-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .pdf-view { min-height: 100%; height: 100%; }
 
 .pdf-tool-btn {
@@ -3265,6 +3559,12 @@ button.tag {
   }
 }
 @media (max-width: 720px) {
+  .boot-skeleton-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .boot-skeleton-sidebar {
+    display: none;
+  }
   .studio-topbar {
     display: flex;
     flex-wrap: wrap;
@@ -4383,6 +4683,14 @@ html[data-titlebar-overlay="true"] {
     border: 1px solid CanvasText;
     box-shadow: none;
   }
+
+  .skeleton {
+    border: 1px solid CanvasText;
+  }
+
+  .skeleton::after {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4441,8 +4749,13 @@ html[data-titlebar-overlay="true"] {
   .tag-popover[data-state],
   .sync-dot.syncing,
   .sync-now.spinning svg,
-  .spin {
+  .spin,
+  .skeleton::after {
     animation: none;
+  }
+
+  .skeleton::after {
+    opacity: 0;
   }
 
   ::view-transition-old(root),

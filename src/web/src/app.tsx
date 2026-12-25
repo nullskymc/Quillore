@@ -557,8 +557,44 @@ export function App() {
     shell = <Onboarding preview={preview} onDone={() => setGate("main")} />
   } else if (gate === "boot") {
     shell = (
-      <div className="library-gate">
-        <p className="reader-empty-title">{t("openingLibrary")}</p>
+      <div className="library-gate library-gate-skeleton" role="status" aria-live="polite">
+        <span className="sr-only">{t("openingLibrary")}</span>
+        <div className="boot-skeleton-shell" aria-hidden="true">
+          <div className="boot-skeleton-sidebar">
+            <div className="skeleton boot-skeleton-nav-row skeleton-w-80" />
+            <div className="skeleton boot-skeleton-nav-row skeleton-w-70" />
+            <div className="skeleton boot-skeleton-nav-row skeleton-w-90" />
+            <div className="boot-skeleton-sidebar-section">
+              <div className="skeleton skeleton-line-sm skeleton-w-40" />
+              <div className="skeleton boot-skeleton-nav-row skeleton-w-90" />
+              <div className="skeleton boot-skeleton-nav-row skeleton-w-70" />
+              <div className="skeleton boot-skeleton-nav-row skeleton-w-80" />
+            </div>
+          </div>
+          <div className="boot-skeleton-main">
+            <div className="boot-skeleton-header">
+              <div className="skeleton boot-skeleton-search" />
+              <div className="boot-skeleton-controls">
+                <div className="skeleton boot-skeleton-btn" />
+                <div className="skeleton boot-skeleton-btn" />
+              </div>
+            </div>
+            <div className="boot-skeleton-rows">
+              {[0, 1, 2, 3, 4, 5].map((idx) => (
+                <div key={idx} className="desk-skeleton-row">
+                  <span className="skeleton skeleton-circle" />
+                  <div className="desk-skeleton-row-main">
+                    <div className={idx % 2 === 0 ? "skeleton skeleton-line skeleton-w-70" : "skeleton skeleton-line skeleton-w-55"} />
+                    <div className={idx % 2 === 0 ? "skeleton skeleton-line-sm skeleton-w-40" : "skeleton skeleton-line-sm skeleton-w-25"} />
+                  </div>
+                  <div className="desk-skeleton-row-meta">
+                    <span className="skeleton skeleton-pill" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
     )
   } else if (startupInfo.standalone) {
@@ -577,8 +613,32 @@ export function App() {
           ) : ReaderMod ? (
             <ReaderMod standalone />
           ) : (
-            <div className="library-gate">
-              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            <div className="library-gate library-gate-skeleton" role="status" aria-live="polite">
+              <span className="sr-only">{t("loadingStatus")}</span>
+              <div className="reader-skeleton-shell" aria-hidden="true">
+                <div className="reader-skeleton-topbar">
+                  <div className="skeleton reader-skeleton-title" />
+                  <div className="boot-skeleton-controls">
+                    <div className="skeleton boot-skeleton-btn" />
+                    <div className="skeleton boot-skeleton-btn" />
+                  </div>
+                </div>
+                <div className="reader-skeleton-stage">
+                  <div className="reader-skeleton-page">
+                    <div className="skeleton skeleton-line-title skeleton-w-70" />
+                    <div className="skeleton skeleton-line-sm skeleton-w-40" />
+                    <div className="reader-skeleton-gap" />
+                    <div className="skeleton skeleton-line skeleton-w-full" />
+                    <div className="skeleton skeleton-line skeleton-w-90" />
+                    <div className="skeleton skeleton-line skeleton-w-full" />
+                    <div className="skeleton skeleton-line skeleton-w-80" />
+                    <div className="reader-skeleton-gap" />
+                    <div className="skeleton skeleton-line skeleton-w-full" />
+                    <div className="skeleton skeleton-line skeleton-w-90" />
+                    <div className="skeleton skeleton-line skeleton-w-70" />
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>

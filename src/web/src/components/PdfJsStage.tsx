@@ -158,6 +158,56 @@ function highlightTextLayerMatches(
 
 const EMPTY_ANNOTATIONS: readonly PdfAnnotation[] = Object.freeze([])
 
+export type CanvasLike = {
+  width: number
+  height: number
+  style: { width: string; height: string }
+  getContext: (type: "2d") => CanvasRenderingContext2D | null
+}
+
+export function releaseCanvasBuffer(canvas: { width: number; height: number } | null | undefined): void {
+  if (!canvas) return
+  canvas.width = 0
+  canvas.height = 0
+}
+
+export function computeCappedDpr(devicePixelRatio?: number): number {
+  const raw =
+    typeof devicePixelRatio === "number"
+      ? devicePixelRatio
+      : typeof window !== "undefined"
+        ? window.devicePixelRatio || 1
+        : 1
+  return Math.min(Math.max(1, raw), 3)
+}
+
+export function commitOffscreenCanvasToVisible(
+  visibleCanvas: CanvasLike,
+  offscreenCanvas: HTMLCanvasElement | CanvasLike,
+  viewportWidth: number,
+  viewportHeight: number,
+  pixelWidth: number,
+  pixelHeight: number,
+): boolean {
+  if (visibleCanvas.width !== pixelWidth) {
+    visibleCanvas.width = pixelWidth
+  }
+  if (visibleCanvas.height !== pixelHeight) {
+    visibleCanvas.height = pixelHeight
+  }
+  visibleCanvas.style.width = viewportWidth + "px"
+  visibleCanvas.style.height = viewportHeight + "px"
+  const visibleCtx = visibleCanvas.getContext("2d")
+  if (!visibleCtx) return false
+  if (typeof visibleCtx.clearRect === "function") {
+    visibleCtx.clearRect(0, 0, pixelWidth, pixelHeight)
+  }
+  if (typeof visibleCtx.drawImage === "function") {
+    visibleCtx.drawImage(offscreenCanvas as CanvasImageSource, 0, 0)
+  }
+  return true
+}
+
 export type PdfJsPageProps = {
   pdfjs: any
   doc: any
@@ -210,7 +260,11 @@ export const PdfJsPage = memo(function PdfJsPage({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
+  const hasRenderedRef = useRef(false)
+  const lastDocRef = useRef<unknown>(doc)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
+  const [rendered, setRendered] = useState(false)
+  const [swapping, setSwapping] = useState(false)
   const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
@@ -221,13 +275,23 @@ export const PdfJsPage = memo(function PdfJsPage({
 
   useEffect(() => {
     setTextLayerReady(false)
+    if (lastDocRef.current !== doc) {
+      lastDocRef.current = doc
+      hasRenderedRef.current = false
+      setRendered(false)
+      setSwapping(false)
+    }
     if (!shouldRender || !doc || !pdfjs) {
       setActiveViewport(null)
+      hasRenderedRef.current = false
+      setRendered(false)
+      setSwapping(false)
       return
     }
     let cancelled = false
     let renderTask: { cancel: () => void; promise: Promise<unknown> } | null = null
     let textLayerInstance: { cancel?: () => void; render: () => Promise<unknown> } | null = null
+    let offscreenCanvas: HTMLCanvasElement | null = null
 
     ;(async () => {
       try {
@@ -248,17 +312,26 @@ export const PdfJsPage = memo(function PdfJsPage({
         setActiveViewport(viewport)
         const canvas = canvasRef.current
         if (!canvas || cancelled) return
-        const ctx = canvas.getContext("2d")
-        if (!ctx) return
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 3)
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
         canvas.style.width = viewport.width + "px"
         canvas.style.height = viewport.height + "px"
 
+        const dpr = computeCappedDpr()
+        const pixelWidth = Math.max(1, Math.floor(viewport.width * dpr))
+        const pixelHeight = Math.max(1, Math.floor(viewport.height * dpr))
+
+        offscreenCanvas = document.createElement("canvas")
+        offscreenCanvas.width = pixelWidth
+        offscreenCanvas.height = pixelHeight
+        const offscreenCtx = offscreenCanvas.getContext("2d")
+        if (!offscreenCtx) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
         const renderParams: Record<string, unknown> = {
-          canvasContext: ctx,
+          canvasContext: offscreenCtx,
           viewport,
         }
         if (dpr !== 1) {
@@ -266,7 +339,30 @@ export const PdfJsPage = memo(function PdfJsPage({
         }
         renderTask = page.render(renderParams)
         await renderTask!.promise
-        if (cancelled) return
+        if (cancelled) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
+        const committed = commitOffscreenCanvasToVisible(
+          canvas,
+          offscreenCanvas,
+          viewport.width,
+          viewport.height,
+          pixelWidth,
+          pixelHeight,
+        )
+        releaseCanvasBuffer(offscreenCanvas)
+        offscreenCanvas = null
+        if (committed) {
+          if (hasRenderedRef.current) {
+            setSwapping(true)
+          } else {
+            hasRenderedRef.current = true
+            setRendered(true)
+          }
+        }
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -285,6 +381,8 @@ export const PdfJsPage = memo(function PdfJsPage({
           setTextLayerReady(true)
         }
       } catch (err: any) {
+        releaseCanvasBuffer(offscreenCanvas)
+        offscreenCanvas = null
         if (err?.name === "RenderingCancelledException") return
       }
     })()
@@ -296,6 +394,8 @@ export const PdfJsPage = memo(function PdfJsPage({
       } catch {
         // ignore cancellation errors
       }
+      releaseCanvasBuffer(offscreenCanvas)
+      offscreenCanvas = null
       try {
         textLayerInstance?.cancel?.()
       } catch {
@@ -455,7 +555,25 @@ export const PdfJsPage = memo(function PdfJsPage({
           onKeyUp={handleKeyUp}
           onKeyDown={handleKeyDown}
         >
-          <canvas ref={canvasRef} className="pdf-js-canvas" />
+          {!rendered ? (
+            <div className="pdf-js-page-skeleton" aria-hidden="true">
+              <div className="skeleton skeleton-line-title skeleton-w-55" />
+              <div className="skeleton skeleton-line skeleton-w-full" />
+              <div className="skeleton skeleton-line skeleton-w-90" />
+              <div className="skeleton skeleton-line skeleton-w-80" />
+              <div className="skeleton skeleton-line skeleton-w-70" />
+            </div>
+          ) : null}
+          <canvas
+            ref={canvasRef}
+            className={
+              "pdf-js-canvas" +
+              (rendered ? " is-rendered" : "") +
+              (swapping ? " is-swapping" : "")
+            }
+            style={{ width: viewportWidth + "px", height: viewportHeight + "px" }}
+            onAnimationEnd={() => setSwapping(false)}
+          />
           <div className="pdf-js-annotation-layer">
             {activeViewport
               ? annotations.flatMap((ann) =>
@@ -495,6 +613,8 @@ export const PdfJsPage = memo(function PdfJsPage({
         </div>
       ) : (
         <div className="pdf-js-page-placeholder" aria-hidden="true">
+          <div className="skeleton skeleton-line skeleton-w-55" />
+          <div className="skeleton skeleton-line skeleton-w-80" />
           <span>{pageNum}</span>
         </div>
       )}

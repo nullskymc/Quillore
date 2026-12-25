@@ -883,10 +883,42 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                     </button>
                   </div>
                 </div>
+              ) : filteredItems.length === 0 && searchBusy ? (
+                <div
+                  className={view === "cards" ? "desk-skeleton-grid" : "desk-skeleton-list"}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="sr-only">{t("searching")}</span>
+                  {view === "cards"
+                    ? [0, 1, 2, 3, 4, 5].map((idx) => (
+                        <div key={idx} className="desk-skeleton-card" aria-hidden="true">
+                          <div className={idx % 2 === 0 ? "skeleton skeleton-line skeleton-w-70" : "skeleton skeleton-line skeleton-w-80"} />
+                          <div className="skeleton skeleton-line-sm skeleton-w-90" />
+                          <div className="skeleton skeleton-line-sm skeleton-w-55" />
+                          <div className="desk-skeleton-card-footer">
+                            <span className="skeleton skeleton-pill" />
+                            <span className="skeleton skeleton-pill" />
+                          </div>
+                        </div>
+                      ))
+                    : [0, 1, 2, 3, 4, 5].map((idx) => (
+                        <div key={idx} className="desk-skeleton-row" aria-hidden="true">
+                          <span className="skeleton skeleton-circle" />
+                          <div className="desk-skeleton-row-main">
+                            <div className={idx % 2 === 0 ? "skeleton skeleton-line skeleton-w-70" : "skeleton skeleton-line skeleton-w-55"} />
+                            <div className={idx % 2 === 0 ? "skeleton skeleton-line-sm skeleton-w-40" : "skeleton skeleton-line-sm skeleton-w-25"} />
+                          </div>
+                          <div className="desk-skeleton-row-meta">
+                            <span className="skeleton skeleton-pill" />
+                          </div>
+                        </div>
+                      ))}
+                </div>
               ) : filteredItems.length === 0 ? (
                 <div className="desk-empty">
                   <p className="desk-empty-title">
-                    {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
+                    {usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
                   </p>
                   <p className="desk-empty-sub">
                     {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}

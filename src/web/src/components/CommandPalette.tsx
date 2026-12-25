@@ -378,7 +378,18 @@ export function CommandPalette() {
 
         <div className="palette-results scroll" ref={listRef}>
           {loading && entries.length === 0 ? (
-            <div className="palette-empty" role="status">{t("commandPaletteSearching")}</div>
+            <div className="palette-skeleton-list" role="status" aria-live="polite">
+              <span className="sr-only">{t("commandPaletteSearching")}</span>
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="palette-skeleton-row" aria-hidden="true">
+                  <span className="skeleton palette-skeleton-icon" />
+                  <span className="palette-skeleton-body">
+                    <span className={idx % 2 === 0 ? "skeleton skeleton-line skeleton-w-70" : "skeleton skeleton-line skeleton-w-55"} />
+                    <span className={idx % 2 === 0 ? "skeleton skeleton-line-sm skeleton-w-40" : "skeleton skeleton-line-sm skeleton-w-80"} />
+                  </span>
+                </div>
+              ))}
+            </div>
           ) : error ? (
             <ModalAlert className="palette-empty palette-error">{t("searchFailed", error)}</ModalAlert>
           ) : entries.length === 0 ? (
