@@ -13,7 +13,7 @@ if (typeof (globalThis as Record<string, unknown>).cancelAnimationFrame !== "fun
   ;(globalThis as Record<string, unknown>).cancelAnimationFrame = () => {}
 }
 
-const { computeAnchoredPosition } = await import("../src/components/anchored-position.ts")
+const { computeAnchoredPosition, isRectVisibleInContainer } = await import("../src/components/anchored-position.ts")
 const { AnchoredPopover } = await import("../src/components/AnchoredPopover.tsx")
 const { DisclosureButton } = await import("../src/components/AriaPrimitives.tsx")
 const { modalStack } = await import("../src/components/modal-focus.ts")
@@ -301,6 +301,14 @@ async function withMiniDom<T>(fn: (env: MiniEnv) => T | Promise<T>): Promise<T> 
     },
     removeEventListener(type: string, listener: (ev: unknown) => void) {
       winBubble.get(type)?.delete(listener)
+    },
+    dispatchEvent(type: string, ev: unknown = {}) {
+      const listeners = winBubble.get(type)
+      if (listeners) {
+        for (const fn of [...listeners]) {
+          fn(ev)
+        }
+      }
     },
   }
   miniWin.addEventListener("keydown", windowEscapeListener)
@@ -1015,3 +1023,108 @@ test("AnchoredPopover ignores Tab and Shift+Tab while a modal is active in modal
     }
   })
 })
+
+test("isRectVisibleInContainer detects overlap and out-of-bounds scroll states", () => {
+  const container = { left: 100, top: 80, right: 500, bottom: 480, width: 400, height: 400 }
+  assert.equal(isRectVisibleInContainer({ left: 120, top: 100, right: 140, bottom: 120, width: 20, height: 20 }, container), true)
+  // Partially intersecting top edge is still visible
+  assert.equal(isRectVisibleInContainer({ left: 120, top: 70, right: 140, bottom: 85, width: 20, height: 15 }, container), true)
+  // Completely scrolled above container
+  assert.equal(isRectVisibleInContainer({ left: 120, top: 40, right: 140, bottom: 80, width: 20, height: 40 }, container), false)
+  // Completely scrolled below container
+  assert.equal(isRectVisibleInContainer({ left: 120, top: 480, right: 140, bottom: 500, width: 20, height: 20 }, container), false)
+  // Completely scrolled past right edge
+  assert.equal(isRectVisibleInContainer({ left: 500, top: 100, right: 540, bottom: 120, width: 40, height: 20 }, container), false)
+  // Zero-sized container (e.g. unmeasured test DOM) does not hide
+  assert.equal(isRectVisibleInContainer({ left: 120, top: 100, right: 140, bottom: 120, width: 20, height: 20 }, { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }), true)
+})
+
+test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hides when null, and preserves focus when autoFocusOnOpen=false", async () => {
+  await withMiniDom(async (env) => {
+    const editorEl = new MiniElement("div")
+    env.root.appendChild(editorEl)
+    editorEl.focus()
+    assert.equal(env.doc.activeElement, editorEl)
+
+    let virtualRect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null = {
+      left: 240,
+      top: 180,
+      right: 242,
+      bottom: 200,
+      width: 2,
+      height: 20,
+    }
+    let open = true
+    let closeCount = 0
+
+    const renderPopover = () => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {
+              closeCount += 1
+              open = false
+            },
+            getAnchorRect: () => virtualRect,
+            side: "bottom",
+            align: "start",
+            offset: 6,
+            padding: 8,
+            className: "virtual-caret-popover",
+            role: "presentation",
+            autoFocusOnOpen: false,
+            restoreFocusOnClose: false,
+          },
+          h("button", { type: "button" }, "Heading 1"),
+        ),
+        env.root as unknown as Element,
+      )
+    }
+
+    renderPopover()
+    await flushEffects()
+
+    const popoverEl = env.body.children.find((el) => el.className === "virtual-caret-popover")
+    assert.ok(popoverEl)
+    // Positioned below the virtual caret rect (200 + 6 = 206)
+    assert.equal(popoverEl.style.left, "240px")
+    assert.equal(popoverEl.style.top, "206px")
+    assert.equal(popoverEl.getAttribute("data-side"), "bottom")
+    // Does not steal focus from the editor when autoFocusOnOpen is false
+    assert.equal(env.doc.activeElement, editorEl)
+    assert.equal(popoverEl.focusCount, 0)
+
+    // Scrolling moves virtual rect near bottom of viewport -> flips above caret
+    virtualRect = { left: 240, top: 745, right: 242, bottom: 765, width: 2, height: 20 }
+    ;(globalThis.window as unknown as { dispatchEvent: (t: string) => void }).dispatchEvent("scroll")
+    await flushEffects()
+    assert.equal(popoverEl.getAttribute("data-side"), "top")
+    assert.equal(popoverEl.style.top, "709px") // 745 - 6 - 30 (MiniElement default height=30)
+
+    // Scrolling anchor outside visible container returns null -> hides popover without pointer interception
+    virtualRect = null
+    ;(globalThis.window as unknown as { dispatchEvent: (t: string) => void }).dispatchEvent("scroll")
+    await flushEffects()
+    assert.equal(popoverEl.style.visibility, "hidden")
+    assert.equal(popoverEl.style.pointerEvents, "none")
+
+    // Scrolling back into view restores visibility and position
+    virtualRect = { left: 300, top: 120, right: 302, bottom: 140, width: 2, height: 20 }
+    ;(globalThis.window as unknown as { dispatchEvent: (t: string) => void }).dispatchEvent("scroll")
+    await flushEffects()
+    assert.equal(popoverEl.style.left, "300px")
+    assert.equal(popoverEl.style.top, "146px")
+    assert.notEqual(popoverEl.style.visibility, "hidden")
+
+    // Closing with restoreFocusOnClose=false does not call focus() again on editor
+    const focusBeforeClose = editorEl.focusCount
+    open = false
+    renderPopover()
+    await flushEffects()
+    assert.equal(editorEl.focusCount, focusBeforeClose)
+    assert.equal(closeCount, 0)
+  })
+})
+
