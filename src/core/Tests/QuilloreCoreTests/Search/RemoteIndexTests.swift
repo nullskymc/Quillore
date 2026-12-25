@@ -246,6 +246,149 @@ final class RemoteIndexTests: XCTestCase {
         XCTAssertEqual(model, ExplodingEmbedder().embedderID)
     }
 
+    func testMultipleLegacyAttachmentsBackfillInSingleWriteTransaction() async throws {
+        let fixture = try makeVault()
+        let blob = MemoryBlobStore()
+
+        for index in 1...2 {
+            let itemKey = "OLDL\(index)"
+            let attKey = "OLDLATT\(index)"
+            let sha = "legacy-local-sha-\(index)"
+            let file = fixture.root.appendingPathComponent("library/\(itemKey)/paper.pdf")
+            try writePDF(at: file, pages: [pageText("QUILLOREOLDLOCAL\(index)")])
+            try insertBareItem(
+                fixture,
+                item: itemKey,
+                attachment: attKey,
+                folder: "library/\(itemKey)",
+                sha256: sha,
+                localState: "present"
+            )
+            try fixture.store.database.write { database in
+                try insertChunk(database, item: itemKey, attachment: attKey, text: "kept local legacy \(index)", sha: sha)
+            }
+        }
+
+        var remoteSHAs: [String: String] = [:]
+        for index in 1...2 {
+            let itemKey = "OLDR\(index)"
+            let attKey = "OLDRATT\(index)"
+            let seeded = try seedRemotePDF(fixture, blob: blob, item: itemKey, attachment: attKey, token: "QUILLOREOLDREMOTE\(index)")
+            remoteSHAs[attKey] = seeded.sha256
+            try fixture.store.database.write { database in
+                try insertChunk(database, item: itemKey, attachment: attKey, text: "kept remote legacy \(index)", sha: seeded.sha256)
+            }
+        }
+
+        try fixture.store.database.write { database in
+            try database.execute(sql: "DROP TABLE attachment_index")
+            try database.execute(sql: "PRAGMA user_version = 0")
+        }
+
+        let recorder = RemoteIndexSQLRecorder()
+        let reopened = try LibraryStore(vaultRoot: fixture.root, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        recorder.reset()
+
+        let writeGenerationBefore = reopened.database.writeGeneration
+        let report = try await LibraryIndex(store: reopened).run(embedder: ExplodingEmbedder(), blobStore: blob)
+
+        XCTAssertEqual(report.indexedAttachments, 0)
+        XCTAssertEqual(report.localSkipped, 2)
+        XCTAssertEqual(report.remoteSkipped, 2)
+        XCTAssertEqual(report.skippedUnchanged, 4)
+        XCTAssertEqual(report.chunksWritten, 0)
+        XCTAssertTrue(blob.downloads.isEmpty)
+        XCTAssertTrue(blob.stats.isEmpty)
+        XCTAssertEqual(
+            reopened.database.writeGeneration,
+            writeGenerationBefore + 2,
+            "Expected exactly 2 write transactions (deleteOrphans + 1 batched backfill flush)"
+        )
+
+        let statements = recorder.snapshot()
+        let attachmentIndexInserts = statements.filter {
+            $0.localizedCaseInsensitiveContains("INSERT INTO attachment_index")
+        }
+        let beginImmediateStatements = statements.filter {
+            $0.localizedCaseInsensitiveContains("BEGIN IMMEDIATE")
+        }
+        XCTAssertEqual(attachmentIndexInserts.count, 4, "Expected 4 backfilled attachment_index rows, got: \(statements)")
+        XCTAssertEqual(beginImmediateStatements.count, 2, "Expected 2 write transactions (deleteOrphans + single backfill batch), got: \(statements)")
+
+        let expectedHashes: [String: String] = [
+            "OLDLATT1": "legacy-local-sha-1",
+            "OLDLATT2": "legacy-local-sha-2",
+            "OLDRATT1": try XCTUnwrap(remoteSHAs["OLDRATT1"]),
+            "OLDRATT2": try XCTUnwrap(remoteSHAs["OLDRATT2"]),
+        ]
+        for (attKey, expectedSHA) in expectedHashes {
+            let recorded = try reopened.database.read { database in
+                try Row.fetchOne(
+                    database,
+                    sql: "SELECT content_sha256, embedder_id FROM attachment_index WHERE attachment_key = ?",
+                    arguments: [attKey]
+                )
+            }
+            let sha: String = try XCTUnwrap(recorded?["content_sha256"])
+            let model: String = try XCTUnwrap(recorded?["embedder_id"])
+            XCTAssertEqual(sha, expectedSHA)
+            XCTAssertEqual(model, ExplodingEmbedder().embedderID)
+        }
+
+        let writeGenerationAfterFirst = reopened.database.writeGeneration
+        let second = try await LibraryIndex(store: reopened).run(embedder: ExplodingEmbedder(), blobStore: blob)
+        XCTAssertEqual(second.skippedUnchanged, 4)
+        XCTAssertEqual(
+            reopened.database.writeGeneration,
+            writeGenerationAfterFirst + 1,
+            "Expected second pass to skip backfill write transaction when pending buffer is empty"
+        )
+    }
+
+    func testLegacyAttachmentWithMultipleDistinctHashesReindexesInsteadOfBackfilling() async throws {
+        let fixture = try makeVault()
+        let file = fixture.root.appendingPathComponent("library/AMBIG/paper.pdf")
+        try writePDF(at: file, pages: [pageText("QUILLOREAMBIG")])
+        try insertBareItem(
+            fixture,
+            item: "AMBIG",
+            attachment: "AMBIGATT",
+            folder: "library/AMBIG",
+            sha256: "legacy-a",
+            localState: "present"
+        )
+        try fixture.store.database.write { database in
+            try insertChunk(database, item: "AMBIG", attachment: "AMBIGATT", text: "chunk one", sha: "legacy-a")
+            let blob = VectorMath.float32Data(VectorMath.l2Normalize([1, 0]))
+            try database.execute(
+                sql: """
+                INSERT INTO chunks (
+                    chunk_id, item_key, attachment_key, attachment_sha256,
+                    page_num, chunk_index, text_content, embedding
+                ) VALUES ('chunk-AMBIGATT-2', 'AMBIG', 'AMBIGATT', 'legacy-b', 1, 1, 'chunk two', ?)
+                """,
+                arguments: [blob]
+            )
+        }
+
+        let report = try await LibraryIndex(store: fixture.store).run(embedder: HashEmbedder())
+        XCTAssertEqual(report.indexedAttachments, 1)
+        XCTAssertEqual(report.skippedUnchanged, 0)
+        XCTAssertGreaterThan(report.chunksWritten, 0)
+        let recorded = try fixture.store.database.read { database in
+            try Row.fetchOne(
+                database,
+                sql: "SELECT content_sha256, embedder_id FROM attachment_index WHERE attachment_key = 'AMBIGATT'"
+            )
+        }
+        let sha: String = try XCTUnwrap(recorded?["content_sha256"])
+        let model: String = try XCTUnwrap(recorded?["embedder_id"])
+        XCTAssertEqual(sha, "legacy-a")
+        XCTAssertEqual(model, HashEmbedder().embedderID)
+    }
+
     func testRemoteDownloadsStayWithinTwo() async throws {
         let fixture = try makeVault()
         let blob = MemoryBlobStore()
@@ -760,3 +903,26 @@ private final class HangingBlobStore: BlobStore, @unchecked Sendable {
 }
 
 extension HangingBlobStore: ObjectSeeding {}
+
+private final class RemoteIndexSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.lock()
+        statements.append(sql)
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        statements.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return statements
+    }
+}
