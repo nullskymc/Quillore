@@ -501,18 +501,18 @@ public static class AttachmentFileSync
         if (total <= limit)
             return false;
 
-        var victims = rows
-            .Where(r => IsEvictionCandidate(r, db, activeBackend))
+        var ordered = rows
             .OrderBy(r => r.LastAccessedAt.HasValue ? 1 : 0)
             .ThenBy(r => r.LastAccessedAt ?? long.MinValue)
-            .ThenBy(r => r.Key, StringComparer.Ordinal)
-            .ToList();
+            .ThenBy(r => r.Key, StringComparer.Ordinal);
 
         bool mutated = false;
-        foreach (var victim in victims)
+        foreach (var victim in ordered)
         {
             if (total <= limit)
                 break;
+            if (!IsEvictionCandidate(victim, db, activeBackend))
+                continue;
 
             var localPath = db.ResolveSafePath(victim.RelPath);
             long size = File.Exists(localPath)

@@ -108,7 +108,17 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   )
   const pageInputRef = useRef<HTMLInputElement>(null)
   const studioBodyRef = useRef<HTMLDivElement>(null)
+  const companionDragCleanupRef = useRef<(() => void) | null>(null)
   const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
+  const showCompanionResizer = Boolean(item && companion && !isCompanionDrawer)
+
+  useEffect(() => () => companionDragCleanupRef.current?.(), [])
+
+  useEffect(() => {
+    if (!showCompanionResizer) {
+      companionDragCleanupRef.current?.()
+    }
+  }, [showCompanionResizer])
 
   useEffect(() => {
     const syncContainer = () => {
@@ -625,7 +635,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <NoPdfStudioStage item={item} />
           )}
         </div>
-        {item && companion && !isCompanionDrawer ? (
+        {showCompanionResizer ? (
           <PaneResizer
             className="companion-resizer"
             active={resizingCompanion}
@@ -658,6 +668,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               const body = studioBodyRef.current
               if (!body) return
               event.preventDefault()
+              companionDragCleanupRef.current?.()
               const target = event.currentTarget as HTMLElement
               target.setPointerCapture(event.pointerId)
               setResizingCompanion(true)
@@ -670,31 +681,38 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 const next = Math.min(maxAllowed, Math.max(COMPANION_WIDTH_MIN, rect.right - moveEvent.clientX))
                 setCompanionWidth(next)
               }
-              const onUp = () => {
+              const detach = () => {
                 setResizingCompanion(false)
                 window.removeEventListener("pointermove", onMove)
-                window.removeEventListener("pointerup", onUp)
-                window.removeEventListener("pointercancel", onUp)
+                window.removeEventListener("pointerup", detach)
+                window.removeEventListener("pointercancel", detach)
+                if (companionDragCleanupRef.current === detach) {
+                  companionDragCleanupRef.current = null
+                }
               }
+              companionDragCleanupRef.current = detach
               window.addEventListener("pointermove", onMove)
-              window.addEventListener("pointerup", onUp)
-              window.addEventListener("pointercancel", onUp)
+              window.addEventListener("pointerup", detach)
+              window.addEventListener("pointercancel", detach)
             }}
           />
         ) : null}
-        {item && isCompanionDrawer ? (
+        {item ? (
           <SlideOverDrawer
             open={companion}
+            asDrawer={isCompanionDrawer}
+            keepMounted
             onClose={() => setCompanionOpen(false)}
             backdropClassName="companion-drawer-backdrop"
             panelClassName="companion-pane is-drawer"
+            inlinePanelClassName="companion-pane"
             panelStyle={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
             ariaLabel={t("companionToggle")}
           >
             <PaneErrorBoundary
               key={item.key}
               paneName="CompanionPane"
-              onDismiss={() => setCompanionOpen(false)}
+              onDismiss={isCompanionDrawer ? () => setCompanionOpen(false) : undefined}
             >
               <CompanionPane
                 item={item}
@@ -702,31 +720,14 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 currentPage={pdfReady ? pdfState.currentPage : null}
                 width={isNarrowViewport ? null : effectiveCompanionWidth}
                 open={companion}
-                isDrawer
+                isDrawer={isCompanionDrawer}
+                keepMounted
                 onClose={() => setCompanionOpen(false)}
                 onJumpPage={jumpPage}
                 onFocusAnnotation={focusAnnotation}
               />
             </PaneErrorBoundary>
           </SlideOverDrawer>
-        ) : item ? (
-          <PaneErrorBoundary
-            key={item.key}
-            paneName="CompanionPane"
-            className="companion-pane"
-            style={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
-          >
-            <CompanionPane
-              item={item}
-              attachmentKey={activePdf?.key ?? null}
-              currentPage={pdfReady ? pdfState.currentPage : null}
-              width={isNarrowViewport ? null : effectiveCompanionWidth}
-              open={companion}
-              onClose={() => setCompanionOpen(false)}
-              onJumpPage={jumpPage}
-              onFocusAnnotation={focusAnnotation}
-            />
-          </PaneErrorBoundary>
         ) : null}
       </div>
     </main>

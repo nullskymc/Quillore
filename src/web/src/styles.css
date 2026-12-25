@@ -1974,6 +1974,13 @@ button.tag {
   background: var(--drawer-backdrop);
   animation: drawerBackdropIn var(--dur-basic) var(--ease-enter-snappy);
 }
+.drawer-inline-host {
+  display: contents;
+}
+.drawer-backdrop[hidden],
+.drawer-inline-host[hidden] {
+  display: none;
+}
 .desk-inspector.is-drawer {
   position: absolute;
   top: 0;
@@ -4014,6 +4021,12 @@ html[data-titlebar-overlay="true"] {
   .rt-Button,
   .desk-scope-btn {
     border: 1px solid ButtonText;
+  }
+
+  .bib-bound-dot {
+    background: Highlight;
+    border: 1px solid CanvasText;
+    box-shadow: none;
   }
 }
 

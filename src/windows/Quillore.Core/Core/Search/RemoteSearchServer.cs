@@ -41,8 +41,11 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
     private readonly RemoteSearchServerConfiguration _config;
     private readonly OnnxSearchService _searchService;
     private readonly bool _ownsSearchService;
+    private readonly bool _ownsDatabase;
+    private VaultDatabase? _database;
     private readonly object _lock = new();
     private readonly HashSet<TcpClient> _activeClients = new();
+    private readonly HashSet<Task> _activeClientTasks = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
@@ -50,8 +53,21 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
 
     public RemoteSearchServerConfiguration Configuration => _config;
     public int BoundPort { get; private set; }
+    internal VaultDatabase? ActiveDatabase
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _database;
+            }
+        }
+    }
 
-    public RemoteSearchServer(RemoteSearchServerConfiguration configuration, OnnxSearchService? searchService = null)
+    public RemoteSearchServer(
+        RemoteSearchServerConfiguration configuration,
+        OnnxSearchService? searchService = null,
+        VaultDatabase? database = null)
     {
         _config = configuration ?? throw new ArgumentNullException(nameof(configuration));
         if (searchService is not null)
@@ -64,6 +80,16 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             var idle = TimeSpan.FromSeconds(Math.Max(1, configuration.IdleTimeoutSeconds));
             _searchService = new OnnxSearchService(idle);
             _ownsSearchService = true;
+        }
+
+        if (database is not null)
+        {
+            _database = database;
+            _ownsDatabase = false;
+        }
+        else
+        {
+            _ownsDatabase = true;
         }
     }
 
@@ -105,6 +131,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         TcpListener? listener;
         CancellationTokenSource? cts;
         TcpClient[] clients;
+        Task[] activeClientTasks;
         Task? acceptLoop;
 
         lock (_lock)
@@ -117,6 +144,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             _cts = null;
             clients = _activeClients.ToArray();
             _activeClients.Clear();
+            activeClientTasks = _activeClientTasks.ToArray();
             acceptLoop = _acceptLoop;
             _acceptLoop = null;
         }
@@ -133,8 +161,24 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             try { await acceptLoop.ConfigureAwait(false); } catch { }
         }
 
+        if (activeClientTasks.Length > 0)
+        {
+            try { await Task.WhenAll(activeClientTasks).ConfigureAwait(false); } catch { }
+        }
+
         cts?.Dispose();
         await _searchService.UnloadAsync().ConfigureAwait(false);
+
+        VaultDatabase? ownedDatabase = null;
+        lock (_lock)
+        {
+            if (_ownsDatabase && _database is not null)
+            {
+                ownedDatabase = _database;
+                _database = null;
+            }
+        }
+        ownedDatabase?.Dispose();
     }
 
     public async ValueTask DisposeAsync()
@@ -178,6 +222,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                 continue;
             }
 
+            Task clientTask;
             lock (_lock)
             {
                 if (_stopped)
@@ -186,9 +231,23 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                     break;
                 }
                 _activeClients.Add(client);
+                clientTask = Task.Run(() => HandleClientAsync(client, ct));
+                _activeClientTasks.Add(clientTask);
             }
 
-            _ = Task.Run(() => HandleClientAsync(client, ct));
+            _ = clientTask.ContinueWith(
+                static (t, state) =>
+                {
+                    var self = (RemoteSearchServer)state!;
+                    lock (self._lock)
+                    {
+                        self._activeClientTasks.Remove(t);
+                    }
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -513,7 +572,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
 
         try
         {
-            using var db = new VaultDatabase(_config.VaultRoot);
+            var db = GetOrCreateDatabase();
             string? colKey = null;
             if (!string.IsNullOrWhiteSpace(collection))
             {
@@ -529,22 +588,26 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                 YearSpec: year);
 
             var response = await _searchService.QueryAsync(db, req, ct).ConfigureAwait(false);
+            var metadataByKey = LibraryCliService.LoadSearchHitMetadata(
+                db,
+                response.results.Select(r => r.itemKey).ToList());
             var hits = new List<object>(response.results.Count);
             foreach (var hit in response.results)
             {
-                var info = LibraryCliService.ShowItem(db, hit.itemKey);
+                metadataByKey.TryGetValue(hit.itemKey, out var info);
                 hits.Add(new
                 {
                     item_key = hit.itemKey,
-                    cite_key = info.cite_key,
-                    title = info.title,
-                    year = info.year,
+                    cite_key = info?.CiteKey,
+                    title = info?.Title ?? "",
+                    year = info?.Year,
                     score = hit.score,
                     dense_score = hit.denseScore,
                     lexical_score = hit.lexicalScore,
-                    folder_path = info.folder_path,
+                    folder_path = info?.FolderPath ?? db.VaultRoot,
                     page_num = hit.page,
                     text = hit.snippet,
+                    deep_link = LibraryCliService.MakeDeepLink(hit.itemKey, hit.page, hit.page.HasValue ? "read" : null),
                     passages = hit.passages.Select(p => new
                     {
                         page_num = p.page,
@@ -576,6 +639,23 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         catch (Exception ex)
         {
             return EncodeRpcError(rpcId, -32603, ex.Message);
+        }
+    }
+
+    private VaultDatabase GetOrCreateDatabase()
+    {
+        lock (_lock)
+        {
+            if (_stopped)
+            {
+                throw new ObjectDisposedException(nameof(RemoteSearchServer));
+            }
+            if (_database is not null)
+            {
+                return _database;
+            }
+            _database = new VaultDatabase(_config.VaultRoot, readOnly: true);
+            return _database;
         }
     }
 
