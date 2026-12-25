@@ -1316,6 +1316,9 @@ struct SettingsReply: Sendable {
             case .unknownBackend:
                 message = "无法识别附件存储"
                 category = "unexpected"
+            case .invalidLocalBlobPath(let reason):
+                message = "本地附件路径无效：\(reason)"
+                category = "invalidFormat"
             }
         } else if error is URLError {
             message = "无法连接网络"
