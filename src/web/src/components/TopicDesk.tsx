@@ -242,6 +242,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const inspectorVisible = isDrawerMode ? drawerOpen : inspectorOpen
   const isTrash = collectionKey === "trash"
   const scrollRef = useRef<HTMLDivElement>(null)
+  const scrollTopRafRef = useRef<number | null>(null)
+  const pendingScrollTopRef = useRef(0)
   const workspaceRef = useRef<HTMLDivElement>(null)
   const inspectorDragCleanupRef = useRef<(() => void) | null>(null)
   const searchSeqRef = useRef(0)
@@ -418,12 +420,28 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
     })
   }, [])
 
-  useEffect(() => () => inspectorDragCleanupRef.current?.(), [])
+  useEffect(
+    () => () => {
+      inspectorDragCleanupRef.current?.()
+      if (scrollTopRafRef.current !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(scrollTopRafRef.current)
+        } else if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollTopRafRef.current)
+        } else {
+          window.clearTimeout(scrollTopRafRef.current)
+        }
+        scrollTopRafRef.current = null
+      }
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     const el = scrollRef.current
-    if (el && browseScrollTop.value > 0) {
-      el.scrollTop = browseScrollTop.value
+    const savedScrollTop = browseScrollTop.peek()
+    if (el && savedScrollTop > 0) {
+      el.scrollTop = savedScrollTop
     }
   }, [])
 
@@ -869,7 +887,19 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             ref={scrollRef}
             className={hasBatchBar ? "desk-body scroll has-batch-bar" : "desk-body scroll"}
             onScroll={(event) => {
-              browseScrollTop.value = event.currentTarget.scrollTop
+              pendingScrollTopRef.current = event.currentTarget.scrollTop
+              if (scrollTopRafRef.current === null) {
+                const flushScrollTop = () => {
+                  scrollTopRafRef.current = null
+                  browseScrollTop.value = pendingScrollTopRef.current
+                }
+                scrollTopRafRef.current =
+                  typeof window.requestAnimationFrame === "function"
+                    ? window.requestAnimationFrame(flushScrollTop)
+                    : typeof requestAnimationFrame === "function"
+                      ? requestAnimationFrame(flushScrollTop)
+                      : window.setTimeout(flushScrollTop, 0)
+              }
             }}
           >
             <div className="desk-body-inner">
