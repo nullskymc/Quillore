@@ -442,6 +442,21 @@ export function computeRenderWindow(
 }
 
 /**
+ * Returns true when two sets of page numbers contain the exact same elements.
+ */
+export function arePageSetsEqual(
+  a: ReadonlySet<number>,
+  b: ReadonlySet<number>,
+): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  for (const page of b) {
+    if (!a.has(page)) return false
+  }
+  return true
+}
+
+/**
  * Picks the active 1-based page from IntersectionObserver ratios.
  * Highest ratio wins; ties break toward the lower page number.
  */
