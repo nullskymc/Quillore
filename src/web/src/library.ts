@@ -2,7 +2,7 @@ import { computed, signal } from "@preact/signals"
 import { intlLocale, t, type MessageKey } from "./i18n"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import type { Attachment, Collection, ItemKind, LibraryItem } from "./types"
-import { abbreviateVenue as abbreviateVenueBase, splitPaperTitle, visibleCardTags } from "./venue-tags"
+import { abbreviateVenue as abbreviateVenueBase, splitPaperTitle, visibleCardTags, type TitleParts } from "./venue-tags"
 
 export { splitPaperTitle, visibleCardTags }
 
@@ -244,12 +244,70 @@ function descendantKeys(key: string): Set<string> {
   return descendantKeysFromMap(childrenByParent.value, key)
 }
 
+const collatorCache = new Map<string, Intl.Collator>()
+
+export function getCollator(locale?: string, sensitivity?: "base"): Intl.Collator {
+  const cacheKey = `${locale ?? ""}\u0000${sensitivity ?? ""}`
+  let collator = collatorCache.get(cacheKey)
+  if (!collator) {
+    collator = sensitivity ? new Intl.Collator(locale, { sensitivity }) : new Intl.Collator(locale)
+    collatorCache.set(cacheKey, collator)
+  }
+  return collator
+}
+
+type ItemSearchIndex = {
+  titleParts: TitleParts
+  deskText?: string
+  paletteHaystack?: string
+}
+
+const itemSearchIndexCache = new WeakMap<LibraryItem, ItemSearchIndex>()
+
+function getItemSearchIndex(item: LibraryItem): ItemSearchIndex {
+  let entry = itemSearchIndexCache.get(item)
+  if (!entry) {
+    entry = { titleParts: splitPaperTitle(item.title) }
+    itemSearchIndexCache.set(item, entry)
+  }
+  return entry
+}
+
+export function matchesDeskFilter(item: LibraryItem, normalizedNeedle: string): boolean {
+  if (!normalizedNeedle) return true
+  const entry = getItemSearchIndex(item)
+  if (entry.deskText === undefined) {
+    entry.deskText = [
+      entry.titleParts.shortName ?? "",
+      item.title,
+      ...item.authors,
+      item.venue,
+      ...item.tags,
+      item.abstract,
+    ]
+      .join("\u0000")
+      .toLowerCase()
+  }
+  return entry.deskText.includes(normalizedNeedle)
+}
+
+const itemsByKey = computed<Map<string, LibraryItem>>(() => {
+  const map = new Map<string, LibraryItem>()
+  for (const item of itemsSignal.value) {
+    if (!map.has(item.key)) {
+      map.set(item.key, item)
+    }
+  }
+  return map
+})
+
 function scope(collectionKey: string): LibraryItem[] {
   const allItems = itemsSignal.value
   if (collectionKey === "trash") {
+    const keyCollator = getCollator()
     return allItems
       .filter((item) => item.trashedAt != null)
-      .sort((left, right) => (right.trashedAt ?? 0) - (left.trashedAt ?? 0) || left.key.localeCompare(right.key))
+      .sort((left, right) => (right.trashedAt ?? 0) - (left.trashedAt ?? 0) || keyCollator.compare(left.key, right.key))
   }
   const activeItems = allItems.filter((item) => item.trashedAt == null)
   if (collectionKey === "all") return activeItems
@@ -257,12 +315,13 @@ function scope(collectionKey: string): LibraryItem[] {
     return activeItems.filter((item) => item.starred === true)
   }
   if (collectionKey === "recent") {
+    const keyCollator = getCollator()
     return activeItems
       .filter((item) => item.recent || item.attachments.some((att) => (att.lastReadPage ?? 0) > 0))
       .sort(
         (left, right) =>
           (right.lastOpenedAt ?? right.updatedAt ?? 0) - (left.lastOpenedAt ?? left.updatedAt ?? 0) ||
-          left.key.localeCompare(right.key),
+          keyCollator.compare(left.key, right.key),
       )
   }
   if (collectionKey === "unfiled") return activeItems.filter((item) => item.collectionKeys.length === 0)
@@ -285,10 +344,10 @@ export function tagsInScope(collectionKey: string): ScopedTag[] {
       counts.set(tag, (counts.get(tag) ?? 0) + 1)
     }
   }
-  const loc = intlLocale()
+  const locCollator = getCollator(intlLocale())
   return [...counts.entries()]
     .map(([tag, count]) => ({ tag, count }))
-    .sort((left, right) => right.count - left.count || left.tag.localeCompare(right.tag, loc))
+    .sort((left, right) => right.count - left.count || locCollator.compare(left.tag, right.tag))
 }
 
 function addedTimestamp(item: LibraryItem, collectionKey: string): number {
@@ -300,42 +359,110 @@ function addedTimestamp(item: LibraryItem, collectionKey: string): number {
 
 export function sortLibraryItems(items: LibraryItem[], sortBy: SortBy, sortDir: SortDir, collectionKey: string): LibraryItem[] {
   const factor = sortDir === "asc" ? 1 : -1
-  const loc = intlLocale()
-  return [...items].sort((left, right) => {
-    if (sortBy === "added") {
+  if (sortBy === "added") {
+    const keyCollator = getCollator()
+    return [...items].sort((left, right) => {
       const leftTs = addedTimestamp(left, collectionKey)
       const rightTs = addedTimestamp(right, collectionKey)
       if (leftTs !== rightTs) return (leftTs - rightTs) * factor
       if (left.year !== right.year) return (left.year - right.year) * factor
-      return left.key.localeCompare(right.key) * factor
-    }
-    if (sortBy === "year") {
+      return keyCollator.compare(left.key, right.key) * factor
+    })
+  }
+  const loc = intlLocale()
+  if (sortBy === "year") {
+    const locCollator = getCollator(loc)
+    return [...items].sort((left, right) => {
       const leftMissing = left.year <= 0
       const rightMissing = right.year <= 0
       if (leftMissing !== rightMissing) return leftMissing ? 1 : -1
       if (left.year !== right.year) return (left.year - right.year) * factor
-      return left.title.localeCompare(right.title, loc)
-    }
-    if (sortBy === "title") {
-      const cmp = left.title.localeCompare(right.title, loc, { sensitivity: "base" })
+      return locCollator.compare(left.title, right.title)
+    })
+  }
+  if (sortBy === "title") {
+    const baseCollator = getCollator(loc, "base")
+    const keyCollator = getCollator()
+    return [...items].sort((left, right) => {
+      const cmp = baseCollator.compare(left.title, right.title)
       if (cmp !== 0) return cmp * factor
-      return left.key.localeCompare(right.key)
-    }
+      return keyCollator.compare(left.key, right.key)
+    })
+  }
+  const baseCollator = getCollator(loc, "base")
+  const locCollator = getCollator(loc)
+  return [...items].sort((left, right) => {
     const leftAuthor = left.authors[0] ?? ""
     const rightAuthor = right.authors[0] ?? ""
     if (!leftAuthor && rightAuthor) return 1
     if (leftAuthor && !rightAuthor) return -1
-    const cmp = leftAuthor.localeCompare(rightAuthor, loc, { sensitivity: "base" })
+    const cmp = baseCollator.compare(leftAuthor, rightAuthor)
     if (cmp !== 0) return cmp * factor
-    return (left.year - right.year) * -1 || left.title.localeCompare(right.title, loc)
+    return (left.year - right.year) * -1 || locCollator.compare(left.title, right.title)
   })
 }
 
-export function itemsFor(collectionKey: string, rawQuery: string): LibraryItem[] {
-  const scoped = scope(collectionKey)
+export type ItemsForOptions = {
+  limit?: number
+  predicate?: (item: LibraryItem) => boolean
+}
+
+export function itemsFor(collectionKey: string, rawQuery: string, options?: ItemsForOptions): LibraryItem[] {
+  const limit = options?.limit
+  const predicate = options?.predicate
+  if (limit !== undefined && limit <= 0) return []
+
   const query = rawQuery.trim().toLowerCase()
-  if (!query) return scoped
-  return scoped.filter((item) => haystack(item).includes(query))
+  const hasLimit = limit !== undefined && Number.isFinite(limit)
+
+  if (collectionKey === "trash" || collectionKey === "recent") {
+    const scoped = scope(collectionKey)
+    if (!query && !predicate && !hasLimit) return scoped
+    const result: LibraryItem[] = []
+    for (const item of scoped) {
+      if (predicate && !predicate(item)) continue
+      if (query && !haystack(item).includes(query)) continue
+      result.push(item)
+      if (hasLimit && result.length >= limit) break
+    }
+    return result
+  }
+
+  if (!query && !predicate && !hasLimit) {
+    return scope(collectionKey)
+  }
+
+  const allItems = itemsSignal.value
+  const recursive = includeSubcollections.value
+  const allowedKeys =
+    collectionKey === "all" ||
+    collectionKey === "starred" ||
+    collectionKey === "unfiled" ||
+    !recursive
+      ? null
+      : descendantKeys(collectionKey)
+
+  const result: LibraryItem[] = []
+  for (let i = 0; i < allItems.length; i += 1) {
+    const item = allItems[i]
+    if (item.trashedAt != null) continue
+    if (collectionKey === "starred") {
+      if (item.starred !== true) continue
+    } else if (collectionKey === "unfiled") {
+      if (item.collectionKeys.length !== 0) continue
+    } else if (collectionKey !== "all") {
+      if (allowedKeys) {
+        if (!item.collectionKeys.some((key) => allowedKeys.has(key))) continue
+      } else if (!item.collectionKeys.includes(collectionKey)) {
+        continue
+      }
+    }
+    if (predicate && !predicate(item)) continue
+    if (query && !haystack(item).includes(query)) continue
+    result.push(item)
+    if (hasLimit && result.length >= limit) break
+  }
+  return result
 }
 
 export function collectionCount(key: string): number {
@@ -343,23 +470,26 @@ export function collectionCount(key: string): number {
 }
 
 export function findItem(key: string): LibraryItem | null {
-  return itemsSignal.value.find((item) => item.key === key) ?? null
+  return itemsByKey.value.get(key) ?? null
 }
 
 function haystack(item: LibraryItem): string {
-  const parts = splitPaperTitle(item.title)
-  return [
-    parts.shortName ?? "",
-    item.title,
-    item.authors.join(" "),
-    item.venue,
-    item.tags.join(" "),
-    String(item.year),
-    ...item.attachments.map((attachment) => `${attachment.title} ${attachment.filename ?? ""}`),
-    ...item.notes.map((note) => `${note.title} ${note.preview ?? note.markdown ?? ""}`),
-  ]
-    .join("\n")
-    .toLowerCase()
+  const entry = getItemSearchIndex(item)
+  if (entry.paletteHaystack === undefined) {
+    entry.paletteHaystack = [
+      entry.titleParts.shortName ?? "",
+      item.title,
+      item.authors.join(" "),
+      item.venue,
+      item.tags.join(" "),
+      String(item.year),
+      ...item.attachments.map((attachment) => `${attachment.title} ${attachment.filename ?? ""}`),
+      ...item.notes.map((note) => `${note.title} ${note.preview ?? note.markdown ?? ""}`),
+    ]
+      .join("\n")
+      .toLowerCase()
+  }
+  return entry.paletteHaystack
 }
 
 type AttachmentKind = "pdf" | "snapshot" | "epub" | "link" | "file"
