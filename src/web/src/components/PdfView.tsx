@@ -352,12 +352,6 @@ export function PdfView({
   }, [])
 
   useEffect(() => {
-    if (!notice) return
-    const timer = window.setTimeout(() => setNotice(""), 3200)
-    return () => window.clearTimeout(timer)
-  }, [notice])
-
-  useEffect(() => {
     if (!attachment) return
     void loadAnnotations(attachment.key)
     if (nativePdfActive && phase === "ready") {
@@ -732,7 +726,31 @@ export function PdfView({
 
   return (
     <div className="pdf-view">
-      {notice ? <div className="pdf-inline-notice" role="alert">{notice}</div> : null}
+      {notice ? (
+        <div
+          className="pdf-inline-notice"
+          role="alert"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault()
+              event.stopPropagation()
+              setNotice("")
+            }
+          }}
+        >
+          <span className="pdf-inline-notice-text">{notice}</span>
+          <AccessibleIconButton
+            size="1"
+            variant="ghost"
+            color="gray"
+            className="pdf-inline-notice-close"
+            label={t("close")}
+            onClick={() => setNotice("")}
+          >
+            <CloseIcon size={12} />
+          </AccessibleIconButton>
+        </div>
+      ) : null}
       {findOpen ? (
         <div className="pdf-find-bar" role="search">
           <TextField.Root
