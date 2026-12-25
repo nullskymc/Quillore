@@ -153,6 +153,21 @@
   color: var(--text-3);
 }
 
+.att-list .att-row-more {
+  flex-shrink: 0;
+  color: var(--text-3);
+  opacity: 0.65;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.att-list .att-row:hover .att-row-more,
+.att-list .att-row:focus-within .att-row-more,
+.att-list .att-row-more:focus-visible,
+.att-list .att-row-more[aria-expanded="true"] {
+  opacity: 1;
+  color: var(--text);
+}
+
 .att-list .att-row-del {
   flex-shrink: 0;
   margin-right: 4px;

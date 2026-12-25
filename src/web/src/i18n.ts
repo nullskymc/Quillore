@@ -966,6 +966,10 @@ const zh = {
   groupExpandedAnnouncement: "已展开分组「{0}」，包含 {1} 篇文献",
   selectionCountAnnouncement: "已选择 {0} 篇文献",
   selectionClearedAnnouncement: "已取消所有选择",
+  collectionActionsAria: "「{0}」的更多操作",
+  tagActionsAria: "标签「{0}」的更多操作",
+  attachmentActionsAria: "附件「{0}」的更多操作",
+  paperActionsAria: "「{0}」的更多操作",
 } as const
 
 type MessageValue = string | (() => string)
@@ -1854,6 +1858,10 @@ const en: Record<MessageKey, MessageValue> = {
   groupExpandedAnnouncement: "Expanded group {0}, {1} papers",
   selectionCountAnnouncement: "{0} selected",
   selectionClearedAnnouncement: "Selection cleared",
+  collectionActionsAria: "More actions for {0}",
+  tagActionsAria: "More actions for tag {0}",
+  attachmentActionsAria: "More actions for {0}",
+  paperActionsAria: "More actions for {0}",
 }
 
 export function t(key: MessageKey, ...args: (string | number)[]): string {

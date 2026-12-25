@@ -266,6 +266,96 @@ export function openContextMenu(
   openContextMenuAt(event.clientX, event.clientY, items, options)
 }
 
+export function toContextMenuId(prefix: string, rawKey: string): string {
+  const safe = Array.from(rawKey)
+    .map((ch) => (/^[a-zA-Z0-9_-]$/.test(ch) ? ch : `_${ch.codePointAt(0)?.toString(16) ?? "x"}_`))
+    .join("")
+  return `${prefix}-${safe || "item"}`
+}
+
+export function isContextMenuKeyEvent(event: KeyboardEvent): boolean {
+  if (event.isComposing) return false
+  if (event.key === "ContextMenu") return true
+  return (
+    (event.key === "F10" || event.key === "f10") &&
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  )
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false
+  const el = target as { tagName?: string; isContentEditable?: boolean }
+  const tag = el.tagName?.toUpperCase()
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true
+  return Boolean(el.isContentEditable)
+}
+
+export function getElementMenuAnchor(element: HTMLElement | null): { x: number; y: number } {
+  if (!element || typeof element.getBoundingClientRect !== "function") {
+    return { x: 8, y: 8 }
+  }
+  const rect = element.getBoundingClientRect()
+  return { x: rect.left, y: rect.bottom + 4 }
+}
+
+export function openContextMenuForElement(
+  element: HTMLElement,
+  items: ContextMenuItem[],
+  options?: OpenContextMenuOptions,
+): void {
+  const { x, y } = getElementMenuAnchor(element)
+  openContextMenuAt(x, y, items, {
+    ...options,
+    triggerElement: options?.triggerElement ?? element,
+  })
+}
+
+function resolveKeyboardTriggerElement(
+  event: KeyboardEvent,
+  explicitTrigger?: HTMLElement | null,
+): HTMLElement | null {
+  if (explicitTrigger) return explicitTrigger
+  const currentTarget = event.currentTarget as (HTMLElement & { contains?: (node: unknown) => boolean }) | null
+  const active =
+    typeof document !== "undefined"
+      ? (document.activeElement as (HTMLElement & { getBoundingClientRect?: () => DOMRect }) | null)
+      : null
+  if (
+    active &&
+    typeof active.focus === "function" &&
+    typeof active.getBoundingClientRect === "function" &&
+    (!currentTarget || typeof currentTarget.contains !== "function" || currentTarget.contains(active))
+  ) {
+    return active
+  }
+  const target = event.target as (HTMLElement & { getBoundingClientRect?: () => DOMRect }) | null
+  if (target && typeof target.focus === "function" && typeof target.getBoundingClientRect === "function") {
+    return target
+  }
+  return currentTarget
+}
+
+export function handleContextMenuKeyDown(
+  event: KeyboardEvent,
+  getItems: () => ContextMenuItem[],
+  options?: OpenContextMenuOptions,
+): boolean {
+  if (!isContextMenuKeyEvent(event)) return false
+  if (isEditableElement(event.target)) return false
+  event.preventDefault()
+  event.stopPropagation()
+  const triggerElement = resolveKeyboardTriggerElement(event, options?.triggerElement)
+  const { x, y } = getElementMenuAnchor(triggerElement)
+  openContextMenuAt(x, y, getItems(), {
+    ...options,
+    triggerElement,
+  })
+  return true
+}
+
 export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
   bridgeMenuSeq += 1
   const prev = menuState.value
