@@ -17,6 +17,7 @@ import {
   type ModalHandle,
 } from "./modal-focus"
 import { restorePopoverFocus } from "./popover-focus"
+import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 
 export interface AnchoredPopoverProps {
   open: boolean
@@ -156,6 +157,8 @@ export function AnchoredPopover({
   const recordedTriggerRef = useRef<HTMLElement | null>(null)
   const overlayHandleRef = useRef<ModalHandle | null>(null)
 
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open)
+
   const position = useAnchoredPosition({
     open,
     anchorRef,
@@ -166,6 +169,8 @@ export function AnchoredPopover({
     offset,
     padding,
   })
+  const closingPosition = usePresenceSnapshot(position, mounted)
+  const activePosition = open ? position : closingPosition
 
   useLayoutEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -184,6 +189,7 @@ export function AnchoredPopover({
         restorePopoverFocus({
           trigger: triggerRef?.current ?? anchorRef?.current,
           fallback: recordedTriggerRef.current,
+          closingSurface: popoverRef.current,
           modalStack,
         })
       }
@@ -333,16 +339,16 @@ export function AnchoredPopover({
     }
   }, [open, anchorRef, triggerRef])
 
-  if (!open) return null
+  if (!mounted) return null
 
   const zIndex = modalStack.getTopBlockingKind() === "modal" ? "var(--z-modal-popover)" : "var(--z-popover)"
 
-  const style: JSX.CSSProperties = position
+  const style: JSX.CSSProperties = activePosition
     ? {
         position: "fixed",
         zIndex,
-        left: `${position.left}px`,
-        top: `${position.top}px`,
+        left: `${activePosition.left}px`,
+        top: `${activePosition.top}px`,
       }
     : {
         position: "fixed",
@@ -361,9 +367,12 @@ export function AnchoredPopover({
       role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
+      aria-hidden={state === "closing" ? "true" : undefined}
       tabIndex={-1}
-      data-side={position?.side ?? side}
+      data-side={activePosition?.side ?? side}
+      data-state={state}
       style={style}
+      onAnimationEnd={onAnimationEnd}
     >
       {children}
     </div>

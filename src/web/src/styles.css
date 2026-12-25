@@ -404,6 +404,13 @@ button.disclosure:hover { color: var(--text); }
   backdrop-filter: blur(24px) saturate(1.5);
   box-shadow: var(--shadow-popover);
 }
+.tag-popover[data-state="open"] {
+  animation: popoverIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+.tag-popover[data-state="closing"] {
+  pointer-events: none;
+  animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
 .tag-popover .tag-search {
   margin-top: 0;
 }
@@ -1109,12 +1116,26 @@ button.tag {
   animation: paletteFadeIn var(--dur-fast) var(--ease-enter-snappy) both;
 }
 
+.palette-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: paletteFadeOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
 @keyframes paletteFadeIn {
   from {
     opacity: 0;
   }
   to {
     opacity: 1;
+  }
+}
+
+@keyframes paletteFadeOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
   }
 }
 
@@ -1133,6 +1154,11 @@ button.tag {
   animation: palettePopIn var(--dur-basic) var(--ease-enter-snappy) both;
 }
 
+.palette-sheet[data-state="closing"] {
+  pointer-events: none;
+  animation: palettePopOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
 @media (prefers-color-scheme: dark) {
   .palette-sheet {
     background: color-mix(in srgb, var(--raised) 95%, transparent);
@@ -1147,6 +1173,17 @@ button.tag {
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes palettePopOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
   }
 }
 
@@ -2024,6 +2061,14 @@ button.tag {
     transform: translateX(0);
   }
 }
+@keyframes drawerSlideOut {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
 @keyframes sidebarDrawerSlideIn {
   from {
     transform: translateX(-100%);
@@ -2040,12 +2085,24 @@ button.tag {
     opacity: 1;
   }
 }
+@keyframes drawerBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
 .drawer-backdrop {
   position: fixed;
   inset: 0;
   z-index: var(--z-overlay);
   background: var(--drawer-backdrop);
-  animation: drawerBackdropIn var(--dur-basic) var(--ease-enter-snappy);
+  animation: drawerBackdropIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+.drawer-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: drawerBackdropOut var(--dur-basic) var(--ease-exit-snappy) both;
 }
 .drawer-inline-host {
   display: contents;
@@ -2091,7 +2148,11 @@ button.tag {
   min-width: 0;
   max-width: 100%;
   box-shadow: var(--shadow-drawer);
-  animation: drawerSlideIn var(--dur-moderate) var(--ease-enter-snappy);
+  animation: drawerSlideIn var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+.desk-inspector.is-drawer[data-state="closing"] {
+  pointer-events: none;
+  animation: drawerSlideOut var(--dur-basic) var(--ease-exit-snappy) both;
 }
 @media (max-width: 1060px) {
   .desk-inspector-resizer {
@@ -2830,6 +2891,26 @@ button.tag {
 }
 
 /* Batch Action Bar */
+@keyframes batchBarIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+@keyframes batchBarOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.98);
+  }
+}
 .batch-bar {
   position: absolute;
   left: 50%;
@@ -2850,6 +2931,13 @@ button.tag {
   -webkit-backdrop-filter: blur(22px) saturate(1.5);
   backdrop-filter: blur(22px) saturate(1.5);
   box-shadow: var(--shadow-popover);
+}
+.batch-bar[data-state="open"] {
+  animation: batchBarIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+.batch-bar[data-state="closing"] {
+  pointer-events: none;
+  animation: batchBarOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .batch-count {
   font-size: 12.5px;
@@ -3124,7 +3212,11 @@ button.tag {
   min-width: min(320px, 100%);
   max-width: 68%;
   box-shadow: var(--shadow-drawer);
-  animation: drawerSlideIn var(--dur-moderate) var(--ease-enter-snappy);
+  animation: drawerSlideIn var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+.companion-pane.is-drawer[data-state="closing"] {
+  pointer-events: none;
+  animation: drawerSlideOut var(--dur-basic) var(--ease-exit-snappy) both;
 }
 .companion-tabs {
   flex: none;
@@ -3595,6 +3687,26 @@ a.wiki-link:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+@keyframes popoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes popoverOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
 .ingest-drawer {
   width: min(340px, calc(100vw - 24px));
   max-height: 280px;
@@ -3604,6 +3716,13 @@ a.wiki-link:hover {
   background: var(--raised-strong);
   box-shadow: var(--shadow-popover);
   overflow: hidden;
+}
+.ingest-drawer[data-state="open"] {
+  animation: popoverIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+.ingest-drawer[data-state="closing"] {
+  pointer-events: none;
+  animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .ingest-drawer-head {
   display: flex;
@@ -4280,8 +4399,11 @@ html[data-titlebar-overlay="true"] {
   .paper-row-open-btn::after,
   .minimal-card::after,
   .desk-inspector.is-drawer,
+  .desk-inspector.is-drawer[data-state],
   .companion-pane.is-drawer,
-  .drawer-backdrop {
+  .companion-pane.is-drawer[data-state],
+  .drawer-backdrop,
+  .drawer-backdrop[data-state] {
     transition: none;
     animation: none;
   }
@@ -4311,7 +4433,12 @@ html[data-titlebar-overlay="true"] {
 
   .ob-card,
   .palette-backdrop,
+  .palette-backdrop[data-state],
   .palette-sheet,
+  .palette-sheet[data-state],
+  .batch-bar[data-state],
+  .ingest-drawer[data-state],
+  .tag-popover[data-state],
   .sync-dot.syncing,
   .sync-now.spinning svg,
   .spin {

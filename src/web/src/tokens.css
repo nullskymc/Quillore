@@ -89,6 +89,7 @@
 
   /* Motion */
   --ease-enter-snappy: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-exit-snappy: cubic-bezier(0.65, 0, 0.4, 1);
   --ease-move: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-spring-snappy: linear(0, 0.086, 0.289, 0.525, 0.729, 0.878, 0.969, 1.012, 1.023, 1.018, 1.008, 1.001, 0.998, 0.998, 0.999, 1, 1);
   --ease-linear: linear;

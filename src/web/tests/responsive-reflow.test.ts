@@ -182,7 +182,7 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.match(slideOverDrawerTsx, /aria-modal=\{asDrawer\s*\?\s*"true"\s*:\s*undefined\}/)
   assert.match(slideOverDrawerTsx, /tabIndex=\{asDrawer\s*\?\s*-1\s*:\s*undefined\}/)
   assert.match(slideOverDrawerTsx, /"drawer-inline-host"/)
-  assert.match(slideOverDrawerTsx, /hidden=\{!open\}/)
+  assert.match(slideOverDrawerTsx, /hidden=\{!(?:open|isVisible)\}|hidden=\{hidden\}/)
 
   const inlineHost = extractBlock(stylesCss, ".drawer-inline-host {")
   assert.match(inlineHost, /display:\s*contents/)

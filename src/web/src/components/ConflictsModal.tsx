@@ -68,8 +68,6 @@ export function ConflictsModal() {
     if (active) setMergedDraft(active.localContent)
   }, [active?.id])
 
-  if (!open) return null
-
   async function resolve(strategy: "keepLocal" | "keepRemote" | "merged") {
     if (!active || busy || !bridgeAvailable()) return
     setBusy(true)

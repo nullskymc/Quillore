@@ -1,6 +1,7 @@
 import type { ComponentChildren, JSX, RefObject } from "preact"
 import { useLayoutEffect, useRef } from "preact/hooks"
 import { modalStack, type ModalElementLike, type ModalHandle, type OverlayKind } from "./modal-focus"
+import { useAnimatedPresence, type PresenceState } from "./useAnimatedPresence"
 
 export interface UseModalFocusOptions {
   open: boolean
@@ -75,7 +76,13 @@ export interface ModalDialogProps {
   children: ComponentChildren
 }
 
+interface ModalDialogSurfaceProps extends ModalDialogProps {
+  presenceState: PresenceState
+  onAnimationEnd: (event: AnimationEvent) => void
+}
+
 function ModalDialogSurface({
+  open,
   onClose,
   dismissDisabled = false,
   backdropClassName,
@@ -87,14 +94,16 @@ function ModalDialogSurface({
   initialFocusRef,
   dialogRef,
   onDialogKeyDown,
+  presenceState,
+  onAnimationEnd,
   children,
-}: Omit<ModalDialogProps, "open">): JSX.Element {
+}: ModalDialogSurfaceProps): JSX.Element {
   const backdropRef = useRef<HTMLDivElement>(null)
   const internalDialogRef = useRef<HTMLDivElement>(null)
   const activeDialogRef = dialogRef ?? internalDialogRef
 
   const handleRef = useModalFocus({
-    open: true,
+    open,
     rootRef: backdropRef,
     dialogRef: activeDialogRef,
     initialFocusRef,
@@ -102,18 +111,25 @@ function ModalDialogSurface({
     dismissDisabled,
   })
 
+  const isClosing = presenceState === "closing"
+
   return (
     <div
       ref={backdropRef}
       className={backdropClassName}
       role={backdropRole}
+      data-state={presenceState}
+      aria-hidden={isClosing ? "true" : undefined}
+      onAnimationEnd={onAnimationEnd}
       onMouseDown={(event) => {
+        if (isClosing) return
         handleRef.current?.handleBackdropMouseDown(event)
       }}
     >
       <div
         ref={activeDialogRef}
         className={dialogClassName}
+        data-state={presenceState}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
@@ -129,8 +145,9 @@ function ModalDialogSurface({
 }
 
 export function ModalDialog({ open, ...rest }: ModalDialogProps): JSX.Element | null {
-  if (!open) return null
-  return <ModalDialogSurface {...rest} />
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open, { trackOcclusion: true })
+  if (!mounted) return null
+  return <ModalDialogSurface open={open} presenceState={state} onAnimationEnd={onAnimationEnd} {...rest} />
 }
 
 export function ModalAlert({

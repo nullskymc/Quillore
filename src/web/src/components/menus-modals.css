@@ -1,5 +1,27 @@
 /* ---------- Context Menu ---------- */
 
+@keyframes ctxMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ctxMenuOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
 .ctx-menu {
   position: fixed;
   z-index: var(--z-menu);
@@ -13,6 +35,15 @@
   box-shadow: var(--shadow-popover);
   font-family: var(--sans);
   user-select: none;
+}
+
+.ctx-menu[data-state="open"] {
+  animation: ctxMenuIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+
+.ctx-menu[data-state="closing"] {
+  pointer-events: none;
+  animation: ctxMenuOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .ctx-menu:focus {
@@ -105,6 +136,46 @@
 
 /* ---------- Edit / Create Modals ---------- */
 
+@keyframes modalBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modalWindowIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modalWindowOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -115,6 +186,15 @@
   background: var(--scrim-modal);
   -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
+}
+
+.modal-backdrop[data-state="open"] {
+  animation: modalBackdropIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.modal-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: modalBackdropOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .modal-window {
@@ -128,6 +208,17 @@
   box-shadow: var(--shadow-modal);
   overflow: hidden;
   outline: none;
+}
+
+.modal-window[data-state="open"],
+.modal-panel[data-state="open"] {
+  animation: modalWindowIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.modal-window[data-state="closing"],
+.modal-panel[data-state="closing"] {
+  pointer-events: none;
+  animation: modalWindowOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .modal-window.compact {
@@ -548,7 +639,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .modal-spinner {
+  .modal-spinner,
+  .ctx-menu[data-state],
+  .modal-backdrop[data-state],
+  .modal-window[data-state],
+  .modal-panel[data-state] {
     animation: none;
   }
   .modal-btn.primary,

@@ -2,6 +2,7 @@ import type { ComponentChildren, JSX, RefObject } from "preact"
 import { createPortal } from "preact/compat"
 import { useRef } from "preact/hooks"
 import { useModalFocus } from "./ModalDialog"
+import { useAnimatedPresence, type PresenceState } from "./useAnimatedPresence"
 
 export interface SlideOverDrawerProps {
   open: boolean
@@ -22,6 +23,12 @@ export interface SlideOverDrawerProps {
   children: ComponentChildren
 }
 
+interface SlideOverDrawerSurfaceProps extends Omit<SlideOverDrawerProps, "keepMounted"> {
+  hidden: boolean
+  presenceState?: PresenceState
+  onAnimationEnd?: (event: AnimationEvent) => void
+}
+
 function SlideOverDrawerSurface({
   open,
   onClose,
@@ -37,8 +44,11 @@ function SlideOverDrawerSurface({
   initialFocusRef,
   panelRef,
   onPanelKeyDown,
+  hidden,
+  presenceState,
+  onAnimationEnd,
   children,
-}: Omit<SlideOverDrawerProps, "keepMounted">): JSX.Element {
+}: SlideOverDrawerSurfaceProps): JSX.Element {
   const backdropRef = useRef<HTMLDivElement>(null)
   const internalPanelRef = useRef<HTMLElement>(null)
   const activePanelRef = panelRef ?? internalPanelRef
@@ -59,15 +69,20 @@ function SlideOverDrawerSurface({
       : "drawer-backdrop"
     : "drawer-inline-host"
   const activePanelClassName = asDrawer ? panelClassName : (inlinePanelClassName ?? panelClassName)
+  const isClosing = asDrawer && presenceState === "closing"
 
   const surface = (
     <div
       ref={backdropRef}
       className={rootClassName}
-      hidden={!open}
+      hidden={hidden}
+      data-state={asDrawer && !hidden ? presenceState : undefined}
+      aria-hidden={isClosing ? "true" : undefined}
+      onAnimationEnd={asDrawer ? onAnimationEnd : undefined}
       onMouseDown={
         asDrawer
           ? (event) => {
+              if (isClosing) return
               handleRef.current?.handleBackdropMouseDown(event)
             }
           : undefined
@@ -77,6 +92,7 @@ function SlideOverDrawerSurface({
         ref={activePanelRef}
         className={activePanelClassName}
         style={panelStyle}
+        data-state={asDrawer && !hidden ? presenceState : undefined}
         role={asDrawer ? "dialog" : undefined}
         aria-modal={asDrawer ? "true" : undefined}
         aria-label={ariaLabel}
@@ -102,11 +118,29 @@ function SlideOverDrawerSurface({
   return surface
 }
 
-export function SlideOverDrawer({ open, keepMounted = false, ...rest }: SlideOverDrawerProps): JSX.Element | null {
+export function SlideOverDrawer({
+  open,
+  asDrawer = true,
+  keepMounted = false,
+  ...rest
+}: SlideOverDrawerProps): JSX.Element | null {
   const hasOpenedRef = useRef(open)
   if (open) {
     hasOpenedRef.current = true
   }
-  if (!open && (!keepMounted || !hasOpenedRef.current)) return null
-  return <SlideOverDrawerSurface open={open} {...rest} />
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open && asDrawer, {
+    trackOcclusion: asDrawer,
+  })
+  const isVisible = asDrawer ? mounted : open
+  if (!isVisible && (!keepMounted || !hasOpenedRef.current)) return null
+  return (
+    <SlideOverDrawerSurface
+      open={open}
+      asDrawer={asDrawer}
+      hidden={!isVisible}
+      presenceState={asDrawer ? state : undefined}
+      onAnimationEnd={asDrawer ? onAnimationEnd : undefined}
+      {...rest}
+    />
+  )
 }

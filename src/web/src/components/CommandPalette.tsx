@@ -263,13 +263,12 @@ export function CommandPalette() {
   }, [trimmed, mode, activeHits])
 
   useEffect(() => {
+    if (!open) return
     const row = listRef.current?.querySelector(`[data-palette-index="${safeActiveIndex}"]`)
     if (row instanceof HTMLElement) {
       row.scrollIntoView({ block: "nearest" })
     }
-  }, [safeActiveIndex])
-
-  if (!open) return null
+  }, [open, safeActiveIndex])
 
   function close(): void {
     commandPaletteOpen.value = false

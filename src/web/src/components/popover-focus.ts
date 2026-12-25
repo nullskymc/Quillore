@@ -20,6 +20,7 @@ export interface PopoverModalStackLike {
 export interface RestorePopoverFocusOptions {
   trigger?: PopoverFocusableLike | null
   fallback?: PopoverFocusableLike | null
+  closingSurface?: unknown
   doc?: PopoverDocumentLike | null
   modalStack?: PopoverModalStackLike | null
 }
@@ -85,8 +86,16 @@ export function restorePopoverFocus(options: RestorePopoverFocusOptions): boolea
   const resolvedDoc = resolveDocument(options.doc)
   const active = resolvedDoc?.activeElement ?? null
   if (active && active.isConnected !== false && typeof active.closest === "function") {
-    const activeDialog = active.closest('[role="dialog"]') as { contains?: (node: unknown) => boolean } | null
-    if (activeDialog && (!activeDialog.contains || !activeDialog.contains(target))) {
+    const activeDialog = active.closest('[role="dialog"]') as {
+      contains?: (node: unknown) => boolean
+      getAttribute?: (name: string) => string | null
+    } | null
+    const isClosingDialog =
+      activeDialog !== null &&
+      (activeDialog === options.closingSurface ||
+        activeDialog.getAttribute?.("data-state") === "closing" ||
+        activeDialog.getAttribute?.("aria-hidden") === "true")
+    if (activeDialog && !isClosingDialog && (!activeDialog.contains || !activeDialog.contains(target))) {
       return false
     }
   }

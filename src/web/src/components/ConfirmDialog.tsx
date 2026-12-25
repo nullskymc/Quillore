@@ -4,10 +4,12 @@ import { confirmDialogState, resolveConfirm } from "../edit-state"
 import { t } from "../i18n"
 import { CloseIcon } from "./Icons"
 import { ModalDialog } from "./ModalDialog"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 import "./menus-modals.css"
 
 export function ConfirmDialog(): JSX.Element | null {
   const state = confirmDialogState.value
+  const snapshot = usePresenceSnapshot(state)
   const cancelBtnRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -18,10 +20,10 @@ export function ConfirmDialog(): JSX.Element | null {
     }
   }, [])
 
-  if (!state) return null
+  if (!snapshot) return null
 
-  const cancelLabel = state.cancelLabel ?? t("cancel")
-  const confirmLabel = state.confirmLabel ?? t("confirmAction")
+  const cancelLabel = snapshot.cancelLabel ?? t("cancel")
+  const confirmLabel = snapshot.confirmLabel ?? t("confirmAction")
 
   return (
     <ModalDialog
@@ -35,7 +37,7 @@ export function ConfirmDialog(): JSX.Element | null {
     >
       <header className="modal-head">
         <h2 id="confirm-dialog-title" className="modal-title">
-          {state.title}
+          {snapshot.title}
         </h2>
         <button
           type="button"
@@ -49,7 +51,7 @@ export function ConfirmDialog(): JSX.Element | null {
       </header>
       <div className="modal-body">
         <p id="confirm-dialog-message" className="confirm-dialog-message">
-          {state.message}
+          {snapshot.message}
         </p>
       </div>
       <footer className="modal-foot">
@@ -63,7 +65,7 @@ export function ConfirmDialog(): JSX.Element | null {
         </button>
         <button
           type="button"
-          className={state.danger ? "modal-btn danger" : "modal-btn primary"}
+          className={snapshot.danger ? "modal-btn danger" : "modal-btn primary"}
           onClick={() => resolveConfirm(true)}
         >
           {confirmLabel}

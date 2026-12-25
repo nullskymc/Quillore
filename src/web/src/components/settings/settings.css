@@ -5,9 +5,19 @@
   to { opacity: 1; }
 }
 
+@keyframes settings-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
 @keyframes settings-window-in {
   from { opacity: 0; transform: translateY(6px) scale(0.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes settings-window-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(4px) scale(0.985); }
 }
 
 .settings-backdrop {
@@ -24,6 +34,11 @@
   animation: settings-backdrop-in var(--dur-basic) var(--ease-enter-snappy) both;
 }
 
+.settings-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: settings-backdrop-out var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
 .settings-window {
   width: min(900px, calc(100vw - 48px));
   height: min(620px, calc(100vh - 56px));
@@ -38,9 +53,16 @@
   animation: settings-window-in var(--dur-moderate) var(--ease-enter-snappy) both;
 }
 
+.settings-window[data-state="closing"] {
+  pointer-events: none;
+  animation: settings-window-out var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .settings-backdrop,
-  .settings-window {
+  .settings-backdrop[data-state],
+  .settings-window,
+  .settings-window[data-state] {
     animation: none;
   }
 }

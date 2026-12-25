@@ -15,21 +15,31 @@ import { bibtex, citeKey } from "../library"
 import { collectionsSignal, itemsSignal } from "../library-data"
 import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
 import { CloseIcon, CopyIcon, FolderIcon, RestoreIcon, TrashIcon } from "./Icons"
+import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 
 const BATCH_COLLECTIONS_MENU_ID = "batch-collections-menu"
 const BATCH_TAGS_MENU_ID = "batch-tags-menu"
 
 export function BatchActionBar(): JSX.Element | null {
   const visibleKeys = visibleSelectedItemKeys.value
-  if (visibleKeys.length === 0) return null
+  const currentPayload = (() => {
+    if (visibleKeys.length === 0) return null
+    const selectedSet = new Set(visibleKeys)
+    const selectedItems = itemsSignal.value.filter((item) => selectedSet.has(item.key))
+    if (selectedItems.length === 0) return null
+    const keys = selectedItems.map((item) => item.key)
+    const inTrash =
+      selectedCollectionKey.value === "trash" ||
+      (selectedItems.length > 0 && selectedItems.every((item) => item.trashedAt != null))
+    return { selectedItems, keys, inTrash }
+  })()
 
-  const selectedSet = new Set(visibleKeys)
-  const selectedItems = itemsSignal.value.filter((item) => selectedSet.has(item.key))
-  if (selectedItems.length === 0) return null
-  const keys = selectedItems.map((item) => item.key)
-  const inTrash =
-    selectedCollectionKey.value === "trash" ||
-    (selectedItems.length > 0 && selectedItems.every((item) => item.trashedAt != null))
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(currentPayload))
+  const snapshot = usePresenceSnapshot(currentPayload, mounted)
+  if (!mounted || !snapshot) return null
+
+  const { selectedItems, keys, inTrash } = snapshot
+  const isClosing = state === "closing"
 
   const collectionsMenu = getContextMenuTriggerState(BATCH_COLLECTIONS_MENU_ID)
   const tagsMenu = getContextMenuTriggerState(BATCH_TAGS_MENU_ID)
@@ -108,7 +118,14 @@ export function BatchActionBar(): JSX.Element | null {
   }
 
   return (
-    <div className="batch-bar" role="region" aria-label={t("batchSelectedCount", keys.length)}>
+    <div
+      className="batch-bar"
+      role="region"
+      aria-label={t("batchSelectedCount", keys.length)}
+      data-state={state}
+      aria-hidden={isClosing ? "true" : undefined}
+      onAnimationEnd={onAnimationEnd}
+    >
       <span className="batch-count">{t("batchSelectedCount", keys.length)}</span>
       <span className="batch-sep" />
       {inTrash ? (

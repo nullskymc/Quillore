@@ -1,6 +1,7 @@
 import { TextField } from "@radix-ui/themes"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { hasClosingOccludingOverlay } from "./useAnimatedPresence"
 import {
   highlightColor,
   highlightMode,
@@ -296,7 +297,8 @@ export function PdfView({
     conflictsModalOpen.value ||
     contextMenuOpen.value ||
     externalDragActive.value !== null ||
-    companionDrawer
+    companionDrawer ||
+    hasClosingOccludingOverlay.value
   const findOpen = studioFindOpen.value
   const outlineOpen = outlineSidebarOpen.value
   const companion = isCompanionVisible()
