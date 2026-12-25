@@ -194,8 +194,13 @@ public static class VaultSyncService
         return PostgresSyncSettings.ResolveEndpoint(credentials, db);
     }
 
-    public static void RunAutoExportBibSafe(VaultDatabase db, AutoExportBibStore? autoExportBibStore = null)
+    public static void RunAutoExportBibSafe(
+        VaultDatabase db,
+        AutoExportBibStore? autoExportBibStore = null,
+        CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested) return;
+
         var store = autoExportBibStore ?? new AutoExportBibStore();
         List<AutoExportBibRule> rules;
         try
@@ -209,6 +214,7 @@ public static class VaultSyncService
 
         foreach (var rule in rules)
         {
+            if (ct.IsCancellationRequested) return;
             if (!rule.enabled || string.IsNullOrWhiteSpace(rule.outputPath)) continue;
             TryExportAutoExportBibRule(db, rule);
         }
@@ -302,13 +308,7 @@ public static class VaultSyncService
         }
 
         var cachePolicy = FirstNonEmpty(db.GetSyncState("cache_policy"), "on_demand");
-        var maxCacheGb = double.TryParse(
-            db.GetSyncState("max_cache_gb"),
-            NumberStyles.Float,
-            CultureInfo.InvariantCulture,
-            out var parsedGb)
-            ? parsedGb
-            : 0.0;
+        var maxCacheGb = InvariantNumberFormat.ReadMaxCacheGb(db, normalizeLegacy: !opts.DryRun) ?? 0.0;
 
         if (opts.DryRun)
         {

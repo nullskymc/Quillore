@@ -32,10 +32,13 @@ public sealed partial class MainWindow : Window
     private readonly bool _isPrimary;
     private readonly RpcDispatcher _rpc;
     private readonly ExternalDropRouter _dropRouter;
+    private readonly DeepLinkIngestCoordinator _deepLinkIngest;
     private readonly WindowEventSubscription _hubSubscription;
     private readonly WebViewBridgeCoordinator _bridge;
     private readonly string? _startQuery;
     private readonly bool _nativeVibrancySupported;
+    private readonly TaskCompletionSource _contentLoadedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly SemaphoreSlim _ingestDialogGate = new(1, 1);
 
     private CoreWebView2? _coreWebView;
     private bool _webViewEventsAttached;
@@ -62,6 +65,11 @@ public sealed partial class MainWindow : Window
             appHost: AppHost,
             onError: LogBridgeError);
         _dropRouter = new ExternalDropRouter(EmitEvent);
+        _deepLinkIngest = new DeepLinkIngestCoordinator(
+            _services.Vault,
+            _services.Search,
+            _services.ApiHttpClient,
+            _services.EventHub);
         _hubSubscription = _app.RegisterWindow(this, _isPrimary);
 
         var savedProxy = _services.Credentials.Get(ProxySettings.Service, ProxySettings.Account);
@@ -82,13 +90,30 @@ public sealed partial class MainWindow : Window
             eventHub: _services.EventHub,
             subscriberId: _hubSubscription.SubscriberId);
 
+        if (RootGrid.XamlRoot is not null)
+        {
+            _contentLoadedTcs.TrySetResult();
+        }
+        else
+        {
+            RootGrid.Loaded += OnRootGridLoaded;
+        }
+
         Closed += OnWindowClosed;
         _ = InitializeWebViewAsync();
+    }
+
+    private void OnRootGridLoaded(object sender, RoutedEventArgs e)
+    {
+        RootGrid.Loaded -= OnRootGridLoaded;
+        _contentLoadedTcs.TrySetResult();
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _isClosing = true;
+        RootGrid.Loaded -= OnRootGridLoaded;
+        _contentLoadedTcs.TrySetCanceled();
         _bridge.MarkClosing();
         _dropRouter.HandleDragLeave();
 
@@ -146,6 +171,89 @@ public sealed partial class MainWindow : Window
                 _pendingDeepLink = deepLink;
             }
         });
+    }
+
+    internal void HandleIngestDeepLink(QuilloreDeepLink deepLink)
+    {
+        if (_isClosing) return;
+        _ = HandleIngestDeepLinkAsync(deepLink);
+    }
+
+    private async Task HandleIngestDeepLinkAsync(QuilloreDeepLink deepLink)
+    {
+        try
+        {
+            await _deepLinkIngest.HandleIngestAsync(
+                deepLink,
+                ConfirmDeepLinkIngestAsync,
+                _bridge.ClosingToken);
+        }
+        catch (Exception ex)
+        {
+            LogBridgeError("HandleIngestDeepLink", ex);
+        }
+    }
+
+    private async Task<bool> ConfirmDeepLinkIngestAsync(DeepLinkIngestPrompt prompt, CancellationToken ct)
+    {
+        if (_isClosing) return false;
+
+        try
+        {
+            await _contentLoadedTcs.Task.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+
+        if (_isClosing) return false;
+
+        try
+        {
+            await _ingestDialogGate.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_isClosing) return false;
+            return await RunOnUiThreadAsync(async () =>
+            {
+                if (_isClosing || RootGrid.XamlRoot is null)
+                {
+                    return false;
+                }
+
+                Activate();
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = prompt.Title,
+                    Content = new TextBlock
+                    {
+                        Text = prompt.Message,
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                    PrimaryButtonText = prompt.ConfirmButtonText,
+                    CloseButtonText = prompt.CancelButtonText,
+                    DefaultButton = ContentDialogButton.Primary,
+                };
+                var result = await dialog.ShowAsync();
+                return result == ContentDialogResult.Primary;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            _ingestDialogGate.Release();
+        }
     }
 
     internal void UpdateWindowTitle(string title)

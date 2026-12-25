@@ -469,9 +469,9 @@ test("PaperRowList enforces ARIA grid ownership, zero nested focusable container
       assert.ok(labels.includes(`Select ${itemA.title}`), "Select button must include verb and title")
       assert.ok(labels.includes(`Read ${itemA.title}`), "Read button must include verb and title")
       assert.ok(labels.includes(`Star ${itemA.title}`), "Star button must include verb and title")
-      assert.ok(labels.includes(`Open ${itemA.title} at page 4`), "Hit page button must include title and page")
+      assert.ok(labels.includes(`p.4 — Open ${itemA.title} at page 4`), "Hit page button must start with p.4 and include title and page")
       assert.ok(labels.includes(`Unstar ${itemB.title}`), "Unstar button must include verb and title")
-      assert.ok(labels.includes(`Restore ${trashed.title} from Trash`), "Restore button must include verb and title")
+      assert.ok(labels.includes(`Restore from Trash — ${trashed.title}`), "Restore button must start with Restore from Trash and include title")
 
       // Collapsing a group announces via LiveAnnouncer
       headerBtn.dispatch("click", { stopPropagation() {} })
@@ -483,7 +483,7 @@ test("PaperRowList enforces ARIA grid ownership, zero nested focusable container
   }
 })
 
-test("MinimalPaperGrid enforces ARIA grid/row/gridcell semantics, aria-labelledby headings, and paper-scoped labels", () => {
+test("MinimalPaperGrid enforces ARIA grid/row/gridcell semantics, heading buttons without aria-labelledby override, and paper-scoped labels", () => {
   const prevPref = languagePref.value
   languagePref.value = "en"
   clearAnnouncements()
@@ -519,10 +519,9 @@ test("MinimalPaperGrid enforces ARIA grid/row/gridcell semantics, aria-labelledb
         assert.equal(card.getAttribute("role"), "gridcell")
         assert.equal(card.getAttribute("tabindex"), null, "MinimalCard article must not have tabIndex")
         assert.ok(card.getAttribute("aria-colindex"), "MinimalCard must set aria-colindex")
-        const labelledBy = card.getAttribute("aria-labelledby")
-        assert.ok(labelledBy, "MinimalCard must set aria-labelledby pointing to card heading")
-        const heading = card.querySelector(`[id="${labelledBy}"]`)
-        assert.ok(heading && heading.localName === "h2", "aria-labelledby must resolve to h2 heading")
+        assert.equal(card.getAttribute("aria-labelledby"), null, "MinimalCard gridcell must omit aria-labelledby so visible card content is not overridden")
+        const heading = collectElements(card, (el) => el.localName === "h2")[0]
+        assert.ok(heading && heading.getAttribute("id")?.startsWith("paper-card-title-"), "MinimalCard must retain h2 heading with card id")
         const titleBtn = heading.children[0]
         assert.ok(titleBtn && titleBtn.localName === "button", "Card heading must contain native title button")
       }
@@ -533,7 +532,7 @@ test("MinimalPaperGrid enforces ARIA grid/row/gridcell semantics, aria-labelledb
       assert.ok(labels.includes(`Read ${itemA.title}`))
       assert.ok(labels.includes(`Star ${itemA.title}`))
       assert.ok(labels.includes(`Unstar ${itemB.title}`))
-      assert.ok(labels.includes(`Restore ${trashed.title} from Trash`))
+      assert.ok(labels.includes(`Restore from Trash — ${trashed.title}`))
     })
   } finally {
     languagePref.value = prevPref

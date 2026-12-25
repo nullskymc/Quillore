@@ -676,6 +676,23 @@ export function enqueuePdfExcerpt(raw: unknown): PdfExcerptPayload | null {
   return parsed
 }
 
+export function peekPendingPdfExcerpt(
+  predicate?: (entry: PdfExcerptPayload) => boolean,
+): PdfExcerptPayload | null {
+  const current = pendingPdfExcerpts.value
+  if (current.length === 0) return null
+  const idx = predicate ? current.findIndex(predicate) : 0
+  return idx >= 0 ? (current[idx] ?? null) : null
+}
+
+export function removePendingPdfExcerpt(entry: PdfExcerptPayload): boolean {
+  const current = pendingPdfExcerpts.value
+  const idx = current.indexOf(entry)
+  if (idx < 0) return false
+  pendingPdfExcerpts.value = [...current.slice(0, idx), ...current.slice(idx + 1)]
+  return true
+}
+
 export function shiftPendingPdfExcerpt(
   predicate?: (entry: PdfExcerptPayload) => boolean,
 ): PdfExcerptPayload | null {

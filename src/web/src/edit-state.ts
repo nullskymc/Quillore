@@ -6,6 +6,7 @@ import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { announcePolite } from "./live-announcer"
 import { applyLibraryDelta, loadNoteBody, notePreviewFromMarkdown } from "./load-library"
+import { createDraftTargetId, noteSaveQueue, type NoteSaveOutcome } from "./lib/noteSaveQueue"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
@@ -279,6 +280,31 @@ export async function runOptimisticMutation<TResult, TValue = void>(
   }
 }
 
+export function formatAppendedExcerpt(baseMarkdown: string, snippet: string): string | null {
+  const clean = snippet.trim()
+  if (!clean) return null
+  return baseMarkdown.trimEnd() ? `${baseMarkdown.trimEnd()}\n\n${clean}` : `${clean}\n`
+}
+
+export function saveLocalNoteFallback(
+  itemKey: string,
+  targetNoteKey: string | null,
+  markdown: string,
+): Note | null {
+  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!item) return null
+  const existing = targetNoteKey ? item.notes.find((note) => note.key === targetNoteKey) ?? null : null
+  const nextNote: Note = {
+    key: existing?.key ?? targetNoteKey ?? localNoteKey(),
+    title: noteTitle(markdown),
+    markdown,
+    preview: notePreviewFromMarkdown(markdown),
+    updatedAt: today(),
+  }
+  writeNote(item, existing?.key ?? null, nextNote)
+  return nextNote
+}
+
 /**
  * Appends a PDF excerpt or figure snippet to a note. `targetNoteKey` names the
  * note; null creates a new one. `baseMarkdown` is the editor's current text for
@@ -309,8 +335,9 @@ export async function appendExcerptToNote(
       return null
     }
   }
-  const resolvedBase = baseBody ?? ""
-  const nextMarkdown = resolvedBase.trimEnd() ? `${resolvedBase.trimEnd()}\n\n${clean}` : `${clean}\n`
+  const nextMarkdown = formatAppendedExcerpt(baseBody ?? "", clean)
+  if (!nextMarkdown) return null
+
   const tempKey = existing?.key ?? localNoteKey()
   const optimisticNote: Note = {
     key: tempKey,
@@ -320,62 +347,63 @@ export async function appendExcerptToNote(
     updatedAt: today(),
   }
 
-  type NoteSaveResult = {
-    noteKey?: unknown
-    key?: unknown
-    title?: unknown
-    preview?: unknown
-    updatedAt?: unknown
-    delta?: unknown
+  const resolvedNoteKey = existing?.key ?? null
+  const logicalId = resolvedNoteKey ?? createDraftTargetId()
+
+  const rollbackNote = (snapshot: OptimisticSnapshot) => {
+    restoreItemsSlice(snapshot.items, [itemKey], (current) => {
+      if (existing) {
+        const hasExisting = current.notes.some((note) => note.key === existing.key)
+        return {
+          ...current,
+          notes: hasExisting
+            ? current.notes.map((note) => (note.key === existing.key ? existing : note))
+            : [...current.notes, existing],
+        }
+      }
+      return {
+        ...current,
+        notes: current.notes.filter((note) => note.key !== tempKey),
+      }
+    })
   }
 
-  return runOptimisticMutation<NoteSaveResult, Note | null>({
-    applyOptimistic: () => {
+  let capturedSnapshot: OptimisticSnapshot | null = null
+
+  return runOptimisticMutation<NoteSaveOutcome, Note | null>({
+    applyOptimistic: (snapshot) => {
+      capturedSnapshot = snapshot
       const current = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
       writeNote(current, existing?.key ?? null, optimisticNote)
     },
     offlineValue: optimisticNote,
     runBridge: async () => {
-      const params: Record<string, unknown> = { itemKey, markdown: nextMarkdown }
-      if (existing?.key) params.noteKey = existing.key
-      return (await callBridge("notes.save", params, 20000)) as NoteSaveResult
-    },
-    onSuccess: (result) => {
-      const key =
-        typeof result?.noteKey === "string" && result.noteKey
-          ? result.noteKey
-          : typeof result?.key === "string" && result.key
-            ? result.key
-            : existing?.key
-      if (!key) throw new BridgeCallError(t("noteMissingKey"))
-      const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
-      const nextNote: Note = {
-        key,
-        title: typeof result?.title === "string" && result.title.trim() ? result.title.trim() : noteTitle(nextMarkdown),
+      const outcome = await noteSaveQueue.enqueue({
+        itemKey,
+        logicalId,
+        noteKey: resolvedNoteKey,
         markdown: nextMarkdown,
-        preview: typeof result?.preview === "string" ? result.preview : notePreviewFromMarkdown(nextMarkdown),
-        updatedAt: typeof result?.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
-      }
-      reconcileNote(fresh, tempKey, nextNote)
-      return nextNote
-    },
-    rollback: (snapshot) => {
-      restoreItemsSlice(snapshot.items, [itemKey], (current) => {
-        if (existing) {
-          const hasExisting = current.notes.some((note) => note.key === existing.key)
-          return {
-            ...current,
-            notes: hasExisting
-              ? current.notes.map((note) => (note.key === existing.key ? existing : note))
-              : [...current.notes, existing],
-          }
-        }
-        return {
-          ...current,
-          notes: current.notes.filter((note) => note.key !== tempKey),
-        }
       })
+      if (!outcome.ok) {
+        throw outcome.error
+      }
+      if (!outcome.skipped && !outcome.note) {
+        throw new BridgeCallError(t("noteMissingKey"))
+      }
+      return outcome
     },
+    onSuccess: (outcome) => {
+      if (!outcome.ok || outcome.skipped || !outcome.note) {
+        if (capturedSnapshot) {
+          rollbackNote(capturedSnapshot)
+        }
+        return null
+      }
+      const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
+      reconcileNote(fresh, tempKey, outcome.note)
+      return outcome.note
+    },
+    rollback: rollbackNote,
     onErrorValue: null,
   })
 }

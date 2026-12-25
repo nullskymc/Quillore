@@ -13,6 +13,8 @@ export interface PopoverDocumentLike {
 
 export interface PopoverModalStackLike {
   getStackSize: () => number
+  getTopBlockingDialog?: () => { contains: (node: unknown) => boolean } | null
+  hasBlockingLayer?: () => boolean
 }
 
 export interface RestorePopoverFocusOptions {
@@ -54,17 +56,6 @@ export function capturePopoverPreviousFocus(doc?: PopoverDocumentLike | null): P
 }
 
 export function restorePopoverFocus(options: RestorePopoverFocusOptions): boolean {
-  const stack = resolveModalStack(options.modalStack)
-  if (stack && stack.getStackSize() > 0) {
-    return false
-  }
-
-  const resolvedDoc = resolveDocument(options.doc)
-  const active = resolvedDoc?.activeElement ?? null
-  if (active && typeof active.closest === "function" && active.closest('[role="dialog"]')) {
-    return false
-  }
-
   const target = isFocusableCandidate(options.trigger)
     ? options.trigger
     : isFocusableCandidate(options.fallback)
@@ -73,6 +64,31 @@ export function restorePopoverFocus(options: RestorePopoverFocusOptions): boolea
 
   if (!target) {
     return false
+  }
+
+  const stack = resolveModalStack(options.modalStack)
+  if (stack && stack.getStackSize() > 0) {
+    if (typeof stack.getTopBlockingDialog === "function") {
+      const topBlockingDialog = stack.getTopBlockingDialog()
+      if (topBlockingDialog && !topBlockingDialog.contains(target)) {
+        return false
+      }
+    } else if (typeof stack.hasBlockingLayer === "function") {
+      if (stack.hasBlockingLayer()) {
+        return false
+      }
+    } else {
+      return false
+    }
+  }
+
+  const resolvedDoc = resolveDocument(options.doc)
+  const active = resolvedDoc?.activeElement ?? null
+  if (active && active.isConnected !== false && typeof active.closest === "function") {
+    const activeDialog = active.closest('[role="dialog"]') as { contains?: (node: unknown) => boolean } | null
+    if (activeDialog && (!activeDialog.contains || !activeDialog.contains(target))) {
+      return false
+    }
   }
 
   target.focus()

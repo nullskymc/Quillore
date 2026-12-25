@@ -29,12 +29,19 @@ export interface ModalWindowLike {
   removeEventListener: (type: "keydown", listener: (event: KeyboardEvent) => void, capture?: boolean) => void
 }
 
+export type OverlayKind = "modal" | "drawer" | "popover" | "menu"
+
 export interface ModalRegistration {
+  kind?: OverlayKind
   rootEl: ModalElementLike
   dialogEl: ModalElementLike
   initialFocusEl?: ModalElementLike | null
   onClose: () => void
   dismissDisabled?: boolean
+  trapFocus?: boolean
+  inertSiblings?: boolean
+  autoFocus?: boolean
+  restoreFocusOnUnregister?: boolean
 }
 
 export interface ModalHandle {
@@ -46,11 +53,16 @@ export interface ModalHandle {
 
 interface ModalStackEntry {
   id: number
+  kind: OverlayKind
   rootEl: ModalElementLike
   dialogEl: ModalElementLike
   initialFocusEl: ModalElementLike | null
   onClose: () => void
   dismissDisabled: boolean
+  trapFocus: boolean
+  inertSiblings: boolean
+  autoFocus: boolean
+  restoreFocusOnUnregister: boolean
   previousFocus: ModalElementLike | null
 }
 
@@ -156,14 +168,32 @@ function setInert(el: ModalElementLike, value: boolean): void {
   }
 }
 
+function isInertExempt(el: ModalElementLike): boolean {
+  return (
+    el.hasAttribute("data-inert-exempt") ||
+    el.hasAttribute("data-toast-layer") ||
+    el.hasAttribute("data-live-announcer")
+  )
+}
+
 export function createModalStackManager(doc: ModalDocumentLike | null, win: ModalWindowLike | null) {
   let nextId = 1
   const stack: ModalStackEntry[] = []
   const managedInert = new Set<ModalElementLike>()
   let listening = false
 
+  function findTopBlockingIndex(): number {
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      if (stack[i].inertSiblings) {
+        return i
+      }
+    }
+    return -1
+  }
+
   function syncInertState(): void {
-    if (stack.length === 0) {
+    const blockingIndex = findTopBlockingIndex()
+    if (blockingIndex < 0) {
       for (const el of managedInert) {
         setInert(el, false)
       }
@@ -171,13 +201,27 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
       return
     }
 
-    const top = stack[stack.length - 1]
-    const parent = top.rootEl.parentElement
+    const blockingEntry = stack[blockingIndex]
+    const parent = blockingEntry.rootEl.parentElement
+    const activeAboveRoots: ModalElementLike[] = []
+    for (let i = blockingIndex; i < stack.length; i += 1) {
+      activeAboveRoots.push(stack[i].rootEl)
+    }
+
     const desired = new Set<ModalElementLike>()
     if (parent && parent.children) {
       for (let i = 0; i < parent.children.length; i += 1) {
         const sibling = parent.children[i]
-        if (sibling && sibling !== top.rootEl) {
+        if (!sibling) continue
+        if (isInertExempt(sibling)) continue
+        let keepsInteractive = false
+        for (const activeRoot of activeAboveRoots) {
+          if (sibling === activeRoot || sibling.contains(activeRoot)) {
+            keepsInteractive = true
+            break
+          }
+        }
+        if (!keepsInteractive) {
           desired.add(sibling)
         }
       }
@@ -216,6 +260,28 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
     if (event.isComposing) return
     const top = stack[stack.length - 1]
 
+    // Popovers handle Escape and Tab in bubble phase so inner controls (e.g. search inputs)
+    // can consume Escape first while preventing underlying drawers/modals from intercepting keys.
+    if (top.kind === "popover") {
+      return
+    }
+
+    if (top.kind === "menu") {
+      if (event.key === "Escape") {
+        const target = event.target as unknown
+        if (target && top.rootEl.contains(target)) {
+          // Let menu / submenu onKeyDown handle submenu-first dismissal or root dismissal.
+          return
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        if (!top.dismissDisabled) {
+          top.onClose()
+        }
+      }
+      return
+    }
+
     if (event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
@@ -225,7 +291,7 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
       return
     }
 
-    if (event.key === "Tab") {
+    if (event.key === "Tab" && top.trapFocus) {
       const focusables = getFocusableElements(top.dialogEl, doc)
       if (focusables.length === 0) {
         event.preventDefault()
@@ -267,22 +333,31 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
   }
 
   function register(reg: ModalRegistration): ModalHandle {
+    const kind: OverlayKind = reg.kind ?? "modal"
+    const isBlockingDefault = kind === "modal" || kind === "drawer"
     const active = doc?.activeElement ?? null
     const previousFocus = active && typeof active.focus === "function" ? active : null
     const entry: ModalStackEntry = {
       id: nextId++,
+      kind,
       rootEl: reg.rootEl,
       dialogEl: reg.dialogEl,
       initialFocusEl: reg.initialFocusEl ?? null,
       onClose: reg.onClose,
       dismissDisabled: Boolean(reg.dismissDisabled),
+      trapFocus: reg.trapFocus ?? isBlockingDefault,
+      inertSiblings: reg.inertSiblings ?? isBlockingDefault,
+      autoFocus: reg.autoFocus ?? isBlockingDefault,
+      restoreFocusOnUnregister: reg.restoreFocusOnUnregister ?? isBlockingDefault,
       previousFocus,
     }
 
     stack.push(entry)
     ensureListening()
     syncInertState()
-    focusInitial(entry)
+    if (entry.autoFocus) {
+      focusInitial(entry)
+    }
 
     let unregistered = false
 
@@ -316,35 +391,40 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
         syncInertState()
         stopListeningIfEmpty()
 
-        if (stack.length === 0) {
+        if (!entry.restoreFocusOnUnregister) {
+          return
+        }
+
+        const topBlockingIdx = findTopBlockingIndex()
+        if (topBlockingIdx < 0) {
           if (entry.previousFocus && entry.previousFocus.isConnected !== false) {
             entry.previousFocus.focus()
           }
           return
         }
 
-        const newTop = stack[stack.length - 1]
+        const newTopBlocking = stack[topBlockingIdx]
         if (!wasTop) {
-          // A lower modal unmounted while a newer modal is on top (e.g. CommandPalette -> AddItemModal).
+          // A lower modal/drawer unmounted while a newer modal/drawer is on top (e.g. CommandPalette -> AddItemModal).
           // Transfer the original trigger if the newer modal captured focus from the closing modal.
           if (
-            newTop.previousFocus &&
-            (newTop.previousFocus.isConnected === false || entry.rootEl.contains(newTop.previousFocus))
+            newTopBlocking.previousFocus &&
+            (newTopBlocking.previousFocus.isConnected === false || entry.rootEl.contains(newTopBlocking.previousFocus))
           ) {
-            newTop.previousFocus = entry.previousFocus
+            newTopBlocking.previousFocus = entry.previousFocus
           }
           return
         }
 
-        // The topmost modal closed while another modal remains beneath it.
+        // The topmost blocking modal/drawer closed while another blocking modal/drawer remains beneath it.
         if (
           entry.previousFocus &&
           entry.previousFocus.isConnected !== false &&
-          newTop.dialogEl.contains(entry.previousFocus)
+          newTopBlocking.dialogEl.contains(entry.previousFocus)
         ) {
           entry.previousFocus.focus()
         } else {
-          focusInitial(newTop)
+          focusInitial(newTopBlocking)
         }
       },
     }
@@ -354,6 +434,16 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
     register,
     getStackSize: () => stack.length,
     getManagedInertCount: () => managedInert.size,
+    getTopKind: (): OverlayKind | null => (stack.length > 0 ? stack[stack.length - 1].kind : null),
+    getTopBlockingDialog: (): ModalElementLike | null => {
+      const idx = findTopBlockingIndex()
+      return idx >= 0 ? stack[idx].dialogEl : null
+    },
+    getTopBlockingKind: (): OverlayKind | null => {
+      const idx = findTopBlockingIndex()
+      return idx >= 0 ? stack[idx].kind : null
+    },
+    hasBlockingLayer: (): boolean => findTopBlockingIndex() >= 0,
   }
 }
 
