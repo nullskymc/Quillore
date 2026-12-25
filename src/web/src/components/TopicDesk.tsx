@@ -58,6 +58,7 @@ import { PaneResizer } from "./a11y/PaneResizer"
 import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { SlideOverDrawer } from "./SlideOverDrawer"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 import { MinimalPaperGrid, PaperRowList, type DeskGroup } from "./DigestCardGrid"
 import {
   GridIcon,
@@ -160,6 +161,7 @@ function DeskInspectorPane({
   itemByKey,
   fallbackItem,
   isDrawer = false,
+  drawerOpen = true,
   isNarrowViewport = false,
   onStartResize,
 }: {
@@ -167,11 +169,13 @@ function DeskInspectorPane({
   itemByKey: Map<string, LibraryItem>
   fallbackItem: LibraryItem | null
   isDrawer?: boolean
+  drawerOpen?: boolean
   isNarrowViewport?: boolean
   onStartResize: (event: PointerEvent) => void
 }): JSX.Element {
   const activeKey = deskActiveKey.value
   const activePreviewItem = (activeKey ? itemByKey.get(activeKey) : undefined) ?? fallbackItem
+  const drawerPreviewItem = usePresenceSnapshot(activePreviewItem)
   const inspectorRatio = deskInspectorRatio.value
 
   useLayoutEffect(() => {
@@ -188,15 +192,17 @@ function DeskInspectorPane({
   }, [inspectorRatio, workspaceRef, isDrawer, isNarrowViewport])
 
   if (isDrawer) {
+    const isOpen = drawerOpen && Boolean(activePreviewItem)
+    const displayItem = activePreviewItem ?? drawerPreviewItem
     return (
       <SlideOverDrawer
-        open={Boolean(activePreviewItem)}
+        open={isOpen}
         onClose={() => setDeskDrawerOpen(false)}
         backdropClassName="desk-drawer-backdrop"
         panelClassName="desk-inspector is-drawer"
-        ariaLabel={activePreviewItem?.title ?? t("toggleInspector")}
+        ariaLabel={displayItem?.title ?? t("toggleInspector")}
       >
-        <DeskInspector item={activePreviewItem} isDrawer />
+        <DeskInspector item={displayItem} isDrawer />
       </SlideOverDrawer>
     )
   }
@@ -924,12 +930,13 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
           <BatchActionBar />
         </div>
 
-        {inspectorVisible && filteredItems.length > 0 ? (
+        {isDrawerMode || (inspectorVisible && filteredItems.length > 0) ? (
           <DeskInspectorPane
             workspaceRef={workspaceRef}
             itemByKey={itemByKey}
             fallbackItem={firstItem}
             isDrawer={isDrawerMode}
+            drawerOpen={inspectorVisible && filteredItems.length > 0}
             isNarrowViewport={isNarrowViewport}
             onStartResize={startInspectorResize}
           />

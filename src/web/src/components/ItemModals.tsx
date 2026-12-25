@@ -26,6 +26,7 @@ import { TabList, TabPanel } from "./AriaPrimitives"
 import { FormField } from "./FormField"
 import { CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 import "./menus-modals.css"
 
 const ITEM_TYPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -177,8 +178,6 @@ export function AddItemModal(): JSX.Element | null {
     if (tab === "identifier") requestAnimationFrame(() => sourceInputRef.current?.focus())
     else if (tab === "manual") requestAnimationFrame(() => titleInputRef.current?.focus())
   }, [open, tab])
-
-  if (!open) return null
 
   const collectionKeys = collectionKey ? [collectionKey] : []
   const tags = parseTags(tagsText)
@@ -567,6 +566,7 @@ export function AddItemModal(): JSX.Element | null {
 
 export function EditItemModal(): JSX.Element | null {
   const target = editItemTarget.value
+  const snapshot = usePresenceSnapshot(target)
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
 
@@ -608,7 +608,7 @@ export function EditItemModal(): JSX.Element | null {
     setAbstractText(target.abstract ?? "")
   }, [target])
 
-  if (!target) return null
+  if (!snapshot) return null
 
   const typeOptions: { value: string; label: string }[] = ITEM_TYPE_OPTIONS.map((option) => ({
     value: option.value,
@@ -869,6 +869,7 @@ export function EditItemModal(): JSX.Element | null {
 
 export function CollectionModal(): JSX.Element | null {
   const state = collectionModalState.value
+  const snapshot = usePresenceSnapshot(state)
   const [name, setName] = useState("")
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
@@ -885,10 +886,10 @@ export function CollectionModal(): JSX.Element | null {
     }
   }, [state])
 
-  if (!state) return null
+  if (!snapshot) return null
 
-  const parentLabel = state.mode === "create" && state.parentKey ? collectionPath(state.parentKey) : ""
-  const title = state.mode === "rename" ? t("renameCollection") : parentLabel ? t("newSubcollection") : t("newCollection")
+  const parentLabel = snapshot.mode === "create" && snapshot.parentKey ? collectionPath(snapshot.parentKey) : ""
+  const title = snapshot.mode === "rename" ? t("renameCollection") : parentLabel ? t("newSubcollection") : t("newCollection")
   const displayError = localError || lastEditError.value || ""
 
   async function handleSubmit(event: Event): Promise<void> {
@@ -956,7 +957,7 @@ export function CollectionModal(): JSX.Element | null {
             </button>
             <button type="submit" className="modal-btn primary" disabled={busy || !name.trim()}>
               {busy ? <span className="modal-spinner" aria-hidden="true" /> : null}
-              {state.mode === "rename" ? t("save") : t("create")}
+              {snapshot.mode === "rename" ? t("save") : t("create")}
             </button>
           </footer>
         </form>
@@ -966,6 +967,7 @@ export function CollectionModal(): JSX.Element | null {
 
 export function TagModal(): JSX.Element | null {
   const state = tagModalState.value
+  const snapshot = usePresenceSnapshot(state)
   const [name, setName] = useState("")
   const [busy, setBusy] = useState(false)
   const [localError, setLocalError] = useState("")
@@ -982,10 +984,10 @@ export function TagModal(): JSX.Element | null {
     }
   }, [state])
 
-  if (!state) return null
+  if (!snapshot) return null
 
-  const title = state.mode === "merge" ? t("mergeTagTitle") : t("renameTagTitle")
-  const placeholder = state.mode === "merge" ? t("mergeTargetTagPlaceholder") : t("newTagNamePlaceholder")
+  const title = snapshot.mode === "merge" ? t("mergeTagTitle") : t("renameTagTitle")
+  const placeholder = snapshot.mode === "merge" ? t("mergeTargetTagPlaceholder") : t("newTagNamePlaceholder")
   const displayError = localError || lastEditError.value || ""
 
   async function handleSubmit(event: Event): Promise<void> {
@@ -1019,7 +1021,7 @@ export function TagModal(): JSX.Element | null {
         <ModalHeader title={title} titleId="tag-modal-title" onClose={closeTagModal} disabled={busy} />
         <form className="modal-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
-            <div className="modal-parent-pill">#{state.tag}</div>
+            <div className="modal-parent-pill">#{snapshot.tag}</div>
             <FormField
               variant="modal"
               required

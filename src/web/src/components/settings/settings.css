@@ -5,9 +5,19 @@
   to { opacity: 1; }
 }
 
+@keyframes settings-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
 @keyframes settings-window-in {
   from { opacity: 0; transform: translateY(6px) scale(0.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes settings-window-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(4px) scale(0.985); }
 }
 
 .settings-backdrop {
@@ -21,7 +31,12 @@
   background: var(--scrim-modal);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
-  animation: settings-backdrop-in var(--dur-basic, 160ms) ease both;
+  animation: settings-backdrop-in var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.settings-backdrop[data-state="closing"] {
+  pointer-events: none;
+  animation: settings-backdrop-out var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 .settings-window {
@@ -34,12 +49,19 @@
   background: var(--reader);
   color: var(--text);
   box-shadow: var(--shadow-modal);
-  animation: settings-window-in var(--dur-moderate, 220ms) var(--ease-enter-snappy, cubic-bezier(0.23, 1, 0.32, 1)) both;
+  animation: settings-window-in var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+
+.settings-window[data-state="closing"] {
+  pointer-events: none;
+  animation: settings-window-out var(--dur-fast) var(--ease-exit-snappy) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .settings-backdrop,
-  .settings-window {
+  .settings-backdrop[data-state],
+  .settings-window,
+  .settings-window[data-state] {
     animation: none;
   }
 }

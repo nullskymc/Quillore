@@ -15,6 +15,7 @@ import {
   type ModalElementLike,
 } from "./modal-focus"
 import { restorePopoverFocus } from "./popover-focus"
+import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 
 export interface AnchoredPopoverProps {
   open: boolean
@@ -144,6 +145,8 @@ export function AnchoredPopover({
   const dismissReasonRef = useRef<"none" | "escape" | "outside" | "tab-exit">("none")
   const recordedTriggerRef = useRef<HTMLElement | null>(null)
 
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open)
+
   const position = useAnchoredPosition({
     open,
     anchorRef,
@@ -153,6 +156,7 @@ export function AnchoredPopover({
     offset,
     padding,
   })
+  const activePosition = usePresenceSnapshot(position, mounted)
 
   useLayoutEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -287,14 +291,14 @@ export function AnchoredPopover({
     }
   }, [open, anchorRef, triggerRef])
 
-  if (!open) return null
+  if (!mounted) return null
 
-  const style: JSX.CSSProperties = position
+  const style: JSX.CSSProperties = activePosition
     ? {
         position: "fixed",
         zIndex: "var(--z-popover)",
-        left: `${position.left}px`,
-        top: `${position.top}px`,
+        left: `${activePosition.left}px`,
+        top: `${activePosition.top}px`,
       }
     : {
         position: "fixed",
@@ -312,9 +316,12 @@ export function AnchoredPopover({
       role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
+      aria-hidden={state === "closing" ? "true" : undefined}
       tabIndex={-1}
-      data-side={position?.side ?? side}
+      data-side={activePosition?.side ?? side}
+      data-state={state}
       style={style}
+      onAnimationEnd={onAnimationEnd}
     >
       {children}
     </div>

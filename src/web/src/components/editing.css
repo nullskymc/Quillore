@@ -45,6 +45,28 @@
 }
 .tag-add.chip-add { min-height: var(--target-min, 24px); height: 24px; }
 
+@keyframes editPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes editPopOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
 .meta-anchor { position: relative; }
 .edit-pop {
   position: fixed;
@@ -54,6 +76,13 @@
   border-radius: var(--radius-4);
   background: var(--raised);
   box-shadow: var(--shadow-popover);
+}
+.edit-pop[data-state="open"] {
+  animation: editPopIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+.edit-pop[data-state="closing"] {
+  pointer-events: none;
+  animation: editPopOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .edit-field {
   width: 100%;
@@ -97,6 +126,28 @@
 .edit-tree button[disabled]:hover { background: none; }
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
+@keyframes editToastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes editToastOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+}
+
 .edit-toast {
   position: fixed;
   z-index: var(--z-popover);
@@ -113,6 +164,13 @@
   box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 13px;
+}
+.edit-toast[data-state="open"] {
+  animation: editToastIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+.edit-toast[data-state="closing"] {
+  pointer-events: none;
+  animation: editToastOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .edit-toast-text {
   overflow: hidden;
@@ -145,3 +203,10 @@
   color: var(--text-3);
 }
 .edit-toast-close:hover { color: var(--text); }
+
+@media (prefers-reduced-motion: reduce) {
+  .edit-pop[data-state],
+  .edit-toast[data-state] {
+    animation: none;
+  }
+}

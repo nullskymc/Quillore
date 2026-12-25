@@ -47,6 +47,21 @@
   overflow: hidden;
 }
 
+.notion-outline-popover[data-state="open"] {
+  animation: popoverIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+
+.notion-outline-popover[data-state="closing"] {
+  pointer-events: none;
+  animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notion-outline-popover[data-state] {
+    animation: none;
+  }
+}
+
 .notion-outline-list {
   overflow-y: auto;
   padding: 4px;

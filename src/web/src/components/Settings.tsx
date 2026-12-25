@@ -4,7 +4,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { t, type MessageKey } from "../i18n"
 import { detectPlatform } from "../lib/platform"
 import { SERVICE_DEFAULTS } from "../service-defaults.generated"
-import { closeSettings, accountStatus, settingsInitialSection } from "../state"
+import { closeSettings, accountStatus, settingsInitialSection, settingsOpen } from "../state"
 import type {
   BlobSettings,
   CLIStatus,
@@ -96,6 +96,7 @@ function vaultFromChoice(result: VaultChoiceResult): VaultStatus {
 }
 
 export function SettingsPanel() {
+  const open = settingsOpen.value
   const inApp = bridgeAvailable()
   const dialog = useRef<HTMLDivElement>(null)
   const initial = settingsInitialSection.value as SettingsSectionId | null
@@ -124,7 +125,16 @@ export function SettingsPanel() {
   const [cliStatus, setCliStatus] = useState<CLIStatus | null>(null)
 
   useEffect(() => {
-    if (!inApp) return
+    if (!open) return
+    const nextInitial = settingsInitialSection.value as SettingsSectionId | null
+    if (nextInitial && allSections.some((item) => item.id === nextInitial)) {
+      setSection(nextInitial)
+    }
+    setFormError("")
+  }, [open])
+
+  useEffect(() => {
+    if (!open || !inApp) return
     let cancelled = false
     void callBridge("settings.get")
       .then((result) => {
@@ -161,7 +171,7 @@ export function SettingsPanel() {
     return () => {
       cancelled = true
     }
-  }, [inApp])
+  }, [open, inApp])
 
   function selectSection(next: SettingsSectionId) {
     setSection(next)
@@ -242,7 +252,7 @@ export function SettingsPanel() {
 
   return (
     <ModalDialog
-      open={true}
+      open={open}
       backdropClassName="settings-backdrop"
       dialogClassName="settings-window"
       ariaLabelledBy="settings-title"

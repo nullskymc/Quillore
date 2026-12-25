@@ -503,8 +503,6 @@ export function App() {
     }
   }, [gate])
 
-  const settingsVisible = settingsOpen.value
-
   useEffect(() => {
     if (!startupInfo.standalone || ReaderMod || readerLoadError) return
     let cancelled = false
@@ -647,11 +645,9 @@ export function App() {
           </PaneErrorBoundary>
           <SidebarResizer onPointerDown={beginResize} />
         </div>
-        {settingsVisible ? (
-          <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
-            <SettingsPanel />
-          </PaneErrorBoundary>
-        ) : null}
+        <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
+          <SettingsPanel />
+        </PaneErrorBoundary>
         <AddItemModal />
         <EditItemModal />
         <CollectionModal />

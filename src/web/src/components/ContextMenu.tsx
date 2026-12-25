@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { childCollections } from "../library"
 import type { Collection } from "../types"
+import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 import "./menus-modals.css"
 
 export type ContextMenuItem =
@@ -680,6 +681,8 @@ function Submenu({
 
 export function GlobalContextMenu(): JSX.Element | null {
   const current = menuState.value
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(current), { trackOcclusion: true })
+  const snapshot = usePresenceSnapshot(current, mounted)
   const rootRef = useRef<HTMLDivElement>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const focusedMenuRef = useRef<MenuState | null>(null)
@@ -691,7 +694,9 @@ export function GlobalContextMenu(): JSX.Element | null {
   useLayoutEffect(() => {
     setOpenSub(null)
     if (!current || !rootRef.current) {
-      setPos(null)
+      if (!mounted) {
+        setPos(null)
+      }
       setActiveIndex(-1)
       focusedMenuRef.current = null
       return
@@ -699,7 +704,7 @@ export function GlobalContextMenu(): JSX.Element | null {
     setActiveIndex(findFirstEnabledIndex(current.items))
     const rect = rootRef.current.getBoundingClientRect()
     setPos(clampRootPosition(current.x, current.y, rect.width, rect.height))
-  }, [current])
+  }, [current, mounted])
 
   useEffect(() => {
     if (!current || !pos || focusedMenuRef.current === current) return
@@ -747,7 +752,7 @@ export function GlobalContextMenu(): JSX.Element | null {
     }
   }, [current])
 
-  if (!current) return null
+  if (!mounted || !snapshot) return null
 
   const clearSubCloseTimer = () => {
     if (closeTimerRef.current) {
@@ -763,17 +768,19 @@ export function GlobalContextMenu(): JSX.Element | null {
     }, 120)
   }
 
+  const isClosing = state === "closing"
+
   const rootStyle = pos
     ? { left: `${pos.left}px`, top: `${pos.top}px` }
-    : { left: `${current.x}px`, top: `${current.y}px`, visibility: "hidden" as const }
+    : { left: `${snapshot.x}px`, top: `${snapshot.y}px`, visibility: "hidden" as const }
 
-  const openSubTarget = openSub ? current.items[openSub.index] : undefined
+  const openSubTarget = openSub ? snapshot.items[openSub.index] : undefined
   const openSubChildren = openSubTarget?.type === "item" ? openSubTarget.children : undefined
 
   const handleDismissMenu = () => closeContextMenu({ restoreFocus: true })
 
   const handleKeyDown = createMenuKeyDownHandler({
-    items: current.items,
+    items: snapshot.items,
     activeIndex,
     setActiveIndex,
     itemRefs,
@@ -788,15 +795,18 @@ export function GlobalContextMenu(): JSX.Element | null {
   return (
     <div
       ref={rootRef}
-      id={current.menuId ?? undefined}
+      id={snapshot.menuId ?? undefined}
       className="ctx-menu"
+      data-state={state}
+      aria-hidden={isClosing ? "true" : undefined}
       role="menu"
       tabIndex={-1}
       style={rootStyle}
+      onAnimationEnd={onAnimationEnd}
       onKeyDown={handleKeyDown}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {current.items.map((item, index) => {
+      {snapshot.items.map((item, index) => {
         if (item.type === "separator") {
           itemRefs.current[index] = null
           return <div key={`sep-${index}`} className="ctx-sep" role="separator" />
