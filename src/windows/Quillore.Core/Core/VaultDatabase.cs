@@ -1679,9 +1679,14 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
 
     public void DeleteEntity(string table, string outboxType, string key)
     {
+        if (table == "items")
+        {
+            PurgeItems(new[] { key });
+            return;
+        }
+
         var (deleteSql, parentLookupSql) = table switch
         {
-            "items" => ("DELETE FROM items WHERE zotero_key = $k", (string?)null),
             "collections" => ("DELETE FROM collections WHERE zotero_key = $k", (string?)null),
             "attachments" => ("DELETE FROM attachments WHERE zotero_key = $k", "SELECT parent_item_key FROM attachments WHERE zotero_key = $k"),
             "notes" => ("DELETE FROM notes WHERE zotero_key = $k", "SELECT parent_item_key FROM notes WHERE zotero_key = $k"),
@@ -1704,20 +1709,8 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 parentItemKey = sel.ExecuteScalar() as string;
             }
 
-            List<string>? childAttachmentKeys = null;
-            List<string>? childNoteKeys = null;
             List<string>? childAnnotationKeys = null;
-            if (table == "items")
-            {
-                childAttachmentKeys = QueryKeys(tx, "SELECT zotero_key FROM attachments WHERE parent_item_key = $k", "$k", key);
-                childNoteKeys = QueryKeys(tx, "SELECT zotero_key FROM notes WHERE parent_item_key = $k", "$k", key);
-                childAnnotationKeys = QueryKeys(
-                    tx,
-                    "SELECT DISTINCT zotero_key FROM annotations WHERE parent_item_key = $k OR attachment_key IN (SELECT zotero_key FROM attachments WHERE parent_item_key = $k)",
-                    "$k",
-                    key);
-            }
-            else if (table == "attachments")
+            if (table == "attachments")
             {
                 childAnnotationKeys = QueryKeys(tx, "SELECT zotero_key FROM annotations WHERE attachment_key = $k", "$k", key);
             }
@@ -1730,15 +1723,7 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 cmd.ExecuteNonQuery();
             }
 
-            if (table == "items")
-            {
-                using var ftsDel = _conn.CreateCommand();
-                ftsDel.Transaction = tx;
-                ftsDel.CommandText = "DELETE FROM fts_items WHERE item_key = $k";
-                ftsDel.Parameters.AddWithValue("$k", key);
-                ftsDel.ExecuteNonQuery();
-            }
-            else if (!string.IsNullOrEmpty(parentItemKey))
+            if (!string.IsNullOrEmpty(parentItemKey))
             {
                 RefreshFtsItem(tx, parentItemKey);
             }
@@ -1748,20 +1733,6 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 foreach (var annKey in childAnnotationKeys)
                 {
                     EnqueueOutboxDelete(tx, "annotation", annKey, now);
-                }
-            }
-            if (childNoteKeys is not null)
-            {
-                foreach (var noteKey in childNoteKeys)
-                {
-                    EnqueueOutboxDelete(tx, "note", noteKey, now);
-                }
-            }
-            if (childAttachmentKeys is not null)
-            {
-                foreach (var attKey in childAttachmentKeys)
-                {
-                    EnqueueOutboxDelete(tx, "attachment", attKey, now);
                 }
             }
             EnqueueOutboxDelete(tx, outboxType, key, now);

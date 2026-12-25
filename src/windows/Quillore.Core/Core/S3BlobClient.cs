@@ -200,11 +200,7 @@ public sealed class S3BlobClient : IDisposable
             {
                 try
                 {
-                    var dirInfo = new DirectoryInfo(current);
-                    if (dirInfo.LinkTarget is not null)
-                        throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
-
-                    if (dirInfo.Exists && (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    if (FileSystemSafety.IsLinkReparsePoint(current))
                         throw new ArgumentException("Local blob directory cannot be or traverse a symbolic link.", paramName);
                 }
                 catch (ArgumentException)

@@ -4062,6 +4062,12 @@ html[data-titlebar-overlay="true"] {
   .desk-scope-btn {
     border: 1px solid ButtonText;
   }
+
+  .bib-bound-dot {
+    background: Highlight;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
 }
 
 

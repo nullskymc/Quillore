@@ -26,6 +26,7 @@ public sealed class OnnxSearchServiceLifecycleTests : IDisposable
         private readonly Action? _onEmbed;
         private readonly ConcurrentBag<Exception>? _disposalErrors;
         private int _disposed;
+        private int _poisoned;
 
         public FakeTextEmbedder(int dimension = 4, Action? onEmbed = null, ConcurrentBag<Exception>? disposalErrors = null)
         {
@@ -37,8 +38,11 @@ public sealed class OnnxSearchServiceLifecycleTests : IDisposable
         public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
         public string ExecutionProvider => "FakeCPU";
         public int Dimension { get; }
+        public bool IsPoisoned => Volatile.Read(ref _poisoned) != 0;
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
         public int EmbedCallCount;
+
+        public void MarkPoisoned() => Interlocked.Exchange(ref _poisoned, 1);
 
         public int TokenCount(string text)
         {
@@ -404,7 +408,7 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
                 {
                     firstEmbedder = new FakeTextEmbedder(
                         dimension: 4,
-                        onEmbed: () => throw new InvalidOperationException("Unrecovered ONNX runtime failure"));
+                        onEmbed: () => throw new EmbedderFaultException("Unrecovered ONNX runtime failure"));
                     return firstEmbedder;
                 }
 
@@ -947,5 +951,438 @@ VALUES (last_insert_rowid(), $cid, $ik, $txt)";
 
         Assert.False(service.IsIndexing);
         Assert.Equal(new[] { "ATT1", "ATT3" }, singleKeys.ToArray());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QueryAsync_NonEmbedderError_PreservesEmbedderActiveIndexingAndQueuedAttachments(bool failInEnsureLoaded)
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Neural Scaling Laws", "c1", "scaling laws for neural language models", new[] { 1f, 0f, 0f, 0f });
+
+        int factoryCalls = 0;
+        int shouldThrowInEmbed = 0;
+        int shouldThrowInMatrixLoad = 0;
+        FakeTextEmbedder? createdEmbedder = null;
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new ConcurrentQueue<string>();
+        int firstCancelled = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                createdEmbedder = new FakeTextEmbedder(
+                    dimension: 4,
+                    onEmbed: () =>
+                    {
+                        if (Interlocked.Exchange(ref shouldThrowInEmbed, 0) == 1)
+                        {
+                            throw new IOException("Transient search I/O failure");
+                        }
+                    });
+                return createdEmbedder;
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    try
+                    {
+                        await allowFirstFinish.Task.WaitAsync(ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Interlocked.Exchange(ref firstCancelled, 1);
+                        throw;
+                    }
+                }
+
+                indexedKeys.Enqueue(attKey);
+                if (attKey == "ATT3")
+                {
+                    allDone.TrySetResult();
+                }
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            },
+            onMatrixLoad: () =>
+            {
+                if (Interlocked.Exchange(ref shouldThrowInMatrixLoad, 0) == 1)
+                {
+                    throw new IOException("Transient SQLite/matrix load failure");
+                }
+            });
+
+        // Start active background indexing and enqueue follow-up attachments.
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null);
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null);
+        service.TriggerBackgroundIndexIfReady(db, "ATT3", null);
+        Assert.True(service.IsIndexing);
+        Assert.NotNull(createdEmbedder);
+
+        // Arm a transient non-embedder failure in either EnsureLoadedAsync or HybridSearchEngine.Search.
+        if (failInEnsureLoaded)
+        {
+            Volatile.Write(ref shouldThrowInMatrixLoad, 1);
+        }
+        else
+        {
+            Volatile.Write(ref shouldThrowInEmbed, 1);
+        }
+
+        var response = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+
+        // Lexical fallback succeeded with a general semantic search warning (NOT an ONNX inference warning).
+        Assert.NotEmpty(response.results);
+        Assert.NotNull(response.warning);
+        Assert.Contains("语义检索失败，已降级为关键词检索", response.warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("本地 ONNX 推理失败", response.warning, StringComparison.Ordinal);
+
+        // Healthy embedder was NOT evicted and active background indexing was NOT cancelled.
+        Assert.Equal(1, factoryCalls);
+        Assert.False(createdEmbedder!.IsDisposed);
+        Assert.True(service.GetServerStatus().ModelLoaded);
+        Assert.True(service.IsIndexing);
+        Assert.Equal(0, Volatile.Read(ref firstCancelled));
+
+        // Release ATT1 and confirm all queued attachments drain normally.
+        allowFirstFinish.TrySetResult();
+        await allDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1", "ATT2", "ATT3" }, indexedKeys.ToArray());
+        Assert.Equal(1, factoryCalls);
+        Assert.False(createdEmbedder.IsDisposed);
+
+        // Follow-up semantic query succeeds using the same healthy embedder without reloading.
+        var followUp = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.Null(followUp.warning);
+        Assert.NotEmpty(followUp.results);
+        Assert.Equal(1, factoryCalls);
+    }
+
+    [Fact]
+    public async Task QueryAsync_PoisonedEmbedder_EvictsEmbedderAndMatrixCache_WithoutCancellingQueuedBackgroundWork()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Neural Scaling Laws", "c1", "scaling laws for neural language models", new[] { 1f, 0f, 0f, 0f });
+
+        int factoryCalls = 0;
+        int shouldPoisonOnEmbed = 0;
+        FakeTextEmbedder? firstEmbedder = null;
+        FakeTextEmbedder? secondEmbedder = null;
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new ConcurrentQueue<string>();
+        int firstCancelled = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                int call = Interlocked.Increment(ref factoryCalls);
+                if (call == 1)
+                {
+                    FakeTextEmbedder? emb = null;
+                    emb = new FakeTextEmbedder(
+                        dimension: 4,
+                        onEmbed: () =>
+                        {
+                            if (Interlocked.Exchange(ref shouldPoisonOnEmbed, 0) == 1)
+                            {
+                                emb!.MarkPoisoned();
+                                throw new InvalidOperationException("DirectML device removed");
+                            }
+                        });
+                    firstEmbedder = emb;
+                    return emb;
+                }
+
+                secondEmbedder = new FakeTextEmbedder(dimension: 4);
+                return secondEmbedder;
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    try
+                    {
+                        await allowFirstFinish.Task.WaitAsync(ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Interlocked.Exchange(ref firstCancelled, 1);
+                        throw;
+                    }
+                }
+
+                indexedKeys.Enqueue(attKey);
+                if (attKey == "ATT2")
+                {
+                    allDone.TrySetResult();
+                }
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        // Warm model + matrix cache first.
+        var warm = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.Null(warm.warning);
+        Assert.True(service.GetServerStatus().ModelLoaded);
+        Assert.True(service.GetServerStatus().MatrixLoaded);
+
+        // Start background indexing and enqueue ATT2.
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null);
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null);
+
+        // Trigger a poisoned-embedder failure during QueryAsync.
+        Volatile.Write(ref shouldPoisonOnEmbed, 1);
+        var failedResponse = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+
+        Assert.NotEmpty(failedResponse.results);
+        Assert.NotNull(failedResponse.warning);
+        Assert.Contains("本地 ONNX 推理失败", failedResponse.warning, StringComparison.Ordinal);
+
+        // Embedder and matrix cache are detached, while active background indexing and queued keys remain intact.
+        var status = service.GetServerStatus();
+        Assert.False(status.ModelLoaded);
+        Assert.False(status.MatrixLoaded);
+        Assert.Equal(0, Volatile.Read(ref firstCancelled));
+        Assert.True(service.IsIndexing);
+        // Active background worker still holds a lease on firstEmbedder, so it is not disposed prematurely.
+        Assert.False(firstEmbedder!.IsDisposed);
+
+        // Release ATT1 and verify ATT2 still drains; once worker releases its lease, firstEmbedder is disposed.
+        allowFirstFinish.TrySetResult();
+        await allDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while ((service.IsIndexing || !firstEmbedder.IsDisposed) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.Equal(new[] { "ATT1", "ATT2" }, indexedKeys.ToArray());
+        Assert.True(firstEmbedder.IsDisposed);
+
+        // Next semantic query reloads a fresh healthy embedder.
+        var recovered = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.Null(recovered.warning);
+        Assert.NotEmpty(recovered.results);
+        Assert.Equal(2, factoryCalls);
+        Assert.NotNull(secondEmbedder);
+        Assert.False(secondEmbedder!.IsDisposed);
+    }
+
+    [Fact]
+    public async Task QueryAsync_CallerCancellation_PropagatesOperationCanceledExceptionWithoutEvictingEmbedder()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        SeedItemWithChunk(db, "Neural Scaling Laws", "c1", "scaling laws for neural language models", new[] { 1f, 0f, 0f, 0f });
+
+        FakeTextEmbedder? createdEmbedder = null;
+        int factoryCalls = 0;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                createdEmbedder = new FakeTextEmbedder(dimension: 4);
+                return createdEmbedder;
+            });
+
+        // Warm embedder.
+        var warm = await service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"));
+        Assert.Null(warm.warning);
+        Assert.NotNull(createdEmbedder);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.QueryAsync(db, new SearchRequest("scaling laws", Mode: "hybrid"), cts.Token));
+
+        Assert.Equal(1, factoryCalls);
+        Assert.False(createdEmbedder!.IsDisposed);
+        Assert.True(service.GetServerStatus().ModelLoaded);
+    }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_SwitchingPendingVault_ClearsPriorFullLibraryFlagAndAttachmentKeys()
+    {
+        var vaultADir = Path.Combine(_tempRoot, "vault-a");
+        var vaultBDir = Path.Combine(_tempRoot, "vault-b");
+        var vaultCDir = Path.Combine(_tempRoot, "vault-c");
+        Directory.CreateDirectory(vaultADir);
+        Directory.CreateDirectory(vaultBDir);
+        Directory.CreateDirectory(vaultCDir);
+
+        using var dbA = new VaultDatabase(vaultADir);
+        using var dbB = new VaultDatabase(vaultBDir);
+        using var dbC = new VaultDatabase(vaultCDir);
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vaultCKeyEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowVaultCKeyFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var singleRuns = new ConcurrentQueue<(string VaultRoot, string Key)>();
+        var fullRuns = new ConcurrentQueue<string>();
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () => new FakeTextEmbedder(dimension: 4),
+            indexLibraryAsync: (database, embedder, rebuild, onProgress, ct) =>
+            {
+                fullRuns.Enqueue(database.VaultRoot);
+                return Task.FromResult(new IndexSummary(0, 0, 0, 0, false, LibraryIndexer.GetStats(database, false)));
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                singleRuns.Enqueue((database.VaultRoot, attKey));
+                if (attKey == "A_ACTIVE")
+                {
+                    firstEntered.TrySetResult();
+                    await allowFirstFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                else if (attKey == "C_ONLY")
+                {
+                    vaultCKeyEntered.TrySetResult();
+                    await allowVaultCKeyFinish.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                else if (attKey == "B_FINAL")
+                {
+                    finalDone.TrySetResult();
+                }
+
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        int leaseOldFullDisposed = 0;
+        int leaseOldKeysDisposed = 0;
+        var finalLeaseDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Phase 1: dbA is active; queue a full-library index for dbB, then switch pending vault to dbC with single key "C_ONLY".
+        service.TriggerBackgroundIndexIfReady(dbA, "A_ACTIVE", null);
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        service.TriggerBackgroundIndexIfReady(dbB, null, null, new CallbackDisposable(() => Interlocked.Increment(ref leaseOldFullDisposed)));
+        service.TriggerBackgroundIndexIfReady(dbC, "C_ONLY", null);
+
+        // Switching pending vault from dbB -> dbC must immediately dispose dbB's pending lease and clear _pendingFullLibraryIndex.
+        Assert.Equal(1, Volatile.Read(ref leaseOldFullDisposed));
+
+        allowFirstFinish.TrySetResult();
+        await vaultCKeyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Phase 2: while C_ONLY is active, queue single keys for dbA, then switch pending vault to dbB with single key "B_FINAL".
+        service.TriggerBackgroundIndexIfReady(dbA, "A_STALE_1", null, new CallbackDisposable(() => Interlocked.Increment(ref leaseOldKeysDisposed)));
+        service.TriggerBackgroundIndexIfReady(dbA, "A_STALE_2", null);
+        service.TriggerBackgroundIndexIfReady(dbB, "B_FINAL", null, new CallbackDisposable(() => finalLeaseDisposed.TrySetResult()));
+
+        Assert.Equal(1, Volatile.Read(ref leaseOldKeysDisposed));
+
+        allowVaultCKeyFinish.TrySetResult();
+        await finalDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await finalLeaseDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (service.IsIndexing && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        // No full-library index ran on dbC (or any vault), and none of dbA's stale keys ran on dbB.
+        Assert.Empty(fullRuns);
+        Assert.Equal(
+            new[]
+            {
+                (dbA.VaultRoot, "A_ACTIVE"),
+                (dbC.VaultRoot, "C_ONLY"),
+                (dbB.VaultRoot, "B_FINAL"),
+            },
+            singleRuns.ToArray());
+    }
+
+    [Fact]
+    public async Task UnloadAsync_StillCancelsActiveIndexingClearsPendingWorkAndEvictsEmbedder()
+    {
+        using var db = new VaultDatabase(_tempRoot);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var indexedKeys = new ConcurrentQueue<string>();
+        FakeTextEmbedder? createdEmbedder = null;
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                createdEmbedder = new FakeTextEmbedder(dimension: 4);
+                return createdEmbedder;
+            },
+            indexSingleAttachmentAsync: async (database, embedder, attKey, onProgress, ct) =>
+            {
+                indexedKeys.Enqueue(attKey);
+                if (attKey == "ATT1")
+                {
+                    firstEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        firstCancelled.TrySetResult();
+                        await allowFirstExit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        throw;
+                    }
+                }
+                return new IndexSummary(1, 0, 0, 1, false, LibraryIndexer.GetStats(database, false));
+            });
+
+        var lease1Disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int lease2Disposed = 0;
+
+        service.TriggerBackgroundIndexIfReady(db, "ATT1", null, new CallbackDisposable(() => lease1Disposed.TrySetResult()));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        service.TriggerBackgroundIndexIfReady(db, "ATT2", null, new CallbackDisposable(() => Interlocked.Increment(ref lease2Disposed)));
+
+        await service.UnloadAsync();
+
+        Assert.Equal(1, Volatile.Read(ref lease2Disposed));
+        await firstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(service.GetServerStatus().ModelLoaded);
+
+        allowFirstExit.TrySetResult();
+        await lease1Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while ((service.IsIndexing || !createdEmbedder!.IsDisposed) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(service.IsIndexing);
+        Assert.True(createdEmbedder!.IsDisposed);
+        Assert.Equal(new[] { "ATT1" }, indexedKeys.ToArray());
     }
 }
