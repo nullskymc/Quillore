@@ -546,6 +546,226 @@ export function clientRectsToPdfPointRects(
   return out
 }
 
+export const DEFAULT_PDF_WORKER_CONCURRENCY = 8
+
+export type BoundedPool = {
+  run: <T>(task: () => Promise<T>) => Promise<T>
+}
+
+function createAbortError(): Error {
+  const err = new Error("Aborted")
+  err.name = "AbortError"
+  return err
+}
+
+/**
+ * Creates a bounded concurrency pool that limits active async tasks to `concurrency`
+ * (default 8) and cancels queued tasks when `signal` aborts.
+ */
+export function createBoundedPool(
+  concurrency = DEFAULT_PDF_WORKER_CONCURRENCY,
+  signal?: AbortSignal,
+): BoundedPool {
+  const limit = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : DEFAULT_PDF_WORKER_CONCURRENCY
+  let active = 0
+  const queue: Array<{ start: () => void; abort: () => void }> = []
+  let listening = false
+
+  const detachAbortListener = () => {
+    if (listening && signal) {
+      signal.removeEventListener("abort", onAbort)
+      listening = false
+    }
+  }
+
+  const onAbort = () => {
+    detachAbortListener()
+    while (queue.length > 0) {
+      const item = queue.shift()!
+      item.abort()
+    }
+  }
+
+  const ensureAbortListener = () => {
+    if (!listening && signal && queue.length > 0) {
+      signal.addEventListener("abort", onAbort, { once: true })
+      listening = true
+    }
+  }
+
+  const pump = () => {
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    while (active < limit && queue.length > 0) {
+      const next = queue.shift()!
+      next.start()
+    }
+    if (queue.length === 0) {
+      detachAbortListener()
+    }
+  }
+
+  return {
+    run<T>(task: () => Promise<T>): Promise<T> {
+      if (signal?.aborted) {
+        return Promise.reject(createAbortError())
+      }
+
+      return new Promise<T>((resolve, reject) => {
+        const execute = () => {
+          if (signal?.aborted) {
+            reject(createAbortError())
+            return
+          }
+          active += 1
+          let resultPromise: Promise<T>
+          try {
+            resultPromise = Promise.resolve(task())
+          } catch (err) {
+            active -= 1
+            pump()
+            reject(err)
+            return
+          }
+          resultPromise.then(
+            (value) => {
+              active -= 1
+              pump()
+              resolve(value)
+            },
+            (err) => {
+              active -= 1
+              pump()
+              reject(err)
+            },
+          )
+        }
+
+        if (active < limit) {
+          execute()
+        } else {
+          queue.push({
+            start: execute,
+            abort: () => reject(createAbortError()),
+          })
+          ensureAbortListener()
+        }
+      })
+    },
+  }
+}
+
+/**
+ * Reconciles the active Find match index when progressive batches add new matches,
+ * preserving the user's stepped match identity `(page, indexInPage, start)` when present.
+ */
+export function reconcileActiveMatchIndex(
+  previousActiveMatch: PdfSearchMatch | null,
+  nextMatches: readonly PdfSearchMatch[],
+): number {
+  if (nextMatches.length === 0) return -1
+  if (previousActiveMatch) {
+    const preservedIdx = nextMatches.findIndex(
+      (m) =>
+        m.page === previousActiveMatch.page &&
+        m.indexInPage === previousActiveMatch.indexInPage &&
+        m.start === previousActiveMatch.start,
+    )
+    if (preservedIdx !== -1) return preservedIdx
+  }
+  return 0
+}
+
+export type PdfDocumentTextSource = {
+  numPages: number
+  getPage: (pageNumber: number) => Promise<{
+    getTextContent: () => Promise<{ items: Array<{ str?: string }> }>
+  }>
+}
+
+export type ExtractPdfPageTextsOptions = {
+  concurrency?: number
+  signal?: AbortSignal
+  batchSize?: number
+  onProgress?: (entries: PdfPageTextEntry[], completedCount: number, totalPages: number) => void
+}
+
+/**
+ * Extracts searchable text for every page of a PDF.js document using a shared bounded
+ * concurrency pool, emitting incremental ascending snapshots as batches complete.
+ */
+export async function extractPdfPageTexts(
+  doc: PdfDocumentTextSource,
+  options?: ExtractPdfPageTextsOptions,
+): Promise<PdfPageTextEntry[]> {
+  const totalPages = Number.isFinite(doc.numPages) ? Math.max(0, Math.floor(doc.numPages)) : 0
+  const signal = options?.signal
+  if (totalPages === 0 || signal?.aborted) return []
+
+  const concurrency = Number.isFinite(options?.concurrency)
+    ? Math.max(1, Math.floor(options!.concurrency!))
+    : DEFAULT_PDF_WORKER_CONCURRENCY
+  const batchSize = Number.isFinite(options?.batchSize)
+    ? Math.max(1, Math.floor(options!.batchSize!))
+    : concurrency
+
+  const pool = createBoundedPool(concurrency, signal)
+  const slots: Array<PdfPageTextEntry | undefined> = new Array(totalPages)
+  let completedCount = 0
+  let sinceLastEmit = 0
+
+  const snapshotAscending = (): PdfPageTextEntry[] => {
+    const out: PdfPageTextEntry[] = []
+    for (let i = 0; i < totalPages; i += 1) {
+      const entry = slots[i]
+      if (entry) out.push(entry)
+    }
+    return out
+  }
+
+  const tasks = Array.from({ length: totalPages }, (_, idx) => {
+    const pageNum = idx + 1
+    return pool
+      .run(async () => {
+        if (signal?.aborted) return
+        let text = ""
+        try {
+          const page = await doc.getPage(pageNum)
+          if (signal?.aborted) return
+          const content = await page.getTextContent()
+          if (signal?.aborted) return
+          text = joinPageTextItems(
+            (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
+          )
+        } catch {
+          text = ""
+        }
+        if (signal?.aborted) return
+        slots[idx] = { page: pageNum, text }
+        completedCount += 1
+        sinceLastEmit += 1
+        if (
+          options?.onProgress &&
+          (sinceLastEmit >= batchSize || completedCount === totalPages)
+        ) {
+          sinceLastEmit = 0
+          options.onProgress(snapshotAscending(), completedCount, totalPages)
+        }
+      })
+      .catch(() => {
+        // Cancelled while queued in pool
+      })
+  })
+
+  await Promise.all(tasks)
+  if (signal?.aborted) return []
+  return snapshotAscending()
+}
+
 type RawOutlineNode = {
   title?: unknown
   dest?: unknown
@@ -589,28 +809,62 @@ export async function extractDocumentPageTexts(
   return entries
 }
 
+export type NormalizePdfOutlineOptions = {
+  concurrency?: number
+  signal?: AbortSignal
+}
+
 export async function normalizePdfOutline(
   nodes: readonly unknown[] | null | undefined,
   resolvePage: (dest: unknown) => Promise<number | null>,
+  options?: NormalizePdfOutlineOptions,
 ): Promise<PdfOutlineItem[]> {
-  if (!Array.isArray(nodes) || nodes.length === 0) return []
-  const result: PdfOutlineItem[] = []
-  for (const raw of nodes) {
-    if (!raw || typeof raw !== "object") continue
-    const node = raw as RawOutlineNode
-    const title = typeof node.title === "string" && node.title.trim() ? node.title.trim() : "Untitled"
-    let page: number | null = null
-    if (node.dest !== undefined && node.dest !== null) {
-      try {
-        page = await resolvePage(node.dest)
-      } catch {
-        page = null
+  const signal = options?.signal
+  if (!Array.isArray(nodes) || nodes.length === 0 || signal?.aborted) return []
+
+  const pool = createBoundedPool(options?.concurrency, signal)
+
+  const normalizeLevel = async (levelNodes: readonly unknown[]): Promise<PdfOutlineItem[]> => {
+    if (signal?.aborted || levelNodes.length === 0) return []
+    const validNodes: RawOutlineNode[] = []
+    for (const raw of levelNodes) {
+      if (raw && typeof raw === "object") {
+        validNodes.push(raw as RawOutlineNode)
       }
     }
-    const children = Array.isArray(node.items)
-      ? await normalizePdfOutline(node.items, resolvePage)
-      : []
-    result.push({ title, page, children })
+    if (validNodes.length === 0) return []
+
+    const resolved = await Promise.all(
+      validNodes.map(async (node): Promise<PdfOutlineItem> => {
+        const title =
+          typeof node.title === "string" && node.title.trim() ? node.title.trim() : "Untitled"
+
+        const pagePromise: Promise<number | null> =
+          node.dest !== undefined && node.dest !== null
+            ? pool
+                .run(async () => {
+                  if (signal?.aborted) return null
+                  try {
+                    return await resolvePage(node.dest)
+                  } catch {
+                    return null
+                  }
+                })
+                .catch(() => null)
+            : Promise.resolve(null)
+
+        const childrenPromise: Promise<PdfOutlineItem[]> =
+          Array.isArray(node.items) && node.items.length > 0
+            ? normalizeLevel(node.items)
+            : Promise.resolve([])
+
+        const [page, children] = await Promise.all([pagePromise, childrenPromise])
+        return { title, page, children }
+      }),
+    )
+
+    return signal?.aborted ? [] : resolved
   }
-  return result
+
+  return normalizeLevel(nodes)
 }
