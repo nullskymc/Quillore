@@ -11,12 +11,13 @@ import {
   deleteCollection,
   deleteTagGlobal,
   dragCarriesItem,
-  dropItemOnCollection,
-  itemDragType,
+  dropItemsOnCollection,
+  endPaperDrag,
   openAddItemModal,
   openCreateCollectionModal,
   openRenameCollectionModal,
   openTagModal,
+  readDraggedItemKeys,
   showEditToast,
 } from "../edit-state"
 import { formatItemCount, t, type MessageKey } from "../i18n"
@@ -67,7 +68,9 @@ import {
   UserIcon,
 } from "./Icons"
 
-const openCollections = signal<Record<string, boolean>>({})
+export const HOVER_EXPAND_DELAY_MS = 500
+
+export const openCollections = signal<Record<string, boolean>>({})
 
 type AutoExportBibRule = {
   collectionKey: string
@@ -318,6 +321,29 @@ function NavRow({
   const targeted = drop?.key === id
   const bibRule = autoExportBibRules.value.find((r) => r.collectionKey === id && r.enabled) ?? null
   const trashCount = id === "trash" ? trashedCount() : 0
+  const hoverExpandTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null)
+
+  const cancelHoverExpand = () => {
+    if (hoverExpandTimerRef.current !== null) {
+      globalThis.clearTimeout(hoverExpandTimerRef.current)
+      hoverExpandTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    if (open || !parent) cancelHoverExpand()
+  }, [open, parent])
+
+  useEffect(() => {
+    const onGlobalDragEnd = () => cancelHoverExpand()
+    window.addEventListener("dragend", onGlobalDragEnd)
+    window.addEventListener("drop", onGlobalDragEnd)
+    return () => {
+      window.removeEventListener("dragend", onGlobalDragEnd)
+      window.removeEventListener("drop", onGlobalDragEnd)
+      cancelHoverExpand()
+    }
+  }, [])
   return (
     <div
       className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
@@ -356,19 +382,28 @@ function NavRow({
         if (event.dataTransfer) event.dataTransfer.dropEffect = move ? "move" : "copy"
         const current = collectionDrop.value
         if (!current || current.key !== id || current.move !== move) collectionDrop.value = { key: id, move }
+        if (parent && !open && hoverExpandTimerRef.current === null) {
+          hoverExpandTimerRef.current = globalThis.setTimeout(() => {
+            hoverExpandTimerRef.current = null
+            if (openCollections.value[id] === false) {
+              openCollections.value = { ...openCollections.value, [id]: true }
+            }
+          }, HOVER_EXPAND_DELAY_MS)
+        }
       }}
       onDragLeave={(event) => {
         const next = event.relatedTarget
         if (next instanceof Node && event.currentTarget.contains(next)) return
+        cancelHoverExpand()
         if (collectionDrop.value?.key === id) collectionDrop.value = null
       }}
       onDrop={(event) => {
         if (!canDropOnCollection(id)) return
         event.preventDefault()
-        const transfer = event.dataTransfer
-        const itemKey = transfer?.getData(itemDragType) || ""
-        collectionDrop.value = null
-        dropItemOnCollection(itemKey, id, event.altKey)
+        cancelHoverExpand()
+        const itemKeys = readDraggedItemKeys(event.dataTransfer)
+        endPaperDrag()
+        dropItemsOnCollection(itemKeys, id, event.altKey)
       }}
     >
       {parent ? (
@@ -591,6 +626,16 @@ export function Collections() {
   const version = shellVersion.value
   const phase = libraryPhase.value
   const count = collectionCount("all")
+
+  useEffect(() => {
+    const onDragFinish = () => endPaperDrag()
+    window.addEventListener("dragend", onDragFinish)
+    window.addEventListener("drop", onDragFinish)
+    return () => {
+      window.removeEventListener("dragend", onDragFinish)
+      window.removeEventListener("drop", onDragFinish)
+    }
+  }, [])
 
   useEffect(() => {
     if (!bridgeAvailable()) return

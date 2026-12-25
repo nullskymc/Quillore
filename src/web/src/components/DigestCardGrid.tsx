@@ -6,12 +6,15 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import { buildCollectionMenuItems, openContextMenu } from "./ContextMenu"
 import {
+  activeDragItemKeySet,
   addItemCollection,
+  endPaperDrag,
   openEditItemModal,
   purgeItems,
   removeItemCollection,
   restoreItems,
   showEditToast,
+  startPaperDrag,
   trashItems,
   updateItemState,
 } from "../edit-state"
@@ -362,6 +365,7 @@ const PaperRow = memo(function PaperRow({
 }: PaperRowProps): JSX.Element {
   const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
   const anySelectedSig = useMemo(() => computed(() => hasDeskSelection.value), [])
+  const draggingSig = useMemo(() => computed(() => activeDragItemKeySet.value.has(item.key)), [item.key])
   const focusedSig = useMemo(
     () =>
       computed(() => {
@@ -376,6 +380,7 @@ const PaperRow = memo(function PaperRow({
 
   const selected = selectedSig.value
   const anySelected = anySelectedSig.value
+  const dragging = draggingSig.value
   const focused = focusedSig.value
 
   const derived = getItemDerivations(item, getCurrentDerivationLocale())
@@ -414,6 +419,7 @@ const PaperRow = memo(function PaperRow({
         hasDivider ? "has-divider" : "",
         selected ? "selected" : "",
         focused ? "focused" : "",
+        dragging ? "dragging" : "",
         hasSnippet || pages.length > 0 ? "has-hit" : "",
         isTrashed ? "trashed" : "",
       ]
@@ -421,10 +427,9 @@ const PaperRow = memo(function PaperRow({
         .join(" ")}
       draggable={!isTrashed}
       onDragStart={(event) => {
-        if (isTrashed || !event.dataTransfer) return
-        event.dataTransfer.setData("application/x-quillore-item", item.key)
-        event.dataTransfer.effectAllowed = "copyMove"
+        startPaperDrag(event, item, visibleSelectedItemKeys.value, selectedItemKeySet.value)
       }}
+      onDragEnd={() => endPaperDrag()}
       onContextMenu={(event) => openPaperContextMenu(event, item)}
     >
       <div className="paper-row-slot" role="gridcell" aria-colindex={1}>
@@ -1103,6 +1108,7 @@ const MinimalCard = memo(function MinimalCard({
 }: MinimalCardProps): JSX.Element {
   const selectedSig = useMemo(() => computed(() => selectedItemKeySet.value.has(item.key)), [item.key])
   const anySelectedSig = useMemo(() => computed(() => hasDeskSelection.value), [])
+  const draggingSig = useMemo(() => computed(() => activeDragItemKeySet.value.has(item.key)), [item.key])
   const focusedSig = useMemo(
     () =>
       computed(() => {
@@ -1117,6 +1123,7 @@ const MinimalCard = memo(function MinimalCard({
 
   const selected = selectedSig.value
   const anySelected = anySelectedSig.value
+  const dragging = draggingSig.value
   const focused = focusedSig.value
 
   const derived = getItemDerivations(item, getCurrentDerivationLocale())
@@ -1143,6 +1150,7 @@ const MinimalCard = memo(function MinimalCard({
         "minimal-card",
         selected ? "selected" : "",
         focused ? "focused" : "",
+        dragging ? "dragging" : "",
         item.coverAnnotationKey ? "has-cover" : "",
         isTrashed ? "trashed" : "",
       ]
@@ -1150,10 +1158,9 @@ const MinimalCard = memo(function MinimalCard({
         .join(" ")}
       draggable={!isTrashed}
       onDragStart={(event) => {
-        if (isTrashed || !event.dataTransfer) return
-        event.dataTransfer.setData("application/x-quillore-item", item.key)
-        event.dataTransfer.effectAllowed = "copyMove"
+        startPaperDrag(event, item, visibleSelectedItemKeys.value, selectedItemKeySet.value)
       }}
+      onDragEnd={() => endPaperDrag()}
       onContextMenu={(event) => openPaperContextMenu(event, item)}
     >
       <button

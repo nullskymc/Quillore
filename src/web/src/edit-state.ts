@@ -11,6 +11,7 @@ import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, select
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
 export const itemDragType = "application/x-quillore-item"
+export const itemsDragType = "application/x-quillore-items"
 
 type EditToastState = {
   message: string
@@ -25,6 +26,8 @@ type CollectionDrop = {
 }
 
 export const collectionDrop = signal<CollectionDrop | null>(null)
+export const activeDragItemKeys = signal<string[]>([])
+export const activeDragItemKeySet = computed<Set<string>>(() => new Set(activeDragItemKeys.value))
 
 type CollectionModalState =
   | { mode: "create"; parentKey: string | null }
@@ -340,7 +343,123 @@ export function canDropOnCollection(key: string): boolean {
 
 export function dragCarriesItem(transfer: DataTransfer | null): boolean {
   if (!transfer) return false
-  return Array.from(transfer.types).includes(itemDragType)
+  const types = Array.from(transfer.types)
+  return types.includes(itemsDragType) || types.includes(itemDragType)
+}
+
+export function resolveDraggedItemKeys(
+  itemKey: string,
+  visibleSelectedKeys: readonly string[],
+  selectedKeySet: ReadonlySet<string>,
+): string[] {
+  const nonTrashedKeys = new Set<string>()
+  for (const item of itemsSignal.value) {
+    if (item.trashedAt == null) nonTrashedKeys.add(item.key)
+  }
+  if (!itemKey || !nonTrashedKeys.has(itemKey)) return []
+  if (!selectedKeySet.has(itemKey)) return [itemKey]
+
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const key of visibleSelectedKeys) {
+    if (!seen.has(key) && nonTrashedKeys.has(key)) {
+      seen.add(key)
+      result.push(key)
+    }
+  }
+  if (!seen.has(itemKey)) {
+    result.push(itemKey)
+  }
+  return result
+}
+
+export function readDraggedItemKeys(transfer: DataTransfer | null): string[] {
+  if (!transfer) return []
+  const rawMulti = transfer.getData(itemsDragType)
+  if (rawMulti) {
+    try {
+      const parsed: unknown = JSON.parse(rawMulti)
+      if (Array.isArray(parsed)) {
+        const seen = new Set<string>()
+        const keys: string[] = []
+        for (const entry of parsed) {
+          if (typeof entry === "string" && entry && !seen.has(entry)) {
+            seen.add(entry)
+            keys.push(entry)
+          }
+        }
+        if (keys.length > 0) return keys
+      }
+    } catch {
+      // Fall back to single-item MIME payload when JSON parsing fails.
+    }
+  }
+  const single = transfer.getData(itemDragType)
+  return single ? [single] : []
+}
+
+let activeDragPreviewEl: HTMLElement | null = null
+let activeDragPreviewCleanup: (() => void) | null = null
+
+function clearDragPreview(): void {
+  if (activeDragPreviewCleanup) {
+    activeDragPreviewCleanup()
+    activeDragPreviewCleanup = null
+  }
+  if (activeDragPreviewEl) {
+    activeDragPreviewEl.remove()
+    activeDragPreviewEl = null
+  }
+}
+
+export function startPaperDrag(
+  event: DragEvent,
+  item: LibraryItem,
+  visibleSelectedKeys: readonly string[],
+  selectedKeySet: ReadonlySet<string>,
+): string[] {
+  if (item.trashedAt != null || !event.dataTransfer) return []
+  const keys = resolveDraggedItemKeys(item.key, visibleSelectedKeys, selectedKeySet)
+  if (keys.length === 0) return []
+
+  clearDragPreview()
+
+  event.dataTransfer.setData(itemsDragType, JSON.stringify(keys))
+  event.dataTransfer.setData(itemDragType, item.key)
+  event.dataTransfer.effectAllowed = "copyMove"
+  activeDragItemKeys.value = keys
+
+  if (typeof document !== "undefined" && document.body && typeof event.dataTransfer.setDragImage === "function") {
+    const badge = document.createElement("div")
+    badge.className = keys.length > 1 ? "drag-preview-badge multi" : "drag-preview-badge"
+    badge.textContent = keys.length > 1 ? t("dragPapersCount", keys.length) : (item.title.trim() || t("paperFallback"))
+    document.body.appendChild(badge)
+    activeDragPreviewEl = badge
+    event.dataTransfer.setDragImage(badge, 16, 16)
+
+    const removeBadge = () => {
+      if (activeDragPreviewEl === badge) {
+        activeDragPreviewEl = null
+      }
+      activeDragPreviewCleanup = null
+      badge.remove()
+    }
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      const frameId = globalThis.requestAnimationFrame(removeBadge)
+      activeDragPreviewCleanup = () => globalThis.cancelAnimationFrame(frameId)
+    } else {
+      const timerId = globalThis.setTimeout(removeBadge, 0)
+      activeDragPreviewCleanup = () => globalThis.clearTimeout(timerId)
+    }
+  }
+
+  return keys
+}
+
+export function endPaperDrag(): void {
+  clearDragPreview()
+  if (collectionDrop.value !== null) collectionDrop.value = null
+  if (activeDragItemKeys.value.length > 0) activeDragItemKeys.value = []
 }
 
 export async function deleteNote(itemKey: string, noteKey: string): Promise<void> {
@@ -383,25 +502,68 @@ export function removeItemCollection(itemKey: string, collectionKey: string): vo
   void changeMembership(itemKey, { removeCollections: [collectionKey] }, { addCollections: [collectionKey] })
 }
 
-export function dropItemOnCollection(itemKey: string, collectionKey: string, move: boolean): void {
-  if (!itemKey || !canDropOnCollection(collectionKey)) return
-  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
-  if (!item) return
+export function dropItemsOnCollection(itemKeys: string[], collectionKey: string, move: boolean): void {
+  if (!canDropOnCollection(collectionKey)) return
+  const itemByKey = new Map<string, LibraryItem>()
+  for (const item of itemsSignal.value) {
+    if (item.trashedAt == null) itemByKey.set(item.key, item)
+  }
+  const seen = new Set<string>()
+  const validItems: LibraryItem[] = []
+  for (const key of itemKeys) {
+    if (!key || seen.has(key)) continue
+    const item = itemByKey.get(key)
+    if (!item) continue
+    seen.add(key)
+    validItems.push(item)
+  }
+  if (validItems.length === 0) return
+
   const source = selectedCollectionKey.value
-  const remove = move && canDropOnCollection(source) && source !== collectionKey ? [source] : []
-  const add = item.collectionKeys.includes(collectionKey) ? [] : [collectionKey]
-  if (add.length === 0 && remove.length === 0) {
-    showEditToast(item.collectionKeys.includes(collectionKey) ? t("alreadyInCollection") : t("noCollectionChange"))
+  const canMove = move && canDropOnCollection(source) && source !== collectionKey
+  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
+
+  if (validItems.length === 1) {
+    const item = validItems[0]!
+    const remove = canMove ? [source] : []
+    const add = item.collectionKeys.includes(collectionKey) ? [] : [collectionKey]
+    if (add.length === 0 && remove.length === 0) {
+      showEditToast(item.collectionKeys.includes(collectionKey) ? t("alreadyInCollection") : t("noCollectionChange"))
+      return
+    }
+    const message = remove.length > 0 ? t("movedToCollection", name) : t("addedToCollection", name)
+    void changeMembership(
+      item.key,
+      { addCollections: add, removeCollections: remove },
+      { addCollections: remove, removeCollections: add },
+      message,
+    )
     return
   }
-  const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
+
+  const remove = canMove ? [source] : []
+  const anyAdd = validItems.some((item) => !item.collectionKeys.includes(collectionKey))
+  const anyRemove = canMove && validItems.some((item) => item.collectionKeys.includes(source))
+  if (!anyAdd && !anyRemove) {
+    showEditToast(
+      validItems.every((item) => item.collectionKeys.includes(collectionKey))
+        ? t("alreadyInCollection")
+        : t("noCollectionChange"),
+    )
+    return
+  }
+  const add = anyAdd ? [collectionKey] : []
   const message = remove.length > 0 ? t("movedToCollection", name) : t("addedToCollection", name)
-  void changeMembership(
-    itemKey,
+  void batchOrganizeItems(
+    validItems.map((item) => item.key),
     { addCollections: add, removeCollections: remove },
-    { addCollections: remove, removeCollections: add },
     message,
   )
+}
+
+export function dropItemOnCollection(itemKey: string, collectionKey: string, move: boolean): void {
+  if (!itemKey) return
+  dropItemsOnCollection([itemKey], collectionKey, move)
 }
 
 export async function createItem(payload: Record<string, unknown>): Promise<string | null> {
