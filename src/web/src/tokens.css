@@ -20,6 +20,7 @@
   --text-3: #5c5c61;
   --hairline: rgba(0, 0, 0, 0.08);
   --hairline-strong: rgba(0, 0, 0, 0.13);
+  --surface-border: transparent;
   --control-border: #76767c;
   --control-outline: inset 0 0 0 1px var(--control-border);
   --control-surface: var(--well);
@@ -213,6 +214,7 @@
     --control-border: ButtonText;
     --hairline: CanvasText;
     --hairline-strong: CanvasText;
+    --surface-border: CanvasText;
     --accent: Highlight;
     --accent-text: Highlight;
     --accent-ring: Highlight;
