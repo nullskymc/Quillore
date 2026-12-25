@@ -600,7 +600,7 @@ struct BlobMetadataSyncTests {
             localURL: orphanTmp,
             objectKey: "\(BlobMetadataSync.opsPrefix)dev-orphan/000001.json",
             contentType: "application/json",
-            sha256: "orphan-sha",
+            sha256: ContentHash.sha256Hex(data: orphanData),
             onProgress: nil
         )
 
