@@ -1000,11 +1000,19 @@ public enum BlobMetadataSync {
             }
 
             var items: [String: SyncItemRecord] = [:]
-            for row in try Row.fetchAll(db, sql: "SELECT * FROM items ORDER BY zotero_key") {
+            let itemRows = try Row.fetchAll(db, sql: "SELECT * FROM items ORDER BY zotero_key")
+            let allItemKeys: [String] = itemRows.map { $0["zotero_key"] }
+            let (collectionsByItem, tagsByItem) = try fetchCollectionsAndTagsByItem(db, itemKeys: allItemKeys)
+            for row in itemRows {
                 let key: String = row["zotero_key"]
                 let updatedAt: Int64 = row["updated_at"]
                 let hlc = try ensureHLC(type: "item", key: key, updatedAt: updatedAt)
-                items[key] = try readItemRecord(db, row: row, hlc: hlc)
+                items[key] = readItemRecord(
+                    row: row,
+                    hlc: hlc,
+                    collectionKeys: collectionsByItem[key] ?? [],
+                    tags: tagsByItem[key] ?? []
+                )
             }
 
             var attachments: [String: SyncAttachmentRecord] = [:]
@@ -1148,6 +1156,45 @@ public enum BlobMetadataSync {
                 return lhs.entityKey < rhs.entityKey
             }
 
+            var pendingCollectionKeys: [String] = []
+            var pendingItemKeys: [String] = []
+            var pendingAttachmentKeys: [String] = []
+            var pendingAnnotationKeys: [String] = []
+            for entry in orderedEntries where entry.operation != "delete" {
+                switch entry.entityType {
+                case "collection": pendingCollectionKeys.append(entry.entityKey)
+                case "item": pendingItemKeys.append(entry.entityKey)
+                case "attachment": pendingAttachmentKeys.append(entry.entityKey)
+                case "annotation": pendingAnnotationKeys.append(entry.entityKey)
+                default: break
+                }
+            }
+
+            let collectionsByKey = try fetchRowsByKey(
+                db,
+                selectSQL: "SELECT zotero_key, parent_key, name, updated_at FROM collections WHERE zotero_key IN",
+                keys: pendingCollectionKeys
+            )
+            let itemsByKey = try fetchRowsByKey(
+                db,
+                selectSQL: "SELECT * FROM items WHERE zotero_key IN",
+                keys: pendingItemKeys
+            )
+            let attachmentsByKey = try fetchRowsByKey(
+                db,
+                selectSQL: "SELECT * FROM attachments WHERE zotero_key IN",
+                keys: pendingAttachmentKeys
+            )
+            let annotationsByKey = try fetchRowsByKey(
+                db,
+                selectSQL: "SELECT * FROM annotations WHERE zotero_key IN",
+                keys: pendingAnnotationKeys
+            )
+            let (collectionsByItem, tagsByItem) = try fetchCollectionsAndTagsByItem(
+                db,
+                itemKeys: Array(itemsByKey.keys).sorted()
+            )
+
             var ops: [MetadataSyncOp] = []
             for entry in orderedEntries {
                 let hlc = HybridLogicalClock.tick(last: currentState.lastHLC, now: now, deviceID: currentState.deviceID)
@@ -1167,7 +1214,7 @@ public enum BlobMetadataSync {
 
                 switch entry.entityType {
                 case "collection":
-                    if let row = try Row.fetchOne(db, sql: "SELECT zotero_key, parent_key, name, updated_at FROM collections WHERE zotero_key = ?", arguments: [entry.entityKey]) {
+                    if let row = collectionsByKey[entry.entityKey] {
                         let record = SyncCollectionRecord(
                             key: entry.entityKey,
                             parentKey: row["parent_key"],
@@ -1178,17 +1225,22 @@ public enum BlobMetadataSync {
                         ops.append(MetadataSyncOp(id: entry.writeToken, entityType: "collection", entityKey: entry.entityKey, operation: "upsert", hlc: hlc, updatedAt: record.updatedAt, collection: record))
                     }
                 case "item":
-                    if let row = try Row.fetchOne(db, sql: "SELECT * FROM items WHERE zotero_key = ?", arguments: [entry.entityKey]) {
-                        let record = try readItemRecord(db, row: row, hlc: hlc)
+                    if let row = itemsByKey[entry.entityKey] {
+                        let record = readItemRecord(
+                            row: row,
+                            hlc: hlc,
+                            collectionKeys: collectionsByItem[entry.entityKey] ?? [],
+                            tags: tagsByItem[entry.entityKey] ?? []
+                        )
                         ops.append(MetadataSyncOp(id: entry.writeToken, entityType: "item", entityKey: entry.entityKey, operation: "upsert", hlc: hlc, updatedAt: record.updatedAt, item: record))
                     }
                 case "attachment":
-                    if let row = try Row.fetchOne(db, sql: "SELECT * FROM attachments WHERE zotero_key = ?", arguments: [entry.entityKey]) {
+                    if let row = attachmentsByKey[entry.entityKey] {
                         let record = readAttachmentRecord(row: row, hlc: hlc)
                         ops.append(MetadataSyncOp(id: entry.writeToken, entityType: "attachment", entityKey: entry.entityKey, operation: "upsert", hlc: hlc, updatedAt: record.updatedAt, attachment: record))
                     }
                 case "annotation":
-                    if let row = try Row.fetchOne(db, sql: "SELECT * FROM annotations WHERE zotero_key = ?", arguments: [entry.entityKey]) {
+                    if let row = annotationsByKey[entry.entityKey] {
                         let record = readAnnotationRecord(row: row, hlc: hlc)
                         ops.append(MetadataSyncOp(id: entry.writeToken, entityType: "annotation", entityKey: entry.entityKey, operation: "upsert", hlc: hlc, updatedAt: record.updatedAt, annotation: record))
                     }
@@ -1215,10 +1267,83 @@ public enum BlobMetadataSync {
     ) throws -> ApplyOutcome {
         let nowSec = Int64(now.timeIntervalSince1970)
         var currentState = state
+        let allOps = batches.flatMap(\.ops).sorted { $0.hlc < $1.hlc }
+
+        var attachmentFileExistsByRelPath: [String: Bool] = [:]
+        func preloadAttachmentExists(relPath: String) {
+            guard attachmentFileExistsByRelPath[relPath] == nil else { return }
+            let localFileURL = vaultRoot.appendingPathComponent(relPath)
+            attachmentFileExistsByRelPath[relPath] = FileManager.default.fileExists(atPath: localFileURL.path)
+        }
+        if let snapshot {
+            for att in snapshot.attachments.values {
+                preloadAttachmentExists(relPath: att.relPath)
+            }
+        }
+        for op in allOps where op.operation != "delete" {
+            if let att = op.attachment {
+                preloadAttachmentExists(relPath: att.relPath)
+            }
+        }
+
         let outcome = try library.database.write { db -> ApplyOutcome in
             var outcome = ApplyOutcome()
             var metaMap = try fetchEntityMetaMap(db)
             let pendingOutbox = try fetchPendingOutboxTimestamps(db)
+
+            var referencedCollectionKeys: Set<String> = []
+            var referencedItemKeys: Set<String> = []
+            var referencedAttachmentKeys: Set<String> = []
+            var upsertedAttachmentKeys: Set<String> = []
+
+            if let snapshot {
+                for col in snapshot.collections.values {
+                    if let parentKey = col.parentKey, !parentKey.isEmpty {
+                        referencedCollectionKeys.insert(parentKey)
+                    }
+                }
+                for item in snapshot.items.values {
+                    referencedCollectionKeys.formUnion(item.collectionKeys)
+                }
+                for att in snapshot.attachments.values {
+                    referencedItemKeys.insert(att.parentItemKey)
+                    upsertedAttachmentKeys.insert(att.key)
+                }
+                for ann in snapshot.annotations.values {
+                    referencedAttachmentKeys.insert(ann.attachmentKey)
+                    referencedItemKeys.insert(ann.parentItemKey)
+                }
+            }
+            for op in allOps where op.operation != "delete" {
+                if let col = op.collection, let parentKey = col.parentKey, !parentKey.isEmpty {
+                    referencedCollectionKeys.insert(parentKey)
+                }
+                if let item = op.item {
+                    referencedCollectionKeys.formUnion(item.collectionKeys)
+                }
+                if let att = op.attachment {
+                    referencedItemKeys.insert(att.parentItemKey)
+                    upsertedAttachmentKeys.insert(att.key)
+                }
+                if let ann = op.annotation {
+                    referencedAttachmentKeys.insert(ann.attachmentKey)
+                    referencedItemKeys.insert(ann.parentItemKey)
+                }
+            }
+
+            let existingCollections = try fetchExistingKeys(db, table: "collections", keys: referencedCollectionKeys)
+            let existingItems = try fetchExistingKeys(db, table: "items", keys: referencedItemKeys)
+            let attachmentMeta = try fetchExistingAttachmentMeta(db, keys: upsertedAttachmentKeys)
+            let remainingAttachmentKeys = referencedAttachmentKeys.subtracting(upsertedAttachmentKeys)
+            var existingAttachments = try fetchExistingKeys(db, table: "attachments", keys: remainingAttachmentKeys)
+            existingAttachments.formUnion(attachmentMeta.keys)
+
+            var cache = ApplyCache(
+                existingCollections: existingCollections,
+                existingItems: existingItems,
+                existingAttachments: existingAttachments,
+                attachmentMeta: attachmentMeta
+            )
 
             func shouldApply(entityType: String, entityKey: String, remoteHLC: String, remoteUpdatedAt: Int64) -> Bool {
                 if let local = metaMap["\(entityType):\(entityKey)"], local.hlc >= remoteHLC {
@@ -1248,22 +1373,21 @@ public enum BlobMetadataSync {
                 let orderedCollections = topologicalOrder(Array(snapshot.collections.values))
                 for col in orderedCollections {
                     guard shouldApply(entityType: "collection", entityKey: col.key, remoteHLC: col.hlc, remoteUpdatedAt: col.updatedAt) else { continue }
-                    try applyCollectionUpsert(db, record: col)
+                    try applyCollectionUpsert(db, record: col, cache: &cache)
                     try recordApplied(entityType: "collection", entityKey: col.key, hlc: col.hlc, deleted: false, updatedAt: col.updatedAt)
                     outcome.counts.collections += 1
                 }
                 // Second pass to fix parent_key if any parent arrived out of order
                 for col in orderedCollections where col.parentKey != nil {
                     guard let parentKey = col.parentKey else { continue }
-                    let parentExists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM collections WHERE zotero_key = ?", arguments: [parentKey]) ?? 0) > 0
-                    if parentExists {
+                    if cache.existingCollections.contains(parentKey) {
                         try db.execute(sql: "UPDATE collections SET parent_key = ? WHERE zotero_key = ? AND parent_key IS NULL", arguments: [parentKey, col.key])
                     }
                 }
 
                 for item in snapshot.items.values.sorted(by: { $0.key < $1.key }) {
                     guard shouldApply(entityType: "item", entityKey: item.key, remoteHLC: item.hlc, remoteUpdatedAt: item.updatedAt) else { continue }
-                    try applyItemUpsert(db, record: item)
+                    try applyItemUpsert(db, record: item, cache: &cache)
                     try recordApplied(entityType: "item", entityKey: item.key, hlc: item.hlc, deleted: false, updatedAt: item.updatedAt)
                     outcome.counts.items += 1
                     outcome.affectedItemKeys.insert(item.key)
@@ -1271,7 +1395,7 @@ public enum BlobMetadataSync {
 
                 for att in snapshot.attachments.values.sorted(by: { $0.key < $1.key }) {
                     guard shouldApply(entityType: "attachment", entityKey: att.key, remoteHLC: att.hlc, remoteUpdatedAt: att.updatedAt) else { continue }
-                    if try applyAttachmentUpsert(db, vaultRoot: vaultRoot, record: att) {
+                    if try applyAttachmentUpsert(db, record: att, fileExistsByRelPath: attachmentFileExistsByRelPath, cache: &cache) {
                         try recordApplied(entityType: "attachment", entityKey: att.key, hlc: att.hlc, deleted: false, updatedAt: att.updatedAt)
                         outcome.counts.attachments += 1
                         outcome.affectedItemKeys.insert(att.parentItemKey)
@@ -1280,7 +1404,7 @@ public enum BlobMetadataSync {
 
                 for ann in snapshot.annotations.values.sorted(by: { $0.key < $1.key }) {
                     guard shouldApply(entityType: "annotation", entityKey: ann.key, remoteHLC: ann.hlc, remoteUpdatedAt: ann.updatedAt) else { continue }
-                    if try applyAnnotationUpsert(db, record: ann) {
+                    if try applyAnnotationUpsert(db, record: ann, cache: &cache) {
                         try recordApplied(entityType: "annotation", entityKey: ann.key, hlc: ann.hlc, deleted: false, updatedAt: ann.updatedAt)
                         outcome.counts.annotations += 1
                         outcome.affectedItemKeys.insert(ann.parentItemKey)
@@ -1289,7 +1413,7 @@ public enum BlobMetadataSync {
 
                 for tomb in snapshot.tombstones.values.sorted(by: { $0.hlc < $1.hlc }) {
                     guard shouldApply(entityType: tomb.entityType, entityKey: tomb.entityKey, remoteHLC: tomb.hlc, remoteUpdatedAt: tomb.deletedAt) else { continue }
-                    let deleted = try applyEntityDelete(db, entityType: tomb.entityType, entityKey: tomb.entityKey, outcome: &outcome)
+                    let deleted = try applyEntityDelete(db, entityType: tomb.entityType, entityKey: tomb.entityKey, outcome: &outcome, cache: &cache)
                     try recordApplied(entityType: tomb.entityType, entityKey: tomb.entityKey, hlc: tomb.hlc, deleted: true, updatedAt: tomb.deletedAt)
                     if deleted {
                         outcome.counts.deleted += 1
@@ -1309,13 +1433,12 @@ public enum BlobMetadataSync {
             }
 
             // 2. Apply Incremental Ops sorted by HLC
-            let allOps = batches.flatMap(\.ops).sorted { $0.hlc < $1.hlc }
             for op in allOps {
                 guard shouldApply(entityType: op.entityType, entityKey: op.entityKey, remoteHLC: op.hlc, remoteUpdatedAt: op.updatedAt) else {
                     continue
                 }
                 if op.operation == "delete" {
-                    let deleted = try applyEntityDelete(db, entityType: op.entityType, entityKey: op.entityKey, outcome: &outcome)
+                    let deleted = try applyEntityDelete(db, entityType: op.entityType, entityKey: op.entityKey, outcome: &outcome, cache: &cache)
                     try recordApplied(entityType: op.entityType, entityKey: op.entityKey, hlc: op.hlc, deleted: true, updatedAt: op.updatedAt)
                     if deleted {
                         outcome.counts.deleted += 1
@@ -1325,20 +1448,20 @@ public enum BlobMetadataSync {
                 switch op.entityType {
                 case "collection":
                     if let record = op.collection {
-                        try applyCollectionUpsert(db, record: record)
+                        try applyCollectionUpsert(db, record: record, cache: &cache)
                         try recordApplied(entityType: "collection", entityKey: record.key, hlc: op.hlc, deleted: false, updatedAt: record.updatedAt)
                         outcome.counts.collections += 1
                     }
                 case "item":
                     if let record = op.item {
-                        try applyItemUpsert(db, record: record)
+                        try applyItemUpsert(db, record: record, cache: &cache)
                         try recordApplied(entityType: "item", entityKey: record.key, hlc: op.hlc, deleted: false, updatedAt: record.updatedAt)
                         outcome.counts.items += 1
                         outcome.affectedItemKeys.insert(record.key)
                     }
                 case "attachment":
                     if let record = op.attachment {
-                        if try applyAttachmentUpsert(db, vaultRoot: vaultRoot, record: record) {
+                        if try applyAttachmentUpsert(db, record: record, fileExistsByRelPath: attachmentFileExistsByRelPath, cache: &cache) {
                             try recordApplied(entityType: "attachment", entityKey: record.key, hlc: op.hlc, deleted: false, updatedAt: record.updatedAt)
                             outcome.counts.attachments += 1
                             outcome.affectedItemKeys.insert(record.parentItemKey)
@@ -1346,7 +1469,7 @@ public enum BlobMetadataSync {
                     }
                 case "annotation":
                     if let record = op.annotation {
-                        if try applyAnnotationUpsert(db, record: record) {
+                        if try applyAnnotationUpsert(db, record: record, cache: &cache) {
                             try recordApplied(entityType: "annotation", entityKey: record.key, hlc: op.hlc, deleted: false, updatedAt: record.updatedAt)
                             outcome.counts.annotations += 1
                             outcome.affectedItemKeys.insert(record.parentItemKey)
@@ -1368,14 +1491,7 @@ public enum BlobMetadataSync {
 
             // Clean up orphaned tags and refresh FTS5 for affected items
             try db.execute(sql: "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_name = tags.name)")
-            for key in outcome.affectedItemKeys {
-                let exists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items WHERE zotero_key = ?", arguments: [key]) ?? 0) > 0
-                if exists {
-                    try LibraryStore.refreshSearchIndex(db, itemKey: key)
-                } else {
-                    try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [key])
-                }
-            }
+            try LibraryStore.refreshSearchIndices(db, itemKeys: outcome.affectedItemKeys)
 
             try saveSyncState(db, state: currentState, nowSec: nowSec)
             return outcome
@@ -1386,13 +1502,31 @@ public enum BlobMetadataSync {
 
     // MARK: - SQLite Entity Upserts & Deletes
 
-    private static func applyCollectionUpsert(_ db: Database, record: SyncCollectionRecord) throws {
+    private struct ExistingAttachmentMeta {
+        var parentItemKey: String
+        var localState: String
+        var sha256: String?
+        var remoteBackend: String?
+        var remoteObjectKey: String?
+        var remoteProviderID: String?
+        var remoteETag: String?
+    }
+
+    private struct ApplyCache {
+        var existingCollections: Set<String>
+        var existingItems: Set<String>
+        var existingAttachments: Set<String>
+        var attachmentMeta: [String: ExistingAttachmentMeta]
+    }
+
+    private static func applyCollectionUpsert(
+        _ db: Database,
+        record: SyncCollectionRecord,
+        cache: inout ApplyCache
+    ) throws {
         var resolvedParent: String? = nil
-        if let parentKey = record.parentKey, !parentKey.isEmpty {
-            let exists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM collections WHERE zotero_key = ?", arguments: [parentKey]) ?? 0) > 0
-            if exists {
-                resolvedParent = parentKey
-            }
+        if let parentKey = record.parentKey, !parentKey.isEmpty, cache.existingCollections.contains(parentKey) {
+            resolvedParent = parentKey
         }
         try db.execute(
             sql: """
@@ -1407,9 +1541,14 @@ public enum BlobMetadataSync {
             """,
             arguments: [record.key, resolvedParent, record.name, record.updatedAt]
         )
+        cache.existingCollections.insert(record.key)
     }
 
-    private static func applyItemUpsert(_ db: Database, record: SyncItemRecord) throws {
+    private static func applyItemUpsert(
+        _ db: Database,
+        record: SyncItemRecord,
+        cache: inout ApplyCache
+    ) throws {
         let creatorsJSON = try LibraryCreator.jsonText(record.creators.map(\.libraryCreator))
         let starredValue = (record.starred == true) ? 1 : 0
         try db.execute(
@@ -1452,17 +1591,15 @@ public enum BlobMetadataSync {
                 record.createdAt, record.updatedAt,
             ]
         )
+        cache.existingItems.insert(record.key)
 
         // Replace collection memberships (only for collections present in DB)
         try db.execute(sql: "DELETE FROM collection_items WHERE item_key = ?", arguments: [record.key])
-        for colKey in record.collectionKeys {
-            let exists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM collections WHERE zotero_key = ?", arguments: [colKey]) ?? 0) > 0
-            if exists {
-                try db.execute(
-                    sql: "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES (?, ?)",
-                    arguments: [colKey, record.key]
-                )
-            }
+        for colKey in record.collectionKeys where cache.existingCollections.contains(colKey) {
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES (?, ?)",
+                arguments: [colKey, record.key]
+            )
         }
 
         // Replace tags
@@ -1476,20 +1613,19 @@ public enum BlobMetadataSync {
         }
     }
 
-    private static func applyAttachmentUpsert(_ db: Database, vaultRoot: URL, record: SyncAttachmentRecord) throws -> Bool {
-        let parentExists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items WHERE zotero_key = ?", arguments: [record.parentItemKey]) ?? 0) > 0
-        guard parentExists else { return false }
+    private static func applyAttachmentUpsert(
+        _ db: Database,
+        record: SyncAttachmentRecord,
+        fileExistsByRelPath: [String: Bool],
+        cache: inout ApplyCache
+    ) throws -> Bool {
+        guard cache.existingItems.contains(record.parentItemKey) else { return false }
 
-        let existing = try Row.fetchOne(
-            db,
-            sql: "SELECT local_state, sha256, remote_backend, remote_object_key, remote_provider_id, remote_etag FROM attachments WHERE zotero_key = ?",
-            arguments: [record.key]
-        )
-        let localFileURL = vaultRoot.appendingPathComponent(record.relPath)
-        let fileExists = FileManager.default.fileExists(atPath: localFileURL.path)
+        let existing = cache.attachmentMeta[record.key]
+        let fileExists = fileExistsByRelPath[record.relPath] ?? false
 
         if let existing {
-            let existingLocalState: String = existing["local_state"]
+            let existingLocalState = existing.localState
             let nextLocalState: String
             if existingLocalState == "dirty" {
                 nextLocalState = "dirty"
@@ -1498,11 +1634,11 @@ public enum BlobMetadataSync {
             } else {
                 nextLocalState = "missing"
             }
-            let nextSHA: String? = record.sha256 ?? existing["sha256"]
-            let nextBackend: String? = record.remoteBackend ?? existing["remote_backend"]
-            let nextObjKey: String? = record.remoteObjectKey ?? existing["remote_object_key"]
-            let nextProvID: String? = record.remoteProviderID ?? existing["remote_provider_id"]
-            let nextETag: String? = record.remoteETag ?? existing["remote_etag"]
+            let nextSHA: String? = record.sha256 ?? existing.sha256
+            let nextBackend: String? = record.remoteBackend ?? existing.remoteBackend
+            let nextObjKey: String? = record.remoteObjectKey ?? existing.remoteObjectKey
+            let nextProvID: String? = record.remoteProviderID ?? existing.remoteProviderID
+            let nextETag: String? = record.remoteETag ?? existing.remoteETag
 
             try db.execute(
                 sql: """
@@ -1539,6 +1675,15 @@ public enum BlobMetadataSync {
                     record.updatedAt, record.key,
                 ]
             )
+            cache.attachmentMeta[record.key] = ExistingAttachmentMeta(
+                parentItemKey: record.parentItemKey,
+                localState: nextLocalState,
+                sha256: nextSHA,
+                remoteBackend: nextBackend,
+                remoteObjectKey: nextObjKey,
+                remoteProviderID: nextProvID,
+                remoteETag: nextETag
+            )
         } else {
             let initialLocalState = fileExists ? "present" : "missing"
             try db.execute(
@@ -1559,14 +1704,27 @@ public enum BlobMetadataSync {
                     record.lastReadPage, record.lastReadZoomMode, record.lastReadDestY,
                 ]
             )
+            cache.attachmentMeta[record.key] = ExistingAttachmentMeta(
+                parentItemKey: record.parentItemKey,
+                localState: initialLocalState,
+                sha256: record.sha256,
+                remoteBackend: record.remoteBackend,
+                remoteObjectKey: record.remoteObjectKey,
+                remoteProviderID: record.remoteProviderID,
+                remoteETag: record.remoteETag
+            )
         }
+        cache.existingAttachments.insert(record.key)
         return true
     }
 
-    private static func applyAnnotationUpsert(_ db: Database, record: SyncAnnotationRecord) throws -> Bool {
-        let attExists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM attachments WHERE zotero_key = ?", arguments: [record.attachmentKey]) ?? 0) > 0
-        let itemExists = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items WHERE zotero_key = ?", arguments: [record.parentItemKey]) ?? 0) > 0
-        guard attExists && itemExists else { return false }
+    private static func applyAnnotationUpsert(
+        _ db: Database,
+        record: SyncAnnotationRecord,
+        cache: inout ApplyCache
+    ) throws -> Bool {
+        guard cache.existingAttachments.contains(record.attachmentKey),
+              cache.existingItems.contains(record.parentItemKey) else { return false }
 
         try db.execute(
             sql: """
@@ -1602,17 +1760,25 @@ public enum BlobMetadataSync {
         _ db: Database,
         entityType: String,
         entityKey: String,
-        outcome: inout ApplyOutcome
+        outcome: inout ApplyOutcome,
+        cache: inout ApplyCache
     ) throws -> Bool {
         switch entityType {
         case "collection":
             try db.execute(sql: "DELETE FROM collections WHERE zotero_key = ?", arguments: [entityKey])
+            cache.existingCollections.remove(entityKey)
             return db.changesCount > 0
         case "item":
             if let folder = try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [entityKey]) {
                 outcome.trashedFolders.append(folder)
             }
             try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [entityKey])
+            cache.existingItems.remove(entityKey)
+            let cascadedAttachments = cache.attachmentMeta.compactMap { $0.value.parentItemKey == entityKey ? $0.key : nil }
+            for attKey in cascadedAttachments {
+                cache.attachmentMeta.removeValue(forKey: attKey)
+                cache.existingAttachments.remove(attKey)
+            }
             if db.changesCount > 0 {
                 outcome.affectedItemKeys.insert(entityKey)
                 return true
@@ -1623,6 +1789,8 @@ public enum BlobMetadataSync {
                 outcome.affectedItemKeys.insert(parent)
             }
             try db.execute(sql: "DELETE FROM attachments WHERE zotero_key = ?", arguments: [entityKey])
+            cache.existingAttachments.remove(entityKey)
+            cache.attachmentMeta.removeValue(forKey: entityKey)
             return db.changesCount > 0
         case "annotation":
             if let parent = try String.fetchOne(db, sql: "SELECT parent_item_key FROM annotations WHERE zotero_key = ?", arguments: [entityKey]) {
@@ -1699,21 +1867,135 @@ public enum BlobMetadataSync {
         )
     }
 
-    private static func readItemRecord(_ db: Database, row: Row, hlc: String) throws -> SyncItemRecord {
+    private static func fetchExistingKeys(_ db: Database, table: String, keys: Set<String>) throws -> Set<String> {
+        guard !keys.isEmpty else { return [] }
+        let sorted = keys.sorted()
+        var existing: Set<String> = []
+        var offset = 0
+        while offset < sorted.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, sorted.count)
+            let chunk = Array(sorted[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let found = try String.fetchAll(
+                db,
+                sql: "SELECT zotero_key FROM \(table) WHERE zotero_key IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            existing.formUnion(found)
+            offset = end
+        }
+        return existing
+    }
+
+    private static func fetchExistingAttachmentMeta(
+        _ db: Database,
+        keys: Set<String>
+    ) throws -> [String: ExistingAttachmentMeta] {
+        guard !keys.isEmpty else { return [:] }
+        let sorted = keys.sorted()
+        var result: [String: ExistingAttachmentMeta] = [:]
+        var offset = 0
+        while offset < sorted.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, sorted.count)
+            let chunk = Array(sorted[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT zotero_key, parent_item_key, local_state, sha256, remote_backend, remote_object_key, remote_provider_id, remote_etag FROM attachments WHERE zotero_key IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            for row in rows {
+                let key: String = row["zotero_key"]
+                result[key] = ExistingAttachmentMeta(
+                    parentItemKey: row["parent_item_key"],
+                    localState: row["local_state"],
+                    sha256: row["sha256"],
+                    remoteBackend: row["remote_backend"],
+                    remoteObjectKey: row["remote_object_key"],
+                    remoteProviderID: row["remote_provider_id"],
+                    remoteETag: row["remote_etag"]
+                )
+            }
+            offset = end
+        }
+        return result
+    }
+
+    private static func fetchRowsByKey(
+        _ db: Database,
+        selectSQL: String,
+        keys: [String]
+    ) throws -> [String: Row] {
+        guard !keys.isEmpty else { return [:] }
+        let uniqueKeys = Set(keys).sorted()
+        var result: [String: Row] = [:]
+        var offset = 0
+        while offset < uniqueKeys.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, uniqueKeys.count)
+            let chunk = Array(uniqueKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                db,
+                sql: "\(selectSQL) (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            for row in rows {
+                let key: String = row["zotero_key"]
+                result[key] = row
+            }
+            offset = end
+        }
+        return result
+    }
+
+    private static func fetchCollectionsAndTagsByItem(
+        _ db: Database,
+        itemKeys: [String]
+    ) throws -> (collections: [String: [String]], tags: [String: [SyncTagRecord]]) {
+        guard !itemKeys.isEmpty else { return ([:], [:]) }
+        var collectionsByItem: [String: [String]] = [:]
+        var tagsByItem: [String: [SyncTagRecord]] = [:]
+        var offset = 0
+        while offset < itemKeys.count {
+            let end = min(offset + LibraryStore.sqliteInChunkSize, itemKeys.count)
+            let chunk = Array(itemKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let args = StatementArguments(chunk)
+
+            let colRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, collection_key FROM collection_items WHERE item_key IN (\(placeholders)) ORDER BY item_key, collection_key",
+                arguments: args
+            )
+            for row in colRows {
+                let itemKey: String = row["item_key"]
+                let colKey: String = row["collection_key"]
+                collectionsByItem[itemKey, default: []].append(colKey)
+            }
+
+            let tagRows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, tag_name, tag_type FROM item_tags WHERE item_key IN (\(placeholders)) ORDER BY item_key, tag_name",
+                arguments: args
+            )
+            for row in tagRows {
+                let itemKey: String = row["item_key"]
+                tagsByItem[itemKey, default: []].append(SyncTagRecord(name: row["tag_name"], type: row["tag_type"]))
+            }
+            offset = end
+        }
+        return (collectionsByItem, tagsByItem)
+    }
+
+    private static func readItemRecord(
+        row: Row,
+        hlc: String,
+        collectionKeys: [String],
+        tags: [SyncTagRecord]
+    ) -> SyncItemRecord {
         let key: String = row["zotero_key"]
         let creatorsJSON: String = row["creators_json"]
         let creators = LibraryCreator.parse(creatorsJSON).map(SyncCreatorRecord.init)
-        let collectionKeys = try String.fetchAll(
-            db,
-            sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
-            arguments: [key]
-        )
-        let tagRows = try Row.fetchAll(
-            db,
-            sql: "SELECT tag_name, tag_type FROM item_tags WHERE item_key = ? ORDER BY tag_name",
-            arguments: [key]
-        )
-        let tags = tagRows.map { SyncTagRecord(name: $0["tag_name"], type: $0["tag_type"]) }
         let starredValue: Int = (row["starred"] as Int?) ?? 0
         return SyncItemRecord(
             key: key,
