@@ -294,6 +294,149 @@ final class AttachmentFileSyncTests: XCTestCase {
         XCTAssertEqual(chunks, 1)
     }
 
+    func testLRUEvictionHashesLazilyAndSkipsIneligibleOlderFiles() async throws {
+        let box = try BlobSyncFixture.make()
+
+        func seedSynced(
+            itemKey: String,
+            attachmentKey: String,
+            title: String,
+            localState: String = "present",
+            lastAccessed: Int64?,
+            overrideSha256: String? = nil
+        ) async throws -> URL {
+            let file = try BlobSyncFixture.addItem(
+                box,
+                itemKey: itemKey,
+                attachmentKey: attachmentKey,
+                title: title,
+                text: "lazy eviction \(attachmentKey)",
+                localState: localState,
+                lastAccessed: lastAccessed
+            )
+            let digest = try ContentHash.sha256Hex(file: file)
+            let metadata = try AttachmentBytes.fileMetadata(file)
+            let remoteKey = BlobSyncFixture.folder(key: itemKey, title: title) + "/paper.pdf"
+            _ = try await box.blobStore.put(
+                localURL: file,
+                objectKey: remoteKey,
+                contentType: "application/pdf",
+                sha256: digest,
+                onProgress: nil
+            )
+            try box.store.database.write { db in
+                try db.execute(
+                    sql: """
+                    UPDATE attachments
+                    SET sha256 = ?, size_bytes = ?, local_mtime = ?, remote_backend = 'local', remote_object_key = ?, remote_etag = ?
+                    WHERE zotero_key = ?
+                    """,
+                    arguments: [overrideSha256 ?? digest, metadata.sizeBytes, metadata.mtimeMillis, remoteKey, digest, attachmentKey]
+                )
+            }
+            return file
+        }
+
+        // Order by AttachmentCatalog.olderFirst (nil first, then ascending, then key):
+        // 1. LAZBAD01 (nil) - present, remote-backed, but SHA-256 mismatch -> hashed and skipped
+        // 2. LAZDIR01 (10)  - dirty -> skipped without hashing in eviction
+        // 3. LAZCLN01 (20)  - present, clean -> hashed and evicted
+        // 4. LAZCLN02 (30)  - present, clean -> newer, must NOT be hashed
+        // 5. LAZCLN03 (40)  - present, clean -> newer, must NOT be hashed
+        let badHashURL = try await seedSynced(
+            itemKey: "ITEMLAZ1",
+            attachmentKey: "LAZBAD01",
+            title: "BadHash",
+            lastAccessed: nil,
+            overrideSha256: String(repeating: "0", count: 64)
+        )
+        let dirtyURL = try await seedSynced(
+            itemKey: "ITEMLAZ2",
+            attachmentKey: "LAZDIR01",
+            title: "Dirty",
+            localState: "dirty",
+            lastAccessed: 10
+        )
+        let oldCleanURL = try await seedSynced(
+            itemKey: "ITEMLAZ3",
+            attachmentKey: "LAZCLN01",
+            title: "OldClean",
+            lastAccessed: 20
+        )
+        let newCleanAURL = try await seedSynced(
+            itemKey: "ITEMLAZ4",
+            attachmentKey: "LAZCLN02",
+            title: "NewCleanA",
+            lastAccessed: 30
+        )
+        let newCleanBURL = try await seedSynced(
+            itemKey: "ITEMLAZ5",
+            attachmentKey: "LAZCLN03",
+            title: "NewCleanB",
+            lastAccessed: 40
+        )
+
+        let allURLs = [badHashURL, dirtyURL, oldCleanURL, newCleanAURL, newCleanBURL]
+        let totalBytes = try allURLs.reduce(Int64(0)) { acc, url in
+            acc + (try AttachmentBytes.fileSize(url))
+        }
+        let oldCleanBytes = try AttachmentBytes.fileSize(oldCleanURL)
+        // Limit leaves room for all files except oldCleanURL so evicting 1 file brings total <= limit.
+        let maxCacheGB = Double(totalBytes - oldCleanBytes + 1) / 1_000_000_000.0
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        // Dry-run must also stop hashing once total <= limit
+        let dryReport = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "on_demand",
+            maxCacheGB: maxCacheGB,
+            dryRun: true
+        )
+        XCTAssertEqual(dryReport.evicted, 1)
+        XCTAssertEqual(dryReport.failed, [])
+        let dryHashed = Set(recorder.urls.map(\.standardizedFileURL))
+        XCTAssertTrue(dryHashed.contains(badHashURL.standardizedFileURL))
+        XCTAssertTrue(dryHashed.contains(oldCleanURL.standardizedFileURL))
+        XCTAssertFalse(dryHashed.contains(newCleanAURL.standardizedFileURL))
+        XCTAssertFalse(dryHashed.contains(newCleanBURL.standardizedFileURL))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldCleanURL.storagePath))
+
+        recorder.reset()
+
+        // Live run must evict LAZCLN01, skip ineligible older files, and never hash newer files
+        let liveReport = try await AttachmentFileSync.run(
+            vaultRoot: box.root,
+            store: box.blobStore,
+            cachePolicy: "on_demand",
+            maxCacheGB: maxCacheGB,
+            dryRun: false
+        )
+        XCTAssertEqual(liveReport.evicted, 1)
+        XCTAssertEqual(liveReport.failed, [])
+        let liveHashed = Set(recorder.urls.map(\.standardizedFileURL))
+        XCTAssertTrue(liveHashed.contains(badHashURL.standardizedFileURL))
+        XCTAssertTrue(liveHashed.contains(oldCleanURL.standardizedFileURL))
+        XCTAssertFalse(liveHashed.contains(newCleanAURL.standardizedFileURL))
+        XCTAssertFalse(liveHashed.contains(newCleanBURL.standardizedFileURL))
+
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "LAZCLN01")["local_state"] as String?, "missing")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldCleanURL.storagePath))
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "LAZBAD01")["local_state"] as String?, "present")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: badHashURL.storagePath))
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "LAZDIR01")["local_state"] as String?, "dirty")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtyURL.storagePath))
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "LAZCLN02")["local_state"] as String?, "present")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newCleanAURL.storagePath))
+        XCTAssertEqual(try BlobSyncFixture.attachment(box, key: "LAZCLN03")["local_state"] as String?, "present")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newCleanBURL.storagePath))
+    }
+
     func testConfigRoundTripKeepsUnknownKeys() throws {
         let box = try BlobSyncFixture.make()
         let url = VaultLayout(root: box.root).configURL
@@ -855,6 +998,7 @@ final class FileHashRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _calls = 0
     private var _bytesHashed: Int64 = 0
+    private var _urls: [URL] = []
 
     var calls: Int {
         lock.lock()
@@ -868,11 +1012,17 @@ final class FileHashRecorder: @unchecked Sendable {
         return _bytesHashed
     }
 
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _urls
+    }
+
     func record(url: URL, bytes: Int64) {
-        _ = url
         lock.lock()
         _calls += 1
         _bytesHashed += bytes
+        _urls.append(url)
         lock.unlock()
     }
 
@@ -880,6 +1030,7 @@ final class FileHashRecorder: @unchecked Sendable {
         lock.lock()
         _calls = 0
         _bytesHashed = 0
+        _urls.removeAll()
         lock.unlock()
     }
 }

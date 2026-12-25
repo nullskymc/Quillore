@@ -6,6 +6,7 @@ import { isVirtualCollection } from "./library"
 import { collectionsSignal, itemsSignal } from "./library-data"
 import { announcePolite } from "./live-announcer"
 import { applyLibraryDelta, loadNoteBody, notePreviewFromMarkdown } from "./load-library"
+import { createDraftTargetId, noteSaveQueue } from "./lib/noteSaveQueue"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
 import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
 
@@ -169,6 +170,31 @@ type OrganizePatch = {
   removeTags?: string[]
 }
 
+export function formatAppendedExcerpt(baseMarkdown: string, snippet: string): string | null {
+  const clean = snippet.trim()
+  if (!clean) return null
+  return baseMarkdown.trimEnd() ? `${baseMarkdown.trimEnd()}\n\n${clean}` : `${clean}\n`
+}
+
+export function saveLocalNoteFallback(
+  itemKey: string,
+  targetNoteKey: string | null,
+  markdown: string,
+): Note | null {
+  const item = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!item) return null
+  const existing = targetNoteKey ? item.notes.find((note) => note.key === targetNoteKey) ?? null : null
+  const nextNote: Note = {
+    key: existing?.key ?? targetNoteKey ?? localNoteKey(),
+    title: noteTitle(markdown),
+    markdown,
+    preview: notePreviewFromMarkdown(markdown),
+    updatedAt: today(),
+  }
+  writeNote(item, existing?.key ?? null, nextNote)
+  return nextNote
+}
+
 /**
  * Appends a PDF excerpt or figure snippet to a note. `targetNoteKey` names the
  * note; null creates a new one. `baseMarkdown` is the editor's current text for
@@ -199,52 +225,27 @@ export async function appendExcerptToNote(
       return null
     }
   }
-  const resolvedBase = baseBody ?? ""
-  const nextMarkdown = resolvedBase.trimEnd() ? `${resolvedBase.trimEnd()}\n\n${clean}` : `${clean}\n`
+  const nextMarkdown = formatAppendedExcerpt(baseBody ?? "", clean)
+  if (!nextMarkdown) return null
 
   if (!bridgeAvailable()) {
-    const nextNote: Note = {
-      key: existing?.key ?? localNoteKey(),
-      title: noteTitle(nextMarkdown),
-      markdown: nextMarkdown,
-      preview: notePreviewFromMarkdown(nextMarkdown),
-      updatedAt: today(),
-    }
-    writeNote(item, existing?.key ?? null, nextNote)
-    return nextNote
+    return saveLocalNoteFallback(itemKey, existing?.key ?? null, nextMarkdown)
   }
 
-  try {
-    const params: Record<string, unknown> = { itemKey, markdown: nextMarkdown }
-    if (existing?.key) params.noteKey = existing.key
-    const result = (await callBridge("notes.save", params, 20000)) as {
-      noteKey?: unknown
-      key?: unknown
-      title?: unknown
-      preview?: unknown
-      updatedAt?: unknown
-    }
-    const key =
-      typeof result?.noteKey === "string" && result.noteKey
-        ? result.noteKey
-        : typeof result?.key === "string" && result.key
-          ? result.key
-          : existing?.key
-    if (!key) throw new BridgeCallError(t("noteMissingKey"))
-    const fresh = itemsSignal.value.find((entry) => entry.key === itemKey) ?? item
-    const nextNote: Note = {
-      key,
-      title: typeof result?.title === "string" && result.title.trim() ? result.title.trim() : noteTitle(nextMarkdown),
-      markdown: nextMarkdown,
-      preview: typeof result?.preview === "string" ? result.preview : notePreviewFromMarkdown(nextMarkdown),
-      updatedAt: typeof result?.updatedAt === "string" && result.updatedAt ? result.updatedAt : today(),
-    }
-    writeNote(fresh, existing?.key ?? null, nextNote)
-    return nextNote
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
+  const resolvedNoteKey = existing?.key ?? null
+  const logicalId = resolvedNoteKey ?? createDraftTargetId()
+  const outcome = await noteSaveQueue.enqueue({
+    itemKey,
+    logicalId,
+    noteKey: resolvedNoteKey,
+    markdown: nextMarkdown,
+  })
+  if (!outcome.ok || outcome.skipped) return null
+  if (!outcome.note) {
+    showEditToast(t("noteMissingKey"), undefined, 3600)
     return null
   }
+  return outcome.note
 }
 
 export const DEFAULT_TOAST_DURATION_MS = 2000

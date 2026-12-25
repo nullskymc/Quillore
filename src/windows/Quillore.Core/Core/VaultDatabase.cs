@@ -14,7 +14,10 @@ public sealed class VaultDatabase : IDisposable
 {
     public string VaultRoot { get; }
     public string DbPath { get; }
-    private readonly SqliteConnection _conn;
+    public bool IsReadOnly { get; }
+    private readonly SqliteConnection? _writeConn;
+    private SqliteConnection _conn => _writeConn
+        ?? throw new InvalidOperationException("Cannot access write connection on a read-only VaultDatabase.");
     private readonly string _readConnectionString;
     private readonly object _lock = new();
     private readonly object _versionLock = new();
@@ -22,19 +25,12 @@ public sealed class VaultDatabase : IDisposable
     private long _localWriteGeneration;
     private volatile bool _disposed;
 
-    public VaultDatabase(string vaultRoot)
+    public VaultDatabase(string vaultRoot, bool readOnly = false)
     {
         VaultRoot = Path.GetFullPath(vaultRoot);
+        IsReadOnly = readOnly;
         var metaDir = Path.Combine(VaultRoot, ".quillore");
-        Directory.CreateDirectory(metaDir);
         DbPath = Path.Combine(metaDir, "library.sqlite");
-
-        var writeCs = new SqliteConnectionStringBuilder
-        {
-            DataSource = DbPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Default,
-        }.ToString();
 
         _readConnectionString = new SqliteConnectionStringBuilder
         {
@@ -43,11 +39,26 @@ public sealed class VaultDatabase : IDisposable
             Cache = SqliteCacheMode.Default,
         }.ToString();
 
-        _conn = new SqliteConnection(writeCs);
-        _conn.Open();
-        if (_conn.Handle is not null)
+        if (readOnly)
         {
-            SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, OnSqliteCommit, null);
+            using var probe = OpenReadConnection();
+            return;
+        }
+
+        Directory.CreateDirectory(metaDir);
+
+        var writeCs = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+        }.ToString();
+
+        _writeConn = new SqliteConnection(writeCs);
+        _writeConn.Open();
+        if (_writeConn.Handle is not null)
+        {
+            SQLitePCL.raw.sqlite3_commit_hook(_writeConn.Handle, OnSqliteCommit, null);
         }
         ApplySchema();
     }
@@ -99,12 +110,15 @@ public sealed class VaultDatabase : IDisposable
 
         lock (_lock)
         {
-            if (_conn.Handle is not null)
+            if (_writeConn is not null)
             {
-                SQLitePCL.raw.sqlite3_commit_hook(_conn.Handle, null, null);
+                if (_writeConn.Handle is not null)
+                {
+                    SQLitePCL.raw.sqlite3_commit_hook(_writeConn.Handle, null, null);
+                }
+                _writeConn.Dispose();
+                SqliteConnection.ClearPool(_writeConn);
             }
-            _conn.Dispose();
-            SqliteConnection.ClearPool(_conn);
         }
 
         using var readPoolProbe = new SqliteConnection(_readConnectionString);
@@ -1679,9 +1693,14 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
 
     public void DeleteEntity(string table, string outboxType, string key)
     {
+        if (table == "items")
+        {
+            PurgeItems(new[] { key });
+            return;
+        }
+
         var (deleteSql, parentLookupSql) = table switch
         {
-            "items" => ("DELETE FROM items WHERE zotero_key = $k", (string?)null),
             "collections" => ("DELETE FROM collections WHERE zotero_key = $k", (string?)null),
             "attachments" => ("DELETE FROM attachments WHERE zotero_key = $k", "SELECT parent_item_key FROM attachments WHERE zotero_key = $k"),
             "notes" => ("DELETE FROM notes WHERE zotero_key = $k", "SELECT parent_item_key FROM notes WHERE zotero_key = $k"),
@@ -1704,20 +1723,8 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 parentItemKey = sel.ExecuteScalar() as string;
             }
 
-            List<string>? childAttachmentKeys = null;
-            List<string>? childNoteKeys = null;
             List<string>? childAnnotationKeys = null;
-            if (table == "items")
-            {
-                childAttachmentKeys = QueryKeys(tx, "SELECT zotero_key FROM attachments WHERE parent_item_key = $k", "$k", key);
-                childNoteKeys = QueryKeys(tx, "SELECT zotero_key FROM notes WHERE parent_item_key = $k", "$k", key);
-                childAnnotationKeys = QueryKeys(
-                    tx,
-                    "SELECT DISTINCT zotero_key FROM annotations WHERE parent_item_key = $k OR attachment_key IN (SELECT zotero_key FROM attachments WHERE parent_item_key = $k)",
-                    "$k",
-                    key);
-            }
-            else if (table == "attachments")
+            if (table == "attachments")
             {
                 childAnnotationKeys = QueryKeys(tx, "SELECT zotero_key FROM annotations WHERE attachment_key = $k", "$k", key);
             }
@@ -1730,15 +1737,7 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 cmd.ExecuteNonQuery();
             }
 
-            if (table == "items")
-            {
-                using var ftsDel = _conn.CreateCommand();
-                ftsDel.Transaction = tx;
-                ftsDel.CommandText = "DELETE FROM fts_items WHERE item_key = $k";
-                ftsDel.Parameters.AddWithValue("$k", key);
-                ftsDel.ExecuteNonQuery();
-            }
-            else if (!string.IsNullOrEmpty(parentItemKey))
+            if (!string.IsNullOrEmpty(parentItemKey))
             {
                 RefreshFtsItem(tx, parentItemKey);
             }
@@ -1748,20 +1747,6 @@ WHERE notes.parent_item_key = excluded.parent_item_key";
                 foreach (var annKey in childAnnotationKeys)
                 {
                     EnqueueOutboxDelete(tx, "annotation", annKey, now);
-                }
-            }
-            if (childNoteKeys is not null)
-            {
-                foreach (var noteKey in childNoteKeys)
-                {
-                    EnqueueOutboxDelete(tx, "note", noteKey, now);
-                }
-            }
-            if (childAttachmentKeys is not null)
-            {
-                foreach (var attKey in childAttachmentKeys)
-                {
-                    EnqueueOutboxDelete(tx, "attachment", attKey, now);
                 }
             }
             EnqueueOutboxDelete(tx, outboxType, key, now);

@@ -251,15 +251,24 @@ public sealed class OnnxSearchService : IDisposable
                 warning: "当前文献库尚未建立向量索引，已自动使用关键词检索（可在「设置 → 语义检索」中更新索引）"), ct);
         }
 
+        bool isEmbedderFault = false;
         try
         {
             var (lease, matrix) = await EnsureLoadedAsync(db, ct);
             SearchResponseDto result;
             using (lease)
             {
-                result = await Task.Run(
-                    () => HybridSearchEngine.Search(db, request, lease.Embedder, matrix),
-                    ct);
+                try
+                {
+                    result = await Task.Run(
+                        () => HybridSearchEngine.Search(db, request, lease.Embedder, matrix),
+                        ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && (ex is EmbedderFaultException || lease.Embedder.IsPoisoned))
+                {
+                    isEmbedderFault = true;
+                    throw;
+                }
             }
             TouchIdleTimer();
             return result;
@@ -270,13 +279,22 @@ public sealed class OnnxSearchService : IDisposable
         }
         catch (Exception ex)
         {
-            await InvalidateEmbedderAsync();
+            bool shouldEvictEmbedder = isEmbedderFault || ex is EmbedderFaultException;
+            if (shouldEvictEmbedder)
+            {
+                await EvictEmbedderAsync();
+            }
+
+            string warning = shouldEvictEmbedder
+                ? $"本地 ONNX 推理失败，已降级为关键词检索：{ex.Message}"
+                : $"语义检索失败，已降级为关键词检索：{ex.Message}";
+
             return await Task.Run(() => HybridSearchEngine.Search(
                 db,
                 request with { Mode = "lexical" },
                 (ITextEmbedder?)null,
                 null,
-                warning: $"本地 ONNX 推理失败，已降级为关键词检索：{ex.Message}"), ct);
+                warning: warning), ct);
         }
     }
 
@@ -422,7 +440,7 @@ public sealed class OnnxSearchService : IDisposable
         {
             if (shouldInvalidateEmbedder)
             {
-                await InvalidateEmbedderAsync();
+                await EvictEmbedderAsync();
             }
             if (gateAcquired)
             {
@@ -605,7 +623,7 @@ public sealed class OnnxSearchService : IDisposable
             {
                 if (shouldInvalidateEmbedder)
                 {
-                    await InvalidateEmbedderAsync();
+                    await EvictEmbedderAsync();
                 }
                 if (gateAcquired)
                 {
@@ -661,7 +679,7 @@ public sealed class OnnxSearchService : IDisposable
         bool sameDb = ReferenceEquals(_pendingDb, db);
         if (!sameDb)
         {
-            leaseToDispose = _pendingVaultLease;
+            leaseToDispose = ClearPendingWorkLocked();
             _pendingVaultLease = vaultLease;
             _pendingDb = db;
             _pendingOnProgress = onProgress;
@@ -779,33 +797,14 @@ public sealed class OnnxSearchService : IDisposable
     public async Task InvalidateEmbedderAsync()
     {
         CancelIndexing();
+        await EvictEmbedderAsync().ConfigureAwait(false);
+    }
+
+    private async Task EvictEmbedderAsync()
+    {
         StopIdleTimer();
         if (Volatile.Read(ref _disposed) != 0) return;
-
-        RefCountedEmbedder? toRelease = null;
-        bool acquired = false;
-        try
-        {
-            await _stateLock.WaitAsync();
-            acquired = true;
-            if (Volatile.Read(ref _disposed) != 0) return;
-            toRelease = _embedderHolder;
-            _embedderHolder = null;
-            _matrixCache = null;
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
-        finally
-        {
-            if (acquired)
-            {
-                SafeReleaseStateLock();
-            }
-        }
-
-        toRelease?.Release();
+        await DetachAndReleaseEmbedderCoreAsync().ConfigureAwait(false);
     }
 
     public void Dispose()

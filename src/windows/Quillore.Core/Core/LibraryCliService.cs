@@ -42,6 +42,12 @@ public sealed record DoctorReportDto(
     DoctorModelDto model,
     List<string> issues);
 
+public sealed record SearchHitMetadata(
+    string? CiteKey,
+    string Title,
+    int? Year,
+    string FolderPath);
+
 public sealed record ItemDetailDto(
     string item_key,
     string? cite_key,
@@ -74,11 +80,19 @@ public sealed record ItemDetailDto(
 public static class LibraryCliService
 {
     private static readonly Regex ArxivIdRegex = new(
-        @"(?:arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?",
+        @"^(\d{4}\.\d{4,5})(?:v\d+)?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex OldArxivIdRegex = new(
-        @"(?:arxiv:)?([a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?",
+        @"^([a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?/\d{7})(?:v\d+)?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DataCiteArxivDoiRegex = new(
+        @"^10\.48550/arxiv\.(.+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex NonArxivDoiPrefixRegex = new(
+        @"^10\.\d{4,9}/",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex DoiRegex = new(
@@ -106,12 +120,115 @@ public static class LibraryCliService
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var s = raw.Trim();
+
+        if (s.StartsWith("arxiv:", StringComparison.OrdinalIgnoreCase))
+        {
+            return MatchArxivToken(s["arxiv:".Length..], allowPdfSuffix: false);
+        }
+
+        if (s.StartsWith("doi:", StringComparison.OrdinalIgnoreCase))
+        {
+            return TryParseDataCiteArxivDoi(s["doi:".Length..]);
+        }
+
+        Uri? uri = null;
+        if (Uri.TryCreate(s, UriKind.Absolute, out var parsedUri)
+            && (parsedUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+                || parsedUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
+        {
+            uri = parsedUri;
+        }
+        else if (LooksLikeBareHost(s) && Uri.TryCreate("https://" + s, UriKind.Absolute, out var bareUri))
+        {
+            uri = bareUri;
+        }
+
+        if (uri is not null)
+        {
+            var host = uri.Host;
+            if (host.Equals("arxiv.org", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".arxiv.org", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = Uri.UnescapeDataString(uri.AbsolutePath)
+                    .Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var marker = Array.FindIndex(parts, p =>
+                    p.Equals("abs", StringComparison.OrdinalIgnoreCase)
+                    || p.Equals("pdf", StringComparison.OrdinalIgnoreCase)
+                    || p.Equals("html", StringComparison.OrdinalIgnoreCase));
+                if (marker < 0 || marker + 1 >= parts.Length)
+                {
+                    return null;
+                }
+
+                var rest = string.Join('/', parts[(marker + 1)..]);
+                if (rest.StartsWith("arxiv:", StringComparison.OrdinalIgnoreCase))
+                {
+                    rest = rest["arxiv:".Length..].Trim();
+                }
+
+                return MatchArxivToken(rest, allowPdfSuffix: true);
+            }
+
+            if (host.Equals("doi.org", StringComparison.OrdinalIgnoreCase)
+                || host.Equals("www.doi.org", StringComparison.OrdinalIgnoreCase)
+                || host.Equals("dx.doi.org", StringComparison.OrdinalIgnoreCase))
+            {
+                var path = Uri.UnescapeDataString(uri.AbsolutePath).Trim('/');
+                if (path.StartsWith("doi/", StringComparison.OrdinalIgnoreCase))
+                {
+                    path = path["doi/".Length..];
+                }
+
+                return TryParseDataCiteArxivDoi(path);
+            }
+
+            return null;
+        }
+
+        var dataCiteArxiv = TryParseDataCiteArxivDoi(s);
+        if (dataCiteArxiv is not null)
+        {
+            return dataCiteArxiv;
+        }
+
+        if (NonArxivDoiPrefixRegex.IsMatch(s))
+        {
+            return null;
+        }
+
+        return MatchArxivToken(s, allowPdfSuffix: false);
+    }
+
+    private static string? MatchArxivToken(string token, bool allowPdfSuffix)
+    {
+        var s = token.Trim();
+        if (allowPdfSuffix && s.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s[..^4];
+        }
+
         var m = ArxivIdRegex.Match(s);
         if (m.Success) return m.Groups[1].Value;
         var old = OldArxivIdRegex.Match(s);
         if (old.Success) return old.Groups[1].Value;
         return null;
     }
+
+    private static string? TryParseDataCiteArxivDoi(string raw)
+    {
+        var trimmed = raw.Trim().TrimEnd('.', ',', ';', ')');
+        var m = DataCiteArxivDoiRegex.Match(trimmed);
+        if (!m.Success) return null;
+        return MatchArxivToken(m.Groups[1].Value, allowPdfSuffix: false);
+    }
+
+    private static bool LooksLikeBareHost(string s) =>
+        s.StartsWith("arxiv.org/", StringComparison.OrdinalIgnoreCase)
+        || s.StartsWith("www.arxiv.org/", StringComparison.OrdinalIgnoreCase)
+        || s.StartsWith("export.arxiv.org/", StringComparison.OrdinalIgnoreCase)
+        || s.StartsWith("doi.org/", StringComparison.OrdinalIgnoreCase)
+        || s.StartsWith("www.doi.org/", StringComparison.OrdinalIgnoreCase)
+        || s.StartsWith("dx.doi.org/", StringComparison.OrdinalIgnoreCase);
 
     public static string? NormalizeDoi(string? raw)
     {
@@ -124,52 +241,55 @@ public static class LibraryCliService
 
     public static string ResolveItemKey(VaultDatabase db, string id)
     {
+        using var conn = db.OpenReadConnection();
+        return ResolveItemKey(conn, id);
+    }
+
+    private static string ResolveItemKey(SqliteConnection conn, string id)
+    {
         var trimmed = (id ?? "").Trim();
         if (trimmed.Length == 0)
         {
             throw new CliErrorException(2, "Item id must not be empty.");
         }
 
-        lock (db.SyncRoot)
+        // 1. Exact or upper-case zotero_key
+        using (var cmd = conn.CreateCommand())
         {
-            // 1. Exact or upper-case zotero_key
-            using (var cmd = db.Connection.CreateCommand())
-            {
-                cmd.CommandText = @"
+            cmd.CommandText = @"
 SELECT zotero_key FROM items
 WHERE trashed_at IS NULL AND (zotero_key = $exact OR zotero_key = $upper)
 LIMIT 1";
-                cmd.Parameters.AddWithValue("$exact", trimmed);
-                cmd.Parameters.AddWithValue("$upper", trimmed.ToUpperInvariant());
-                if (cmd.ExecuteScalar() is string key && key.Length > 0) return key;
-            }
+            cmd.Parameters.AddWithValue("$exact", trimmed);
+            cmd.Parameters.AddWithValue("$upper", trimmed.ToUpperInvariant());
+            if (cmd.ExecuteScalar() is string key && key.Length > 0) return key;
+        }
 
-            // 2. Exact case-sensitive cite_key (matches SKILL.md contract)
-            using (var cmd = db.Connection.CreateCommand())
-            {
-                cmd.CommandText = @"
+        // 2. Exact case-sensitive cite_key (matches SKILL.md contract)
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
 SELECT zotero_key FROM items
 WHERE trashed_at IS NULL AND cite_key = $ck
 LIMIT 1";
-                cmd.Parameters.AddWithValue("$ck", trimmed);
-                if (cmd.ExecuteScalar() is string key && key.Length > 0) return key;
-            }
+            cmd.Parameters.AddWithValue("$ck", trimmed);
+            if (cmd.ExecuteScalar() is string key && key.Length > 0) return key;
+        }
 
-            // 3. Normalized arXiv ID
-            var arxiv = NormalizeArxivId(trimmed);
-            if (arxiv is not null)
-            {
-                using var cmd = db.Connection.CreateCommand();
-                cmd.CommandText = @"
+        // 3. Normalized arXiv ID
+        var arxiv = NormalizeArxivId(trimmed);
+        if (arxiv is not null)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
 SELECT zotero_key, arxiv_id FROM items
 WHERE trashed_at IS NULL AND arxiv_id IS NOT NULL AND arxiv_id != ''";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (string.Equals(NormalizeArxivId(r.GetString(1)), arxiv, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(NormalizeArxivId(r.GetString(1)), arxiv, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return r.GetString(0);
-                    }
+                    return r.GetString(0);
                 }
             }
         }
@@ -179,13 +299,19 @@ WHERE trashed_at IS NULL AND arxiv_id IS NOT NULL AND arxiv_id != ''";
 
     public static string ResolveCollectionKey(VaultDatabase db, string spec)
     {
+        using var conn = db.OpenReadConnection();
+        return ResolveCollectionKey(conn, spec);
+    }
+
+    private static string ResolveCollectionKey(SqliteConnection conn, string spec)
+    {
         var trimmed = (spec ?? "").Trim();
         if (trimmed.Length == 0)
         {
             throw new CliErrorException(2, "Collection specifier must not be empty.");
         }
 
-        var (byKey, fullPaths) = LoadCollectionIndex(db);
+        var (byKey, fullPaths) = LoadCollectionIndex(conn);
         if (byKey.ContainsKey(trimmed)) return trimmed;
         var upper = trimmed.ToUpperInvariant();
         if (byKey.ContainsKey(upper)) return upper;
@@ -413,6 +539,66 @@ ORDER BY created_at DESC, zotero_key";
         }
 
         return new { count = items.Count, items };
+    }
+
+    public static Dictionary<string, SearchHitMetadata> LoadSearchHitMetadata(
+        VaultDatabase db,
+        IReadOnlyCollection<string> itemKeys)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        ArgumentNullException.ThrowIfNull(itemKeys);
+
+        var result = new Dictionary<string, SearchHitMetadata>(StringComparer.Ordinal);
+        if (itemKeys.Count == 0)
+        {
+            return result;
+        }
+
+        var uniqueKeys = new List<string>(itemKeys.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in itemKeys)
+        {
+            if (!string.IsNullOrEmpty(key) && seen.Add(key))
+            {
+                uniqueKeys.Add(key);
+            }
+        }
+
+        if (uniqueKeys.Count == 0)
+        {
+            return result;
+        }
+
+        using var conn = db.OpenReadConnection();
+        for (int offset = 0; offset < uniqueKeys.Count; offset += VaultDatabase.SqliteInChunkSize)
+        {
+            int chunkCount = Math.Min(VaultDatabase.SqliteInChunkSize, uniqueKeys.Count - offset);
+            var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
+SELECT zotero_key, cite_key, title, year, folder_rel_path
+FROM items
+WHERE zotero_key IN ({inClause})";
+            for (int i = 0; i < chunkCount; i++)
+            {
+                cmd.Parameters.AddWithValue($"$k{i}", uniqueKeys[offset + i]);
+            }
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var key = r.GetString(0);
+                var citeKey = r.IsDBNull(1) ? null : r.GetString(1);
+                var title = r.IsDBNull(2) ? "" : r.GetString(2);
+                int? year = r.IsDBNull(3) ? null : r.GetInt32(3);
+                var folderRel = r.IsDBNull(4) ? "" : r.GetString(4);
+                var folderPath = folderRel.Length > 0 ? SafeResolve(db, folderRel) ?? db.VaultRoot : db.VaultRoot;
+                result[key] = new SearchHitMetadata(citeKey, title, year, folderPath);
+            }
+        }
+
+        return result;
     }
 
     public static ItemDetailDto ShowItem(VaultDatabase db, string id)
@@ -1165,73 +1351,72 @@ WHERE zotero_key = $k";
 
     public static List<(string ItemKey, string CiteKey, string Bibtex)> ExportBibTeX(VaultDatabase db, string? col, string? keysCsv)
     {
+        using var conn = db.OpenReadConnection();
+
         HashSet<string>? allowed = null;
         if (!string.IsNullOrWhiteSpace(keysCsv))
         {
             allowed = new HashSet<string>(StringComparer.Ordinal);
             foreach (var raw in keysCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                allowed.Add(ResolveItemKey(db, raw));
+                allowed.Add(ResolveItemKey(conn, raw));
             }
         }
         else if (!string.IsNullOrWhiteSpace(col))
         {
-            allowed = CollectCollectionItemKeys(db, ResolveCollectionKey(db, col));
+            allowed = CollectCollectionItemKeys(conn, ResolveCollectionKey(conn, col));
         }
 
         var entries = new List<(string ItemKey, string CiteKey, string Bibtex)>();
-        lock (db.SyncRoot)
-        {
-            using var cmd = db.Connection.CreateCommand();
-            cmd.CommandText = @"
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
 SELECT zotero_key, item_type, title, creators_json, year, venue, doi, arxiv_id, url, cite_key
 FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var key = r.GetString(0);
+            if (allowed is not null && !allowed.Contains(key)) continue;
+
+            var itemType = r.IsDBNull(1) ? "article" : r.GetString(1);
+            var title = r.IsDBNull(2) ? "" : r.GetString(2);
+            var authors = ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3));
+            int? year = r.IsDBNull(4) ? null : r.GetInt32(4);
+            var venue = r.IsDBNull(5) ? null : r.GetString(5);
+            var doi = r.IsDBNull(6) ? null : r.GetString(6);
+            var arxiv = r.IsDBNull(7) ? null : r.GetString(7);
+            var url = r.IsDBNull(8) ? null : r.GetString(8);
+            var citeKey = r.IsDBNull(9) || string.IsNullOrWhiteSpace(r.GetString(9))
+                ? (GenerateCiteKey(authors, year, title) ?? key)
+                : r.GetString(9);
+
+            var bibType = itemType switch
             {
-                var key = r.GetString(0);
-                if (allowed is not null && !allowed.Contains(key)) continue;
+                "conferencePaper" => "inproceedings",
+                "book" => "book",
+                "journalArticle" => "article",
+                _ => "misc",
+            };
 
-                var itemType = r.IsDBNull(1) ? "article" : r.GetString(1);
-                var title = r.IsDBNull(2) ? "" : r.GetString(2);
-                var authors = ExtractCreatorNames(r.IsDBNull(3) ? "[]" : r.GetString(3));
-                int? year = r.IsDBNull(4) ? null : r.GetInt32(4);
-                var venue = r.IsDBNull(5) ? null : r.GetString(5);
-                var doi = r.IsDBNull(6) ? null : r.GetString(6);
-                var arxiv = r.IsDBNull(7) ? null : r.GetString(7);
-                var url = r.IsDBNull(8) ? null : r.GetString(8);
-                var citeKey = r.IsDBNull(9) || string.IsNullOrWhiteSpace(r.GetString(9))
-                    ? (GenerateCiteKey(authors, year, title) ?? key)
-                    : r.GetString(9);
-
-                var bibType = itemType switch
-                {
-                    "conferencePaper" => "inproceedings",
-                    "book" => "book",
-                    "journalArticle" => "article",
-                    _ => "misc",
-                };
-
-                var sb = new StringBuilder();
-                sb.Append('@').Append(bibType).Append('{').Append(citeKey).AppendLine(",");
-                sb.AppendLine($"  title = {{{title}}},");
-                if (authors.Count > 0) sb.AppendLine($"  author = {{{string.Join(" and ", authors)}}},");
-                if (year.HasValue) sb.AppendLine($"  year = {{{year.Value}}},");
-                if (!string.IsNullOrWhiteSpace(venue))
-                {
-                    var venueField = bibType == "inproceedings" ? "booktitle" : "journal";
-                    sb.AppendLine($"  {venueField} = {{{venue}}},");
-                }
-                if (!string.IsNullOrWhiteSpace(doi)) sb.AppendLine($"  doi = {{{doi}}},");
-                if (!string.IsNullOrWhiteSpace(arxiv))
-                {
-                    sb.AppendLine($"  eprint = {{{arxiv}}},");
-                    sb.AppendLine("  archivePrefix = {arXiv},");
-                }
-                if (!string.IsNullOrWhiteSpace(url)) sb.AppendLine($"  url = {{{url}}},");
-                sb.AppendLine("}");
-                entries.Add((key, citeKey, sb.ToString()));
+            var sb = new StringBuilder();
+            sb.Append('@').Append(bibType).Append('{').Append(citeKey).AppendLine(",");
+            sb.AppendLine($"  title = {{{title}}},");
+            if (authors.Count > 0) sb.AppendLine($"  author = {{{string.Join(" and ", authors)}}},");
+            if (year.HasValue) sb.AppendLine($"  year = {{{year.Value}}},");
+            if (!string.IsNullOrWhiteSpace(venue))
+            {
+                var venueField = bibType == "inproceedings" ? "booktitle" : "journal";
+                sb.AppendLine($"  {venueField} = {{{venue}}},");
             }
+            if (!string.IsNullOrWhiteSpace(doi)) sb.AppendLine($"  doi = {{{doi}}},");
+            if (!string.IsNullOrWhiteSpace(arxiv))
+            {
+                sb.AppendLine($"  eprint = {{{arxiv}}},");
+                sb.AppendLine("  archivePrefix = {arXiv},");
+            }
+            if (!string.IsNullOrWhiteSpace(url)) sb.AppendLine($"  url = {{{url}}},");
+            sb.AppendLine("}");
+            entries.Add((key, citeKey, sb.ToString()));
         }
         return entries;
     }
@@ -1269,7 +1454,28 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
             throw new CliErrorException(5, "Cannot fetch remote metadata in --offline mode.");
         }
 
+        var doi = NormalizeDoi(trimmed);
         var arxivId = NormalizeArxivId(trimmed);
+
+        if (doi is not null && arxivId is null)
+        {
+            var existing = FindItemByDoi(db, doi);
+            if (existing is not null)
+            {
+                return new { item_key = existing, doi, deduplicated = true };
+            }
+
+            var meta = await FetchCrossrefMetadataAsync(http, doi, ct);
+            if (dryRun)
+            {
+                return new { dry_run = true, source = trimmed, doi, meta.Title, meta.Year, meta.Venue, meta.Authors };
+            }
+
+            var created = CreateItemFull(db, meta.Title, meta.ItemType, meta.Authors, meta.Year, meta.Venue, doi, null, meta.Url ?? $"https://doi.org/{doi}", meta.Abstract, null, cols, tags);
+            var itemKey = created.item_key;
+            return new { item_key = itemKey, doi, title = meta.Title, deduplicated = false };
+        }
+
         if (arxivId is not null)
         {
             var existing = FindItemByArxiv(db, arxivId);
@@ -1308,26 +1514,6 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
                 catch { }
             }
             return new { item_key = itemKey, attachment_key = attKey, arxiv_id = arxivId, title = meta.Title, deduplicated = false, warning };
-        }
-
-        var doi = NormalizeDoi(trimmed);
-        if (doi is not null)
-        {
-            var existing = FindItemByDoi(db, doi);
-            if (existing is not null)
-            {
-                return new { item_key = existing, doi, deduplicated = true };
-            }
-
-            var meta = await FetchCrossrefMetadataAsync(http, doi, ct);
-            if (dryRun)
-            {
-                return new { dry_run = true, source = trimmed, doi, meta.Title, meta.Year, meta.Venue, meta.Authors };
-            }
-
-            var created = CreateItemFull(db, meta.Title, meta.ItemType, meta.Authors, meta.Year, meta.Venue, doi, null, meta.Url ?? $"https://doi.org/{doi}", meta.Abstract, null, cols, tags);
-            var itemKey = created.item_key;
-            return new { item_key = itemKey, doi, title = meta.Title, deduplicated = false };
         }
 
         throw new CliErrorException(2, $"Unrecognized ingest source (expected arXiv ID, DOI, or local .pdf path): {trimmed}");
@@ -1491,10 +1677,15 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
 
     private static (Dictionary<string, CollectionRow> ByKey, Dictionary<string, string> FullPaths) LoadCollectionIndex(VaultDatabase db)
     {
+        using var conn = db.OpenReadConnection();
+        return LoadCollectionIndex(conn);
+    }
+
+    private static (Dictionary<string, CollectionRow> ByKey, Dictionary<string, string> FullPaths) LoadCollectionIndex(SqliteConnection conn)
+    {
         var byKey = new Dictionary<string, CollectionRow>(StringComparer.Ordinal);
-        lock (db.SyncRoot)
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = "SELECT zotero_key, parent_key, name FROM collections";
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -1526,7 +1717,13 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
 
     private static HashSet<string> CollectCollectionItemKeys(VaultDatabase db, string rootKey)
     {
-        var (byKey, _) = LoadCollectionIndex(db);
+        using var conn = db.OpenReadConnection();
+        return CollectCollectionItemKeys(conn, rootKey);
+    }
+
+    private static HashSet<string> CollectCollectionItemKeys(SqliteConnection conn, string rootKey)
+    {
+        var (byKey, _) = LoadCollectionIndex(conn);
         var subtree = new HashSet<string>(StringComparer.Ordinal);
         var stack = new Stack<string>();
         stack.Push(rootKey);
@@ -1541,9 +1738,8 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         }
 
         var items = new HashSet<string>(StringComparer.Ordinal);
-        lock (db.SyncRoot)
+        using (var cmd = conn.CreateCommand())
         {
-            using var cmd = db.Connection.CreateCommand();
             cmd.CommandText = "SELECT collection_key, item_key FROM collection_items";
             using var r = cmd.ExecuteReader();
             while (r.Read())

@@ -13,6 +13,7 @@ import {
   modalStack,
   type ModalDocumentLike,
   type ModalElementLike,
+  type ModalHandle,
 } from "./modal-focus"
 import { restorePopoverFocus } from "./popover-focus"
 
@@ -80,9 +81,12 @@ function findNextFocusableAfterTrigger(
     typeof document !== "undefined"
       ? ((document.body ?? document.documentElement) as unknown as ModalElementLike | null)
       : null
-  if (!docRoot || typeof docRoot.querySelectorAll !== "function") return null
+  const topBlockingDialog = modalStack.getTopBlockingDialog()
+  const searchRoot =
+    topBlockingDialog && topBlockingDialog.contains(triggerEl) ? topBlockingDialog : docRoot
+  if (!searchRoot || typeof searchRoot.querySelectorAll !== "function") return null
 
-  const allFocusables = getFocusableElements(docRoot, doc)
+  const allFocusables = getFocusableElements(searchRoot, doc)
   const triggerLike = triggerEl as unknown as ModalElementLike
   const triggerIdx = allFocusables.indexOf(triggerLike)
 
@@ -143,6 +147,7 @@ export function AnchoredPopover({
   const focusedOnOpenRef = useRef(false)
   const dismissReasonRef = useRef<"none" | "escape" | "outside" | "tab-exit">("none")
   const recordedTriggerRef = useRef<HTMLElement | null>(null)
+  const overlayHandleRef = useRef<ModalHandle | null>(null)
 
   const position = useAnchoredPosition({
     open,
@@ -201,11 +206,44 @@ export function AnchoredPopover({
     }
   }, [open, position, initialFocusRef])
 
+  useLayoutEffect(() => {
+    if (!open) return
+    const popoverEl = popoverRef.current
+    if (!popoverEl) return
+
+    const handle = modalStack.register({
+      kind: "popover",
+      rootEl: popoverEl as unknown as ModalElementLike,
+      dialogEl: popoverEl as unknown as ModalElementLike,
+      onClose: () => {
+        dismissReasonRef.current = "escape"
+        onCloseRef.current()
+      },
+      trapFocus: false,
+      inertSiblings: false,
+      autoFocus: false,
+      restoreFocusOnUnregister: false,
+    })
+    overlayHandleRef.current = handle
+
+    return () => {
+      handle.unregister()
+      if (overlayHandleRef.current === handle) {
+        overlayHandleRef.current = null
+      }
+    }
+  }, [open])
+
   useEffect(() => {
     if (!open || typeof document === "undefined") return
 
+    const isTopmostOverlay = () => {
+      const handle = overlayHandleRef.current
+      return handle ? handle.isTopmost() : modalStack.getStackSize() === 0
+    }
+
     const handlePointerDown = (event: PointerEvent) => {
-      if (modalStack.getStackSize() > 0) return
+      if (!isTopmostOverlay()) return
       const target = event.target as Node | null
       if (!target) return
       if (isNodeInsideRef(popoverRef, target)) return
@@ -227,7 +265,7 @@ export function AnchoredPopover({
     // before window-level bubble listeners in app.tsx clear desk selection.
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented) return
-      if (modalStack.getStackSize() > 0) return
+      if (!isTopmostOverlay()) return
 
       if (event.key === "Escape") {
         event.preventDefault()
@@ -289,16 +327,18 @@ export function AnchoredPopover({
 
   if (!open) return null
 
+  const zIndex = modalStack.getTopBlockingKind() === "modal" ? "var(--z-modal-popover)" : "var(--z-popover)"
+
   const style: JSX.CSSProperties = position
     ? {
         position: "fixed",
-        zIndex: "var(--z-popover)",
+        zIndex,
         left: `${position.left}px`,
         top: `${position.top}px`,
       }
     : {
         position: "fixed",
-        zIndex: "var(--z-popover)",
+        zIndex,
         left: "0px",
         top: "0px",
         visibility: "hidden",

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
+import { figureUrl } from "../lib/assetUrl"
 import { invokePdfController } from "../lib/pdfController"
 import { useNoteSession, usePendingPdfExcerpts } from "../lib/useNoteSession"
 import { showEditToast, updateItemState } from "../edit-state"
@@ -140,6 +141,7 @@ export function NotionNoteEditor({
   usePendingPdfExcerpts({
     item,
     noteLoadState,
+    activeTargetKey: creatingNew ? "__new__" : (activeNote?.key ?? null),
     applyExcerptToActiveNote,
     onBeforeApply: () => setViewingAnnotations(false),
   })
@@ -805,7 +807,7 @@ export function NotionNoteEditor({
                       {isImage ? (
                         <img
                           className="ann-figure-thumb"
-                          src={`quillore://figure/${entry.key}`}
+                          src={figureUrl(entry.key)}
                           alt={`p.${entry.pageLabel}`}
                           loading="lazy"
                         />

@@ -104,6 +104,7 @@ export function CompanionPane({
   width = COMPANION_WIDTH_DEFAULT,
   open,
   isDrawer = false,
+  keepMounted = false,
   onClose,
   onJumpPage,
   onFocusAnnotation,
@@ -114,11 +115,16 @@ export function CompanionPane({
   width?: number | null
   open?: boolean
   isDrawer?: boolean
+  keepMounted?: boolean
   onClose?: () => void
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
 }) {
   const isOpen = open ?? companionOpen.value
+  const hasOpenedRef = useRef(isOpen)
+  if (isOpen) {
+    hasOpenedRef.current = true
+  }
   const activeTab = companionTab.value
   const focusedChild = focusedChildKey.value
   const focusedNoteKey =
@@ -184,7 +190,7 @@ export function CompanionPane({
     }
   }, [isOpen, activeTab, dismissWikiTooltip])
 
-  if (!isOpen) return null
+  if (!isOpen && (!keepMounted || !hasOpenedRef.current)) return null
 
   async function checkPublishedMetadata() {
     if (!bridgeAvailable()) {
@@ -433,15 +439,5 @@ export function CompanionPane({
     </>
   )
 
-  if (isDrawer) return content
-
-  return (
-    <aside
-      className="companion-pane"
-      style={width != null ? { width: `${width}px` } : undefined}
-      aria-label={t("companionToggle")}
-    >
-      {content}
-    </aside>
-  )
+  return content
 }

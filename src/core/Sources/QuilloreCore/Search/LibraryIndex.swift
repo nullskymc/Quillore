@@ -210,6 +210,8 @@ public struct LibraryIndex: Sendable {
         cleanIndexFetchDirectory()
         defer { cleanIndexFetchDirectory() }
         try deleteOrphans()
+        let skipSnapshot = rebuild ? SkipStateSnapshot.empty : try loadSkipStateSnapshot()
+        let pendingBackfills = PendingBackfillBuffer()
 
         var localIndexed = 0
         var localSkipped = 0
@@ -236,7 +238,9 @@ public struct LibraryIndex: Sendable {
                         rebuild: rebuild,
                         embedder: lazyEmbedder,
                         embedderID: embedderID,
-                        chunker: chunker
+                        chunker: chunker,
+                        skipSnapshot: skipSnapshot,
+                        pendingBackfills: pendingBackfills
                     )
                     switch outcome {
                     case .indexed(let written):
@@ -276,7 +280,9 @@ public struct LibraryIndex: Sendable {
                     embedderID: embedderID,
                     chunker: chunker,
                     blobStore: blobStore,
-                    materializer: materializer
+                    materializer: materializer,
+                    skipSnapshot: skipSnapshot,
+                    pendingBackfills: pendingBackfills
                 )
                 for outcome in outcomes {
                     switch outcome.kind {
@@ -306,6 +312,8 @@ public struct LibraryIndex: Sendable {
                 skipReason = remoteSkipReason ?? "未配置 BlobStore"
                 log?("remote skipped: \(skipReason ?? "未配置 BlobStore")")
             }
+
+            try flushPendingBackfills(pendingBackfills)
 
             if rebuild && selected == nil && attachmentKeys == nil {
                 try rebuildFTSIndices()
@@ -378,6 +386,18 @@ public struct LibraryIndex: Sendable {
             (cached as? CoreMLEmbedder)?.release()
             cached = nil
         }
+    }
+
+    private struct IndexedAttachmentState: Sendable {
+        var contentSHA256: String
+        var embedderID: String
+    }
+
+    private struct SkipStateSnapshot: Sendable {
+        var indexed: [String: IndexedAttachmentState]
+        var legacyHashes: [String: String]
+
+        static let empty = SkipStateSnapshot(indexed: [:], legacyHashes: [:])
     }
 
     private struct AttachmentRow: Sendable {
@@ -488,10 +508,18 @@ public struct LibraryIndex: Sendable {
         rebuild: Bool,
         embedder: LazyEmbedder,
         embedderID: String,
-        chunker: Chunker
+        chunker: Chunker,
+        skipSnapshot: SkipStateSnapshot,
+        pendingBackfills: PendingBackfillBuffer
     ) async throws -> FileOutcome {
         let digest = try comparisonDigest(column: attachment.sha256, file: fileURL)
-        if !rebuild, try isUnchanged(attachmentKey: attachment.key, digest: digest, embedderID: embedderID) {
+        if !rebuild, isUnchanged(
+            attachmentKey: attachment.key,
+            digest: digest,
+            embedderID: embedderID,
+            snapshot: skipSnapshot,
+            pendingBackfills: pendingBackfills
+        ) {
             return .skipped
         }
         let activeEmbedder = try await embedder.get()
@@ -513,7 +541,9 @@ public struct LibraryIndex: Sendable {
         embedderID: String,
         chunker: Chunker,
         blobStore: any BlobStore,
-        materializer: AttachmentMaterializer?
+        materializer: AttachmentMaterializer?,
+        skipSnapshot: SkipStateSnapshot,
+        pendingBackfills: PendingBackfillBuffer
     ) async throws -> [RemoteOutcome] {
         if rows.isEmpty { return [] }
         var outcomes: [RemoteOutcome] = []
@@ -532,7 +562,9 @@ public struct LibraryIndex: Sendable {
                         embedderID: embedderID,
                         chunker: chunker,
                         blobStore: blobStore,
-                        materializer: materializer
+                        materializer: materializer,
+                        skipSnapshot: skipSnapshot,
+                        pendingBackfills: pendingBackfills
                     )
                 }
             }
@@ -561,7 +593,9 @@ public struct LibraryIndex: Sendable {
         embedderID: String,
         chunker: Chunker,
         blobStore: any BlobStore,
-        materializer: AttachmentMaterializer?
+        materializer: AttachmentMaterializer?,
+        skipSnapshot: SkipStateSnapshot,
+        pendingBackfills: PendingBackfillBuffer
     ) async throws -> RemoteOutcome {
         try Task.checkCancellation()
         if let local = await adoptedLocalFile(row, materializer: materializer) {
@@ -572,7 +606,9 @@ public struct LibraryIndex: Sendable {
                     rebuild: rebuild,
                     embedder: embedder,
                     embedderID: embedderID,
-                    chunker: chunker
+                    chunker: chunker,
+                    skipSnapshot: skipSnapshot,
+                    pendingBackfills: pendingBackfills
                 )
                 switch outcome {
                 case .indexed(let written):
@@ -590,7 +626,13 @@ public struct LibraryIndex: Sendable {
         }
 
         let known = knownContentSHA(column: row.sha256, extra: row.extra)
-        if !rebuild, let known, try isUnchanged(attachmentKey: row.key, digest: known, embedderID: embedderID) {
+        if !rebuild, let known, isUnchanged(
+            attachmentKey: row.key,
+            digest: known,
+            embedderID: embedderID,
+            snapshot: skipSnapshot,
+            pendingBackfills: pendingBackfills
+        ) {
             return RemoteOutcome(key: row.key, kind: .skipped)
         }
 
@@ -607,7 +649,13 @@ public struct LibraryIndex: Sendable {
             return RemoteOutcome(key: row.key, kind: .ignored)
         }
         let metaSHA = normalized(descriptor.sha256)
-        if !rebuild, let metaSHA, known == nil, try isUnchanged(attachmentKey: row.key, digest: metaSHA, embedderID: embedderID) {
+        if !rebuild, let metaSHA, known == nil, isUnchanged(
+            attachmentKey: row.key,
+            digest: metaSHA,
+            embedderID: embedderID,
+            snapshot: skipSnapshot,
+            pendingBackfills: pendingBackfills
+        ) {
             return RemoteOutcome(key: row.key, kind: .skipped)
         }
 
@@ -622,7 +670,9 @@ public struct LibraryIndex: Sendable {
                     rebuild: rebuild,
                     embedder: embedder,
                     embedderID: embedderID,
-                    chunker: chunker
+                    chunker: chunker,
+                    skipSnapshot: skipSnapshot,
+                    pendingBackfills: pendingBackfills
                 )
                 switch outcome {
                 case .indexed(let written):
@@ -712,42 +762,81 @@ public struct LibraryIndex: Sendable {
         return try ContentHash.sha256Hex(file: file)
     }
 
-    private enum UnchangedState {
-        case match
-        case legacy
-        case mismatch
+    private func loadSkipStateSnapshot() throws -> SkipStateSnapshot {
+        try store.database.read { database in
+            var indexed: [String: IndexedAttachmentState] = [:]
+            let indexRows = try Row.fetchAll(
+                database,
+                sql: "SELECT attachment_key, content_sha256, embedder_id FROM attachment_index"
+            )
+            indexed.reserveCapacity(indexRows.count)
+            for row in indexRows {
+                let key: String = row["attachment_key"]
+                let sha: String = row["content_sha256"]
+                let embedderID: String = row["embedder_id"]
+                indexed[key] = IndexedAttachmentState(contentSHA256: sha, embedderID: embedderID)
+            }
+
+            let legacyRows = try Row.fetchAll(
+                database,
+                sql: """
+                SELECT DISTINCT attachment_key, attachment_sha256
+                FROM chunks
+                WHERE attachment_key NOT IN (SELECT attachment_key FROM attachment_index)
+                """
+            )
+            var legacyHashes: [String: String] = [:]
+            var ambiguousKeys: Set<String> = []
+            for row in legacyRows {
+                let key: String = row["attachment_key"]
+                let sha: String = row["attachment_sha256"]
+                if ambiguousKeys.contains(key) {
+                    continue
+                }
+                if legacyHashes[key] != nil {
+                    legacyHashes.removeValue(forKey: key)
+                    ambiguousKeys.insert(key)
+                } else {
+                    legacyHashes[key] = sha
+                }
+            }
+
+            return SkipStateSnapshot(indexed: indexed, legacyHashes: legacyHashes)
+        }
     }
 
-    private func isUnchanged(attachmentKey: String, digest: String, embedderID: String) throws -> Bool {
-        let state = try store.database.read { database -> UnchangedState in
-            if let row = try Row.fetchOne(
-                database,
-                sql: "SELECT content_sha256, embedder_id FROM attachment_index WHERE attachment_key = ?",
-                arguments: [attachmentKey]
-            ) {
-                let sha: String = row["content_sha256"]
-                let model: String = row["embedder_id"]
-                if sha.caseInsensitiveCompare(digest) == .orderedSame && model == embedderID {
-                    return .match
-                }
-                return .mismatch
-            }
-            let hashes = try String.fetchAll(
-                database,
-                sql: "SELECT DISTINCT attachment_sha256 FROM chunks WHERE attachment_key = ?",
-                arguments: [attachmentKey]
-            )
-            guard hashes.count == 1, let stored = hashes.first, stored.caseInsensitiveCompare(digest) == .orderedSame else {
-                return .mismatch
-            }
-            return .legacy
+    private func isUnchanged(
+        attachmentKey: String,
+        digest: String,
+        embedderID: String,
+        snapshot: SkipStateSnapshot,
+        pendingBackfills: PendingBackfillBuffer
+    ) -> Bool {
+        if let row = snapshot.indexed[attachmentKey] {
+            return row.contentSHA256.caseInsensitiveCompare(digest) == .orderedSame
+                && row.embedderID == embedderID
         }
-        if state == .legacy {
-            try store.database.write { database in
-                try recordIndexed(attachmentKey: attachmentKey, digest: digest, embedderID: embedderID, database: database)
+        if let stored = snapshot.legacyHashes[attachmentKey],
+           stored.caseInsensitiveCompare(digest) == .orderedSame {
+            pendingBackfills.append(attachmentKey: attachmentKey, digest: digest, embedderID: embedderID)
+            return true
+        }
+        return false
+    }
+
+    private func flushPendingBackfills(_ buffer: PendingBackfillBuffer) throws {
+        let entries = buffer.drain()
+        guard !entries.isEmpty else { return }
+        try store.database.write { database in
+            for entry in entries {
+                try recordIndexed(
+                    attachmentKey: entry.attachmentKey,
+                    digest: entry.digest,
+                    embedderID: entry.embedderID,
+                    database: database
+                )
             }
         }
-        return state == .match || state == .legacy
     }
 
     private func indexAttachment(
@@ -961,6 +1050,40 @@ public struct LibraryIndex: Sendable {
 
     private func describe(_ error: Error) -> String {
         String(describing: error)
+    }
+}
+
+private struct PendingBackfill: Sendable {
+    var attachmentKey: String
+    var digest: String
+    var embedderID: String
+}
+
+private final class PendingBackfillBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: PendingBackfill] = [:]
+    private var order: [String] = []
+
+    func append(attachmentKey: String, digest: String, embedderID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries[attachmentKey] == nil {
+            order.append(attachmentKey)
+        }
+        entries[attachmentKey] = PendingBackfill(
+            attachmentKey: attachmentKey,
+            digest: digest,
+            embedderID: embedderID
+        )
+    }
+
+    func drain() -> [PendingBackfill] {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = order.compactMap { entries[$0] }
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        return result
     }
 }
 

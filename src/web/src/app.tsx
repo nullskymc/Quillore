@@ -678,7 +678,9 @@ export function App() {
     <>
       {shell}
       <ConfirmDialog />
-      <EditToast />
+      <div className="toast-layer" data-toast-layer="" data-inert-exempt="">
+        <EditToast />
+      </div>
       <LiveAnnouncer />
     </>
   )

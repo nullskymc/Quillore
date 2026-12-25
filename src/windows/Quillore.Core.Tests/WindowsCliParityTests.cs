@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Quillore.Windows.Bridge;
@@ -343,6 +344,99 @@ public sealed class WindowsCliParityTests : IDisposable
             var hits = res.GetProperty("results");
             Assert.True(hits.GetArrayLength() >= 1);
             Assert.Equal("Vaswani2017", hits[0].GetProperty("cite_key").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task RemoteSearchServer_RejectsDuplicateBindOnSamePortAndReleasesOnStop()
+    {
+        static void AssertBindRejected(SocketException ex)
+        {
+            Assert.True(
+                ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied,
+                $"Expected AddressAlreadyInUse or AccessDenied, got {ex.SocketErrorCode}");
+        }
+
+        static async Task AssertHealthPingAsync(int port, string token)
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/rpc")
+            {
+                Content = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"health.ping\"}", Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var resp = await http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.Equal("ok", doc.RootElement.GetProperty("result").GetProperty("status").GetString());
+        }
+
+        // 1. Active server must reject both a duplicate RemoteSearchServer and a ReuseAddress hijacker listener,
+        //    while remaining healthy and responsive.
+        await using (var server = new RemoteSearchServer(new RemoteSearchServerConfiguration(
+            VaultRoot: _tempRoot,
+            BearerToken: "primary-token",
+            Host: "127.0.0.1",
+            Port: 0)))
+        {
+            int port = server.Start();
+            Assert.True(port > 0);
+            Assert.Equal(port, server.BoundPort);
+
+            await using (var duplicate = new RemoteSearchServer(new RemoteSearchServerConfiguration(
+                VaultRoot: _tempRoot,
+                BearerToken: "duplicate-token",
+                Host: "127.0.0.1",
+                Port: port)))
+            {
+                var duplicateEx = Assert.Throws<SocketException>(() => duplicate.Start());
+                AssertBindRejected(duplicateEx);
+            }
+
+            using (var hijacker = new TcpListener(IPAddress.Loopback, port))
+            {
+                hijacker.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                var hijackerEx = Assert.Throws<SocketException>(() => hijacker.Start());
+                AssertBindRejected(hijackerEx);
+            }
+
+            await AssertHealthPingAsync(port, "primary-token");
+        }
+
+        // 2. Stopping an active server must release the port cleanly for subsequent binds.
+        //    (Kept separate from the HTTP request above so Windows SO_EXCLUSIVEADDRUSE does not
+        //    observe a TIME_WAIT socket from the server-closed HTTP connection.)
+        int releasedPort;
+        await using (var idleServer = new RemoteSearchServer(new RemoteSearchServerConfiguration(
+            VaultRoot: _tempRoot,
+            BearerToken: "release-token",
+            Host: "127.0.0.1",
+            Port: 0)))
+        {
+            releasedPort = idleServer.Start();
+            Assert.True(releasedPort > 0);
+
+            await using (var duplicateWhileRunning = new RemoteSearchServer(new RemoteSearchServerConfiguration(
+                VaultRoot: _tempRoot,
+                BearerToken: "duplicate-token",
+                Host: "127.0.0.1",
+                Port: releasedPort)))
+            {
+                var ex = Assert.Throws<SocketException>(() => duplicateWhileRunning.Start());
+                AssertBindRejected(ex);
+            }
+
+            await idleServer.StopAsync();
+        }
+
+        await using (var rebound = new RemoteSearchServer(new RemoteSearchServerConfiguration(
+            VaultRoot: _tempRoot,
+            BearerToken: "rebound-token",
+            Host: "127.0.0.1",
+            Port: releasedPort)))
+        {
+            Assert.Equal(releasedPort, rebound.Start());
+            await AssertHealthPingAsync(releasedPort, "rebound-token");
         }
     }
 
