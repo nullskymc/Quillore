@@ -3,99 +3,63 @@ using System.Security;
 namespace Quillore.Windows.Bridge;
 
 /// <summary>
-/// Classifies local attachment files before external launch so Windows scripts,
-/// executables, shortcuts, installers, disk images, and alternate data streams
-/// are revealed in File Explorer instead of shell-executed.
+/// Classifies local attachment files before external launch using an explicit
+/// allowlist of passive document and media formats so unknown, active, or
+/// executable files, unsafe symlink targets, and alternate data streams are
+/// revealed in File Explorer instead of shell-executed.
 /// </summary>
 public static class SafeFileOpenPolicy
 {
-    public static readonly HashSet<string> UnsafeExtensions = new(StringComparer.OrdinalIgnoreCase)
+    public static readonly HashSet<string> SafeExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        // Windows executables, batch scripts, and shell/script host handlers
-        "exe",
-        "bat",
-        "cmd",
-        "com",
-        "ps1",
-        "psm1",
-        "psd1",
-        "ps1xml",
-        "vbs",
-        "vbe",
-        "vb",
-        "vba",
-        "js",
-        "jse",
-        "wsf",
-        "wsh",
-        "wsc",
-        "hta",
-        "lnk",
-        "scr",
-        "pif",
-        "cpl",
-        "reg",
-        "inf",
-        "msc",
-        "scf",
-        "sct",
-        "shb",
-        "shs",
-        "url",
-        "website",
-        "appref-ms",
-        "settingcontent-ms",
-        "library-ms",
-        "searchconnector-ms",
-        "application",
-        "gadget",
-        "chm",
+        // Passive documents, academic text, and structured data formats
+        "pdf",
+        "txt",
+        "md",
+        "markdown",
+        "rst",
+        "tex",
+        "bib",
+        "ris",
+        "csv",
+        "tsv",
+        "json",
+        "yaml",
+        "yml",
+        "epub",
+        "djvu",
+        "rtf",
 
-        // Windows installers, packages, and native binaries
-        "msi",
-        "msp",
-        "mst",
-        "msu",
-        "appx",
-        "appxbundle",
-        "msix",
-        "msixbundle",
-        "cab",
-        "diagcab",
-        "dll",
-        "ocx",
-        "sys",
-        "drv",
+        // Passive Office and OpenDocument formats (macro-enabled formats intentionally excluded)
+        "docx",
+        "xlsx",
+        "pptx",
+        "odt",
+        "ods",
+        "odp",
 
-        // Disk images
-        "iso",
-        "img",
-        "vhd",
-        "vhdx",
-        "dmg",
+        // Raster images (SVG intentionally excluded to avoid active script execution)
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "bmp",
+        "tif",
+        "tiff",
 
-        // Cross-platform scripts, runtimes, and executable packages
-        "jar",
-        "jnlp",
-        "sh",
-        "command",
-        "bash",
-        "zsh",
-        "csh",
-        "tcsh",
-        "fish",
-        "ksh",
-        "py",
-        "pyw",
-        "rb",
-        "pl",
-        "php",
-        "app",
-        "pkg",
-        "mpkg",
-        "run",
-        "bin",
-        "out",
+        // Audio
+        "mp3",
+        "wav",
+        "flac",
+        "m4a",
+        "ogg",
+
+        // Video
+        "mp4",
+        "mov",
+        "webm",
+        "mkv",
     };
 
     /// <summary>
@@ -169,7 +133,7 @@ public static class SafeFileOpenPolicy
         }
 
         var extension = normalizedName[(lastDot + 1)..];
-        return string.IsNullOrEmpty(extension) || UnsafeExtensions.Contains(extension);
+        return string.IsNullOrEmpty(extension) || !SafeExtensions.Contains(extension);
     }
 
     private static bool HasAlternateDataStream(string path)
