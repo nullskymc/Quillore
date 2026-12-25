@@ -151,7 +151,8 @@ test("layout components suppress inline width overrides on narrow viewports", ()
   assert.doesNotMatch(topicDeskTsx, /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/)
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
-  assert.match(readerTsx, /panelStyle=\{isNarrowViewport\s*\?\s*undefined\s*:/)
+  assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:\s*\{\s*"--companion-w":/)
+  assert.doesNotMatch(readerTsx, /<SlideOverDrawer[\s\S]*?panelStyle=/)
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.doesNotMatch(companionPaneTsx, /<aside\b/)
@@ -183,11 +184,8 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.equal((readerTsx.match(/<CompanionPane\b/g) ?? []).length, 1)
   assert.equal((readerTsx.match(/<SlideOverDrawer\b/g) ?? []).length, 1)
 
-  // Reader cleans up PaneResizer global pointer listeners on unmount, resizer hide, and repeated drags
-  assert.match(readerTsx, /companionDragCleanupRef\s*=\s*useRef<\(\(\)\s*=>\s*void\)\s*\|\s*null>\(null\)/)
-  assert.match(readerTsx, /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*companionDragCleanupRef\.current\?\.\(\),\s*\[\]\)/)
-  assert.match(readerTsx, /if\s*\(!showCompanionResizer\)\s*\{\s*companionDragCleanupRef\.current\?\.\(\)/)
-  assert.match(readerTsx, /companionDragCleanupRef\.current\s*=\s*detach/)
+  // Reader delegates companion drag lifecycle and cleanup to usePaneResizeDrag
+  assert.match(readerTsx, /usePaneResizeDrag\(\{[\s\S]*?containerRef:\s*studioBodyRef[\s\S]*?cssVar:\s*"--companion-w"[\s\S]*?disabled:\s*!showCompanionResizer/)
 
   // Docked/stacked DeskInspector and CompanionPane omit dialog ARIA attributes
   assert.doesNotMatch(deskInspectorTsx, /role="dialog"|role=\{/)

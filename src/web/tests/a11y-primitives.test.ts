@@ -23,6 +23,7 @@ const { languagePref, t } = await import("../src/i18n.ts")
 const { AccessibleIconButton } = await import("../src/components/a11y/AccessibleIconButton.tsx")
 const { HighlightColorPicker } = await import("../src/components/a11y/HighlightColorPicker.tsx")
 const { ToolbarActionButton } = await import("../src/components/a11y/ToolbarActionButton.tsx")
+const { usePaneResizeDrag } = await import("../src/components/a11y/usePaneResizeDrag.ts")
 const { CopyField, SettingRow, StatusPill } = await import("../src/components/settings/SettingsPrimitives.tsx")
 
 test("clampPaneValue clamps values within [min, max] and handles inverted bounds", () => {
@@ -622,3 +623,361 @@ test("NotionNoteEditor contains no inline isZh UI string ternaries and all note 
     languagePref.value = prevLang
   }
 })
+
+type FakeListener = (event: unknown) => void
+
+class FakeClassList {
+  private set = new Set<string>()
+  add(name: string): void {
+    this.set.add(name)
+  }
+  remove(name: string): void {
+    this.set.delete(name)
+  }
+  contains(name: string): boolean {
+    return this.set.has(name)
+  }
+}
+
+class FakeStyle {
+  private props = new Map<string, string>()
+  cursor = ""
+  setCalls: Array<{ name: string; value: string }> = []
+  setProperty(name: string, value: string): void {
+    this.props.set(name, value)
+    this.setCalls.push({ name, value })
+  }
+  getPropertyValue(name: string): string {
+    return this.props.get(name) ?? ""
+  }
+  removeProperty(name: string): void {
+    this.props.delete(name)
+  }
+}
+
+class FakeTarget {
+  classList = new FakeClassList()
+  style = new FakeStyle()
+  capturedPointers = new Set<number>()
+  captureCalls: number[] = []
+  releaseCalls: number[] = []
+  throwOnCapture = false
+  listeners = new Map<string, Set<FakeListener>>()
+
+  addEventListener(type: string, fn: FakeListener): void {
+    const bucket = this.listeners.get(type) ?? new Set<FakeListener>()
+    bucket.add(fn)
+    this.listeners.set(type, bucket)
+  }
+  removeEventListener(type: string, fn: FakeListener): void {
+    this.listeners.get(type)?.delete(fn)
+  }
+  dispatch(type: string, event: unknown = {}): void {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) {
+      fn(event)
+    }
+  }
+  listenerCount(type: string): number {
+    return this.listeners.get(type)?.size ?? 0
+  }
+  setPointerCapture(pointerId: number): void {
+    this.captureCalls.push(pointerId)
+    if (this.throwOnCapture) throw new Error("synthetic capture error")
+    this.capturedPointers.add(pointerId)
+  }
+  hasPointerCapture(pointerId: number): boolean {
+    return this.capturedPointers.has(pointerId)
+  }
+  releasePointerCapture(pointerId: number): void {
+    this.releaseCalls.push(pointerId)
+    this.capturedPointers.delete(pointerId)
+  }
+}
+
+function withPaneResizeTestEnv<T>(
+  fn: (env: {
+    root: TestMiniElement
+    win: FakeTarget
+    bodyStyle: FakeStyle
+    flushRaf: () => number
+    pendingRafCount: () => number
+    cancelledRafIds: number[]
+  }) => T,
+): T {
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  const prevDocument = (globalThis as Record<string, unknown>).document
+  const win = new FakeTarget()
+  const bodyStyle = new FakeStyle()
+  let nextRafId = 1
+  const rafQueue = new Map<number, () => void>()
+  const cancelledRafIds: number[] = []
+
+  const fakeWindow = {
+    localStorage: {
+      getItem: () => null,
+      setItem: () => undefined,
+    },
+    addEventListener: (type: string, fn: FakeListener) => win.addEventListener(type, fn),
+    removeEventListener: (type: string, fn: FakeListener) => win.removeEventListener(type, fn),
+    requestAnimationFrame: (cb: () => void) => {
+      const id = nextRafId++
+      rafQueue.set(id, cb)
+      return id
+    },
+    cancelAnimationFrame: (id: number) => {
+      if (rafQueue.delete(id)) {
+        cancelledRafIds.push(id)
+      }
+    },
+  }
+
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: fakeWindow,
+  })
+  ;(globalThis as Record<string, unknown>).document = {
+    body: { style: bodyStyle },
+    createElement: (tag: string) => new TestMiniElement(tag),
+    createElementNS: (_ns: string, tag: string) => new TestMiniElement(tag),
+    createTextNode: (text: string) => new TestMiniText(text),
+  }
+
+  const root = new TestMiniElement("div")
+  try {
+    return fn({
+      root,
+      win,
+      bodyStyle,
+      flushRaf: () => {
+        const entries = [...rafQueue.entries()]
+        rafQueue.clear()
+        for (const [, cb] of entries) cb()
+        return entries.length
+      },
+      pendingRafCount: () => rafQueue.size,
+      cancelledRafIds,
+    })
+  } finally {
+    render(null, root as unknown as Element)
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: prevWindow,
+    })
+    ;(globalThis as Record<string, unknown>).document = prevDocument
+  }
+}
+
+function makePointerEvent(overrides: Partial<{
+  button: number
+  clientX: number
+  pointerId: number
+  currentTarget: unknown
+  preventDefault: () => void
+}> = {}): PointerEvent {
+  return {
+    button: 0,
+    clientX: 400,
+    pointerId: 1,
+    currentTarget: null,
+    preventDefault: () => undefined,
+    ...overrides,
+  } as unknown as PointerEvent
+}
+
+test("usePaneResizeDrag batches previews with rAF and commits once on pointerup", () => {
+  withPaneResizeTestEnv(({ root, win, bodyStyle, flushRaf, pendingRafCount }) => {
+    const container = new FakeTarget()
+    container.style.setProperty("--companion-w", "480px")
+    const resizer = new FakeTarget()
+    const committed: number[] = []
+    let dragHandler: ((event: PointerEvent) => void) | null = null
+
+    function Harness() {
+      const { onPointerDown } = usePaneResizeDrag({
+        containerRef: { current: container as unknown as HTMLElement },
+        cssVar: "--companion-w",
+        initDrag: () => ({ initialValue: 480, state: undefined }),
+        computeValue: (moveEvent, { startX, initialValue }) => initialValue + (startX - moveEvent.clientX),
+        formatValue: (v) => `${v}px`,
+        onCommit: (v) => committed.push(v),
+      })
+      dragHandler = onPointerDown
+      return h("div", null)
+    }
+
+    render(h(Harness, null), root as unknown as Element)
+    assert.ok(dragHandler)
+
+    let prevented = false
+    dragHandler!(
+      makePointerEvent({
+        clientX: 500,
+        pointerId: 7,
+        currentTarget: resizer,
+        preventDefault: () => {
+          prevented = true
+        },
+      }),
+    )
+
+    assert.equal(prevented, true)
+    assert.deepEqual(resizer.captureCalls, [7])
+    assert.equal(container.classList.contains("resizing"), true)
+    assert.equal(resizer.classList.contains("active"), true)
+    assert.equal(bodyStyle.cursor, "col-resize")
+
+    container.style.setCalls = []
+    win.dispatch("pointermove", makePointerEvent({ clientX: 480, pointerId: 7 }))
+    win.dispatch("pointermove", makePointerEvent({ clientX: 460, pointerId: 7 }))
+    win.dispatch("pointermove", makePointerEvent({ clientX: 440, pointerId: 7 }))
+
+    // Multiple pointermove events coalesce into one pending animation frame with zero commits during drag.
+    assert.equal(pendingRafCount(), 1)
+    assert.equal(container.style.setCalls.length, 0)
+    assert.deepEqual(committed, [])
+
+    assert.equal(flushRaf(), 1)
+    assert.deepEqual(container.style.setCalls, [{ name: "--companion-w", value: "540px" }])
+    assert.equal(container.style.getPropertyValue("--companion-w"), "540px")
+    assert.deepEqual(committed, [])
+
+    // Another move without flushing rAF, then pointerup commits final value once and cleans up.
+    win.dispatch("pointermove", makePointerEvent({ clientX: 420, pointerId: 7 }))
+    assert.equal(pendingRafCount(), 1)
+    win.dispatch("pointerup", makePointerEvent({ clientX: 420, pointerId: 7 }))
+
+    assert.deepEqual(committed, [560])
+    assert.equal(container.style.getPropertyValue("--companion-w"), "560px")
+    assert.equal(pendingRafCount(), 0)
+    assert.equal(container.classList.contains("resizing"), false)
+    assert.equal(resizer.classList.contains("active"), false)
+    assert.equal(bodyStyle.cursor, "")
+    assert.deepEqual(resizer.releaseCalls, [7])
+    assert.equal(win.listenerCount("pointermove"), 0)
+    assert.equal(win.listenerCount("pointerup"), 0)
+    assert.equal(win.listenerCount("pointercancel"), 0)
+    assert.equal(win.listenerCount("blur"), 0)
+    assert.equal(win.listenerCount("keydown"), 0)
+    assert.equal(resizer.listenerCount("lostpointercapture"), 0)
+  })
+})
+
+test("usePaneResizeDrag skips onCommit on pointerup without movement and ignores non-primary buttons", () => {
+  withPaneResizeTestEnv(({ root, win, bodyStyle }) => {
+    const container = new FakeTarget()
+    container.style.setProperty("--sidebar-w", "256px")
+    const resizer = new FakeTarget()
+    const committed: number[] = []
+    let dragHandler: ((event: PointerEvent) => void) | null = null
+
+    function Harness() {
+      const { onPointerDown } = usePaneResizeDrag({
+        containerRef: { current: container as unknown as HTMLElement },
+        cssVar: "--sidebar-w",
+        initDrag: () => ({ initialValue: 256, state: undefined }),
+        computeValue: (moveEvent, { startX, initialValue }) => initialValue + (moveEvent.clientX - startX),
+        formatValue: (v) => `${v}px`,
+        onCommit: (v) => committed.push(v),
+      })
+      dragHandler = onPointerDown
+      return h("div", null)
+    }
+
+    render(h(Harness, null), root as unknown as Element)
+
+    // Non-primary mouse button is ignored.
+    dragHandler!(makePointerEvent({ button: 2, currentTarget: resizer }))
+    assert.equal(container.classList.contains("resizing"), false)
+    assert.equal(win.listenerCount("pointermove"), 0)
+
+    // Primary button down then up without move does not commit.
+    resizer.throwOnCapture = true
+    dragHandler!(makePointerEvent({ button: 0, clientX: 256, pointerId: 3, currentTarget: resizer }))
+    assert.equal(container.classList.contains("resizing"), true)
+    assert.equal(bodyStyle.cursor, "col-resize")
+    win.dispatch("pointerup", makePointerEvent({ clientX: 256, pointerId: 3 }))
+    assert.deepEqual(committed, [])
+    assert.equal(container.classList.contains("resizing"), false)
+    assert.equal(bodyStyle.cursor, "")
+  })
+})
+
+test("usePaneResizeDrag rolls back CSS value without committing on Escape, blur, pointercancel, lostpointercapture, and unmount", () => {
+  const scenarios = ["escape", "blur", "pointercancel", "lostpointercapture", "unmount"] as const
+
+  for (const scenario of scenarios) {
+    withPaneResizeTestEnv(({ root, win, bodyStyle, flushRaf, pendingRafCount, cancelledRafIds }) => {
+      const container = new FakeTarget()
+      container.style.setProperty("--desk-inspector-w", "50%")
+      const resizer = new FakeTarget()
+      const committed: number[] = []
+      let dragHandler: ((event: PointerEvent) => void) | null = null
+
+      function Harness() {
+        const { onPointerDown } = usePaneResizeDrag({
+          containerRef: { current: container as unknown as HTMLElement },
+          cssVar: "--desk-inspector-w",
+          initDrag: () => ({ initialValue: 0.5, state: undefined }),
+          computeValue: (moveEvent, { startX, initialValue }) => initialValue + (startX - moveEvent.clientX) / 1000,
+          formatValue: (ratio) => `${Math.round(ratio * 1000) / 10}%`,
+          onCommit: (v) => committed.push(v),
+        })
+        dragHandler = onPointerDown
+        return h("div", null)
+      }
+
+      render(h(Harness, null), root as unknown as Element)
+      dragHandler!(makePointerEvent({ clientX: 500, pointerId: 9, currentTarget: resizer }))
+      win.dispatch("pointermove", makePointerEvent({ clientX: 400, pointerId: 9 }))
+      flushRaf()
+      assert.equal(container.style.getPropertyValue("--desk-inspector-w"), "60%")
+
+      // Queue another pending rAF to verify it gets cancelled on abort.
+      win.dispatch("pointermove", makePointerEvent({ clientX: 350, pointerId: 9 }))
+      assert.equal(pendingRafCount(), 1)
+
+      if (scenario === "escape") {
+        let prevented = false
+        let stopped = false
+        win.dispatch("keydown", {
+          key: "Escape",
+          preventDefault: () => {
+            prevented = true
+          },
+          stopPropagation: () => {
+            stopped = true
+          },
+        })
+        assert.equal(prevented, true)
+        assert.equal(stopped, true)
+      } else if (scenario === "blur") {
+        win.dispatch("blur", {})
+      } else if (scenario === "pointercancel") {
+        win.dispatch("pointercancel", makePointerEvent({ pointerId: 9 }))
+      } else if (scenario === "lostpointercapture") {
+        resizer.dispatch("lostpointercapture", makePointerEvent({ pointerId: 9 }))
+      } else {
+        render(null, root as unknown as Element)
+      }
+
+      assert.deepEqual(committed, [], `Expected no commit on ${scenario}`)
+      assert.equal(
+        container.style.getPropertyValue("--desk-inspector-w"),
+        "50%",
+        `Expected CSS custom property rollback on ${scenario}`,
+      )
+      assert.equal(pendingRafCount(), 0, `Expected pending rAF cancelled on ${scenario}`)
+      assert.ok(cancelledRafIds.length >= 1, `Expected cancelAnimationFrame called on ${scenario}`)
+      assert.equal(container.classList.contains("resizing"), false, `Expected resizing class removed on ${scenario}`)
+      assert.equal(resizer.classList.contains("active"), false, `Expected active class removed on ${scenario}`)
+      assert.equal(bodyStyle.cursor, "", `Expected cursor cleared on ${scenario}`)
+      assert.equal(win.listenerCount("pointermove"), 0, `Expected pointermove detached on ${scenario}`)
+      assert.equal(win.listenerCount("pointerup"), 0, `Expected pointerup detached on ${scenario}`)
+      assert.equal(win.listenerCount("pointercancel"), 0, `Expected pointercancel detached on ${scenario}`)
+      assert.equal(win.listenerCount("blur"), 0, `Expected blur detached on ${scenario}`)
+      assert.equal(win.listenerCount("keydown"), 0, `Expected keydown detached on ${scenario}`)
+      assert.equal(resizer.listenerCount("lostpointercapture"), 0, `Expected lostpointercapture detached on ${scenario}`)
+    })
+  }
+})
+

@@ -37,6 +37,7 @@ import { CompanionPane } from "./CompanionPane"
 import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
+import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
 import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
 import {
   ChevronIcon,
@@ -102,23 +103,34 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
   const [editingPage, setEditingPage] = useState(false)
   const [pageDraft, setPageDraft] = useState("1")
-  const [resizingCompanion, setResizingCompanion] = useState(false)
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   )
   const pageInputRef = useRef<HTMLInputElement>(null)
   const studioBodyRef = useRef<HTMLDivElement>(null)
-  const companionDragCleanupRef = useRef<(() => void) | null>(null)
   const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
   const showCompanionResizer = Boolean(item && companion && !isCompanionDrawer)
 
-  useEffect(() => () => companionDragCleanupRef.current?.(), [])
-
-  useEffect(() => {
-    if (!showCompanionResizer) {
-      companionDragCleanupRef.current?.()
-    }
-  }, [showCompanionResizer])
+  const { onPointerDown: beginCompanionResize } = usePaneResizeDrag({
+    containerRef: studioBodyRef,
+    cssVar: "--companion-w",
+    disabled: !showCompanionResizer,
+    initDrag: (_event, body) => {
+      const rect = body.getBoundingClientRect()
+      const maxAllowed = Math.max(
+        COMPANION_WIDTH_MIN,
+        Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
+      )
+      return {
+        initialValue: effectiveCompanionWidth,
+        state: { right: rect.right, maxAllowed },
+      }
+    },
+    computeValue: (moveEvent, { state }) =>
+      Math.round(Math.min(state.maxAllowed, Math.max(COMPANION_WIDTH_MIN, state.right - moveEvent.clientX))),
+    formatValue: (width) => `${width}px`,
+    onCommit: (width) => setCompanionWidth(width),
+  })
 
   useEffect(() => {
     const syncContainer = () => {
@@ -623,7 +635,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         </div>
       </header>
 
-      <div ref={studioBodyRef} className={resizingCompanion ? "studio-body resizing" : "studio-body"}>
+      <div
+        ref={studioBodyRef}
+        className="studio-body"
+        style={isNarrowViewport ? undefined : { "--companion-w": `${effectiveCompanionWidth}px` }}
+      >
         <div className="studio-main-stage">
           {!item ? (
             <EmptyStudio />
@@ -638,7 +654,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
         {showCompanionResizer ? (
           <PaneResizer
             className="companion-resizer"
-            active={resizingCompanion}
             label={t("resizeCompanion")}
             title={t("resizeTitle")}
             value={effectiveCompanionWidth}
@@ -664,37 +679,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             invertHorizontal
             onChange={(next) => setCompanionWidth(next)}
             onReset={resetCompanionWidth}
-            onPointerDown={(event) => {
-              const body = studioBodyRef.current
-              if (!body) return
-              event.preventDefault()
-              companionDragCleanupRef.current?.()
-              const target = event.currentTarget as HTMLElement
-              target.setPointerCapture(event.pointerId)
-              setResizingCompanion(true)
-              const rect = body.getBoundingClientRect()
-              const maxAllowed = Math.max(
-                COMPANION_WIDTH_MIN,
-                Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
-              )
-              const onMove = (moveEvent: PointerEvent) => {
-                const next = Math.min(maxAllowed, Math.max(COMPANION_WIDTH_MIN, rect.right - moveEvent.clientX))
-                setCompanionWidth(next)
-              }
-              const detach = () => {
-                setResizingCompanion(false)
-                window.removeEventListener("pointermove", onMove)
-                window.removeEventListener("pointerup", detach)
-                window.removeEventListener("pointercancel", detach)
-                if (companionDragCleanupRef.current === detach) {
-                  companionDragCleanupRef.current = null
-                }
-              }
-              companionDragCleanupRef.current = detach
-              window.addEventListener("pointermove", onMove)
-              window.addEventListener("pointerup", detach)
-              window.addEventListener("pointercancel", detach)
-            }}
+            onPointerDown={beginCompanionResize}
           />
         ) : null}
         {item ? (
@@ -706,7 +691,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             backdropClassName="companion-drawer-backdrop"
             panelClassName="companion-pane is-drawer"
             inlinePanelClassName="companion-pane"
-            panelStyle={isNarrowViewport ? undefined : { width: `${effectiveCompanionWidth}px` }}
             ariaLabel={t("companionToggle")}
           >
             <PaneErrorBoundary

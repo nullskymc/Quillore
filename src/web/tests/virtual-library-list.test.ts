@@ -229,15 +229,22 @@ test("regression guard: DigestCardGrid, TopicDesk, and app.tsx preserve virtuali
     "DigestCardGrid must not directly map all group.items without virtualization",
   )
 
+  const dragHookSrc = readFileSync(path.join(webRoot, "src/components/a11y/usePaneResizeDrag.ts"), "utf8")
+
   assert.equal(
     deskSrc.includes("filteredItems.find("),
     false,
     "TopicDesk must not run O(N) filteredItems.find on active selection",
   )
-  assert.ok(deskSrc.includes("requestAnimationFrame"), "TopicDesk inspector resize must be rAF-throttled")
+  assert.ok(dragHookSrc.includes("requestAnimationFrame"), "usePaneResizeDrag must be rAF-throttled")
   assert.ok(
-    deskSrc.includes('style.setProperty("--desk-inspector-w"'),
-    "TopicDesk must update --desk-inspector-w directly for live 60fps drag resize",
+    dragHookSrc.includes("container.style.setProperty(cssVar"),
+    "usePaneResizeDrag must update container CSS custom property directly for live 60fps drag resize",
+  )
+  assert.ok(deskSrc.includes("usePaneResizeDrag("), "TopicDesk inspector resize must use rAF-throttled usePaneResizeDrag")
+  assert.ok(
+    deskSrc.includes('cssVar: "--desk-inspector-w"'),
+    "TopicDesk must target --desk-inspector-w for live 60fps drag resize",
   )
   assert.equal(
     /<DeskInspector[\s\S]*?style=\{[\s\S]*?width:/.test(deskSrc),
@@ -247,5 +254,5 @@ test("regression guard: DigestCardGrid, TopicDesk, and app.tsx preserve virtuali
 
   assert.ok(appSrc.includes("deskOrderedKeyIndex"), "app.tsx must use O(1) deskOrderedKeyIndex")
   assert.ok(appSrc.includes("scrollDeskToKey"), "app.tsx must bridge ArrowDown/ArrowUp via scrollDeskToKey")
-  assert.ok(appSrc.includes("requestAnimationFrame"), "app.tsx sidebar resize must be rAF-throttled")
+  assert.ok(appSrc.includes("usePaneResizeDrag("), "app.tsx sidebar resize must use rAF-throttled usePaneResizeDrag")
 })

@@ -2821,6 +2821,7 @@ button.tag {
   background: var(--hover);
 }
 .studio-body {
+  --companion-w: 480px;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -2906,7 +2907,7 @@ button.tag {
 }
 .companion-pane {
   flex: none;
-  width: 480px;
+  width: var(--companion-w, 480px);
   min-width: 340px;
   max-width: 68vw;
   display: flex;
