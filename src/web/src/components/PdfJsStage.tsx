@@ -26,13 +26,14 @@ import {
   computeFitWidthScale,
   computeRenderWindow,
   createNavigationHistory,
+  extractPdfPageTexts,
   findMatchesAcrossPages,
   FIT_RESIZE_DEBOUNCE_MS,
-  joinPageTextItems,
   normalizePdfOutline,
   normalizeRotation,
   pickActivePage,
   projectPdfRectToViewportBox,
+  reconcileActiveMatchIndex,
   recordHistoryJump,
   shouldCommitFitScale,
   stepHistoryBack,
@@ -445,7 +446,11 @@ export function PdfJsStage({
   const intersectionRatiosRef = useRef<Map<number, number>>(new Map())
   const pageDimsRef = useRef<Map<number, PageDimensions>>(new Map())
   const pageTextsRef = useRef<PdfPageTextEntry[] | null>(null)
+  const partialPageTextsRef = useRef<PdfPageTextEntry[]>([])
+  const pageTextListenersRef = useRef<Set<(entries: PdfPageTextEntry[]) => void>>(new Set())
   const textExtractPromiseRef = useRef<Promise<PdfPageTextEntry[]> | null>(null)
+  const docAbortRef = useRef<AbortController | null>(null)
+  const activeMatchRef = useRef<PdfSearchMatch | null>(null)
   const docRef = useRef<any>(null)
   const pdfjsRef = useRef<any>(null)
   const pendingPageRef = useRef<number | null>(null)
@@ -660,18 +665,23 @@ export function PdfJsStage({
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
     let cancelled = false
+    const abortController = new AbortController()
+    docAbortRef.current = abortController
     setStatus("loading")
     setErrorMsg("")
     setPageCount(0)
     setOutline([])
     setMatches([])
     setActiveMatchIdx(-1)
+    activeMatchRef.current = null
     setPendingSelection(null)
     setNavHistory(createNavigationHistory())
     setFocusedAnnotationKey(null)
     pendingPageRef.current = null
     pendingAnnotationKeyRef.current = null
     pageTextsRef.current = null
+    partialPageTextsRef.current = []
+    pageTextListenersRef.current.clear()
     textExtractPromiseRef.current = null
     pageDimsRef.current.clear()
     intersectionRatiosRef.current.clear()
@@ -724,14 +734,19 @@ export function PdfJsStage({
         void (async () => {
           try {
             const rawOutline = await pdf.getOutline()
-            if (cancelled || !rawOutline) return
-            const normalized = await normalizePdfOutline(rawOutline, async (dest) => {
-              const resolved = typeof dest === "string" ? await pdf.getDestination(dest) : dest
-              if (!Array.isArray(resolved) || !resolved[0]) return null
-              const pageIdx = await pdf.getPageIndex(resolved[0])
-              return typeof pageIdx === "number" ? pageIdx + 1 : null
-            })
-            if (!cancelled) setOutline(normalized)
+            if (cancelled || abortController.signal.aborted || !rawOutline) return
+            const normalized = await normalizePdfOutline(
+              rawOutline,
+              async (dest) => {
+                if (abortController.signal.aborted) return null
+                const resolved = typeof dest === "string" ? await pdf.getDestination(dest) : dest
+                if (abortController.signal.aborted || !Array.isArray(resolved) || !resolved[0]) return null
+                const pageIdx = await pdf.getPageIndex(resolved[0])
+                return typeof pageIdx === "number" ? pageIdx + 1 : null
+              },
+              { signal: abortController.signal },
+            )
+            if (!cancelled && !abortController.signal.aborted) setOutline(normalized)
           } catch {
             // Outline is optional
           }
@@ -767,6 +782,13 @@ export function PdfJsStage({
 
     return () => {
       cancelled = true
+      abortController.abort()
+      if (docAbortRef.current === abortController) {
+        docAbortRef.current = null
+      }
+      pageTextListenersRef.current.clear()
+      partialPageTextsRef.current = []
+      textExtractPromiseRef.current = null
       if (docRef.current) {
         void docRef.current.destroy?.()
         docRef.current = null
@@ -893,35 +915,65 @@ export function PdfJsStage({
   }, [])
 
   // Extract all page texts once on demand for full-document Find
-  const ensureAllPageTexts = useCallback(async (): Promise<PdfPageTextEntry[]> => {
-    if (pageTextsRef.current) return pageTextsRef.current
-    if (textExtractPromiseRef.current) return textExtractPromiseRef.current
-    const doc = docRef.current
-    if (!doc) return []
-    const promise = (async () => {
-      const entries: PdfPageTextEntry[] = []
-      for (let p = 1; p <= doc.numPages; p += 1) {
-        try {
-          const page = await doc.getPage(p)
-          const content = await page.getTextContent()
-          const text = joinPageTextItems(
-            (content.items as Array<{ str?: string }>).map((item) => item.str ?? ""),
-          )
-          entries.push({ page: p, text })
-        } catch {
-          entries.push({ page: p, text: "" })
+  const ensureAllPageTexts = useCallback(
+    (
+      onProgress?: (entries: PdfPageTextEntry[]) => void,
+    ): { promise: Promise<PdfPageTextEntry[]>; unsubscribe: () => void } => {
+      if (pageTextsRef.current) {
+        return { promise: Promise.resolve(pageTextsRef.current), unsubscribe: () => {} }
+      }
+      const doc = docRef.current
+      if (!doc) {
+        return { promise: Promise.resolve([]), unsubscribe: () => {} }
+      }
+
+      if (onProgress) {
+        pageTextListenersRef.current.add(onProgress)
+        if (partialPageTextsRef.current.length > 0) {
+          onProgress(partialPageTextsRef.current)
         }
       }
-      pageTextsRef.current = entries
-      return entries
-    })()
-    textExtractPromiseRef.current = promise
-    return promise
-  }, [])
+
+      const unsubscribe = () => {
+        if (onProgress) {
+          pageTextListenersRef.current.delete(onProgress)
+        }
+      }
+
+      if (textExtractPromiseRef.current) {
+        return { promise: textExtractPromiseRef.current, unsubscribe }
+      }
+
+      const signal = docAbortRef.current?.signal
+      const promise = extractPdfPageTexts(doc, {
+        signal,
+        onProgress: (entries) => {
+          if (signal?.aborted || docRef.current !== doc) return
+          partialPageTextsRef.current = entries
+          for (const listener of pageTextListenersRef.current) {
+            listener(entries)
+          }
+        },
+      }).then((entries) => {
+        if (signal?.aborted || docRef.current !== doc) return []
+        pageTextsRef.current = entries
+        partialPageTextsRef.current = []
+        if (textExtractPromiseRef.current === promise) {
+          textExtractPromiseRef.current = null
+        }
+        return entries
+      })
+
+      textExtractPromiseRef.current = promise
+      return { promise, unsubscribe }
+    },
+    [],
+  )
 
   // Run cross-page Find whenever query changes
   useEffect(() => {
     const q = findQuery.trim()
+    activeMatchRef.current = null
     if (!q || status !== "ready") {
       setMatches([])
       setActiveMatchIdx(-1)
@@ -930,32 +982,60 @@ export function PdfJsStage({
       return
     }
     let cancelled = false
+    let hasScrolledInitial = false
+    let unsubscribeProgress: (() => void) | null = null
     setSearching(true)
-    const timer = window.setTimeout(() => {
-      void ensureAllPageTexts().then((entries) => {
-        if (cancelled) return
-        const found = findMatchesAcrossPages(entries, q)
-        setMatches(found)
+
+    const applyMatches = (entries: readonly PdfPageTextEntry[], isFinal: boolean) => {
+      if (cancelled) return
+      const found = findMatchesAcrossPages(entries, q)
+      setMatches(found)
+      if (isFinal) {
         setSearching(false)
-        if (found.length > 0) {
-          setActiveMatchIdx(0)
-          scrollToPage(found[0].page)
-          onFindResult({
-            query: findQuery,
-            current: 1,
-            total: found.length,
-            page: found[0].page,
-          })
-        } else {
-          setActiveMatchIdx(-1)
-          onFindResult({ query: findQuery, current: 0, total: 0, page: null })
+      }
+      if (found.length > 0) {
+        const nextIdx = reconcileActiveMatchIndex(activeMatchRef.current, found)
+        const nextMatch = found[nextIdx]!
+        activeMatchRef.current = nextMatch
+        setActiveMatchIdx(nextIdx)
+        if (!hasScrolledInitial) {
+          hasScrolledInitial = true
+          scrollToPage(nextMatch.page)
         }
+        onFindResult({
+          query: findQuery,
+          current: nextIdx + 1,
+          total: found.length,
+          page: nextMatch.page,
+        })
+      } else {
+        activeMatchRef.current = null
+        setActiveMatchIdx(-1)
+        onFindResult({ query: findQuery, current: 0, total: 0, page: null })
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      const { promise, unsubscribe } = ensureAllPageTexts((partialEntries) => {
+        applyMatches(partialEntries, false)
+      })
+      unsubscribeProgress = unsubscribe
+      void promise.then((entries) => {
+        unsubscribe()
+        if (unsubscribeProgress === unsubscribe) {
+          unsubscribeProgress = null
+        }
+        applyMatches(entries, true)
       })
     }, 150)
 
     return () => {
       cancelled = true
       window.clearTimeout(timer)
+      if (unsubscribeProgress) {
+        unsubscribeProgress()
+        unsubscribeProgress = null
+      }
     }
   }, [findQuery, status, ensureAllPageTexts])
 
@@ -971,8 +1051,9 @@ export function PdfJsStage({
       if (matches.length === 0) return
       const nextIdx = stepMatchIndex(activeMatchIdx, matches.length, direction)
       if (nextIdx < 0) return
-      setActiveMatchIdx(nextIdx)
       const match = matches[nextIdx]
+      activeMatchRef.current = match
+      setActiveMatchIdx(nextIdx)
       scrollToPage(match.page)
       onFindResult({
         query: findQuery,

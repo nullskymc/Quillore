@@ -11,6 +11,9 @@ import {
   computeEffectiveRotation,
   computeFitWidthScale,
   computeRenderWindow,
+  createBoundedPool,
+  DEFAULT_PDF_WORKER_CONCURRENCY,
+  extractPdfPageTexts,
   findMatchesAcrossPages,
   findSpanMatchesInTextLayer,
   FIT_RESIZE_DEBOUNCE_MS,
@@ -22,10 +25,14 @@ import {
   normalizePdfOutline,
   pickActivePage,
   projectPdfRectToViewportBox,
+  reconcileActiveMatchIndex,
   shouldCommitFitScale,
   stepMatchIndex,
   stepScale,
+  type PdfDocumentTextSource,
   type PdfJsViewportLike,
+  type PdfPageTextEntry,
+  type PdfSearchMatch,
   type TextLayerSpanLike,
 } from "../src/lib/pdfJsHelpers.ts"
 import { pdfPointsToUnitRects, unitRectToViewportPx } from "../src/lib/pdfMode.ts"
@@ -724,4 +731,283 @@ test("PdfJsStage bails out on unchanged threshold events, memoizes PdfJsPage, an
       else g[key] = value
     }
   }
+})
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function buildNestedOutline(totalNodes: number): Array<Record<string, unknown>> {
+  const roots: Array<Record<string, unknown>> = []
+  let created = 0
+  let sectionIdx = 0
+  while (created < totalNodes) {
+    sectionIdx += 1
+    created += 1
+    const rootId = created
+    const children: Array<Record<string, unknown>> = []
+    for (let c = 0; c < 4 && created < totalNodes; c += 1) {
+      created += 1
+      const childId = created
+      const grandChildren: Array<Record<string, unknown>> = []
+      if (c === 0 && created < totalNodes) {
+        created += 1
+        grandChildren.push({
+          title: created % 17 === 0 ? "   " : `Section ${sectionIdx}.${c + 1}.1`,
+          dest: created % 13 === 0 ? `broken-${created}` : `dest-${created}`,
+          items: [],
+        })
+      }
+      children.push({
+        title: childId % 19 === 0 ? "" : `Section ${sectionIdx}.${c + 1}`,
+        dest: childId % 11 === 0 ? null : childId % 13 === 0 ? `broken-${childId}` : `dest-${childId}`,
+        items: grandChildren,
+      })
+    }
+    roots.push({
+      title: `Chapter ${sectionIdx}`,
+      dest: `dest-${rootId}`,
+      items: children,
+    })
+  }
+  return roots
+}
+
+test("createBoundedPool enforces concurrency limit, runs tasks in parallel, and cancels queued work on abort", async () => {
+  assert.equal(DEFAULT_PDF_WORKER_CONCURRENCY, 8)
+  const pool = createBoundedPool(4)
+  let inFlight = 0
+  let maxInFlight = 0
+
+  const results = await Promise.all(
+    Array.from({ length: 16 }, (_, i) =>
+      pool.run(async () => {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await delay(5)
+        inFlight -= 1
+        return i * 2
+      }),
+    ),
+  )
+
+  assert.equal(maxInFlight, 4, "pool must run up to the configured concurrency limit")
+  assert.deepEqual(
+    results,
+    Array.from({ length: 16 }, (_, i) => i * 2),
+  )
+
+  // Cancellation stops queued tasks from starting
+  const controller = new AbortController()
+  const abortPool = createBoundedPool(2, controller.signal)
+  let started = 0
+  const promises = Array.from({ length: 10 }, () =>
+    abortPool
+      .run(async () => {
+        started += 1
+        await delay(10)
+        return started
+      })
+      .catch((err: unknown) => err),
+  )
+
+  // Abort immediately after the first 2 tasks have started
+  controller.abort()
+  const settled = await Promise.all(promises)
+  assert.equal(started, 2, "queued tasks must not start after AbortSignal aborts")
+  const abortedErrors = settled.filter((r) => r instanceof Error && r.name === "AbortError")
+  assert.equal(abortedErrors.length, 8)
+})
+
+test("normalizePdfOutline shares one bounded pool across a 200-node nested tree and matches sequential output", async () => {
+  const raw = buildNestedOutline(200)
+  const resolveMap = async (dest: unknown): Promise<number | null> => {
+    const key = String(dest)
+    if (key.startsWith("broken-")) throw new Error("broken destination")
+    const num = Number(key.replace("dest-", ""))
+    return Number.isFinite(num) ? num : null
+  }
+
+  const sequential = await normalizePdfOutline(raw, resolveMap, { concurrency: 1 })
+
+  let inFlight = 0
+  let maxInFlight = 0
+  const pooled = await normalizePdfOutline(raw, async (dest) => {
+    inFlight += 1
+    maxInFlight = Math.max(maxInFlight, inFlight)
+    await delay(2)
+    inFlight -= 1
+    return resolveMap(dest)
+  })
+
+  assert.ok(maxInFlight > 1, `expected concurrent outline resolution, got maxInFlight=${maxInFlight}`)
+  assert.ok(maxInFlight <= DEFAULT_PDF_WORKER_CONCURRENCY, `maxInFlight ${maxInFlight} exceeded 8`)
+  assert.deepEqual(pooled, sequential)
+})
+
+test("normalizePdfOutline stops queued destination lookups when AbortSignal aborts", async () => {
+  const raw = buildNestedOutline(60)
+  const controller = new AbortController()
+  let started = 0
+
+  const result = await normalizePdfOutline(
+    raw,
+    async (dest) => {
+      started += 1
+      if (started === 8) {
+        controller.abort()
+      }
+      await delay(5)
+      return Number(String(dest).replace("dest-", "")) || null
+    },
+    { concurrency: 8, signal: controller.signal },
+  )
+
+  assert.deepEqual(result, [])
+  assert.ok(started <= 8, `expected abort to stop queued lookups, but ${started} started`)
+})
+
+test("extractPdfPageTexts extracts 200 pages with bounded concurrency, ascending order, error fallback, and incremental progress", async () => {
+  const totalPages = 200
+  let inFlight = 0
+  let maxInFlight = 0
+
+  const doc: PdfDocumentTextSource = {
+    numPages: totalPages,
+    async getPage(pageNumber: number) {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      // Reverse latency pattern within each batch so later pages finish before earlier ones
+      await delay((totalPages - pageNumber) % 4)
+      if (pageNumber === 17) {
+        inFlight -= 1
+        throw new Error("corrupt page stream")
+      }
+      return {
+        async getTextContent() {
+          await delay(1)
+          inFlight -= 1
+          return {
+            items: [{ str: `Page ${pageNumber}` }, { str: pageNumber % 25 === 0 ? "needle" : "body" }],
+          }
+        },
+      }
+    },
+  }
+
+  const progressCounts: number[] = []
+  let firstMatchBatchCount: number | null = null
+
+  const entries = await extractPdfPageTexts(doc, {
+    concurrency: 8,
+    onProgress: (snapshot, completed, total) => {
+      assert.equal(total, totalPages)
+      progressCounts.push(completed)
+      // Every incremental snapshot must be strictly ascending by page number
+      for (let i = 1; i < snapshot.length; i += 1) {
+        assert.ok(snapshot[i - 1]!.page < snapshot[i]!.page)
+      }
+      if (firstMatchBatchCount === null && findMatchesAcrossPages(snapshot, "needle").length > 0) {
+        firstMatchBatchCount = completed
+      }
+    },
+  })
+
+  assert.ok(maxInFlight > 1, `expected concurrent page extraction, got maxInFlight=${maxInFlight}`)
+  assert.ok(maxInFlight <= 8, `maxInFlight ${maxInFlight} exceeded 8`)
+  assert.equal(entries.length, totalPages)
+  for (let i = 0; i < totalPages; i += 1) {
+    assert.equal(entries[i]!.page, i + 1)
+  }
+  assert.equal(entries[16]!.text, "")
+  assert.equal(entries[24]!.text, "Page 25 needle")
+  assert.ok(progressCounts.length > 1, "expected multiple incremental progress batches")
+  assert.ok(
+    firstMatchBatchCount !== null && firstMatchBatchCount < totalPages,
+    `expected first match to arrive before all ${totalPages} pages finished (got ${firstMatchBatchCount})`,
+  )
+})
+
+test("extractPdfPageTexts stops queued page fetches when AbortSignal aborts", async () => {
+  const controller = new AbortController()
+  let getPageCalls = 0
+  let getTextCalls = 0
+  const progressSnapshots: PdfPageTextEntry[][] = []
+
+  const doc: PdfDocumentTextSource = {
+    numPages: 100,
+    async getPage(pageNumber: number) {
+      getPageCalls += 1
+      if (getPageCalls === 8) {
+        controller.abort()
+      }
+      await delay(5)
+      return {
+        async getTextContent() {
+          getTextCalls += 1
+          await delay(5)
+          return { items: [{ str: `Page ${pageNumber}` }] }
+        },
+      }
+    },
+  }
+
+  const entries = await extractPdfPageTexts(doc, {
+    concurrency: 8,
+    signal: controller.signal,
+    onProgress: (snapshot) => {
+      progressSnapshots.push(snapshot)
+    },
+  })
+
+  assert.deepEqual(entries, [])
+  assert.ok(getPageCalls <= 8, `expected queued getPage calls to stop on abort, got ${getPageCalls}`)
+  assert.equal(getTextCalls, 0, "in-flight pages must not start getTextContent after abort")
+  assert.equal(progressSnapshots.length, 0, "aborted extraction must not emit stale progress")
+})
+
+test("reconcileActiveMatchIndex preserves stepped match across progressive batches and gates announcements", () => {
+  // Batch 1: pages 2 and 5 arrive (page 3 still in flight)
+  const batch1 = findMatchesAcrossPages(
+    [
+      { page: 2, text: "alpha first" },
+      { page: 5, text: "alpha second and alpha third" },
+    ],
+    "alpha",
+  )
+  assert.equal(batch1.length, 3)
+
+  // Initial arrival selects index 0
+  let activeIdx = reconcileActiveMatchIndex(null, batch1)
+  assert.equal(activeIdx, 0)
+  let activeMatch: PdfSearchMatch | null = batch1[activeIdx]!
+
+  // User steps next during extraction -> now on page 5, indexInPage 0 (index 1)
+  activeIdx = stepMatchIndex(activeIdx, batch1.length, "next")
+  assert.equal(activeIdx, 1)
+  activeMatch = batch1[activeIdx]!
+  assert.equal(activeMatch.page, 5)
+  assert.equal(activeMatch.indexInPage, 0)
+
+  // Batch 2: slower page 3 finishes and inserts a match ahead of page 5, plus page 9 adds one after
+  const batch2 = findMatchesAcrossPages(
+    [
+      { page: 2, text: "alpha first" },
+      { page: 3, text: "alpha inserted earlier" },
+      { page: 5, text: "alpha second and alpha third" },
+      { page: 9, text: "alpha fourth" },
+    ],
+    "alpha",
+  )
+  assert.equal(batch2.length, 5)
+
+  // Reconciled index shifts from 1 -> 2 so the user stays on the exact same page 5 match
+  const reconciledIdx = reconcileActiveMatchIndex(activeMatch, batch2)
+  assert.equal(reconciledIdx, 2)
+  assert.equal(batch2[reconciledIdx]!.page, 5)
+  assert.equal(batch2[reconciledIdx]!.indexInPage, 0)
+  assert.equal(batch2[reconciledIdx]!.start, activeMatch.start)
+
+  // Empty matches returns -1
+  assert.equal(reconcileActiveMatchIndex(activeMatch, []), -1)
 })
