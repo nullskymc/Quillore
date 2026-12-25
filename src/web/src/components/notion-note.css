@@ -66,10 +66,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-outline-item:hover {
   background: var(--hover);
   color: var(--text);
+}
+.notion-outline-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 .notion-outline-item.level-1 {
   font-weight: 600;
@@ -117,11 +121,14 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
-  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-workspace .nt-btn:hover {
   background: var(--hover);
   color: var(--text);
+}
+.notion-workspace .nt-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .notion-workspace .nt-btn.nt-bold {
   font-weight: 750;
@@ -253,10 +260,14 @@
   padding: 6px 8px;
   border-radius: var(--radius-2);
   text-align: left;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-popover-item.active,
 .notion-popover-item:hover {
   background: var(--selected-row);
+}
+.notion-popover-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 .notion-popover-badge {
   flex: none;
@@ -409,10 +420,14 @@
   border-radius: var(--radius-1);
   font-size: 11px;
   color: var(--text-2);
+  transition: background var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
 }
 .notion-workspace .notion-copy-btn:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+.notion-workspace .notion-copy-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .notion-workspace .notion-copy-btn.copied {
   color: var(--ok);
@@ -508,6 +523,15 @@
   .notion-workspace .notion-copy-btn:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notion-outline-item:active:not(:disabled),
+  .notion-workspace .nt-btn:active:not(:disabled),
+  .notion-popover-item:active:not(:disabled),
+  .notion-workspace .notion-copy-btn:active:not(:disabled) {
+    transform: none;
   }
 }
 

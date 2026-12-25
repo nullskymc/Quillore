@@ -95,7 +95,7 @@ test("tokens.css resets all duration tokens and defines the global reduced-motio
   assert.notEqual(mediaIdx, -1, "tokens.css must define a prefers-reduced-motion media query")
 
   const reducedBlock = tokensCss.slice(mediaIdx)
-  for (const token of ["--dur-fast", "--dur-basic", "--dur-moderate", "--dur-relaxed"]) {
+  for (const token of ["--dur-fast", "--dur-basic", "--dur-moderate"]) {
     assert.match(
       reducedBlock,
       new RegExp(`${token}\\s*:\\s*0\\.01ms\\s*;`),

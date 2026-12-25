@@ -114,7 +114,7 @@ test("settings progress bar scales via transform: scaleX(...) with reduced-motio
   const fillBlock = settingsCss.match(/\.s-progress-fill\s*\{[^}]*\}/)?.[0] ?? ""
   assert.match(fillBlock, /width\s*:\s*100%/)
   assert.match(fillBlock, /transform-origin\s*:\s*left center/)
-  assert.match(fillBlock, /transition\s*:\s*transform 0\.16s ease/)
+  assert.match(fillBlock, /transition\s*:\s*transform var\(--dur-basic\) var\(--ease-move\)/)
 
   const reducedMotionIdx = settingsCss.indexOf("@media (prefers-reduced-motion: reduce)")
   assert.notEqual(reducedMotionIdx, -1, "settings.css must define @media (prefers-reduced-motion: reduce)")

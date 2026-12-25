@@ -170,7 +170,7 @@
 
 .ann-progress.indeterminate > span {
   width: 40%;
-  animation: ann-slide 1.1s ease-in-out infinite;
+  animation: ann-slide var(--dur-ambient) var(--ease-move) infinite;
 }
 
 .pdf-dl-meta {
