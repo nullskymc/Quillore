@@ -19,6 +19,12 @@ public static partial class WebViewAssetPolicy
     public static bool IsValidFigureKey(string? annKey) =>
         !string.IsNullOrEmpty(annKey) && FigureKeyRegex().IsMatch(annKey);
 
+    private static readonly char[] PathSeparators =
+    {
+        Path.DirectorySeparatorChar,
+        Path.AltDirectorySeparatorChar,
+    };
+
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
@@ -96,7 +102,7 @@ public static partial class WebViewAssetPolicy
         }
 
         var segments = remainder.Split(
-            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            PathSeparators,
             StringSplitOptions.RemoveEmptyEntries);
 
         var current = root;
@@ -162,7 +168,7 @@ public static partial class WebViewAssetPolicy
 
         var relative = Path.GetRelativePath(normalizedRoot, candidate);
         var segments = relative.Split(
-            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            PathSeparators,
             StringSplitOptions.RemoveEmptyEntries);
 
         if (segments.Length == 0)
