@@ -1,3 +1,4 @@
+import { memo } from "preact/compat"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { DEFAULT_HIGHLIGHT_COLOR, ZOTERO_COLORS } from "../annotation-geometry"
@@ -16,6 +17,7 @@ import {
 } from "../lib/pdfController"
 import {
   applyTextLayerFindHighlights,
+  arePageSetsEqual,
   clampScale,
   clientRectsToPdfPointRectsWithViewport,
   computeDisplayDimensions,
@@ -129,6 +131,8 @@ function highlightTextLayerMatches(
   applyTextLayerFindHighlights(container, query, activeIndexInPage)
 }
 
+const EMPTY_ANNOTATIONS: readonly PdfAnnotation[] = Object.freeze([])
+
 type PdfJsPageProps = {
   pdfjs: any
   doc: any
@@ -137,7 +141,7 @@ type PdfJsPageProps = {
   rotation: 0 | 90 | 180 | 270
   shouldRender: boolean
   defaultDims: PageDimensions
-  annotations: PdfAnnotation[]
+  annotations: readonly PdfAnnotation[]
   focusedAnnotationKey: string | null
   findQuery: string
   activeMatchIndexInPage: number | null
@@ -146,7 +150,7 @@ type PdfJsPageProps = {
   registerSlot: (pageNum: number, el: HTMLDivElement | null) => void
 }
 
-function PdfJsPage({
+const PdfJsPage = memo(function PdfJsPage({
   pdfjs,
   doc,
   pageNum,
@@ -313,9 +317,14 @@ function PdfJsPage({
     })
   }
 
+  const slotRef = useCallback(
+    (el: HTMLDivElement | null) => registerSlot(pageNum, el),
+    [registerSlot, pageNum],
+  )
+
   return (
     <div
-      ref={(el) => registerSlot(pageNum, el)}
+      ref={slotRef}
       className="pdf-js-page-slot"
       data-page={pageNum}
       style={{ width: viewportWidth + "px", height: viewportHeight + "px" }}
@@ -370,7 +379,7 @@ function PdfJsPage({
       )}
     </div>
   )
-}
+})
 
 function OutlineTree({
   items,
@@ -534,6 +543,7 @@ export function PdfJsStage({
       }
       setCurrentPage(clamped)
       setVisiblePages((prev) => {
+        if (prev.has(clamped)) return prev
         const next = new Set(prev)
         next.add(clamped)
         return next
@@ -758,7 +768,7 @@ export function PdfJsStage({
     return () => {
       cancelled = true
       if (docRef.current) {
-        void docRef.current.destroy()
+        void docRef.current.destroy?.()
         docRef.current = null
       }
     }
@@ -848,7 +858,7 @@ export function PdfJsStage({
         }
         const vis = new Set<number>(intersectionRatiosRef.current.keys())
         if (vis.size > 0) {
-          setVisiblePages(vis)
+          setVisiblePages((prev) => (arePageSetsEqual(prev, vis) ? prev : vis))
           const active = pickActivePage(intersectionRatiosRef.current, stateRef.current.currentPage)
           setCurrentPage(active)
         }
@@ -1107,7 +1117,7 @@ export function PdfJsStage({
                   rotation={rotation}
                   shouldRender={renderedPages.has(p)}
                   defaultDims={pageDimsRef.current.get(p) ?? defaultDims}
-                  annotations={annotationsByPage.get(p) ?? []}
+                  annotations={annotationsByPage.get(p) ?? EMPTY_ANNOTATIONS}
                   focusedAnnotationKey={focusedAnnotationKey}
                   findQuery={findQuery}
                   activeMatchIndexInPage={activeMatch?.page === p ? activeMatch.indexInPage : null}
