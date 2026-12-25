@@ -4,7 +4,7 @@
   flex-direction: column;
   gap: 8px;
   border-radius: var(--radius-3);
-  transition: background 140ms ease, box-shadow 140ms ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), box-shadow var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .att-list.att-drop-active {
@@ -83,7 +83,7 @@
   gap: 4px;
   border-radius: var(--radius-2);
   border: 1px solid transparent;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background var(--dur-fast) var(--ease-enter-snappy), border-color var(--dur-fast) var(--ease-enter-snappy);
 }
 
 .att-list .att-row:hover {
@@ -107,6 +107,11 @@
   color: inherit;
   text-align: left;
   cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list .att-row-main:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .att-list .att-row-icon {
@@ -157,7 +162,11 @@
   flex-shrink: 0;
   margin-right: 4px;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy), transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.att-list .att-row-del:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .att-list .att-row:hover .att-row-del,
@@ -168,4 +177,11 @@
 .att-list .att-rename-input {
   flex: 1;
   margin: 4px 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .att-list .att-row-main:active:not(:disabled),
+  .att-list .att-row-del:active:not(:disabled) {
+    transform: none;
+  }
 }
