@@ -304,6 +304,163 @@ VALUES ('ATT1', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/paper.pdf
     }
 
     [Fact]
+    public async Task SyncAsync_PullPreservesDirtyLocalStateWhileUpdatingRemoteMetadata()
+    {
+        using var db = CreateDb("attachment-dirty-preserve");
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Test Paper', '[]', 'library/test', '{}', 1, 'synced', 100, 100)");
+
+        // Create on-disk files for ATT_DIRTY_DISK and ATT_MISSING_DISK
+        var dirtyDiskPath = db.ResolveSafePath("library/test/dirty-disk.pdf");
+        Directory.CreateDirectory(Path.GetDirectoryName(dirtyDiskPath)!);
+        await File.WriteAllBytesAsync(dirtyDiskPath, new byte[] { 0x25, 0x50, 0x44, 0x46 });
+
+        var missingDiskPath = db.ResolveSafePath("library/test/missing-disk.pdf");
+        await File.WriteAllBytesAsync(missingDiskPath, new byte[] { 0x25, 0x50, 0x44, 0x46 });
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, zotero_link_mode, last_read_page, last_read_scale, version, sync_state, updated_at)
+VALUES
+  ('ATT_DIRTY_DISK', 'ITEM1', 'dirty-disk.pdf', 'application/pdf', 'library/test/dirty-disk.pdf', 'oldsha1', 100, 5, 'present', 'linked_url', 1, 1.0, 1, 'synced', 100),
+  ('ATT_DIRTY_ABSENT', 'ITEM1', 'dirty-absent.pdf', 'application/pdf', 'library/test/dirty-absent.pdf', 'oldsha2', 100, 5, 'dirty', 'linked_url', 1, 1.0, 1, 'synced', 100),
+  ('ATT_LEGACY_LOCAL', 'ITEM1', 'legacy.pdf', 'application/pdf', 'library/test/legacy.pdf', 'oldsha3', 100, 5, 'local', 'linked_url', 1, 1.0, 1, 'synced', 100),
+  ('ATT_MISSING_DISK', 'ITEM1', 'missing-disk.pdf', 'application/pdf', 'library/test/missing-disk.pdf', 'oldsha4', 100, 5, 'missing', 'linked_url', 1, 1.0, 1, 'synced', 100),
+  ('ATT_MISSING_ABSENT', 'ITEM1', 'missing-absent.pdf', 'application/pdf', 'library/test/missing-absent.pdf', 'oldsha5', 100, 5, 'missing', 'linked_url', 1, 1.0, 1, 'synced', 100)");
+
+        // Mark ATT_DIRTY_DISK dirty via VaultDatabase.MarkAttachmentLocal (leaves sync_state = 'synced')
+        db.MarkAttachmentLocal("ATT_DIRTY_DISK", "dirty");
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+
+        object MakeRemoteAttachment(string key, string filename, string relPath, int lastReadPage, double lastReadScale, string sha256, long seq) => new
+        {
+            zotero_key = key,
+            parent_item_key = "ITEM1",
+            filename,
+            content_type = "application/pdf",
+            rel_path = relPath,
+            sha256,
+            size_bytes = 2048L,
+            page_count = 12,
+            remote_backend = "s3",
+            remote_object_key = $"blobs/{key}.pdf",
+            remote_provider_id = "s3_1",
+            remote_etag = $"etag_{key}",
+            zotero_link_mode = "linked_url",
+            title = $"Updated {key}",
+            url = (string?)null,
+            linked_path = (string?)null,
+            last_read_page = lastReadPage,
+            last_read_scale = lastReadScale,
+            last_read_zoom_mode = "page-width",
+            last_read_dest_y = 120.5,
+            auto_crop = true,
+            updated_at = 5000L,
+            deleted_at = (long?)null,
+            seq,
+        };
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            Assert.EndsWith("/rpc/sync_pull", req.RequestUri!.AbsolutePath);
+            return JsonResponse(new
+            {
+                schemaVersion = 2,
+                sinceSeq = 0L,
+                nextSeq = 25L,
+                hasMore = false,
+                changes = new
+                {
+                    collections = Array.Empty<object>(),
+                    items = Array.Empty<object>(),
+                    attachments = new[]
+                    {
+                        MakeRemoteAttachment("ATT_DIRTY_DISK", "dirty-disk.pdf", "library/test/dirty-disk.pdf", 7, 1.35, "newsha1", 21L),
+                        MakeRemoteAttachment("ATT_DIRTY_ABSENT", "dirty-absent.pdf", "library/test/dirty-absent.pdf", 8, 1.4, "newsha2", 22L),
+                        MakeRemoteAttachment("ATT_LEGACY_LOCAL", "legacy.pdf", "library/test/legacy.pdf", 4, 1.1, "newsha3", 23L),
+                        MakeRemoteAttachment("ATT_MISSING_DISK", "missing-disk.pdf", "library/test/missing-disk.pdf", 5, 1.2, "newsha4", 24L),
+                        MakeRemoteAttachment("ATT_MISSING_ABSENT", "missing-absent.pdf", "library/test/missing-absent.pdf", 6, 1.25, "newsha5", 25L),
+                    },
+                    notes = Array.Empty<object>(),
+                    annotations = Array.Empty<object>(),
+                },
+            });
+        }));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.SyncAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        // 'dirty' is preserved whether the file exists on disk ('present') or not ('missing'),
+        // while remote metadata fields are still updated.
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+        Assert.Equal(7, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+        Assert.Equal(1.35, QueryScalar<double>(db, "SELECT last_read_scale FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+        Assert.Equal("newsha1", QueryScalar<string>(db, "SELECT sha256 FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+        Assert.Equal(21L, QueryScalar<long>(db, "SELECT version FROM attachments WHERE zotero_key = 'ATT_DIRTY_DISK'"));
+
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_DIRTY_ABSENT'"));
+        Assert.Equal(8, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_DIRTY_ABSENT'"));
+        Assert.Equal(22L, QueryScalar<long>(db, "SELECT version FROM attachments WHERE zotero_key = 'ATT_DIRTY_ABSENT'"));
+
+        // Legacy 'local' still normalizes to 'present'.
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_LEGACY_LOCAL'"));
+        Assert.Equal(4, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_LEGACY_LOCAL'"));
+
+        // 'missing' still adopts excluded.local_state ('present' when on disk, 'missing' when absent).
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_MISSING_DISK'"));
+        Assert.Equal(5, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_MISSING_DISK'"));
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_MISSING_ABSENT'"));
+        Assert.Equal(6, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_MISSING_ABSENT'"));
+    }
+
+    [Fact]
+    public void ApplyServerRow_AttachmentConflictOverwritePreservesDirtyLocalState()
+    {
+        using var db = CreateDb("attachment-dirty-conflict-overwrite");
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Test Paper', '[]', 'library/test', '{}', 1, 'synced', 100, 100)");
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, zotero_link_mode, last_read_page, version, sync_state, updated_at)
+VALUES ('ATT_CONFLICT', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/paper.pdf', 'oldsha', 100, 5, 'dirty', 'linked_url', 2, 1, 'conflict', 100)");
+
+        using var serverRowDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            zotero_key = "ATT_CONFLICT",
+            parent_item_key = "ITEM1",
+            filename = "paper.pdf",
+            content_type = "application/pdf",
+            rel_path = "library/test/paper.pdf",
+            sha256 = "serversha",
+            size_bytes = 4096L,
+            page_count = 20,
+            zotero_link_mode = "linked_url",
+            last_read_page = 11,
+            updated_at = 9000L,
+            seq = 30L,
+        }));
+
+        var dirtyFts = new HashSet<string>(StringComparer.Ordinal);
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            var applied = PostgresSyncClient.ApplyServerRow(db, tx, "attachment", serverRowDoc.RootElement, dirtyFts);
+            Assert.True(applied);
+            tx.Commit();
+        }
+
+        Assert.Equal("dirty", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_CONFLICT'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM attachments WHERE zotero_key = 'ATT_CONFLICT'"));
+        Assert.Equal(11, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_CONFLICT'"));
+        Assert.Equal(30L, QueryScalar<long>(db, "SELECT version FROM attachments WHERE zotero_key = 'ATT_CONFLICT'"));
+    }
+
+    [Fact]
     public async Task SyncAsync_PullGuardsDirtyLocalRowsFromOverwriteAndDelete()
     {
         using var db = CreateDb("pull-guards-dirty");

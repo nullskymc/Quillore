@@ -639,6 +639,216 @@ public sealed class CliProgramTests : IDisposable
     }
 
     [Fact]
+    public async Task ItemDelete_Online_DeletesSqliteChildren_LocalPdf_DrainsRemoteBlob_AndExits4ForUnknownKey()
+    {
+        var blobDir = Path.Combine(_vaultRoot, "local-blobs-item-online");
+        Directory.CreateDirectory(blobDir);
+        var samplePdf = Path.Combine(_vaultRoot, "item-online.pdf");
+        CreateSamplePdf(samplePdf, "Item delete online test PDF.");
+
+        string itemKey;
+        string localPdfPath;
+        var creds = new InMemoryCredentialStore();
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("blob_backend", "local");
+            LocalBlobSettings.SetPath(creds, _vaultRoot, blobDir);
+            var item = LibraryCliService.CreateItemFull(
+                db, "Item Delete Online Test", "journalArticle", new List<string> { "Author" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>());
+            itemKey = item.item_key;
+            var attKey = db.ImportLocalPdf(itemKey, samplePdf);
+            var relPath = db.GetAttachmentRelPath(attKey)!;
+            localPdfPath = db.ResolveSafePath(relPath);
+
+            LibraryCliService.SaveNoteForCli(db, itemKey, null, "Child note body");
+            LibraryCliService.AddAnnotation(db, itemKey, 1, "Item delete online test PDF.", "note", "#ffd400", false);
+
+            using var s3 = new S3BlobClient();
+            var localStore = new LocalBlobStoreAdapter(s3, blobDir);
+            var syncReport = await AttachmentFileSync.RunAsync(db, localStore);
+            Assert.Equal(1, syncReport.Uploaded);
+        }
+
+        Assert.True(File.Exists(localPdfPath));
+        Assert.NotEmpty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
+
+        var exitCode = await Program.RunAsync(
+            new[] { "item", "delete", itemKey, "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
+        Assert.Equal(0, exitCode);
+        Assert.False(File.Exists(localPdfPath));
+        Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            Assert.Empty(db.ListPendingBlobDeletes());
+            using var conn = db.OpenReadConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+SELECT
+    (SELECT COUNT(*) FROM items WHERE zotero_key = $k) +
+    (SELECT COUNT(*) FROM attachments WHERE parent_item_key = $k) +
+    (SELECT COUNT(*) FROM notes WHERE parent_item_key = $k) +
+    (SELECT COUNT(*) FROM annotations WHERE parent_item_key = $k)";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            Assert.Equal(0L, Convert.ToInt64(cmd.ExecuteScalar()));
+        }
+
+        var missingExit = await Program.RunAsync(
+            new[] { "item", "delete", "NO_SUCH_ITEM", "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
+        Assert.Equal(4, missingExit);
+    }
+
+    [Fact]
+    public async Task ItemDelete_OfflineOrFailingRemote_ExitsZero_DeletesLocalPdf_AndRetainsPendingBlobDeletes()
+    {
+        var blobDir = Path.Combine(_vaultRoot, "local-blobs-item-offline");
+        Directory.CreateDirectory(blobDir);
+        var pdfA = Path.Combine(_vaultRoot, "offline-a.pdf");
+        var pdfB = Path.Combine(_vaultRoot, "offline-b.pdf");
+        CreateSamplePdf(pdfA, "Offline failing blob store PDF.");
+        CreateSamplePdf(pdfB, "Offline unconfigured backend PDF.");
+
+        string itemKeyFailing;
+        string attKeyFailing;
+        string localPdfFailing;
+        string itemKeyNoBackend;
+        string attKeyNoBackend;
+        string localPdfNoBackend;
+        var creds = new InMemoryCredentialStore();
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("blob_backend", "local");
+            LocalBlobSettings.SetPath(creds, _vaultRoot, blobDir);
+
+            itemKeyFailing = LibraryCliService.CreateItemFull(
+                db, "Failing Remote Item", "journalArticle", new List<string> { "Alice" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            attKeyFailing = db.ImportLocalPdf(itemKeyFailing, pdfA);
+            localPdfFailing = db.ResolveSafePath(db.GetAttachmentRelPath(attKeyFailing)!);
+
+            itemKeyNoBackend = LibraryCliService.CreateItemFull(
+                db, "No Backend Item", "journalArticle", new List<string> { "Bob" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            attKeyNoBackend = db.ImportLocalPdf(itemKeyNoBackend, pdfB);
+            localPdfNoBackend = db.ResolveSafePath(db.GetAttachmentRelPath(attKeyNoBackend)!);
+
+            using var s3 = new S3BlobClient();
+            var localStore = new LocalBlobStoreAdapter(s3, blobDir);
+            var syncReport = await AttachmentFileSync.RunAsync(db, localStore);
+            Assert.Equal(2, syncReport.Uploaded);
+        }
+
+        // 1. Failing blobStoreOverride throws on DeleteAsync -> exits 0, deletes local PDF, keeps pending_blob_deletes row.
+        var failingStore = new FailingDeleteBlobStore("local");
+        var failExit = await Program.RunAsync(
+            new[] { "item", "delete", itemKeyFailing, "--vault", _vaultRoot, "--json" },
+            credentialStore: creds,
+            blobStoreOverride: failingStore);
+        Assert.Equal(0, failExit);
+        Assert.True(failingStore.DeleteAttempts >= 1);
+        Assert.False(File.Exists(localPdfFailing));
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            var pending = db.ListPendingBlobDeletes();
+            Assert.Contains(pending, p => p.AttachmentKey == attKeyFailing);
+        }
+
+        // 2. No cloud backend configured -> exits 0, deletes local PDF, keeps pending_blob_deletes row.
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("blob_backend", "");
+        }
+
+        var noBackendExit = await Program.RunAsync(
+            new[] { "item", "delete", itemKeyNoBackend, "--vault", _vaultRoot, "--json" },
+            credentialStore: new InMemoryCredentialStore());
+        Assert.Equal(0, noBackendExit);
+        Assert.False(File.Exists(localPdfNoBackend));
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            var pending = db.ListPendingBlobDeletes();
+            Assert.Contains(pending, p => p.AttachmentKey == attKeyFailing);
+            Assert.Contains(pending, p => p.AttachmentKey == attKeyNoBackend);
+        }
+    }
+
+    [Fact]
+    public async Task ItemDelete_MultipleAttachments_MissingLocalFile_AndMetadataOnlyItem_CleansUpAllFilesAndRemoteBlobs()
+    {
+        var blobDir = Path.Combine(_vaultRoot, "local-blobs-item-multi");
+        Directory.CreateDirectory(blobDir);
+        var pdf1 = Path.Combine(_vaultRoot, "multi-1.pdf");
+        var pdf2 = Path.Combine(_vaultRoot, "multi-2.pdf");
+        var pdf3 = Path.Combine(_vaultRoot, "multi-3.pdf");
+        CreateSamplePdf(pdf1, "Multi attachment one.");
+        CreateSamplePdf(pdf2, "Multi attachment two.");
+        CreateSamplePdf(pdf3, "Multi attachment three.");
+
+        string multiItemKey;
+        string metadataOnlyItemKey;
+        string localPath1;
+        string localPath2;
+        string localPath3;
+        var creds = new InMemoryCredentialStore();
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            db.SetSyncState("blob_backend", "local");
+            LocalBlobSettings.SetPath(creds, _vaultRoot, blobDir);
+
+            multiItemKey = LibraryCliService.CreateItemFull(
+                db, "Multi Attachment Paper", "journalArticle", new List<string> { "Author" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+            var att1 = db.ImportLocalPdf(multiItemKey, pdf1);
+            var att2 = db.ImportLocalPdf(multiItemKey, pdf2);
+            var att3 = db.ImportLocalPdf(multiItemKey, pdf3);
+            localPath1 = db.ResolveSafePath(db.GetAttachmentRelPath(att1)!);
+            localPath2 = db.ResolveSafePath(db.GetAttachmentRelPath(att2)!);
+            localPath3 = db.ResolveSafePath(db.GetAttachmentRelPath(att3)!);
+
+            metadataOnlyItemKey = LibraryCliService.CreateItemFull(
+                db, "Metadata Only Paper", "journalArticle", new List<string> { "Author" },
+                2025, "Venue", null, null, null, null, null, new List<string>(), new List<string>()).item_key;
+
+            using var s3 = new S3BlobClient();
+            var localStore = new LocalBlobStoreAdapter(s3, blobDir);
+            var syncReport = await AttachmentFileSync.RunAsync(db, localStore);
+            Assert.Equal(3, syncReport.Uploaded);
+        }
+
+        // Simulate one locally evicted PDF before deletion.
+        File.Delete(localPath3);
+        Assert.True(File.Exists(localPath1));
+        Assert.True(File.Exists(localPath2));
+        Assert.False(File.Exists(localPath3));
+        Assert.Equal(3, Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories).Length);
+
+        var multiExit = await Program.RunAsync(
+            new[] { "item", "delete", multiItemKey, "--vault", _vaultRoot, "--quiet" },
+            credentialStore: creds);
+        Assert.Equal(0, multiExit);
+        Assert.False(File.Exists(localPath1));
+        Assert.False(File.Exists(localPath2));
+        Assert.Empty(Directory.GetFiles(blobDir, "*", SearchOption.AllDirectories));
+
+        var metaExit = await Program.RunAsync(
+            new[] { "item", "delete", metadataOnlyItemKey, "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
+        Assert.Equal(0, metaExit);
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            Assert.Empty(db.ListPendingBlobDeletes());
+        }
+    }
+
+    [Fact]
     public async Task NoteCreateRequiresInput_AndCrossItemNoteAndAnnotationMutationsExit4()
     {
         var samplePdf = Path.Combine(_vaultRoot, "ownership.pdf");
@@ -868,6 +1078,46 @@ public sealed class CliProgramTests : IDisposable
             _secrets.TryGetValue((service, account), out var value) ? value : null;
 
         public void Delete(string service, string account) => _secrets.Remove((service, account));
+    }
+
+    private sealed class FailingDeleteBlobStore : IBlobStore
+    {
+        public string BackendKind { get; }
+        public int DeleteAttempts { get; private set; }
+
+        public FailingDeleteBlobStore(string backendKind) => BackendKind = backendKind;
+
+        public Task<BlobDescriptor?> StatAsync(string objectKey, string? providerId = null, CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public Task<BlobDescriptor> PutAsync(
+            string localFilePath,
+            string objectKey,
+            string contentType,
+            string sha256,
+            CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public Task<BlobDescriptor> GetToFileAsync(
+            string objectKey,
+            string? providerId,
+            string destinationPath,
+            string? expectedSha256 = null,
+            CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public Task<BlobDescriptor> MoveAsync(
+            string oldKey,
+            string? providerId,
+            string newKey,
+            CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public Task DeleteAsync(string objectKey, string? providerId = null, CancellationToken ct = default)
+        {
+            DeleteAttempts++;
+            throw new IOException("Simulated remote storage failure.");
+        }
     }
 
     private (int ExitCode, byte[] StdoutBytes, string Stderr) RunCliProcess(params string[] cliArgs)

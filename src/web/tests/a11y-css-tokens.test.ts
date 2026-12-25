@@ -178,6 +178,25 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     )
   }
 
+  const lightStatusBound = getVar(lightRoot, "--status-bound")
+  const lightWindowRgb = parseColor(getVar(lightRoot, "--window"), [0, 0, 0])
+  const lightSidebarRgb = parseColor(getVar(lightRoot, "--sidebar"), lightWindowRgb)
+  const lightHoverRgb = parseColor(getVar(lightRoot, "--hover"), lightSidebarRgb)
+  const lightSelectedNavRgb = parseColor(getVar(lightRoot, "--selected-nav"), lightSidebarRgb)
+  for (const [label, bgRgb] of [
+    ["--window", lightWindowRgb],
+    ["--sidebar", lightSidebarRgb],
+    [":hover", lightHoverRgb],
+    [".selected", lightSelectedNavRgb],
+  ] as const) {
+    const fgRgb = parseColor(lightStatusBound, bgRgb)
+    const ratio = contrastRatioRgb(fgRgb, bgRgb)
+    assert.ok(
+      ratio >= 3.0,
+      `Light --status-bound (${lightStatusBound}) on ${label} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    )
+  }
+
   const darkSurfaces = [
     getVar(darkRoot, "--reader"),
     getVar(darkRoot, "--list"),
@@ -235,6 +254,25 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
     assert.ok(
       ratio >= 4.5,
       `Dark --on-accent (${darkOnAccent}) on ${trackToken} (${track}) should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+    )
+  }
+
+  const darkStatusBound = getVarOrFallback(darkRoot, lightRoot, "--status-bound")
+  const darkWindowRgb = parseColor(getVar(darkRoot, "--window"), [0, 0, 0])
+  const darkSidebarRgb = parseColor(getVar(darkRoot, "--sidebar"), darkWindowRgb)
+  const darkHoverRgb = parseColor(getVar(darkRoot, "--hover"), darkSidebarRgb)
+  const darkSelectedNavRgb = parseColor(getVar(darkRoot, "--selected-nav"), darkSidebarRgb)
+  for (const [label, bgRgb] of [
+    ["--window", darkWindowRgb],
+    ["--sidebar", darkSidebarRgb],
+    [":hover", darkHoverRgb],
+    [".selected", darkSelectedNavRgb],
+  ] as const) {
+    const fgRgb = parseColor(darkStatusBound, bgRgb)
+    const ratio = contrastRatioRgb(fgRgb, bgRgb)
+    assert.ok(
+      ratio >= 3.0,
+      `Dark --status-bound (${darkStatusBound}) on ${label} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
     )
   }
 })
@@ -496,6 +534,7 @@ test("tokens.css, styles.css, and component stylesheets enforce forced-colors su
   assert.match(tokensForced, /--focus-ring:\s*Highlight/)
   assert.match(tokensForced, /--control-border:\s*ButtonText/)
   assert.match(tokensForced, /--surface-border:\s*CanvasText/)
+  assert.match(tokensForced, /--status-bound:\s*Highlight/)
   assert.match(tokensForced, /CanvasText/)
 
   const floatingSurfaces: Array<{ name: string; css: string; marker: string }> = [
@@ -526,6 +565,11 @@ test("tokens.css, styles.css, and component stylesheets enforce forced-colors su
 
   const drawerForcedBlock = extractBlock(stylesForced, ".desk-inspector.is-drawer,\n  .companion-pane.is-drawer {")
   assert.match(drawerForcedBlock, /border-left:\s*1px solid CanvasText/)
+
+  const bibDotForced = extractBlock(stylesForced, ".bib-bound-dot {")
+  assert.match(bibDotForced, /background:\s*Highlight/)
+  assert.match(bibDotForced, /border:\s*1px solid CanvasText/)
+  assert.match(bibDotForced, /box-shadow:\s*none/)
 
   for (const deadSelector of [
     /\.control-field(?![a-zA-Z0-9_-])/,
