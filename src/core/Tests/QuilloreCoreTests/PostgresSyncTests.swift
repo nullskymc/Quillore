@@ -731,4 +731,342 @@ struct PostgresSyncTests {
         }
         #expect(stateAfterLegacyPull == "present")
     }
+
+    @Test("Batched FTS refresh matches single-item indexing and cleans up deleted items across >500 keys")
+    func batchedFTSParityAndDeletedCleanup() throws {
+        let vaultBatch = try makeTempVault(name: "fts-batch")
+        let vaultSingle = try makeTempVault(name: "fts-single")
+        defer {
+            try? FileManager.default.removeItem(at: vaultBatch)
+            try? FileManager.default.removeItem(at: vaultSingle)
+        }
+
+        let storeBatch = try LibraryStore(vaultRoot: vaultBatch)
+        let storeSingle = try LibraryStore(vaultRoot: vaultSingle)
+        let itemCount = 550
+        var allKeys: Set<String> = []
+
+        func seed(_ store: LibraryStore) throws {
+            try store.database.write { db in
+                try db.execute(sql: "INSERT INTO tags (name) VALUES ('ml'), ('systems')")
+                for i in 1...itemCount {
+                    let key = String(format: "ITM%05d", i)
+                    let attKey = String(format: "ATT%05d", i)
+                    let noteKey = String(format: "NOT%05d", i)
+                    let annKey = String(format: "ANN%05d", i)
+                    try db.execute(
+                        sql: """
+                        INSERT INTO items (
+                            zotero_key, item_type, title, creators_json, year, abstract,
+                            folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at
+                        ) VALUES (?, 'journalArticle', ?, ?, 2025, ?, ?, '{}', 1, 'synced', 1000, 1000)
+                        """,
+                        arguments: [
+                            key,
+                            "Paper Title Token\(i)",
+                            "[{\"firstName\":\"Ada\",\"lastName\":\"Researcher\(i)\",\"creatorType\":\"author\"}]",
+                            "Abstract body for paper \(i)",
+                            "library/\(key)",
+                        ]
+                    )
+                    try db.execute(
+                        sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, 0)",
+                        arguments: [key, i % 2 == 0 ? "ml" : "systems"]
+                    )
+                    if i % 3 == 0 {
+                        try db.execute(
+                            sql: "INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at) VALUES (?, ?, 'Note', ?, 1, 'synced', 1000)",
+                            arguments: [noteKey, key, "NoteDetail\(i)"]
+                        )
+                    }
+                    if i % 5 == 0 {
+                        try db.execute(
+                            sql: """
+                            INSERT INTO attachments (
+                                zotero_key, parent_item_key, filename, rel_path, local_state, version, sync_state, updated_at
+                            ) VALUES (?, ?, 'paper.pdf', ?, 'missing', 1, 'synced', 1000)
+                            """,
+                            arguments: [attKey, key, "library/\(key)/paper.pdf"]
+                        )
+                        try db.execute(
+                            sql: """
+                            INSERT INTO annotations (
+                                zotero_key, attachment_key, parent_item_key, annotation_type, color,
+                                page_index, text, comment, position_json, version, sync_state, updated_at
+                            ) VALUES (?, ?, ?, 'highlight', '#ffd400', 0, ?, ?, '{}', 1, 'synced', 1000)
+                            """,
+                            arguments: [annKey, attKey, key, "Highlight\(i)", i % 10 == 0 ? "   " : "Comment\(i)"]
+                        )
+                    }
+                }
+            }
+        }
+
+        for i in 1...itemCount {
+            allKeys.insert(String(format: "ITM%05d", i))
+        }
+
+        try seed(storeBatch)
+        try seed(storeSingle)
+
+        try storeBatch.database.write { db in
+            try LibraryStore.refreshSearchIndices(db, itemKeys: allKeys)
+        }
+        try storeSingle.database.write { db in
+            for key in allKeys.sorted() {
+                try LibraryStore.refreshSearchIndex(db, itemKey: key)
+            }
+        }
+
+        func fetchFTSRows(_ store: LibraryStore) throws -> [[String]] {
+            try store.database.read { db in
+                try Row.fetchAll(
+                    db,
+                    sql: "SELECT item_key, title, creators, abstract, notes, tags FROM fts_items ORDER BY item_key"
+                ).map { row in
+                    [
+                        row["item_key"] as String,
+                        row["title"] as String,
+                        row["creators"] as String,
+                        row["abstract"] as String,
+                        row["notes"] as String,
+                        row["tags"] as String,
+                    ]
+                }
+            }
+        }
+
+        let batchRows = try fetchFTSRows(storeBatch)
+        let singleRows = try fetchFTSRows(storeSingle)
+        #expect(batchRows.count == itemCount)
+        #expect(batchRows == singleRows)
+
+        // Delete 2 items across chunk boundaries and verify refreshSearchIndices removes their stale FTS rows.
+        try storeBatch.database.write { db in
+            try db.execute(sql: "DELETE FROM items WHERE zotero_key IN ('ITM00001', 'ITM00550')")
+            try LibraryStore.refreshSearchIndices(db, itemKeys: ["ITM00001", "ITM00550", "ITM00250"])
+        }
+        let remaining = try storeBatch.database.read { db -> (Int, Int, Int) in
+            let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items") ?? -1
+            let deleted1 = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE item_key = 'ITM00001'") ?? -1
+            let deleted2 = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE item_key = 'ITM00550'") ?? -1
+            return (total, deleted1, deleted2)
+        }
+        #expect(remaining.0 == itemCount - 2)
+        #expect(remaining.1 == 0)
+        #expect(remaining.2 == 0)
+    }
+
+    @Test("PostgresMetadataSync 1,000-item push and pull scales SQLite reads by chunk count, skips orphans, and cleans deleted FTS")
+    func thousandItemPushPullBatchingAndOrphanHandling() async throws {
+        final class SyncSQLRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var statements: [String] = []
+            func record(_ sql: String) {
+                lock.withLock { statements.append(sql) }
+            }
+            func reset() {
+                lock.withLock { statements.removeAll() }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { statements }
+            }
+        }
+
+        let vaultA = try makeTempVault(name: "pg-1k-a")
+        let vaultB = try makeTempVault(name: "pg-1k-b")
+        let dbURLA = vaultA.appendingPathComponent(".quillore/library.sqlite")
+        let dbURLB = vaultB.appendingPathComponent(".quillore/library.sqlite")
+        let recorderA = SyncSQLRecorder()
+        let recorderB = SyncSQLRecorder()
+        defer {
+            DatabaseStore.unregisterSQLObserver(for: dbURLA)
+            DatabaseStore.unregisterSQLObserver(for: dbURLB)
+            LibraryStore.evictCached(vaultRoot: vaultA)
+            LibraryStore.evictCached(vaultRoot: vaultB)
+            try? FileManager.default.removeItem(at: vaultA)
+            try? FileManager.default.removeItem(at: vaultB)
+        }
+
+        DatabaseStore.registerSQLObserver(for: dbURLA) { recorderA.record($0) }
+        DatabaseStore.registerSQLObserver(for: dbURLB) { recorderB.record($0) }
+        LibraryStore.evictCached(vaultRoot: vaultA)
+        LibraryStore.evictCached(vaultRoot: vaultB)
+
+        let transport = MockPostgRESTTransport()
+        let client = try PostgresSyncClient(
+            endpoint: "https://quillore-sync.nullskymc.site",
+            token: "test-jwt-token",
+            transport: transport
+        )
+
+        let itemCount = 1_000
+        let storeA = try LibraryStore.shared(vaultRoot: vaultA)
+        try storeA.database.write { db in
+            try db.execute(
+                sql: "INSERT INTO collections (zotero_key, name, version, sync_state, updated_at) VALUES ('COL00001', 'BatchCol', 0, 'dirty', 1000)"
+            )
+            try db.execute(sql: "INSERT INTO tags (name) VALUES ('batchtag')")
+            for i in 1...itemCount {
+                let itemKey = String(format: "ITM%05d", i)
+                let attKey = String(format: "ATT%05d", i)
+                let noteKey = String(format: "NOT%05d", i)
+                let annKey = String(format: "ANN%05d", i)
+                let folder = "library/\(itemKey)"
+                let relPath = "\(folder)/paper.pdf"
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, creators_json, year, folder_rel_path,
+                        raw_zotero_json, version, sync_state, created_at, updated_at
+                    ) VALUES (?, 'journalArticle', ?, '[{"firstName":"Ada","lastName":"Lovelace","creatorType":"author"}]', 2025, ?, '{}', 0, 'dirty', 1000, 1000)
+                    """,
+                    arguments: [itemKey, "BatchPaper\(i)", folder]
+                )
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL00001', ?)",
+                    arguments: [itemKey]
+                )
+                try db.execute(
+                    sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, 'batchtag', 0)",
+                    arguments: [itemKey]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (
+                        zotero_key, parent_item_key, filename, rel_path, local_state, version, sync_state, updated_at
+                    ) VALUES (?, ?, 'paper.pdf', ?, 'missing', 0, 'dirty', 1000)
+                    """,
+                    arguments: [attKey, itemKey, relPath]
+                )
+                try db.execute(
+                    sql: "INSERT INTO notes (zotero_key, parent_item_key, title, markdown, version, sync_state, updated_at) VALUES (?, ?, 'Note', ?, 0, 'dirty', 1000)",
+                    arguments: [noteKey, itemKey, "BatchNote\(i)"]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO annotations (
+                        zotero_key, attachment_key, parent_item_key, annotation_type, color,
+                        page_index, text, position_json, version, sync_state, updated_at
+                    ) VALUES (?, ?, ?, 'highlight', '#ffd400', 0, ?, '{}', 0, 'dirty', 1000)
+                    """,
+                    arguments: [annKey, attKey, itemKey, "BatchHighlight\(i)"]
+                )
+            }
+        }
+
+        // Pre-populate one PDF on disk in vaultB to verify hoisted disk existence check.
+        let presentPDF = vaultB.appendingPathComponent("library/ITM00001/paper.pdf")
+        try FileManager.default.createDirectory(at: presentPDF.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("%PDF-1.4\n".utf8).write(to: presentPDF)
+
+        // 1. Push 1,000 items (4,001 rows total) and inspect collectMutations read query counts.
+        recorderA.reset()
+        let pushReport = try await PostgresMetadataSync.push(vaultRoot: vaultA, client: client, batchSize: 5_000)
+        #expect(pushReport.pushed == itemCount * 4 + 1)
+
+        let pushSQL = recorderA.snapshot()
+        let pushCollectionItemReads = pushSQL.filter { $0.contains("FROM collection_items WHERE item_key") }.count
+        let pushItemTagReads = pushSQL.filter { $0.contains("FROM item_tags WHERE item_key") }.count
+        #expect(pushCollectionItemReads == 2, "Expected 2 chunked collection_items reads for 1,000 items, got \(pushCollectionItemReads)")
+        #expect(pushItemTagReads == 2, "Expected 2 chunked item_tags reads for 1,000 items, got \(pushItemTagReads)")
+
+        // 2. Pull all 4,001 rows into vaultB in a single page and inspect applyPullPage SQL counts.
+        _ = try LibraryStore.shared(vaultRoot: vaultB)
+        recorderB.reset()
+        let pullStart = ContinuousClock.now
+        let pullReport = try await PostgresMetadataSync.pull(vaultRoot: vaultB, client: client, pageLimit: 5_000)
+        _ = ContinuousClock.now - pullStart
+        #expect(pullReport.pulled.collections == 1)
+        #expect(pullReport.pulled.items == itemCount)
+        #expect(pullReport.pulled.attachments == itemCount)
+        #expect(pullReport.pulled.annotations == itemCount)
+
+        let pullSQL = recorderB.snapshot()
+        let perRowSelect1 = pullSQL.filter { $0.contains("SELECT 1 FROM") }.count
+        let ftsDeletes = pullSQL.filter { $0.contains("DELETE FROM fts_items") }.count
+        let ftsItemReads = pullSQL.filter { $0.contains("SELECT zotero_key, title, creators_json, abstract FROM items") }.count
+        #expect(perRowSelect1 == 0, "Expected zero per-row SELECT 1 checks, got \(perRowSelect1)")
+        #expect(ftsDeletes == 2, "Expected 2 chunked FTS deletes for 1,000 items, got \(ftsDeletes)")
+        #expect(ftsItemReads == 2, "Expected 2 chunked FTS item reads for 1,000 items, got \(ftsItemReads)")
+
+        // Verify FTS indexing across both chunks and hoisted disk check result.
+        let storeB = try LibraryStore.shared(vaultRoot: vaultB)
+        let checks = try storeB.database.read { db -> (Int, Int, Int, String?, String?) in
+            let ftsTotal = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items") ?? 0
+            let hitFirst = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'batchpaper1'") ?? 0
+            let hitLast = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'batchhighlight1000'") ?? 0
+            let state1 = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00001'")
+            let state2 = try String.fetchOne(db, sql: "SELECT local_state FROM attachments WHERE zotero_key = 'ATT00002'")
+            return (ftsTotal, hitFirst, hitLast, state1, state2)
+        }
+        #expect(checks.0 == itemCount)
+        #expect(checks.1 == 1)
+        #expect(checks.2 == 1)
+        #expect(checks.3 == "present")
+        #expect(checks.4 == "missing")
+
+        // 3. Push orphan attachment/note/annotation referencing missing parents and a deleted item -> verify orphan skips & FTS cleanup.
+        _ = try await client.push(deviceID: "dev-orphan", mutations: [
+            PostgresSyncMutation(
+                entity: "attachments",
+                key: "ATTORPHN",
+                baseSeq: 0,
+                updatedAt: 5000,
+                payload: [
+                    "parent_item_key": .string("MISSING_ITEM"),
+                    "filename": .string("orphan.pdf"),
+                    "content_type": .string("application/pdf"),
+                    "rel_path": .string("library/MISSING_ITEM/orphan.pdf"),
+                    "zotero_link_mode": .string("imported_file"),
+                ]
+            ),
+            PostgresSyncMutation(
+                entity: "notes",
+                key: "NOTORPHN",
+                baseSeq: 0,
+                updatedAt: 5000,
+                payload: [
+                    "parent_item_key": .string("MISSING_ITEM"),
+                    "markdown": .string("orphan note"),
+                ]
+            ),
+            PostgresSyncMutation(
+                entity: "annotations",
+                key: "ANNORPHN",
+                baseSeq: 0,
+                updatedAt: 5000,
+                payload: [
+                    "attachment_key": .string("MISSING_ATT"),
+                    "parent_item_key": .string("ITM00001"),
+                    "annotation_type": .string("highlight"),
+                    "color": .string("#ffd400"),
+                    "page_index": .number(0),
+                    "position_json": .object([:]),
+                ]
+            ),
+            PostgresSyncMutation(
+                entity: "items",
+                key: "ITM01000",
+                baseSeq: 0,
+                updatedAt: 5000,
+                deletedAt: 5000,
+                payload: [:]
+            ),
+        ])
+
+        let orphanPull = try await PostgresMetadataSync.pull(vaultRoot: vaultB, client: client)
+        #expect(orphanPull.pulled.attachments == 0)
+        #expect(orphanPull.pulled.annotations == 0)
+        #expect(orphanPull.pulled.deleted == 1)
+
+        let postOrphan = try storeB.database.read { db -> (Int, Int, Int, Int) in
+            let orphanAtt = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM attachments WHERE zotero_key = 'ATTORPHN'") ?? -1
+            let orphanNote = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM notes WHERE zotero_key = 'NOTORPHN'") ?? -1
+            let orphanAnn = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM annotations WHERE zotero_key = 'ANNORPHN'") ?? -1
+            let deletedFTS = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items WHERE item_key = 'ITM01000'") ?? -1
+            return (orphanAtt, orphanNote, orphanAnn, deletedFTS)
+        }
+        #expect(postOrphan == (0, 0, 0, 0))
+    }
 }

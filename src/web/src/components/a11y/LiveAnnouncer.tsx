@@ -7,7 +7,7 @@ import { assertiveAnnouncement, politeAnnouncement } from "../../live-announcer"
  */
 export function LiveAnnouncer() {
   return (
-    <div className="sr-only" data-live-announcer="">
+    <div className="sr-only" data-live-announcer="" data-inert-exempt="">
       <div role="status" aria-live="polite" aria-atomic="true">
         {politeAnnouncement.value}
       </div>
