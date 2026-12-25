@@ -26,6 +26,7 @@ import {
   t,
 } from "../i18n"
 import { bibtex, citeKey, escapeRegExp, primaryPdf } from "../library"
+import { figureUrl } from "../lib/assetUrl"
 import { registerDeskScrollHandler } from "../lib/desk-navigation"
 import { getItemDerivations, type ItemDerivationLocale } from "../lib/item-derivations"
 import {
@@ -1178,7 +1179,7 @@ const MinimalCard = memo(function MinimalCard({
       {item.coverAnnotationKey ? (
         <div className="minimal-cover-wrap">
           <img
-            src={`quillore://figure/${item.coverAnnotationKey}`}
+            src={figureUrl(item.coverAnnotationKey)}
             alt={parts.shortName ?? item.title}
             loading="lazy"
           />
