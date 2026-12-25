@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -132,6 +134,90 @@ public sealed class WindowsCliParityTests : IDisposable
 
         var got = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(targetUri, got);
+    }
+
+    [Fact]
+    public async Task SingleInstanceDeepLinkChannel_RecoversAfterStalledClientTimesOut()
+    {
+        var pipeName = $"quillore-test-deeplink-timeout-{Guid.NewGuid():N}";
+        using var primary = SingleInstanceDeepLinkChannel.TryAcquirePrimary(pipeName);
+        Assert.NotNull(primary);
+
+        var received = new ConcurrentQueue<string>();
+        var validReceived = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary!.StartListening(uri =>
+        {
+            received.Enqueue(uri);
+            validReceived.TrySetResult(uri);
+        }, readTimeoutMs: 250);
+
+        // Wait briefly for listener to start accepting
+        await Task.Delay(50);
+
+        // Connect a stalled client that writes partial data without a newline and never closes
+        using (var stalledClient = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly))
+        {
+            stalledClient.Connect(2000);
+            var partial = Encoding.UTF8.GetBytes("quillore://open?item=STALLED_NO_NEWLINE");
+            stalledClient.Write(partial, 0, partial.Length);
+            stalledClient.Flush();
+
+            // Wait past the per-connection read timeout so the server drops the stalled client
+            await Task.Delay(450);
+            Assert.Empty(received);
+
+            // Subsequent valid client should still be accepted and delivered while stalled client is still open
+            const string validUri = "quillore://open?item=RECOVERED1&page=4";
+            Assert.True(SingleInstanceDeepLinkChannel.TryForwardUri(validUri, pipeName, timeoutMs: 2000));
+
+            var got = await validReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(validUri, got);
+            Assert.Single(received);
+        }
+    }
+
+    [Fact]
+    public async Task SingleInstanceDeepLinkChannel_RejectsOversizedPayloadAndContinuesListening()
+    {
+        var pipeName = $"quillore-test-deeplink-oversized-{Guid.NewGuid():N}";
+        using var primary = SingleInstanceDeepLinkChannel.TryAcquirePrimary(pipeName);
+        Assert.NotNull(primary);
+
+        var received = new ConcurrentQueue<string>();
+        var validReceived = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary!.StartListening(uri =>
+        {
+            received.Enqueue(uri);
+            validReceived.TrySetResult(uri);
+        });
+
+        // Wait briefly for listener to start accepting
+        await Task.Delay(50);
+
+        // Send a payload exceeding MaxPayloadBytes
+        using (var oversizedClient = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly))
+        {
+            oversizedClient.Connect(2000);
+            var oversizedPayload = Encoding.UTF8.GetBytes(
+                "quillore://open?item=" + new string('A', SingleInstanceDeepLinkChannel.MaxPayloadBytes + 512) + "\n");
+            try
+            {
+                oversizedClient.Write(oversizedPayload, 0, oversizedPayload.Length);
+                oversizedClient.Flush();
+            }
+            catch (IOException)
+            {
+                // Server may disconnect as soon as the size limit is exceeded.
+            }
+        }
+
+        // Follow up with a normal URI to verify the oversized payload was discarded and listener recovered
+        const string validUri = "quillore://open?item=AFTER_OVERSIZED&page=7";
+        Assert.True(SingleInstanceDeepLinkChannel.TryForwardUri(validUri, pipeName, timeoutMs: 2000));
+
+        var got = await validReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(validUri, got);
+        Assert.Single(received);
     }
 
     [Fact]

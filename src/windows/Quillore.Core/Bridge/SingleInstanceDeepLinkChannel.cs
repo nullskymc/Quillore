@@ -12,6 +12,8 @@ namespace Quillore.Windows.Bridge;
 public sealed class SingleInstanceDeepLinkChannel : IDisposable
 {
     public const string DefaultChannelPrefix = "quillore-deeplink-";
+    internal const int DefaultReadTimeoutMs = 1000;
+    internal const int MaxPayloadBytes = 4096;
 
     private readonly string _pipeName;
     private readonly Mutex _mutex;
@@ -53,13 +55,19 @@ public sealed class SingleInstanceDeepLinkChannel : IDisposable
     /// <summary>
     /// Starts listening for forwarded <c>quillore://</c> URIs on the named pipe.
     /// </summary>
-    public void StartListening(Action<string> onUriReceived)
+    public void StartListening(Action<string> onUriReceived) =>
+        StartListening(onUriReceived, DefaultReadTimeoutMs, MaxPayloadBytes);
+
+    internal void StartListening(Action<string> onUriReceived, int readTimeoutMs, int maxPayloadBytes = MaxPayloadBytes)
     {
         ArgumentNullException.ThrowIfNull(onUriReceived);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(readTimeoutMs);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPayloadBytes);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_listenTask is not null) return;
 
-        _listenTask = Task.Run(() => ListenLoopAsync(onUriReceived, _cts.Token));
+        var readTimeout = TimeSpan.FromMilliseconds(readTimeoutMs);
+        _listenTask = Task.Run(() => ListenLoopAsync(onUriReceived, readTimeout, maxPayloadBytes, _cts.Token));
     }
 
     /// <summary>
@@ -72,7 +80,7 @@ public sealed class SingleInstanceDeepLinkChannel : IDisposable
 
         try
         {
-            using var client = new NamedPipeClientStream(".", resolvedName, PipeDirection.Out, PipeOptions.None);
+            using var client = new NamedPipeClientStream(".", resolvedName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
             client.Connect(timeoutMs);
             var payload = Encoding.UTF8.GetBytes(uri.Trim() + "\n");
             client.Write(payload, 0, payload.Length);
@@ -85,8 +93,18 @@ public sealed class SingleInstanceDeepLinkChannel : IDisposable
         }
     }
 
-    private async Task ListenLoopAsync(Action<string> onUriReceived, CancellationToken ct)
+    private async Task ListenLoopAsync(
+        Action<string> onUriReceived,
+        TimeSpan readTimeout,
+        int maxPayloadBytes,
+        CancellationToken ct)
     {
+        var serverOptions = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
+        if (OperatingSystem.IsWindows())
+        {
+            serverOptions |= PipeOptions.FirstPipeInstance;
+        }
+
         while (!ct.IsCancellationRequested)
         {
             try
@@ -94,27 +112,119 @@ public sealed class SingleInstanceDeepLinkChannel : IDisposable
                 await using var server = new NamedPipeServerStream(
                     _pipeName,
                     PipeDirection.In,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    maxNumberOfServerInstances: 1,
                     PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
+                    serverOptions);
 
-                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                using var reader = new StreamReader(server, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(line))
+                while (!ct.IsCancellationRequested)
                 {
-                    try { onUriReceived(line.Trim()); } catch { }
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        var line = await ReadBoundedLineAsync(server, maxPayloadBytes, readTimeout, ct).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(line))
+                        {
+                            try { onUriReceived(line.Trim()); } catch { }
+                        }
+                    }
+                    finally
+                    {
+                        if (server.IsConnected)
+                        {
+                            try { server.Disconnect(); } catch { }
+                        }
+                    }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                if (ct.IsCancellationRequested) break;
+                try { await Task.Delay(200, ct).ConfigureAwait(false); } catch { break; }
+            }
+            catch (IOException)
+            {
+                if (ct.IsCancellationRequested) break;
+                try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
             }
             catch
             {
                 if (ct.IsCancellationRequested) break;
                 try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
             }
+        }
+    }
+
+    internal static async Task<string?> ReadBoundedLineAsync(
+        Stream stream,
+        int maxPayloadBytes,
+        TimeSpan readTimeout,
+        CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPayloadBytes);
+
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(readTimeout);
+
+        var buffer = new byte[maxPayloadBytes + 1];
+        int totalRead = 0;
+
+        try
+        {
+            while (totalRead < buffer.Length)
+            {
+                int bytesRead = await stream
+                    .ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), readCts.Token)
+                    .ConfigureAwait(false);
+                if (bytesRead == 0)
+                {
+                    break;
+                }
+
+                int relativeNewline = buffer.AsSpan(totalRead, bytesRead).IndexOf((byte)'\n');
+                if (relativeNewline >= 0)
+                {
+                    int lineLength = totalRead + relativeNewline;
+                    if (lineLength > maxPayloadBytes)
+                    {
+                        return null;
+                    }
+                    if (lineLength > 0 && buffer[lineLength - 1] == (byte)'\r')
+                    {
+                        lineLength--;
+                    }
+                    return Encoding.UTF8.GetString(buffer, 0, lineLength);
+                }
+
+                totalRead += bytesRead;
+                if (totalRead > maxPayloadBytes)
+                {
+                    return null;
+                }
+            }
+
+            if (totalRead == 0 || totalRead > maxPayloadBytes)
+            {
+                return null;
+            }
+
+            int eofLength = totalRead;
+            if (buffer[eofLength - 1] == (byte)'\r')
+            {
+                eofLength--;
+            }
+            return Encoding.UTF8.GetString(buffer, 0, eofLength);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
         }
     }
 
