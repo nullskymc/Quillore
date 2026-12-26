@@ -78,6 +78,13 @@ struct SingleItemPatchTests {
         var items = try fullActiveItems()
         #expect(items.map(\.key) == ["ITEM2024", "ITEM2022", "ITEMNULL"])
 
+        for rel in ["library/alpha", "library/beta", "library/gamma"] {
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent(rel, isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+
         // 1. Create note
         let saved = try store.saveNote(itemKey: "ITEM2024", noteKey: nil, markdown: "# First Note\nInitial body")
         AppLibraryItemPatcher.apply(try store.appItem(key: saved.itemKey), to: &items)

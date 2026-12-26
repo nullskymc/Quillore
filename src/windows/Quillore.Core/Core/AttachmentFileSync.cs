@@ -282,6 +282,7 @@ public static class AttachmentFileSync
             row.RelPath,
             DefaultContentType(row),
             digest,
+            actualSize,
             ct).ConfigureAwait(false);
 
         var previousKey = row.RemoteObjectKey;
@@ -360,7 +361,7 @@ public static class AttachmentFileSync
             return new TransferItemResult(order) { Uploaded = 1 };
 
         var (digest, actualSize, actualMtime) = BlobFileHelper.ComputeFileDigestAndMetadata(localPath);
-        var uploaded = await blobStore.PutAsync(localPath, row.RelPath, DefaultContentType(row), digest, ct).ConfigureAwait(false);
+        var uploaded = await blobStore.PutAsync(localPath, row.RelPath, DefaultContentType(row), digest, actualSize, ct).ConfigureAwait(false);
         var persistedSize = uploaded.SizeBytes > 0 ? uploaded.SizeBytes : actualSize;
         db.MarkAttachmentUploaded(row.Key, blobStore.BackendKind, uploaded, digest, persistedSize, actualMtime, nowMs);
         return new TransferItemResult(order)

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
+using SQLitePCL;
 using Xunit;
 
 namespace Quillore.Core.Tests;
@@ -1456,5 +1457,394 @@ INSERT INTO note_conflicts (item_key, file_name, updated_at) VALUES
         cmd.CommandText = "SELECT COUNT(*) FROM note_conflicts WHERE item_key = $k";
         cmd.Parameters.AddWithValue("$k", itemKey);
         Assert.Equal(1L, Convert.ToInt64(cmd.ExecuteScalar()));
+    }
+
+    private static List<string> SearchItemKeys(VaultDatabase db, string query, int limit)
+    {
+        var res = db.SearchFts(query, limit);
+        var json = JsonSerializer.Serialize(res);
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement
+            .GetProperty("hits")
+            .EnumerateArray()
+            .Select(h => h.GetProperty("itemKey").GetString()!)
+            .ToList();
+    }
+
+    private static List<string> CaptureProfiledSql(VaultDatabase db, Action action)
+    {
+        var sql = new List<string>();
+        raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile)((_, stmt, _) =>
+        {
+            if (stmt is not null) sql.Add(stmt);
+        }), null);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            raw.sqlite3_profile(db.Connection.Handle!, (strdelegate_profile?)null, null);
+        }
+        return sql;
+    }
+
+    private static List<string> SeedBatchItems(
+        VaultDatabase db,
+        int count,
+        string keyPrefix,
+        string? collectionKey = null,
+        string? initialTag = null,
+        long initialUpdatedAt = 1000)
+    {
+        var keys = new List<string>(count);
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            if (collectionKey is not null)
+            {
+                using var col = db.Connection.CreateCommand();
+                col.Transaction = tx;
+                col.CommandText = "INSERT OR IGNORE INTO collections (zotero_key, parent_key, name, version, sync_state, updated_at) VALUES ($ck, NULL, $name, 1, 'synced', $t)";
+                col.Parameters.AddWithValue("$ck", collectionKey);
+                col.Parameters.AddWithValue("$name", $"Collection {collectionKey}");
+                col.Parameters.AddWithValue("$t", initialUpdatedAt);
+                col.ExecuteNonQuery();
+            }
+            if (initialTag is not null)
+            {
+                using var tag = db.Connection.CreateCommand();
+                tag.Transaction = tx;
+                tag.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($tag)";
+                tag.Parameters.AddWithValue("$tag", initialTag);
+                tag.ExecuteNonQuery();
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                var key = $"{keyPrefix}{i:D4}";
+                keys.Add(key);
+                using (var ins = db.Connection.CreateCommand())
+                {
+                    ins.Transaction = tx;
+                    ins.CommandText = @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, abstract, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ($k, 'journalArticle', $ti, '[]', 'batch abstract', $fp, '{}', 1, 'synced', $t, $t)";
+                    ins.Parameters.AddWithValue("$k", key);
+                    ins.Parameters.AddWithValue("$ti", $"Batch Paper {key}");
+                    ins.Parameters.AddWithValue("$fp", $"library/{key}");
+                    ins.Parameters.AddWithValue("$t", initialUpdatedAt);
+                    ins.ExecuteNonQuery();
+                }
+                if (initialTag is not null)
+                {
+                    using var it = db.Connection.CreateCommand();
+                    it.Transaction = tx;
+                    it.CommandText = "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $tag, 0)";
+                    it.Parameters.AddWithValue("$ik", key);
+                    it.Parameters.AddWithValue("$tag", initialTag);
+                    it.ExecuteNonQuery();
+                }
+            }
+
+            db.RefreshFtsItems(tx, keys);
+            tx.Commit();
+        }
+        return keys;
+    }
+
+    private static void ResetItemsSyncState(VaultDatabase db, long updatedAt = 1000)
+    {
+        lock (db.SyncRoot)
+        {
+            using var cmd = db.Connection.CreateCommand();
+            cmd.CommandText = "UPDATE items SET sync_state = 'synced', updated_at = $t";
+            cmd.Parameters.AddWithValue("$t", updatedAt);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    private static Dictionary<string, (string SyncState, long UpdatedAt)> ReadItemsSyncState(VaultDatabase db)
+    {
+        var result = new Dictionary<string, (string, long)>(StringComparer.Ordinal);
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT zotero_key, sync_state, updated_at FROM items";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            result[r.GetString(0)] = (r.GetString(1), r.GetInt64(2));
+        }
+        return result;
+    }
+
+    private static void AssertBatchedDirtyAndFtsQueries(List<string> sql, int expectedChunks, int expectedFtsInserts)
+    {
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.StartsWith("UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            0,
+            sql.Count(s => s.StartsWith("UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.StartsWith("DELETE FROM fts_items WHERE item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            0,
+            sql.Count(s => s.StartsWith("DELETE FROM fts_items WHERE item_key = $k", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.Contains("FROM items WHERE zotero_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.Contains("FROM notes WHERE parent_item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.Contains("FROM annotations WHERE parent_item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedChunks,
+            sql.Count(s => s.Contains("FROM item_tags WHERE item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            expectedFtsInserts,
+            sql.Count(s => s.TrimStart().StartsWith("INSERT INTO fts_items", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static int CountFtsMatches(VaultDatabase db, string matchQuery)
+    {
+        using var conn = db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH $q";
+        cmd.Parameters.AddWithValue("$q", matchQuery);
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    [Fact]
+    public void BatchMutations_500ItemChunk_BatchDirtyUpdatesAndFtsRebuilds()
+    {
+        using var db = new VaultDatabase(NewVaultDir("batch-mutations-500"));
+        const int itemCount = VaultDatabase.SqliteInChunkSize;
+        var keys = SeedBatchItems(db, itemCount, "B500_", collectionKey: "COL_500");
+
+        // 1. OrganizeItems on 500 items -> 1 chunk of dirty update + 1 chunk of FTS5 rebuild
+        var orgSql = CaptureProfiledSql(
+            db,
+            () => db.OrganizeItems(keys, new[] { "COL_500" }, Array.Empty<string>(), new[] { "alphatoken" }, Array.Empty<string>()));
+
+        AssertBatchedDirtyAndFtsQueries(orgSql, expectedChunks: 1, expectedFtsInserts: itemCount);
+
+        var statesAfterOrg = ReadItemsSyncState(db);
+        Assert.Equal(itemCount, statesAfterOrg.Count);
+        var orgUpdatedAt = statesAfterOrg[keys[0]].UpdatedAt;
+        Assert.True(orgUpdatedAt > 1000);
+        foreach (var k in keys)
+        {
+            Assert.Equal("dirty", statesAfterOrg[k].SyncState);
+            Assert.Equal(orgUpdatedAt, statesAfterOrg[k].UpdatedAt);
+        }
+        Assert.Equal(itemCount, CountFtsMatches(db, "alphatoken"));
+        Assert.Contains(keys[0], SearchItemKeys(db, $"{keys[0]} alphatoken", 10));
+        Assert.Contains(keys[^1], SearchItemKeys(db, $"{keys[^1]} alphatoken", 10));
+
+        // 2. RenameTag on 500 items -> 1 set-based item_tags insert + 1 chunk of dirty update + 1 chunk of FTS5 rebuild
+        ResetItemsSyncState(db, 1000);
+        var renameSql = CaptureProfiledSql(db, () => db.RenameTag("alphatoken", "betatoken"));
+
+        AssertBatchedDirtyAndFtsQueries(renameSql, expectedChunks: 1, expectedFtsInserts: itemCount);
+        Assert.Equal(
+            1,
+            renameSql.Count(s => s.Contains("INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) SELECT item_key, $to, 0 FROM item_tags WHERE tag_name = $from", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            0,
+            renameSql.Count(s => s.Contains("INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES", StringComparison.OrdinalIgnoreCase)));
+
+        var statesAfterRename = ReadItemsSyncState(db);
+        var renameUpdatedAt = statesAfterRename[keys[0]].UpdatedAt;
+        Assert.True(renameUpdatedAt > 1000);
+        foreach (var k in keys)
+        {
+            Assert.Equal("dirty", statesAfterRename[k].SyncState);
+            Assert.Equal(renameUpdatedAt, statesAfterRename[k].UpdatedAt);
+        }
+        Assert.Equal(0, CountFtsMatches(db, "alphatoken"));
+        Assert.Empty(SearchItemKeys(db, "alphatoken", 10));
+        Assert.Equal(itemCount, CountFtsMatches(db, "betatoken"));
+        Assert.Contains(keys[^1], SearchItemKeys(db, $"{keys[^1]} betatoken", 10));
+
+        // 3. DeleteTag on 500 items -> 1 chunk of dirty update + 1 chunk of FTS5 rebuild
+        ResetItemsSyncState(db, 1000);
+        var deleteSql = CaptureProfiledSql(db, () => db.DeleteTag("betatoken"));
+
+        AssertBatchedDirtyAndFtsQueries(deleteSql, expectedChunks: 1, expectedFtsInserts: itemCount);
+
+        var statesAfterDelete = ReadItemsSyncState(db);
+        var deleteUpdatedAt = statesAfterDelete[keys[0]].UpdatedAt;
+        Assert.True(deleteUpdatedAt > 1000);
+        foreach (var k in keys)
+        {
+            Assert.Equal("dirty", statesAfterDelete[k].SyncState);
+            Assert.Equal(deleteUpdatedAt, statesAfterDelete[k].UpdatedAt);
+        }
+        Assert.Equal(0, CountFtsMatches(db, "betatoken"));
+        Assert.Empty(SearchItemKeys(db, "betatoken", 10));
+        Assert.Equal(itemCount, CountFtsMatches(db, "Batch Paper"));
+    }
+
+    [Fact]
+    public void BatchMutations_MoreThan500Items_SplitsAcrossChunks()
+    {
+        using var db = new VaultDatabase(NewVaultDir("batch-mutations-525"));
+        const int itemCount = VaultDatabase.SqliteInChunkSize + 25;
+        var keys = SeedBatchItems(db, itemCount, "B525_", collectionKey: "COL_525");
+
+        var orgSql = CaptureProfiledSql(
+            db,
+            () => db.OrganizeItems(keys, new[] { "COL_525" }, Array.Empty<string>(), new[] { "chunktagone" }, Array.Empty<string>()));
+        AssertBatchedDirtyAndFtsQueries(orgSql, expectedChunks: 2, expectedFtsInserts: itemCount);
+        Assert.Equal(itemCount, CountFtsMatches(db, "chunktagone"));
+        Assert.Contains(keys[0], SearchItemKeys(db, $"{keys[0]} chunktagone", 10));
+        Assert.Contains(keys[500], SearchItemKeys(db, $"{keys[500]} chunktagone", 10));
+        Assert.Contains(keys[^1], SearchItemKeys(db, $"{keys[^1]} chunktagone", 10));
+
+        ResetItemsSyncState(db, 1000);
+        var renameSql = CaptureProfiledSql(db, () => db.RenameTag("chunktagone", "chunktagtwo"));
+        AssertBatchedDirtyAndFtsQueries(renameSql, expectedChunks: 2, expectedFtsInserts: itemCount);
+        Assert.Equal(0, CountFtsMatches(db, "chunktagone"));
+        Assert.Equal(itemCount, CountFtsMatches(db, "chunktagtwo"));
+        Assert.Contains(keys[^1], SearchItemKeys(db, $"{keys[^1]} chunktagtwo", 10));
+
+        var statesAfterRename = ReadItemsSyncState(db);
+        Assert.All(keys, k =>
+        {
+            Assert.Equal("dirty", statesAfterRename[k].SyncState);
+            Assert.True(statesAfterRename[k].UpdatedAt > 1000);
+        });
+
+        ResetItemsSyncState(db, 1000);
+        var deleteSql = CaptureProfiledSql(db, () => db.DeleteTag("chunktagtwo"));
+        AssertBatchedDirtyAndFtsQueries(deleteSql, expectedChunks: 2, expectedFtsInserts: itemCount);
+        Assert.Equal(0, CountFtsMatches(db, "chunktagtwo"));
+        Assert.Equal(itemCount, CountFtsMatches(db, "Batch Paper"));
+    }
+
+    [Fact]
+    public void BatchMutations_EmptyAndUnchangedItems_SkipDirtyAndFtsUpdates()
+    {
+        using var db = new VaultDatabase(NewVaultDir("batch-mutations-edge-cases"));
+        var keys = SeedBatchItems(db, 4, "EDGE_", collectionKey: "COL_EDGE");
+
+        // Empty itemKeys list returns immediately with 0 SQL statements
+        var emptyOrgSql = CaptureProfiledSql(
+            db,
+            () => db.OrganizeItems(Array.Empty<string>(), new[] { "COL_EDGE" }, Array.Empty<string>(), new[] { "unusedtag" }, Array.Empty<string>()));
+        Assert.Empty(emptyOrgSql);
+
+        // Pre-tag first 2 items, then reset sync_state so they are unchanged on a repeat add
+        db.OrganizeItems(keys.Take(2).ToList(), Array.Empty<string>(), Array.Empty<string>(), new[] { "sharedtag" }, Array.Empty<string>());
+        ResetItemsSyncState(db, 1000);
+
+        // Repeat add on already-tagged items: 0 changed -> 0 dirty updates and 0 FTS rebuilds
+        var noOpSql = CaptureProfiledSql(
+            db,
+            () => db.OrganizeItems(keys.Take(2).ToList(), Array.Empty<string>(), Array.Empty<string>(), new[] { "sharedtag" }, Array.Empty<string>()));
+        AssertBatchedDirtyAndFtsQueries(noOpSql, expectedChunks: 0, expectedFtsInserts: 0);
+        var statesAfterNoOp = ReadItemsSyncState(db);
+        foreach (var k in keys)
+        {
+            Assert.Equal("synced", statesAfterNoOp[k].SyncState);
+            Assert.Equal(1000L, statesAfterNoOp[k].UpdatedAt);
+        }
+
+        // Mixed batch: first 2 items already have 'sharedtag' (unchanged), last 2 do not (changed)
+        var mixedSql = CaptureProfiledSql(
+            db,
+            () => db.OrganizeItems(keys, Array.Empty<string>(), Array.Empty<string>(), new[] { "sharedtag" }, Array.Empty<string>()));
+        AssertBatchedDirtyAndFtsQueries(mixedSql, expectedChunks: 1, expectedFtsInserts: 2);
+        var statesAfterMixed = ReadItemsSyncState(db);
+        Assert.Equal("synced", statesAfterMixed[keys[0]].SyncState);
+        Assert.Equal(1000L, statesAfterMixed[keys[0]].UpdatedAt);
+        Assert.Equal("synced", statesAfterMixed[keys[1]].SyncState);
+        Assert.Equal(1000L, statesAfterMixed[keys[1]].UpdatedAt);
+        Assert.Equal("dirty", statesAfterMixed[keys[2]].SyncState);
+        Assert.True(statesAfterMixed[keys[2]].UpdatedAt > 1000);
+        Assert.Equal("dirty", statesAfterMixed[keys[3]].SyncState);
+        Assert.True(statesAfterMixed[keys[3]].UpdatedAt > 1000);
+        Assert.Equal(4, SearchItemKeys(db, "sharedtag", 20).Count);
+
+        // Empty tag rename & delete: tag exists in tags table with 0 item_tags rows
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = "INSERT INTO tags (name) VALUES ('orphan-tag')";
+            ins.ExecuteNonQuery();
+        }
+        ResetItemsSyncState(db, 1000);
+
+        var emptyRenameSql = CaptureProfiledSql(db, () => db.RenameTag("orphan-tag", "orphan-renamed"));
+        AssertBatchedDirtyAndFtsQueries(emptyRenameSql, expectedChunks: 0, expectedFtsInserts: 0);
+        using (var conn = db.OpenReadConnection())
+        {
+            using var checkOld = conn.CreateCommand();
+            checkOld.CommandText = "SELECT COUNT(*) FROM tags WHERE name = 'orphan-tag'";
+            Assert.Equal(0L, Convert.ToInt64(checkOld.ExecuteScalar()));
+
+            using var checkNew = conn.CreateCommand();
+            checkNew.CommandText = "SELECT COUNT(*) FROM tags WHERE name = 'orphan-renamed'";
+            Assert.Equal(1L, Convert.ToInt64(checkNew.ExecuteScalar()));
+        }
+
+        var emptyDeleteSql = CaptureProfiledSql(db, () => db.DeleteTag("orphan-renamed"));
+        AssertBatchedDirtyAndFtsQueries(emptyDeleteSql, expectedChunks: 0, expectedFtsInserts: 0);
+        using (var conn = db.OpenReadConnection())
+        {
+            using var checkDel = conn.CreateCommand();
+            checkDel.CommandText = "SELECT COUNT(*) FROM tags WHERE name = 'orphan-renamed'";
+            Assert.Equal(0L, Convert.ToInt64(checkDel.ExecuteScalar()));
+        }
+    }
+
+    [Fact]
+    public void ResolveConflict_OutboxKeepRemote_UsesBatchedRefreshFtsItems()
+    {
+        using var db = new VaultDatabase(NewVaultDir("resolve-conflict-batched-fts"));
+        var keys = SeedBatchItems(db, 1, "CONF_");
+        var itemKey = keys[0];
+
+        var conflictPayload = JsonSerializer.Serialize(new
+        {
+            reason = "version_conflict",
+            serverRow = new
+            {
+                zotero_key = itemKey,
+                item_type = "journalArticle",
+                title = "Remote Conflict Resolved Title",
+                creators_json = "[]",
+                @abstract = "remote abstract",
+                folder_rel_path = $"library/{itemKey}",
+                raw_zotero_json = "{}",
+                seq = 5L,
+                created_at = 1000L,
+                updated_at = 2500L,
+                deleted = false
+            }
+        });
+
+        long outboxId;
+        lock (db.SyncRoot)
+        {
+            using var ins = db.Connection.CreateCommand();
+            ins.CommandText = @"
+INSERT INTO sync_outbox (entity_type, entity_key, operation, payload_json, write_token, created_at, last_error)
+VALUES ('item', $k, 'upsert', '{}', 'tok-conflict-1', 2000, $err);
+SELECT last_insert_rowid();";
+            ins.Parameters.AddWithValue("$k", itemKey);
+            ins.Parameters.AddWithValue("$err", "conflict:" + conflictPayload);
+            outboxId = Convert.ToInt64(ins.ExecuteScalar());
+        }
+
+        var sql = CaptureProfiledSql(db, () => db.ResolveConflict($"outbox:{outboxId}", "keepRemote", null));
+
+        Assert.Equal(1, sql.Count(s => s.StartsWith("DELETE FROM fts_items WHERE item_key IN", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(0, sql.Count(s => s.StartsWith("DELETE FROM fts_items WHERE item_key = $k", StringComparison.OrdinalIgnoreCase)));
+        Assert.Contains(itemKey, SearchItemKeys(db, "Remote Conflict Resolved Title", 10));
     }
 }

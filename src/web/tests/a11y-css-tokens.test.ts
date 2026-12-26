@@ -850,3 +850,95 @@ test("notion popover keyboard hint and active badge meet 4.5:1 contrast in light
     )
   }
 })
+
+test("forced-colors shared tokens, semantic ARIA/Radix state rules, Settings styles, and status dots enforce WCAG 2.2 SC 1.4.11 and 2.4.7", () => {
+  const tokensCss = readFileSync(resolve(WEB_SRC, "tokens.css"), "utf8")
+  const tokensForced = extractBlock(tokensCss, "@media (forced-colors: active)")
+  assert.match(tokensForced, /--hc-active-border:\s*Highlight/)
+  assert.match(tokensForced, /--hc-control-border:\s*ButtonBorder/)
+  assert.match(tokensForced, /--hc-control-text-border:\s*ButtonText/)
+  assert.match(tokensForced, /--hc-status-fill:\s*Highlight/)
+  assert.match(tokensForced, /--hc-status-muted-fill:\s*CanvasText/)
+  assert.match(tokensForced, /--hc-status-border:\s*CanvasText/)
+
+  const stylesForced = extractBlock(stylesCss, "@media (forced-colors: active)")
+  for (const selector of [
+    '[aria-current="true"]',
+    '[aria-current="page"]',
+    '[role="tab"][aria-selected="true"]',
+    '[role="option"][aria-selected="true"]',
+    ".paper-row.focused",
+    ".paper-row.selected",
+    ".minimal-card.focused",
+    ".minimal-card.selected",
+    ".palette-row-wrapper.active",
+    ".conflict-item.active",
+    ".segmented",
+    ".segment.active",
+    ".chip",
+    ".desk-tag-chip",
+    ".paper-row-open-btn",
+    ".tool-btn",
+    ".tool-btn.active",
+    ".tool-btn.primary",
+    ".sync-dot",
+    ".sync-dot.live",
+    ".sync-dot.syncing",
+    ".sync-dot.bad",
+    ".sync-dot.conflict",
+    ".paper-row-dot",
+  ]) {
+    assert.ok(
+      stylesForced.includes(selector),
+      `styles.css @media (forced-colors: active) should style ${selector}`,
+    )
+  }
+
+  const focusVisibleForced = extractBlock(stylesForced, ":focus-visible {")
+  assert.match(focusVisibleForced, /outline:\s*2px solid Highlight/)
+  assert.match(focusVisibleForced, /outline-offset:\s*2px/)
+
+  const selectedListForced = extractBlock(stylesForced, ".paper-row.selected,\n  .minimal-card.selected {")
+  assert.match(selectedListForced, /border-left-width:\s*4px/)
+
+  const radixForced = extractBlock(radixThemeCss, "@media (forced-colors: active)")
+  assert.ok(radixForced.includes(".rt-SegmentedControlRoot"), "radix-theme.css should style .rt-SegmentedControlRoot in forced-colors")
+  assert.ok(radixForced.includes(".rt-SegmentedControlItem"), "radix-theme.css should style .rt-SegmentedControlItem in forced-colors")
+  assert.ok(
+    radixForced.includes('.rt-SegmentedControlItem[data-state="on"]'),
+    'radix-theme.css should style .rt-SegmentedControlItem[data-state="on"] in forced-colors',
+  )
+  assert.match(radixForced, /var\(--hc-active-border\)/)
+  assert.match(radixForced, /var\(--hc-control-border\)/)
+
+  const settingsForced = extractBlock(settingsCss, "@media (forced-colors: active)")
+  for (const selector of [
+    ".settings-nav-btn",
+    ".settings-nav-btn.active",
+    ".s-pill",
+    ".s-subtabs",
+    ".s-subtab.active",
+    ".settings-nav-dot",
+    ".s-pill-dot",
+    ".s-subtab-dot",
+  ]) {
+    assert.ok(
+      settingsForced.includes(selector),
+      `settings.css @media (forced-colors: active) should style ${selector}`,
+    )
+  }
+  assert.match(settingsForced, /var\(--hc-active-border\)/)
+  assert.match(settingsForced, /var\(--hc-status-fill\)/)
+  assert.match(settingsForced, /var\(--hc-status-border\)/)
+
+  for (const cssFile of walkSrcFiles(WEB_SRC, ".css")) {
+    const css = readFileSync(cssFile, "utf8")
+    for (const block of extractAllForcedColorsBlocks(css)) {
+      assert.doesNotMatch(
+        block,
+        /forced-color-adjust\s*:\s*none/,
+        `${relative(WEB_SRC, cssFile)} @media (forced-colors: active) must not disable forced colors with forced-color-adjust: none`,
+      )
+    }
+  }
+})

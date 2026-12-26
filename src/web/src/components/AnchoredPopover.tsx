@@ -349,6 +349,7 @@ export function AnchoredPopover({
         zIndex,
         left: `${activePosition.left}px`,
         top: `${activePosition.top}px`,
+        ...(state === "closing" ? { pointerEvents: "none" } : null),
       }
     : {
         position: "fixed",
@@ -359,11 +360,13 @@ export function AnchoredPopover({
         pointerEvents: "none",
       }
 
+  const rootClassName = className ? `anchored-popover ${className}` : "anchored-popover"
+
   const content = (
     <div
       ref={popoverRef}
       id={id}
-      className={className}
+      className={rootClassName}
       role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}

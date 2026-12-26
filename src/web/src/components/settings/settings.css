@@ -1502,6 +1502,38 @@
   }
 }
 
+@media (forced-colors: active) {
+  .settings-nav-btn,
+  .s-subtab {
+    border: 1px solid transparent;
+  }
+
+  .settings-nav-btn.active,
+  .settings-nav-btn[aria-current="page"],
+  .s-subtab.active,
+  .s-option-card.active {
+    border: 1px solid var(--hc-active-border);
+  }
+
+  .s-card {
+    border: 1px solid var(--surface-border);
+  }
+
+  .s-pill,
+  .s-subtabs,
+  .s-option-card {
+    border: 1px solid var(--hc-control-border);
+  }
+
+  .settings-nav-dot,
+  .s-pill-dot,
+  .s-subtab-dot {
+    background: var(--hc-status-fill);
+    border: 1px solid var(--hc-status-border);
+    box-shadow: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .s-switch,
   .s-switch-knob,
