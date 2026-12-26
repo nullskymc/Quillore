@@ -8,6 +8,8 @@ const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
 const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 const menusModalsCss = readFileSync(resolve(WEB_SRC, "components/menus-modals.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
+const readerInspectorCss = readFileSync(resolve(WEB_SRC, "components/reader-inspector.css"), "utf8")
+const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
 const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
 const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
 const readerTsx = readFileSync(resolve(WEB_SRC, "components/Reader.tsx"), "utf8")
@@ -15,6 +17,8 @@ const deskInspectorTsx = readFileSync(resolve(WEB_SRC, "components/DeskInspector
 const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane.tsx"), "utf8")
 const digestCardGridTsx = readFileSync(resolve(WEB_SRC, "components/DigestCardGrid.tsx"), "utf8")
 const pdfViewTsx = readFileSync(resolve(WEB_SRC, "components/PdfView.tsx"), "utf8")
+const pdfJsStageTsx = readFileSync(resolve(WEB_SRC, "components/PdfJsStage.tsx"), "utf8")
+const pdfOutlinePanelTsx = readFileSync(resolve(WEB_SRC, "components/PdfOutlinePanel.tsx"), "utf8")
 const slideOverDrawerTsx = readFileSync(resolve(WEB_SRC, "components/SlideOverDrawer.tsx"), "utf8")
 const conflictsModalTsx = readFileSync(resolve(WEB_SRC, "components/ConflictsModal.tsx"), "utf8")
 
@@ -327,3 +331,54 @@ test("ConflictsModal uses .modal-window surface, busy guard, and single-column n
   const narrowActions = extractBlock(narrowBlock, ".conflict-actions {")
   assert.match(narrowActions, /flex-wrap:\s*wrap/)
 })
+
+test("PDF outline unifies into shared PdfOutlinePanel routed through SlideOverDrawer with narrow occlusion and forced-colors border", () => {
+  // Shared PdfOutlinePanel routes through SlideOverDrawer with collapsible branches, close button, and auto-close in drawer mode
+  assert.match(
+    pdfOutlinePanelTsx,
+    /<SlideOverDrawer[\s\S]*?asDrawer=\{asDrawer\}[\s\S]*?panelClassName="pdf-outline-sidebar is-drawer"[\s\S]*?inlinePanelClassName="pdf-outline-sidebar"/,
+  )
+  assert.match(pdfOutlinePanelTsx, /aria-expanded=\{!isCollapsed\}/)
+  assert.match(pdfOutlinePanelTsx, /label=\{t\("hideOutline"\)\}/)
+  assert.match(pdfOutlinePanelTsx, /if\s*\(asDrawer\)\s*\{\s*onClose\(\)/)
+  assert.doesNotMatch(pdfOutlinePanelTsx, /role="dialog"|aria-modal=/)
+
+  // Both PdfView and PdfJsStage route their outlines through PdfOutlinePanel using useNarrowViewport()
+  assert.match(pdfViewTsx, /useNarrowViewport\(\)/)
+  assert.match(pdfViewTsx, /<PdfOutlinePanel[\s\S]*?asDrawer=\{isNarrowViewport\}/)
+  assert.doesNotMatch(pdfViewTsx, /\bOutlineSidebar\b/)
+
+  assert.match(pdfJsStageTsx, /useNarrowViewport\(\)/)
+  assert.match(pdfJsStageTsx, /<PdfOutlinePanel[\s\S]*?asDrawer=\{isNarrowViewport\}/)
+  assert.doesNotMatch(pdfJsStageTsx, /\bOutlineTree\b/)
+  assert.doesNotMatch(pdfJsStageTsx, /pdf-js-outline-drawer/)
+
+  // PdfView occludes native PDF surface when narrow-viewport outline drawer is open
+  assert.match(pdfViewTsx, /const outlineDrawer =[\s\S]*?outlineOpen[\s\S]*?isNarrowViewport/)
+  assert.match(pdfViewTsx, /const occluded =[\s\S]*?outlineDrawer/)
+  assert.match(
+    pdfViewTsx,
+    /\[\s*phase,\s*occluded,\s*outlineOpen,\s*findOpen,\s*companion,\s*companionDrawer,\s*outlineDrawer/,
+  )
+
+  // reader-inspector.css defines left-aligned bounded slide-over drawer styles and annotations.css removes duplicate outline rules
+  const outlineDrawer = extractBlock(readerInspectorCss, ".pdf-outline-sidebar.is-drawer {")
+  assert.match(outlineDrawer, /position:\s*absolute/)
+  assert.match(outlineDrawer, /left:\s*0/)
+  assert.match(outlineDrawer, /width:\s*min\(280px,\s*88vw\)/)
+  assert.match(outlineDrawer, /max-width:\s*100%/)
+
+  const outlineDrawerClosing = extractBlock(readerInspectorCss, '.pdf-outline-sidebar.is-drawer[data-state="closing"] {')
+  assert.match(outlineDrawerClosing, /pointer-events:\s*none/)
+
+  assert.doesNotMatch(annotationsCss, /\.pdf-js-outline-/)
+
+  // styles.css defines forced-colors right border and reduced-motion override for the outline drawer
+  const forcedColors = extractBlock(stylesCss, "@media (forced-colors: active)")
+  const forcedOutlineDrawer = extractBlock(forcedColors, ".pdf-outline-sidebar.is-drawer {")
+  assert.match(forcedOutlineDrawer, /border-right:\s*1px\s+solid\s+CanvasText/)
+
+  const reducedMotion = extractBlock(stylesCss, "@media (prefers-reduced-motion: reduce)")
+  assert.match(reducedMotion, /\.pdf-outline-sidebar\.is-drawer/)
+})
+

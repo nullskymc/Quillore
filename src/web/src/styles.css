@@ -4762,6 +4762,10 @@ html[data-titlebar-overlay="true"] {
     border-left: 1px solid CanvasText;
   }
 
+  .pdf-outline-sidebar.is-drawer {
+    border-right: 1px solid CanvasText;
+  }
+
   .sidebar-drawer-panel {
     border-right: 1px solid CanvasText;
   }
@@ -4823,6 +4827,8 @@ html[data-titlebar-overlay="true"] {
   .desk-inspector.is-drawer[data-state],
   .companion-pane.is-drawer,
   .companion-pane.is-drawer[data-state],
+  .pdf-outline-sidebar.is-drawer,
+  .pdf-outline-sidebar.is-drawer[data-state],
   .sidebar-drawer-panel,
   .sidebar-drawer-panel[data-state],
   .drawer-backdrop,
