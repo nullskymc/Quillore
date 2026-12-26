@@ -232,7 +232,12 @@ public struct BibTeXImportSummary: Codable, Equatable, Sendable {
 
 public enum BibTeXImporter {
     public static func parse(_ raw: String) -> [ParsedBibTeXEntry] {
+        parseWithDiagnostics(raw).entries
+    }
+
+    static func parseWithDiagnostics(_ raw: String) -> (entries: [ParsedBibTeXEntry], errors: [String]) {
         var entries: [ParsedBibTeXEntry] = []
+        var errors: [String] = []
         let chars = Array(raw.unicodeScalars)
         var i = 0
         let count = chars.count
@@ -351,6 +356,12 @@ public enum BibTeXImporter {
             let closeChar: UnicodeScalar = chars[i] == "{" ? "}" : ")"
             i += 1
 
+            if entryType.isEmpty {
+                _ = readBraced(open: closeChar == "}" ? "{" : "(", close: closeChar)
+                errors.append("@: \(LibraryError.invalidArgument("缺少 BibTeX 条目类型"))")
+                continue
+            }
+
             if entryType == "comment" || entryType == "preamble" || entryType == "string" {
                 _ = readBraced(open: closeChar == "}" ? "{" : "(", close: closeChar)
                 continue
@@ -393,7 +404,11 @@ public enum BibTeXImporter {
             }
 
             let rawTitle = (fields["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawTitle.isEmpty else { continue }
+            guard !rawTitle.isEmpty else {
+                let label = citeKey.isEmpty ? "@\(entryType)" : citeKey
+                errors.append("\(label): \(LibraryError.invalidArgument("文献标题不能为空"))")
+                continue
+            }
             let year = fields["year"].flatMap { PublicationYear.parse($0) }
             let venue = nonEmpty(fields["journal"])
                 ?? nonEmpty(fields["booktitle"])
@@ -423,7 +438,7 @@ public enum BibTeXImporter {
             ))
         }
 
-        return entries
+        return (entries, errors)
     }
 
     private static func mapItemType(entryType: String, hasArxiv: Bool) -> String {
@@ -595,20 +610,40 @@ extension LibraryStore {
         collectionKeys: [String] = [],
         tags: [String] = []
     ) throws -> BibTeXImportSummary {
-        let parsed = BibTeXImporter.parse(content)
+        let (parsed, parseErrors) = BibTeXImporter.parseWithDiagnostics(content)
         guard !parsed.isEmpty else {
-            return BibTeXImportSummary(importedCount: 0, duplicateCount: 0, itemKeys: [], errors: [])
+            return BibTeXImportSummary(importedCount: 0, duplicateCount: 0, itemKeys: [], errors: parseErrors)
+        }
+        try guardProductionVault()
+
+        struct SidecarWrite: Sendable {
+            let folderRelPath: String
+            let metaData: Data
+            let isNewItem: Bool
         }
 
-        var existingByDOI: [String: String] = [:]
-        var existingByArxiv: [String: String] = [:]
-        var existingByCiteKey: [String: String] = [:]
-        try database.read { db in
-            let rows = try Row.fetchAll(
+        struct BatchResult: Sendable {
+            let importedCount: Int
+            let duplicateCount: Int
+            let itemKeys: [String]
+            let errors: [String]
+            let sidecarWrites: [SidecarWrite]
+            let didMutate: Bool
+        }
+
+        let cleanedTags = CRUDHelpers.uniqueTrimmedStrings(tags)
+        let sortedTags = cleanedTags.sorted()
+        let now = Int64(Date().timeIntervalSince1970)
+
+        let batch = try database.write { db -> BatchResult in
+            var existingByDOI: [String: String] = [:]
+            var existingByArxiv: [String: String] = [:]
+            var existingByCiteKey: [String: String] = [:]
+            let existingRows = try Row.fetchAll(
                 db,
                 sql: "SELECT zotero_key, cite_key, doi, arxiv_id FROM items WHERE trashed_at IS NULL"
             )
-            for row in rows {
+            for row in existingRows {
                 let itemKey: String = row["zotero_key"]
                 if let cite: String = row["cite_key"], !cite.isEmpty {
                     existingByCiteKey[cite.lowercased()] = itemKey
@@ -620,69 +655,301 @@ extension LibraryStore {
                     existingByArxiv[arxiv.lowercased()] = itemKey
                 }
             }
+
+            var usedCiteKeys = Set(
+                try String.fetchAll(db, sql: "SELECT cite_key FROM items WHERE cite_key IS NOT NULL")
+            )
+
+            var resolvedCollections: [String] = []
+            var seenCollections = Set<String>()
+            var collectionResolutionError: Error?
+            for spec in collectionKeys {
+                let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                do {
+                    let colKey = try Self.resolveCollectionKey(trimmed, db: db)
+                    if seenCollections.insert(colKey).inserted {
+                        resolvedCollections.append(colKey)
+                    }
+                } catch {
+                    collectionResolutionError = error
+                    break
+                }
+            }
+
+            let resolvedCollectionPaths: [String]
+            if resolvedCollections.isEmpty {
+                resolvedCollectionPaths = []
+            } else {
+                let collections = try Self.fetchCollections(db)
+                let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
+                resolvedCollectionPaths = resolvedCollections
+                    .map { Self.sanitizedPath(of: $0, in: byKey) }
+                    .sorted()
+            }
+
+            var ensuredTagsInTable = false
+            func ensureTagsExist() throws {
+                guard !ensuredTagsInTable, !cleanedTags.isEmpty else { return }
+                for tag in cleanedTags {
+                    try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag])
+                }
+                ensuredTagsInTable = true
+            }
+
+            let insertItemStatement = try db.makeStatement(
+                sql: """
+                INSERT INTO items (
+                    zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url,
+                    abstract, cite_key, folder_rel_path, extra, raw_zotero_json, version, sync_state,
+                    last_synced_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'dirty', NULL, ?, ?)
+                """
+            )
+            let insertCollectionItemStatement = try db.makeStatement(
+                sql: "INSERT OR IGNORE INTO collection_items (collection_key, item_key) VALUES (?, ?)"
+            )
+            let insertItemTagStatement = try db.makeStatement(
+                sql: "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, 0)"
+            )
+
+            var importedCount = 0
+            var duplicateCount = 0
+            var itemKeys: [String] = []
+            var errors = parseErrors
+            var newlyCreatedKeys = Set<String>()
+            var duplicateKeysToOrganize: [String] = []
+            var seenDuplicateKeys = Set<String>()
+            var dirtySearchKeys = Set<String>()
+            var sidecarWrites: [SidecarWrite] = []
+
+            for entry in parsed {
+                let duplicateKey: String? =
+                    entry.doi.flatMap { existingByDOI[$0.lowercased()] }
+                    ?? entry.arxivID.flatMap { existingByArxiv[$0.lowercased()] }
+                    ?? (!entry.citeKey.isEmpty ? existingByCiteKey[entry.citeKey.lowercased()] : nil)
+
+                if let existingKey = duplicateKey {
+                    duplicateCount += 1
+                    itemKeys.append(existingKey)
+                    if !newlyCreatedKeys.contains(existingKey), seenDuplicateKeys.insert(existingKey).inserted {
+                        duplicateKeysToOrganize.append(existingKey)
+                    }
+                    continue
+                }
+
+                let entryLabel = entry.citeKey.isEmpty ? entry.title : entry.citeKey
+                if let collectionResolutionError {
+                    errors.append("\(entryLabel): \(collectionResolutionError)")
+                    continue
+                }
+
+                do {
+                    let prepared = try CRUDHelpers.prepareCreateItem(CreateItemInput(
+                        itemType: entry.itemType,
+                        title: entry.title,
+                        authors: entry.authors,
+                        year: entry.year,
+                        dateRaw: entry.year.map(String.init),
+                        venue: entry.venue,
+                        publisher: entry.publisher,
+                        pages: entry.pages,
+                        volume: entry.volume,
+                        issue: entry.number,
+                        place: nil,
+                        doi: entry.doi,
+                        arxivID: entry.arxivID,
+                        url: entry.url,
+                        abstract: entry.abstract,
+                        collectionKeys: collectionKeys,
+                        tags: tags
+                    ))
+
+                    try ensureTagsExist()
+                    let itemKey = try CRUDHelpers.allocateUniqueKey(db)
+                    let preferredCite = CiteKey.preferred(
+                        extra: nil,
+                        citationKeyField: nil,
+                        authorLastName: prepared.firstAuthor,
+                        year: prepared.year,
+                        title: prepared.title
+                    )
+                    let citeKey = allocateUniqueCiteKey(preferred: preferredCite, used: &usedCiteKeys)
+                    let folderRelPath = VaultPath.libraryFolderRelativePath(
+                        year: prepared.year,
+                        firstAuthorLastName: prepared.firstAuthor,
+                        title: prepared.title,
+                        zoteroKey: itemKey
+                    )
+
+                    let zoteroObject = prepared.zoteroObject(itemKey: itemKey, resolvedCollections: resolvedCollections)
+                    let resolvedExtra = CRUDHelpers.trimmedNonEmpty(zoteroObject["extra"] as? String)
+                    let resolvedVenue = ZoteroVenue.extract(from: zoteroObject)
+                    let rawZoteroJSON = try StableJSON.string(from: zoteroObject, pretty: false)
+                    let metaData = try StableJSON.data(
+                        from: [
+                            "attachments": [[String: Any]](),
+                            "cite_key": citeKey,
+                            "collections": resolvedCollectionPaths,
+                            "tags": sortedTags,
+                            "zotero": zoteroObject,
+                        ],
+                        pretty: true
+                    )
+
+                    try insertItemStatement.execute(
+                        arguments: [
+                            itemKey,
+                            prepared.itemType,
+                            prepared.title,
+                            prepared.creatorsJSON,
+                            prepared.year,
+                            prepared.effectiveDateRaw,
+                            resolvedVenue,
+                            prepared.doi,
+                            prepared.arxivID,
+                            prepared.url,
+                            prepared.abstract,
+                            citeKey,
+                            folderRelPath,
+                            resolvedExtra,
+                            rawZoteroJSON,
+                            now,
+                            now,
+                        ]
+                    )
+
+                    for collectionKey in resolvedCollections {
+                        try insertCollectionItemStatement.execute(arguments: [collectionKey, itemKey])
+                    }
+                    for tag in prepared.cleanedTags {
+                        try insertItemTagStatement.execute(arguments: [itemKey, tag])
+                    }
+
+                    try Self.markDirty(
+                        db,
+                        entityType: OutboxEntityType.item.rawValue,
+                        entityKey: itemKey,
+                        table: "items",
+                        payload: rawZoteroJSON,
+                        now: now
+                    )
+
+                    importedCount += 1
+                    itemKeys.append(itemKey)
+                    newlyCreatedKeys.insert(itemKey)
+                    dirtySearchKeys.insert(itemKey)
+                    sidecarWrites.append(SidecarWrite(folderRelPath: folderRelPath, metaData: metaData, isNewItem: true))
+
+                    if let doi = entry.doi { existingByDOI[doi.lowercased()] = itemKey }
+                    if let arxiv = entry.arxivID { existingByArxiv[arxiv.lowercased()] = itemKey }
+                    if !entry.citeKey.isEmpty { existingByCiteKey[entry.citeKey.lowercased()] = itemKey }
+                } catch {
+                    errors.append("\(entryLabel): \(error)")
+                }
+            }
+
+            var modifiedDuplicateCount = 0
+            if !duplicateKeysToOrganize.isEmpty,
+               collectionResolutionError == nil,
+               (!resolvedCollections.isEmpty || !cleanedTags.isEmpty) {
+                try ensureTagsExist()
+
+                var folderByDuplicateKey: [String: String] = [:]
+                try CRUDHelpers.forEachChunk(duplicateKeysToOrganize, size: Self.sqliteInChunkSize) { chunk in
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                    let rows = try Row.fetchAll(
+                        db,
+                        sql: "SELECT zotero_key, folder_rel_path FROM items WHERE zotero_key IN (\(placeholders))",
+                        arguments: StatementArguments(chunk)
+                    )
+                    for row in rows {
+                        let key: String = row["zotero_key"]
+                        let folder: String = row["folder_rel_path"]
+                        folderByDuplicateKey[key] = folder
+                    }
+                }
+
+                for dupKey in duplicateKeysToOrganize {
+                    guard let folderRelPath = folderByDuplicateKey[dupKey] else { continue }
+                    var changed = false
+                    for colKey in resolvedCollections {
+                        try insertCollectionItemStatement.execute(arguments: [colKey, dupKey])
+                        if db.changesCount > 0 { changed = true }
+                    }
+                    for tag in cleanedTags {
+                        try insertItemTagStatement.execute(arguments: [dupKey, tag])
+                        if db.changesCount > 0 { changed = true }
+                    }
+                    if changed {
+                        try Self.syncItemSnapshot(db, itemKey: dupKey)
+                        dirtySearchKeys.insert(dupKey)
+                        let payload = try String.fetchOne(
+                            db,
+                            sql: "SELECT raw_zotero_json FROM items WHERE zotero_key = ?",
+                            arguments: [dupKey]
+                        ) ?? "{}"
+                        try Self.markDirty(
+                            db,
+                            entityType: OutboxEntityType.item.rawValue,
+                            entityKey: dupKey,
+                            table: "items",
+                            payload: payload,
+                            now: now
+                        )
+                        let meta = try Self.metaObject(db, itemKey: dupKey)
+                        let metaData = try StableJSON.data(from: meta, pretty: true)
+                        sidecarWrites.append(SidecarWrite(folderRelPath: folderRelPath, metaData: metaData, isNewItem: false))
+                        modifiedDuplicateCount += 1
+                    }
+                }
+            }
+
+            if !dirtySearchKeys.isEmpty {
+                try Self.refreshSearchIndices(db, itemKeys: dirtySearchKeys)
+            }
+
+            return BatchResult(
+                importedCount: importedCount,
+                duplicateCount: duplicateCount,
+                itemKeys: itemKeys,
+                errors: errors,
+                sidecarWrites: sidecarWrites,
+                didMutate: importedCount > 0 || modifiedDuplicateCount > 0
+            )
         }
 
-        var importedCount = 0
-        var duplicateCount = 0
-        var itemKeys: [String] = []
-        var errors: [String] = []
+        let layout = VaultLayout(root: vaultRoot)
+        let fm = FileManager.default
+        let emptyNotesData = Data(NoteText.notesFile(notes: []).utf8)
+        let emptyAnnotationsData = Data("[]\n".utf8)
 
-        for entry in parsed {
-            let duplicateKey: String? =
-                entry.doi.flatMap { existingByDOI[$0.lowercased()] }
-                ?? entry.arxivID.flatMap { existingByArxiv[$0.lowercased()] }
-                ?? (!entry.citeKey.isEmpty ? existingByCiteKey[entry.citeKey.lowercased()] : nil)
-
-            if let existingKey = duplicateKey {
-                duplicateCount += 1
-                itemKeys.append(existingKey)
-                if !collectionKeys.isEmpty || !tags.isEmpty {
-                    try? batchOrganize(
-                        itemKeys: [existingKey],
-                        addCollections: collectionKeys,
-                        removeCollections: [],
-                        addTags: tags,
-                        removeTags: []
-                    )
+        for write in batch.sidecarWrites {
+            if write.isNewItem {
+                let folderURL = try layout.url(relativePath: write.folderRelPath)
+                try fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                try write.metaData.write(to: folderURL.appendingPathComponent("meta.json"), options: .atomic)
+                try emptyNotesData.write(to: folderURL.appendingPathComponent("notes.md"), options: .atomic)
+                let annotationsURL = folderURL.appendingPathComponent("annotations.json")
+                if !fm.fileExists(atPath: annotationsURL.storagePath) {
+                    try emptyAnnotationsData.write(to: annotationsURL, options: .atomic)
                 }
-                continue
+            } else if let folderURL = try? layout.url(relativePath: write.folderRelPath),
+                      fm.fileExists(atPath: folderURL.storagePath) {
+                try? write.metaData.write(to: folderURL.appendingPathComponent("meta.json"), options: .atomic)
             }
+        }
 
-            do {
-                let createdKey = try createItem(CreateItemInput(
-                    itemType: entry.itemType,
-                    title: entry.title,
-                    authors: entry.authors,
-                    year: entry.year,
-                    dateRaw: entry.year.map(String.init),
-                    venue: entry.venue,
-                    publisher: entry.publisher,
-                    pages: entry.pages,
-                    volume: entry.volume,
-                    issue: entry.number,
-                    place: nil,
-                    doi: entry.doi,
-                    arxivID: entry.arxivID,
-                    url: entry.url,
-                    abstract: entry.abstract,
-                    collectionKeys: collectionKeys,
-                    tags: tags
-                ))
-                importedCount += 1
-                itemKeys.append(createdKey)
-                if let doi = entry.doi { existingByDOI[doi.lowercased()] = createdKey }
-                if let arxiv = entry.arxivID { existingByArxiv[arxiv.lowercased()] = createdKey }
-                if !entry.citeKey.isEmpty { existingByCiteKey[entry.citeKey.lowercased()] = createdKey }
-            } catch {
-                errors.append("\(entry.citeKey.isEmpty ? entry.title : entry.citeKey): \(error)")
-            }
+        if batch.didMutate {
+            try reproject()
+            VaultChangeNotifier.shared.vaultDidChange()
         }
 
         return BibTeXImportSummary(
-            importedCount: importedCount,
-            duplicateCount: duplicateCount,
-            itemKeys: itemKeys,
-            errors: errors
+            importedCount: batch.importedCount,
+            duplicateCount: batch.duplicateCount,
+            itemKeys: batch.itemKeys,
+            errors: batch.errors
         )
     }
 }

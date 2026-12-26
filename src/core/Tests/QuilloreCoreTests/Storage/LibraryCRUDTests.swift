@@ -596,6 +596,196 @@ struct LibraryCRUDTests {
         }
         #expect(attachments == 1)
     }
+
+    @Test func purgeItemsAndPurgeExpiredTrashBatchWritesReprojectAndChildDeletes() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-purge-batch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("vault", isDirectory: true)
+        let scratch = base.appendingPathComponent("scratch", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try EmptyLibrary.create(at: root)
+
+        let recorder = CRUDSQLRecorder()
+        let store = try LibraryStore(vaultRoot: root, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+
+        let col = try store.createCollection(name: "BulkPurge", parentKey: nil)
+        let pdfSource = scratch.appendingPathComponent("sample.pdf")
+        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: pdfSource)
+
+        var localKeys: [String] = []
+        var syncedKeys: [String] = []
+        var folders: [String] = []
+        let annStore = AnnotationStore(library: store)
+
+        for idx in 1...10 {
+            let key = try store.createItem(CreateItemInput(
+                title: "Purge Target \(idx)",
+                authors: ["Author \(idx)"],
+                year: 2025,
+                collectionKeys: [col.key],
+                tags: ["orphan-tag-\(idx)"]
+            ))
+            let attKey = try store.attachLocalPDF(itemKey: key, sourceURL: pdfSource)
+            _ = try store.saveNote(itemKey: key, noteKey: nil, markdown: "Note for \(idx)")
+            _ = try annStore.create(
+                attachmentKey: attKey,
+                type: "highlight",
+                color: "#ffd400",
+                pageIndex: 0,
+                rects: [[10, 10, 100, 100]],
+                text: "Quote \(idx)",
+                comment: "Comment \(idx)",
+                pageLabel: "1",
+                pageHeight: 792
+            )
+            try store.database.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachment_index (attachment_key, content_sha256, embedder_id, indexed_at)
+                    VALUES (?, 'sha', 'hash', 100)
+                    """,
+                    arguments: [attKey]
+                )
+            }
+            let folderRelPath = try #require(try store.database.read { db in
+                try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [key])
+            })
+            folders.append(folderRelPath)
+
+            if idx <= 5 {
+                localKeys.append(key)
+            } else {
+                syncedKeys.append(key)
+            }
+        }
+
+        try store.database.write { db in
+            for key in syncedKeys {
+                try db.execute(
+                    sql: "UPDATE items SET version = 7, sync_state = 'synced' WHERE zotero_key = ?",
+                    arguments: [key]
+                )
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'item' AND entity_key = ?",
+                    arguments: [key]
+                )
+            }
+        }
+
+        recorder.reset()
+        let writeGenBeforePurge = store.database.writeGeneration
+        try store.purgeItems(keys: localKeys + syncedKeys)
+
+        #expect(store.database.writeGeneration == writeGenBeforePurge + 1)
+        let purgeStatements = recorder.snapshot()
+        let beginWrites = purgeStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }
+        let reprojects = purgeStatements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
+        }
+        let orphanTagCleanups = purgeStatements.filter {
+            $0.localizedCaseInsensitiveContains("DELETE FROM tags WHERE NOT EXISTS")
+        }
+        let batchedAttachmentIndexDeletes = purgeStatements.filter {
+            $0.localizedCaseInsensitiveContains("DELETE FROM attachment_index WHERE attachment_key IN (")
+        }
+        let batchedAttachmentOutboxDeletes = purgeStatements.filter {
+            $0.localizedCaseInsensitiveContains("DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key IN (")
+        }
+        #expect(beginWrites.count == 1)
+        #expect(reprojects.count == 1)
+        #expect(orphanTagCleanups.count == 1)
+        #expect(batchedAttachmentIndexDeletes.count == 1)
+        #expect(batchedAttachmentOutboxDeletes.count == 1)
+
+        // All items, dependent tables, tags, and vault folders removed
+        let counts = try store.database.read { db -> (items: Int, attachments: Int, attIndex: Int, notes: Int, annotations: Int, fts: Int, tags: Int) in
+            (
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM attachments") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM attachment_index") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM notes") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM annotations") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items") ?? -1,
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tags") ?? -1
+            )
+        }
+        #expect(counts.items == 0)
+        #expect(counts.attachments == 0)
+        #expect(counts.attIndex == 0)
+        #expect(counts.notes == 0)
+        #expect(counts.annotations == 0)
+        #expect(counts.fts == 0)
+        #expect(counts.tags == 0)
+
+        for folderRelPath in folders {
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(folderRelPath).path))
+        }
+
+        // Synced items have delete tombstones; local-only items have no outbox rows
+        let outboxRows = try store.database.read { db in
+            try Row.fetchAll(db, sql: "SELECT entity_type, entity_key, operation FROM sync_outbox")
+        }
+        #expect(outboxRows.count == syncedKeys.count)
+        let deletedOutboxKeys = Set(outboxRows.map { $0["entity_key"] as String })
+        #expect(deletedOutboxKeys == Set(syncedKeys))
+        for row in outboxRows {
+            #expect((row["entity_type"] as String) == "item")
+            #expect((row["operation"] as String) == "delete")
+        }
+
+        // Verify purgeExpiredTrash delegates to purgeItems in a single write transaction
+        var expiredKeys: [String] = []
+        for idx in 1...6 {
+            let key = try store.createItem(CreateItemInput(title: "Expired Trash \(idx)", year: 2024))
+            expiredKeys.append(key)
+        }
+        try store.trashItems(keys: expiredKeys)
+        try store.database.write { db in
+            for key in expiredKeys {
+                try db.execute(sql: "UPDATE items SET trashed_at = 100 WHERE zotero_key = ?", arguments: [key])
+            }
+        }
+
+        recorder.reset()
+        let writeGenBeforeExpired = store.database.writeGeneration
+        let purgedCount = try store.purgeExpiredTrash(
+            olderThanDays: 30,
+            now: Date(timeIntervalSince1970: 100 + 31 * 86_400)
+        )
+        #expect(purgedCount == expiredKeys.count)
+        #expect(store.database.writeGeneration == writeGenBeforeExpired + 1)
+        let expiredStatements = recorder.snapshot()
+        #expect(expiredStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }.count == 1)
+        #expect(expiredStatements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
+        }.count == 1)
+    }
+}
+
+private final class CRUDSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.lock()
+        statements.append(sql)
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        statements.removeAll()
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return statements
+    }
 }
 
 private struct OutboxCheckRow {

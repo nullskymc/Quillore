@@ -153,36 +153,7 @@ extension LibraryStore {
     /// Creates a new item in SQLite and the vault, updates FTS and collection symlinks, and queues a Zotero upsert.
     public func createItem(_ input: CreateItemInput) throws -> String {
         try guardProductionVault()
-        let title = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else {
-            throw LibraryError.invalidArgument("文献标题不能为空")
-        }
-        let rawType = input.itemType.trimmingCharacters(in: .whitespacesAndNewlines)
-        let itemType = rawType.isEmpty ? "journalArticle" : rawType
-
-        let creators = CRUDHelpers.parseAuthors(input.authors)
-        let creatorsJSON = try LibraryCreator.jsonText(creators)
-        let firstAuthor = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
-
-        let dateRawInput = CRUDHelpers.trimmedNonEmpty(input.dateRaw)
-        let explicitYear = input.year.flatMap { $0 > 0 ? $0 : nil }
-        let year = explicitYear ?? PublicationYear.parse(dateRawInput)
-        let effectiveDateRaw = dateRawInput ?? year.map(String.init)
-
-        let venue = CRUDHelpers.trimmedNonEmpty(input.venue)
-        let publisher = CRUDHelpers.trimmedNonEmpty(input.publisher)
-        let pages = CRUDHelpers.trimmedNonEmpty(input.pages)
-        let volume = CRUDHelpers.trimmedNonEmpty(input.volume)
-        let issue = CRUDHelpers.trimmedNonEmpty(input.issue)
-        let place = CRUDHelpers.trimmedNonEmpty(input.place)
-        let doi = CRUDHelpers.trimmedNonEmpty(input.doi)
-            .map(IngestText.trimDOI)
-            .flatMap(IngestIdentity.doi)
-        let url = CRUDHelpers.trimmedNonEmpty(input.url)
-        let arxivID = IngestIdentity.arxiv(CRUDHelpers.trimmedNonEmpty(input.arxivID))
-            ?? ArxivIdentifier.parse(url: url, doi: doi, extra: nil, archiveID: nil)
-        let abstract = CRUDHelpers.trimmedNonEmpty(input.abstract)
-        let cleanedTags = CRUDHelpers.uniqueTrimmedStrings(input.tags)
+        let prepared = try CRUDHelpers.prepareCreateItem(input)
         let now = Int64(Date().timeIntervalSince1970)
 
         let created = try database.write { db -> (key: String, folderRelPath: String) in
@@ -202,51 +173,19 @@ extension LibraryStore {
             let preferredCite = CiteKey.preferred(
                 extra: nil,
                 citationKeyField: nil,
-                authorLastName: firstAuthor,
-                year: year,
-                title: title
+                authorLastName: prepared.firstAuthor,
+                year: prepared.year,
+                title: prepared.title
             )
             let citeKey = try uniqueCiteKey(db, preferred: preferredCite, owner: itemKey)
             let folderRelPath = VaultPath.libraryFolderRelativePath(
-                year: year,
-                firstAuthorLastName: firstAuthor,
-                title: title,
+                year: prepared.year,
+                firstAuthorLastName: prepared.firstAuthor,
+                title: prepared.title,
                 zoteroKey: itemKey
             )
 
-            var zoteroObject: [String: Any] = [
-                "collections": resolvedCollections,
-                "creators": creators.map(CRUDHelpers.zoteroCreatorDictionary),
-                "itemType": itemType,
-                "key": itemKey,
-                "relations": [String: String](),
-                "tags": cleanedTags.map { ["tag": $0, "type": 0] as [String: Any] },
-                "title": title,
-                "version": 0,
-            ]
-            if let effectiveDateRaw { zoteroObject["date"] = effectiveDateRaw }
-            if let doi { zoteroObject["DOI"] = doi }
-            if let url { zoteroObject["url"] = url }
-            if let abstract { zoteroObject["abstractNote"] = abstract }
-            if let publisher { zoteroObject["publisher"] = publisher }
-            if let pages { zoteroObject["pages"] = pages }
-            if let volume { zoteroObject["volume"] = volume }
-            if let issue { zoteroObject["issue"] = issue }
-            if let place { zoteroObject["place"] = place }
-            if let venue {
-                let venueKey = ZoteroItemSchema.venueFieldKey(for: itemType)
-                if venueKey != "publisher" || zoteroObject["publisher"] == nil {
-                    zoteroObject[venueKey] = venue
-                }
-            }
-            if let arxivID, ZoteroItemSchema.allows(field: "archiveID", itemType: itemType) {
-                zoteroObject["archiveID"] = "arXiv:\(arxivID)"
-            }
-            zoteroObject = ZoteroItemSchema.sanitizeItemObject(
-                zoteroObject,
-                itemType: itemType
-            )
-
+            let zoteroObject = prepared.zoteroObject(itemKey: itemKey, resolvedCollections: resolvedCollections)
             let resolvedExtra = CRUDHelpers.trimmedNonEmpty(zoteroObject["extra"] as? String)
             let resolvedVenue = ZoteroVenue.extract(from: zoteroObject)
             let rawZoteroJSON = try StableJSON.string(from: zoteroObject, pretty: false)
@@ -261,16 +200,16 @@ extension LibraryStore {
                 """,
                 arguments: [
                     itemKey,
-                    itemType,
-                    title,
-                    creatorsJSON,
-                    year,
-                    effectiveDateRaw,
+                    prepared.itemType,
+                    prepared.title,
+                    prepared.creatorsJSON,
+                    prepared.year,
+                    prepared.effectiveDateRaw,
                     resolvedVenue,
-                    doi,
-                    arxivID,
-                    url,
-                    abstract,
+                    prepared.doi,
+                    prepared.arxivID,
+                    prepared.url,
+                    prepared.abstract,
                     citeKey,
                     folderRelPath,
                     resolvedExtra,
@@ -286,7 +225,7 @@ extension LibraryStore {
                     arguments: [collectionKey, itemKey]
                 )
             }
-            for tag in cleanedTags {
+            for tag in prepared.cleanedTags {
                 try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag])
                 try db.execute(
                     sql: "INSERT INTO item_tags (item_key, tag_name, tag_type) VALUES (?, ?, 0)",
@@ -786,11 +725,189 @@ extension LibraryStore {
         }
     }
 
-    /// Permanently deletes multiple items from SQLite, moves their folders to `.quillore/trash`, and queues delete tombstones.
+    /// Permanently deletes multiple items from SQLite in a single transaction, moves their folders to `.quillore/trash`, and queues delete tombstones.
     public func purgeItems(keys: [String]) throws {
-        for key in CRUDHelpers.uniqueTrimmedStrings(keys) {
-            try purgeItem(key: key)
+        try guardProductionVault()
+        let cleanedKeys = CRUDHelpers.uniqueTrimmedStrings(keys)
+        guard !cleanedKeys.isEmpty else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+
+        struct PurgeTarget: Sendable {
+            let itemKey: String
+            let itemType: String
+            let version: Int
+            let folderRelPath: String
         }
+
+        let folderRelPaths = try database.write { db -> [String] in
+            var exactByKey: [String: PurgeTarget] = [:]
+            try CRUDHelpers.forEachChunk(cleanedKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT zotero_key, item_type, version, folder_rel_path
+                    FROM items
+                    WHERE zotero_key IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(chunk)
+                )
+                for row in rows {
+                    let itemKey: String = row["zotero_key"]
+                    exactByKey[itemKey] = PurgeTarget(
+                        itemKey: itemKey,
+                        itemType: row["item_type"],
+                        version: row["version"],
+                        folderRelPath: row["folder_rel_path"]
+                    )
+                }
+            }
+
+            var targets: [PurgeTarget] = []
+            targets.reserveCapacity(cleanedKeys.count)
+            var seenResolved = Set<String>()
+            for rawKey in cleanedKeys {
+                let target: PurgeTarget
+                if let exact = exactByKey[rawKey] {
+                    target = exact
+                } else {
+                    guard let itemKey = try Self.resolveItemKey(rawKey, db: db),
+                          let row = try Row.fetchOne(
+                            db,
+                            sql: "SELECT item_type, version, folder_rel_path FROM items WHERE zotero_key = ?",
+                            arguments: [itemKey]
+                          ) else {
+                        throw LibraryError.itemNotFound(rawKey)
+                    }
+                    target = PurgeTarget(
+                        itemKey: itemKey,
+                        itemType: row["item_type"],
+                        version: row["version"],
+                        folderRelPath: row["folder_rel_path"]
+                    )
+                }
+                if seenResolved.insert(target.itemKey).inserted {
+                    targets.append(target)
+                }
+            }
+
+            guard !targets.isEmpty else { return [] }
+            let resolvedItemKeys = targets.map(\.itemKey)
+
+            var attachmentKeys: [String] = []
+            var noteKeys: [String] = []
+            var annotationKeys: [String] = []
+            try CRUDHelpers.forEachChunk(resolvedItemKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let args = StatementArguments(chunk)
+                attachmentKeys.append(contentsOf: try String.fetchAll(
+                    db,
+                    sql: "SELECT zotero_key FROM attachments WHERE parent_item_key IN (\(placeholders))",
+                    arguments: args
+                ))
+                noteKeys.append(contentsOf: try String.fetchAll(
+                    db,
+                    sql: "SELECT zotero_key FROM notes WHERE parent_item_key IN (\(placeholders))",
+                    arguments: args
+                ))
+                annotationKeys.append(contentsOf: try String.fetchAll(
+                    db,
+                    sql: "SELECT zotero_key FROM annotations WHERE parent_item_key IN (\(placeholders))",
+                    arguments: args
+                ))
+            }
+
+            // Clean dependent rows explicitly alongside cascade constraints.
+            try CRUDHelpers.forEachChunk(resolvedItemKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let args = StatementArguments(chunk)
+                try db.execute(sql: "DELETE FROM fts_items WHERE item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM chunks WHERE item_key IN (\(placeholders))", arguments: args)
+            }
+            try CRUDHelpers.forEachChunk(attachmentKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                try db.execute(
+                    sql: "DELETE FROM attachment_index WHERE attachment_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+            }
+            try CRUDHelpers.forEachChunk(resolvedItemKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let args = StatementArguments(chunk)
+                try db.execute(sql: "DELETE FROM annotations WHERE parent_item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM notes WHERE parent_item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM attachments WHERE parent_item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM collection_items WHERE item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM item_tags WHERE item_key IN (\(placeholders))", arguments: args)
+                try db.execute(sql: "DELETE FROM items WHERE zotero_key IN (\(placeholders))", arguments: args)
+            }
+
+            try db.execute(
+                sql: """
+                DELETE FROM tags WHERE NOT EXISTS (
+                    SELECT 1 FROM item_tags WHERE tag_name = tags.name
+                )
+                """
+            )
+
+            // Remove any pending outbox rows for the items and their children in chunked batches.
+            try CRUDHelpers.forEachChunk(resolvedItemKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'item' AND entity_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+            }
+            try CRUDHelpers.forEachChunk(attachmentKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+            }
+            try CRUDHelpers.forEachChunk(noteKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'note' AND entity_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+            }
+            try CRUDHelpers.forEachChunk(annotationKeys, size: Self.sqliteInChunkSize) { chunk in
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                try db.execute(
+                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'annotation' AND entity_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+            }
+
+            let tombstoneStatement = try db.makeStatement(
+                sql: """
+                INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
+                VALUES ('item', ?, 'delete', ?, ?, ?)
+                """
+            )
+            for target in targets where target.version > 0 {
+                let payload = try StableJSON.string(
+                    from: [
+                        "itemType": target.itemType,
+                        "key": target.itemKey,
+                        "version": target.version,
+                    ],
+                    pretty: false
+                )
+                try tombstoneStatement.execute(
+                    arguments: [target.itemKey, WriteToken.make(), payload, now]
+                )
+            }
+
+            return targets.map(\.folderRelPath)
+        }
+
+        for folderRelPath in folderRelPaths {
+            try CRUDHelpers.trashItemFolderIfInsideLibrary(vaultRoot: vaultRoot, folderRelPath: folderRelPath)
+        }
+        try reproject()
+        VaultChangeNotifier.shared.vaultDidChange()
     }
 
     /// Purges items that have remained in soft-delete trash for more than `olderThanDays`.
@@ -805,8 +922,8 @@ extension LibraryStore {
                 arguments: [cutoff]
             )
         }
-        for key in expiredKeys {
-            try purgeItem(key: key)
+        if !expiredKeys.isEmpty {
+            try purgeItems(keys: expiredKeys)
         }
         return expiredKeys.count
     }
@@ -1058,107 +1175,11 @@ extension LibraryStore {
     /// Permanently deletes an item and all its child records, trashes its vault folder, reprojects collections, and updates sync_outbox.
     public func purgeItem(key: String) throws {
         try guardProductionVault()
-        let now = Int64(Date().timeIntervalSince1970)
-
-        let deleted = try database.write { db -> (itemKey: String, folderRelPath: String) in
-            guard let itemKey = try Self.resolveItemKey(key, db: db) else {
-                throw LibraryError.itemNotFound(key)
-            }
-            guard let row = try Row.fetchOne(
-                db,
-                sql: "SELECT item_type, version, folder_rel_path FROM items WHERE zotero_key = ?",
-                arguments: [itemKey]
-            ) else {
-                throw LibraryError.itemNotFound(key)
-            }
-            let itemType: String = row["item_type"]
-            let version: Int = row["version"]
-            let folderRelPath: String = row["folder_rel_path"]
-
-            let attachmentKeys = try String.fetchAll(
-                db,
-                sql: "SELECT zotero_key FROM attachments WHERE parent_item_key = ?",
-                arguments: [itemKey]
-            )
-            let noteKeys = try String.fetchAll(
-                db,
-                sql: "SELECT zotero_key FROM notes WHERE parent_item_key = ?",
-                arguments: [itemKey]
-            )
-            let annotationKeys = try String.fetchAll(
-                db,
-                sql: "SELECT zotero_key FROM annotations WHERE parent_item_key = ?",
-                arguments: [itemKey]
-            )
-
-            // Clean dependent rows explicitly alongside cascade constraints.
-            try db.execute(sql: "DELETE FROM fts_items WHERE item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM chunks WHERE item_key = ?", arguments: [itemKey])
-            for attachmentKey in attachmentKeys {
-                try db.execute(sql: "DELETE FROM attachment_index WHERE attachment_key = ?", arguments: [attachmentKey])
-            }
-            try db.execute(sql: "DELETE FROM annotations WHERE parent_item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM notes WHERE parent_item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM attachments WHERE parent_item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM collection_items WHERE item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM item_tags WHERE item_key = ?", arguments: [itemKey])
-            try db.execute(sql: "DELETE FROM items WHERE zotero_key = ?", arguments: [itemKey])
-            try db.execute(
-                sql: """
-                DELETE FROM tags WHERE NOT EXISTS (
-                    SELECT 1 FROM item_tags WHERE tag_name = tags.name
-                )
-                """
-            )
-
-            // Remove any pending outbox rows for the item and its children.
-            try db.execute(
-                sql: "DELETE FROM sync_outbox WHERE entity_type = 'item' AND entity_key = ?",
-                arguments: [itemKey]
-            )
-            for attachmentKey in attachmentKeys {
-                try db.execute(
-                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key = ?",
-                    arguments: [attachmentKey]
-                )
-            }
-            for noteKey in noteKeys {
-                try db.execute(
-                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'note' AND entity_key = ?",
-                    arguments: [noteKey]
-                )
-            }
-            for annotationKey in annotationKeys {
-                try db.execute(
-                    sql: "DELETE FROM sync_outbox WHERE entity_type = 'annotation' AND entity_key = ?",
-                    arguments: [annotationKey]
-                )
-            }
-
-            if version > 0 {
-                let payload = try StableJSON.string(
-                    from: [
-                        "itemType": itemType,
-                        "key": itemKey,
-                        "version": version,
-                    ],
-                    pretty: false
-                )
-                try db.execute(
-                    sql: """
-                    INSERT INTO sync_outbox (entity_type, entity_key, operation, write_token, payload_json, created_at)
-                    VALUES ('item', ?, 'delete', ?, ?, ?)
-                    """,
-                    arguments: [itemKey, WriteToken.make(), payload, now]
-                )
-            }
-
-            return (itemKey, folderRelPath)
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LibraryError.itemNotFound(key)
         }
-
-        try CRUDHelpers.trashItemFolderIfInsideLibrary(vaultRoot: vaultRoot, folderRelPath: deleted.folderRelPath)
-        try reproject()
-        VaultChangeNotifier.shared.vaultDidChange()
+        try purgeItems(keys: [trimmed])
     }
 
     /// Maximum size accepted for imported local file attachments (200 MB).
@@ -1901,7 +1922,7 @@ extension LibraryStore {
         )
     }
 
-    private func guardProductionVault() throws {
+    func guardProductionVault() throws {
         if VaultGuard.isProductionVault(url: vaultRoot) {
             throw SyncCommandError.refusedProductionVault(VaultGuard.productionVaultPath)
         }
@@ -1909,8 +1930,125 @@ extension LibraryStore {
     }
 }
 
-private enum CRUDHelpers {
+struct PreparedCreateItem: Sendable {
+    let itemType: String
+    let title: String
+    let creators: [LibraryCreator]
+    let creatorsJSON: String
+    let firstAuthor: String?
+    let year: Int?
+    let effectiveDateRaw: String?
+    let venue: String?
+    let publisher: String?
+    let pages: String?
+    let volume: String?
+    let issue: String?
+    let place: String?
+    let doi: String?
+    let arxivID: String?
+    let url: String?
+    let abstract: String?
+    let cleanedTags: [String]
+
+    func zoteroObject(itemKey: String, resolvedCollections: [String]) -> [String: Any] {
+        var object: [String: Any] = [
+            "collections": resolvedCollections,
+            "creators": creators.map(CRUDHelpers.zoteroCreatorDictionary),
+            "itemType": itemType,
+            "key": itemKey,
+            "relations": [String: String](),
+            "tags": cleanedTags.map { ["tag": $0, "type": 0] as [String: Any] },
+            "title": title,
+            "version": 0,
+        ]
+        if let effectiveDateRaw { object["date"] = effectiveDateRaw }
+        if let doi { object["DOI"] = doi }
+        if let url { object["url"] = url }
+        if let abstract { object["abstractNote"] = abstract }
+        if let publisher { object["publisher"] = publisher }
+        if let pages { object["pages"] = pages }
+        if let volume { object["volume"] = volume }
+        if let issue { object["issue"] = issue }
+        if let place { object["place"] = place }
+        if let venue {
+            let venueKey = ZoteroItemSchema.venueFieldKey(for: itemType)
+            if venueKey != "publisher" || object["publisher"] == nil {
+                object[venueKey] = venue
+            }
+        }
+        if let arxivID, ZoteroItemSchema.allows(field: "archiveID", itemType: itemType) {
+            object["archiveID"] = "arXiv:\(arxivID)"
+        }
+        return ZoteroItemSchema.sanitizeItemObject(object, itemType: itemType)
+    }
+}
+
+enum CRUDHelpers {
     static let primaryVenueKeys = ["publicationTitle", "proceedingsTitle", "repository"]
+
+    static func forEachChunk<T>(_ elements: [T], size: Int, _ body: ([T]) throws -> Void) rethrows {
+        guard !elements.isEmpty, size > 0 else { return }
+        var offset = 0
+        while offset < elements.count {
+            let end = min(offset + size, elements.count)
+            try body(Array(elements[offset..<end]))
+            offset = end
+        }
+    }
+
+    static func prepareCreateItem(_ input: CreateItemInput) throws -> PreparedCreateItem {
+        let title = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            throw LibraryError.invalidArgument("文献标题不能为空")
+        }
+        let rawType = input.itemType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemType = rawType.isEmpty ? "journalArticle" : rawType
+
+        let creators = parseAuthors(input.authors)
+        let creatorsJSON = try LibraryCreator.jsonText(creators)
+        let firstAuthor = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
+
+        let dateRawInput = trimmedNonEmpty(input.dateRaw)
+        let explicitYear = input.year.flatMap { $0 > 0 ? $0 : nil }
+        let year = explicitYear ?? PublicationYear.parse(dateRawInput)
+        let effectiveDateRaw = dateRawInput ?? year.map(String.init)
+
+        let venue = trimmedNonEmpty(input.venue)
+        let publisher = trimmedNonEmpty(input.publisher)
+        let pages = trimmedNonEmpty(input.pages)
+        let volume = trimmedNonEmpty(input.volume)
+        let issue = trimmedNonEmpty(input.issue)
+        let place = trimmedNonEmpty(input.place)
+        let doi = trimmedNonEmpty(input.doi)
+            .map(IngestText.trimDOI)
+            .flatMap(IngestIdentity.doi)
+        let url = trimmedNonEmpty(input.url)
+        let arxivID = IngestIdentity.arxiv(trimmedNonEmpty(input.arxivID))
+            ?? ArxivIdentifier.parse(url: url, doi: doi, extra: nil, archiveID: nil)
+        let abstract = trimmedNonEmpty(input.abstract)
+        let cleanedTags = uniqueTrimmedStrings(input.tags)
+
+        return PreparedCreateItem(
+            itemType: itemType,
+            title: title,
+            creators: creators,
+            creatorsJSON: creatorsJSON,
+            firstAuthor: firstAuthor,
+            year: year,
+            effectiveDateRaw: effectiveDateRaw,
+            venue: venue,
+            publisher: publisher,
+            pages: pages,
+            volume: volume,
+            issue: issue,
+            place: place,
+            doi: doi,
+            arxivID: arxivID,
+            url: url,
+            abstract: abstract,
+            cleanedTags: cleanedTags
+        )
+    }
 
     static func trimmedNonEmpty(_ text: String?) -> String? {
         guard let text else { return nil }
