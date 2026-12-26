@@ -6,7 +6,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import {
   buildCollectionMenuItems,
-  getContextMenuTriggerState,
+  useContextMenuTriggerState,
   handleContextMenuKeyDown,
   openContextMenu,
   openContextMenuForElement,
@@ -41,15 +41,14 @@ import { bibtex, citeKey, escapeRegExp, primaryPdf } from "../library"
 import { figureUrl } from "../lib/assetUrl"
 import { registerDeskScrollHandler } from "../lib/desk-navigation"
 import { getItemDerivations, type ItemDerivationLocale } from "../lib/item-derivations"
+import { useVirtualLayout } from "../lib/useVirtualLayout"
 import {
-  buildOffsets,
   computeGridColumns,
   computeRenderedIndices,
   computeScrollTargetForIndex,
   computeVirtualWindow,
   flattenGridEntries,
   flattenListEntries,
-  updateOffsetsFrom,
   type VirtualGridEntry,
   type VirtualListEntry,
 } from "../lib/virtual-list"
@@ -414,7 +413,7 @@ const PaperRow = memo(function PaperRow({
   const moreCol = isTrashed ? actionCol + 1 : starCol + 1
   const hasMetadata = showReadingProgress || Boolean(badge)
   const menuId = toContextMenuId("paper-menu", item.key)
-  const menuTrigger = getContextMenuTriggerState(menuId)
+  const menuTrigger = useContextMenuTriggerState(menuId)
 
   const rowRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -744,22 +743,20 @@ export function PaperRowList({
     [groups, collapsed, showGroupHeaders],
   )
 
-  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
-  const [layoutVersion, setLayoutVersion] = useState(0)
+  const getListMeasureKey = useCallback(
+    (entry: VirtualListEntry<LibraryItem>) => listEntryMeasureKey(entry, hitByKey),
+    [hitByKey],
+  )
+  const getListEstimatedHeight = useCallback(
+    (entry: VirtualListEntry<LibraryItem>) => estimateListEntryHeight(entry, hitByKey),
+    [hitByKey],
+  )
+  const { layout, layoutRef, layoutVersion, onMeasure } = useVirtualLayout({
+    entries,
+    measureKey: getListMeasureKey,
+    estimateHeight: getListEstimatedHeight,
+  })
 
-  const layout = useMemo(() => {
-    const sizes = new Float64Array(entries.length)
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i]!
-      const measured = measuredHeightsRef.current.get(listEntryMeasureKey(entry, hitByKey))
-      sizes[i] = measured ?? estimateListEntryHeight(entry, hitByKey)
-    }
-    const offsets = buildOffsets(sizes)
-    return { sizes, offsets }
-  }, [entries, hitByKey, layoutVersion])
-
-  const layoutRef = useRef(layout)
-  layoutRef.current = layout
   const entriesRef = useRef(entries)
   entriesRef.current = entries
   const hitByKeyRef = useRef(hitByKey)
@@ -810,7 +807,7 @@ export function PaperRowList({
     const top = el ? el.scrollTop : scrollTopRef.current
     const height = el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current
     syncWindow(top, height)
-  }, [entries.length, layout, scrollRef, syncWindow])
+  }, [entries.length, layout, layoutVersion, scrollRef, syncWindow])
 
   // Observe scroll and viewport height on .desk-body.
   useEffect(() => {
@@ -836,92 +833,6 @@ export function PaperRowList({
       ro?.disconnect()
     }
   }, [scrollRef, syncWindow])
-
-  // Dynamic row/header height measurement with a shared ResizeObserver.
-  const elToIndexRef = useRef<Map<HTMLElement, number>>(new Map())
-  const indexToElRef = useRef<Map<number, HTMLElement>>(new Map())
-  const measureRoRef = useRef<ResizeObserver | null>(null)
-
-  const applyMeasuredHeight = useCallback((index: number, height: number) => {
-    if (!Number.isFinite(height) || height <= 0) return
-    const entry = entriesRef.current[index]
-    if (!entry) return
-    const key = listEntryMeasureKey(entry, hitByKeyRef.current)
-    const prev = layoutRef.current.sizes[index] ?? 0
-    if (Math.abs(prev - height) < 0.5) return
-    measuredHeightsRef.current.set(key, height)
-    layoutRef.current.sizes[index] = height
-    updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, index)
-    setLayoutVersion((v) => v + 1)
-  }, [])
-
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return
-    const ro = new ResizeObserver((roEntries) => {
-      let minChanged = -1
-      for (const roEntry of roEntries) {
-        const el = roEntry.target as HTMLElement
-        const idx = elToIndexRef.current.get(el)
-        if (idx === undefined) continue
-        const entry = entriesRef.current[idx]
-        if (!entry) continue
-        const measured =
-          roEntry.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height
-        if (!Number.isFinite(measured) || measured <= 0) continue
-        const prev = layoutRef.current.sizes[idx] ?? 0
-        if (Math.abs(prev - measured) < 0.5) continue
-        measuredHeightsRef.current.set(listEntryMeasureKey(entry, hitByKeyRef.current), measured)
-        layoutRef.current.sizes[idx] = measured
-        if (minChanged < 0 || idx < minChanged) minChanged = idx
-      }
-      if (minChanged >= 0) {
-        updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, minChanged)
-        setLayoutVersion((v) => v + 1)
-      }
-    })
-    measureRoRef.current = ro
-    for (const el of elToIndexRef.current.keys()) {
-      ro.observe(el)
-    }
-    return () => {
-      ro.disconnect()
-      measureRoRef.current = null
-    }
-  }, [])
-
-  const onMeasure = useCallback(
-    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
-      if (el === null) {
-        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
-        if (!targetEl) return
-        if (indexToElRef.current.get(entryIndex) === targetEl) {
-          indexToElRef.current.delete(entryIndex)
-        }
-        if (elToIndexRef.current.get(targetEl) === entryIndex) {
-          elToIndexRef.current.delete(targetEl)
-          measureRoRef.current?.unobserve(targetEl)
-        }
-        return
-      }
-      const prevIdxForEl = elToIndexRef.current.get(el)
-      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
-        indexToElRef.current.delete(prevIdxForEl)
-      }
-      const prevElForIdx = indexToElRef.current.get(entryIndex)
-      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
-        measureRoRef.current?.unobserve(prevElForIdx)
-        elToIndexRef.current.delete(prevElForIdx)
-      }
-      indexToElRef.current.set(entryIndex, el)
-      elToIndexRef.current.set(el, entryIndex)
-      measureRoRef.current?.observe(el)
-      const rectHeight = el.getBoundingClientRect().height
-      if (rectHeight > 0) {
-        applyMeasuredHeight(entryIndex, rectHeight)
-      }
-    },
-    [applyMeasuredHeight],
-  )
 
   const groupsRef = useRef(groups)
   groupsRef.current = groups
@@ -1183,7 +1094,7 @@ const MinimalCard = memo(function MinimalCard({
   const headingId = cardHeadingId(item.key)
   const cellTabIndex = isActiveCell ? 0 : -1
   const menuId = toContextMenuId("paper-card-menu", item.key)
-  const menuTrigger = getContextMenuTriggerState(menuId)
+  const menuTrigger = useContextMenuTriggerState(menuId)
 
   return (
     <article
@@ -1576,28 +1487,22 @@ export function MinimalPaperGrid({
     [groups, collapsed, showGroupHeaders, columns],
   )
 
-  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
-  const [layoutVersion, setLayoutVersion] = useState(0)
+  const getGridMeasureKey = useCallback(
+    (entry: VirtualGridEntry<LibraryItem>) => gridEntryMeasureKey(entry, columns, hitByKey),
+    [columns, hitByKey],
+  )
+  const getGridEstimatedHeight = useCallback(
+    (entry: VirtualGridEntry<LibraryItem>) => estimateGridEntryHeight(entry, hitByKey),
+    [hitByKey],
+  )
+  const { layout, layoutRef, layoutVersion, onMeasure } = useVirtualLayout({
+    entries,
+    measureKey: getGridMeasureKey,
+    estimateHeight: getGridEstimatedHeight,
+  })
 
-  const layout = useMemo(() => {
-    const sizes = new Float64Array(entries.length)
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i]!
-      const measured = measuredHeightsRef.current.get(gridEntryMeasureKey(entry, columns, hitByKey))
-      sizes[i] = measured ?? estimateGridEntryHeight(entry, hitByKey)
-    }
-    const offsets = buildOffsets(sizes)
-    return { sizes, offsets }
-  }, [entries, columns, hitByKey, layoutVersion])
-
-  const layoutRef = useRef(layout)
-  layoutRef.current = layout
   const entriesRef = useRef(entries)
   entriesRef.current = entries
-  const columnsRef = useRef(columns)
-  columnsRef.current = columns
-  const hitByKeyRef = useRef(hitByKey)
-  hitByKeyRef.current = hitByKey
 
   const viewportHeightRef = useRef<number>(
     scrollRef?.current?.clientHeight && scrollRef.current.clientHeight > 0
@@ -1643,7 +1548,7 @@ export function MinimalPaperGrid({
     const top = el ? el.scrollTop : scrollTopRef.current
     const height = el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current
     syncWindow(top, height)
-  }, [entries.length, layout, scrollRef, syncWindow])
+  }, [entries.length, layout, layoutVersion, scrollRef, syncWindow])
 
   useEffect(() => {
     const el = scrollRef?.current
@@ -1668,95 +1573,6 @@ export function MinimalPaperGrid({
       ro?.disconnect()
     }
   }, [scrollRef, syncWindow])
-
-  // Dynamic row/header height measurement with a shared ResizeObserver.
-  const elToIndexRef = useRef<Map<HTMLElement, number>>(new Map())
-  const indexToElRef = useRef<Map<number, HTMLElement>>(new Map())
-  const measureRoRef = useRef<ResizeObserver | null>(null)
-
-  const applyMeasuredHeight = useCallback((index: number, height: number) => {
-    if (!Number.isFinite(height) || height <= 0) return
-    const entry = entriesRef.current[index]
-    if (!entry) return
-    const key = gridEntryMeasureKey(entry, columnsRef.current, hitByKeyRef.current)
-    const prev = layoutRef.current.sizes[index] ?? 0
-    if (Math.abs(prev - height) < 0.5) return
-    measuredHeightsRef.current.set(key, height)
-    layoutRef.current.sizes[index] = height
-    updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, index)
-    setLayoutVersion((v) => v + 1)
-  }, [])
-
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return
-    const ro = new ResizeObserver((roEntries) => {
-      let minChanged = -1
-      for (const roEntry of roEntries) {
-        const el = roEntry.target as HTMLElement
-        const idx = elToIndexRef.current.get(el)
-        if (idx === undefined) continue
-        const entry = entriesRef.current[idx]
-        if (!entry) continue
-        const measured =
-          roEntry.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height
-        if (!Number.isFinite(measured) || measured <= 0) continue
-        const prev = layoutRef.current.sizes[idx] ?? 0
-        if (Math.abs(prev - measured) < 0.5) continue
-        measuredHeightsRef.current.set(
-          gridEntryMeasureKey(entry, columnsRef.current, hitByKeyRef.current),
-          measured,
-        )
-        layoutRef.current.sizes[idx] = measured
-        if (minChanged < 0 || idx < minChanged) minChanged = idx
-      }
-      if (minChanged >= 0) {
-        updateOffsetsFrom(layoutRef.current.offsets, layoutRef.current.sizes, minChanged)
-        setLayoutVersion((v) => v + 1)
-      }
-    })
-    measureRoRef.current = ro
-    for (const el of elToIndexRef.current.keys()) {
-      ro.observe(el)
-    }
-    return () => {
-      ro.disconnect()
-      measureRoRef.current = null
-    }
-  }, [])
-
-  const onMeasure = useCallback(
-    (entryIndex: number, el: HTMLElement | null, detachingEl?: HTMLElement | null) => {
-      if (el === null) {
-        const targetEl = detachingEl ?? indexToElRef.current.get(entryIndex)
-        if (!targetEl) return
-        if (indexToElRef.current.get(entryIndex) === targetEl) {
-          indexToElRef.current.delete(entryIndex)
-        }
-        if (elToIndexRef.current.get(targetEl) === entryIndex) {
-          elToIndexRef.current.delete(targetEl)
-          measureRoRef.current?.unobserve(targetEl)
-        }
-        return
-      }
-      const prevIdxForEl = elToIndexRef.current.get(el)
-      if (prevIdxForEl !== undefined && prevIdxForEl !== entryIndex && indexToElRef.current.get(prevIdxForEl) === el) {
-        indexToElRef.current.delete(prevIdxForEl)
-      }
-      const prevElForIdx = indexToElRef.current.get(entryIndex)
-      if (prevElForIdx && prevElForIdx !== el && elToIndexRef.current.get(prevElForIdx) === entryIndex) {
-        measureRoRef.current?.unobserve(prevElForIdx)
-        elToIndexRef.current.delete(prevElForIdx)
-      }
-      indexToElRef.current.set(entryIndex, el)
-      elToIndexRef.current.set(el, entryIndex)
-      measureRoRef.current?.observe(el)
-      const rectHeight = el.getBoundingClientRect().height
-      if (rectHeight > 0) {
-        applyMeasuredHeight(entryIndex, rectHeight)
-      }
-    },
-    [applyMeasuredHeight],
-  )
 
   const groupsRef = useRef(groups)
   groupsRef.current = groups

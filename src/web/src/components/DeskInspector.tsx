@@ -21,7 +21,7 @@ import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { CopyableHeading } from "./a11y/CopyableHeading"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { compactNoteLabel } from "./note-label"
-import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import { ChevronIcon, CloseIcon, CopyIcon, ExternalIcon, PanelRightIcon, RefreshIcon, RestoreIcon, StarIcon } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
@@ -58,6 +58,7 @@ export function DeskInspector({
   style?: Record<string, string>
   isDrawer?: boolean
 }): JSX.Element | null {
+  const citeMenu = useContextMenuTriggerState(item ? INSPECTOR_CITE_MENU_ID : null)
   if (!item) return null
 
   const activeTab = deskInspectorTab.value
@@ -91,8 +92,6 @@ export function DeskInspector({
   const sourceText = [item.venue || abbreviateVenue(item), item.year > 0 ? String(item.year) : ""]
     .filter(Boolean)
     .join(" · ")
-
-  const citeMenu = getContextMenuTriggerState(INSPECTOR_CITE_MENU_ID)
 
   function openCiteMenu(event: MouseEvent): void {
     if (!item) return
