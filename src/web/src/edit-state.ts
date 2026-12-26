@@ -501,6 +501,11 @@ export function canDropOnCollection(key: string): boolean {
   return !isVirtualCollection(key) && collectionsSignal.value.some((collection) => collection.key === key)
 }
 
+export function canMoveToCollection(collectionKey: string, move: boolean): boolean {
+  const source = selectedCollectionKey.value
+  return move && canDropOnCollection(source) && canDropOnCollection(collectionKey) && source !== collectionKey
+}
+
 export function dragCarriesItem(transfer: DataTransfer | null): boolean {
   if (!transfer) return false
   const types = Array.from(transfer.types)
@@ -680,7 +685,7 @@ export function dropItemsOnCollection(itemKeys: string[], collectionKey: string,
   if (validItems.length === 0) return
 
   const source = selectedCollectionKey.value
-  const canMove = move && canDropOnCollection(source) && source !== collectionKey
+  const canMove = canMoveToCollection(collectionKey, move)
   const name = collectionsSignal.value.find((collection) => collection.key === collectionKey)?.name ?? t("collectionFallback")
 
   if (validItems.length === 1) {
@@ -894,7 +899,11 @@ export async function updateItemState(
 }
 
 export async function trashItems(itemKeys: string[]): Promise<void> {
-  const keys = [...new Set(itemKeys.filter(Boolean))]
+  const itemByKey = new Map(itemsSignal.value.map((item) => [item.key, item]))
+  const keys = [...new Set(itemKeys.filter(Boolean))].filter((key) => {
+    const item = itemByKey.get(key)
+    return item === undefined || item.trashedAt == null
+  })
   if (keys.length === 0) return
   const now = Date.now()
   await runOptimisticMutation<{ delta?: unknown }>({

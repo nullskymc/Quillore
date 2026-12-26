@@ -30,6 +30,10 @@ export type NoteSessionTarget = {
   logicalId: string
 }
 
+function formatSessionKey(target: Pick<NoteSessionTarget, "itemKey" | "logicalId">): string {
+  return `${target.itemKey}:${target.logicalId}`
+}
+
 export function resolveFocusedNote(notes: Note[], key: string | null | undefined): Note | null {
   if (!key) return null
   return notes.find((note) => note.key === key) ?? null
@@ -201,6 +205,13 @@ export function useNoteSession({
     noteKey: activeNote?.key ?? null,
     logicalId: activeNote?.key ?? createDraftTargetId(),
   })
+  const [sessionKey, setSessionKey] = useState<string>(() => formatSessionKey(activeTargetRef.current))
+
+  function setActiveTarget(next: NoteSessionTarget): void {
+    activeTargetRef.current = next
+    const nextSessionKey = formatSessionKey(next)
+    setSessionKey((prev) => (prev === nextSessionKey ? prev : nextSessionKey))
+  }
 
   function isTargetActive(targetItemKey: string, logicalId: string): boolean {
     return (
@@ -240,11 +251,11 @@ export function useNoteSession({
             return
           }
           if (outcome.savedKey) {
-            activeTargetRef.current = {
+            setActiveTarget({
               itemKey: targetItemKey,
               noteKey: outcome.savedKey,
               logicalId,
-            }
+            })
             setCreatingNew(false)
             setActiveNoteKey(outcome.savedKey)
           }
@@ -287,7 +298,7 @@ export function useNoteSession({
     onSelectNoteUi?.()
     setCreatingNew(false)
     setActiveNoteKey(note.key)
-    activeTargetRef.current = { itemKey: item.key, noteKey: note.key, logicalId: note.key }
+    setActiveTarget({ itemKey: item.key, noteKey: note.key, logicalId: note.key })
     if (typeof note.markdown === "string") {
       lastCommittedRef.current = note.markdown
       draftRef.current = note.markdown
@@ -314,7 +325,7 @@ export function useNoteSession({
     onStartNewNoteUi?.()
     setCreatingNew(true)
     setActiveNoteKey(null)
-    activeTargetRef.current = { itemKey: item.key, noteKey: null, logicalId: createDraftTargetId() }
+    setActiveTarget({ itemKey: item.key, noteKey: null, logicalId: createDraftTargetId() })
     lastCommittedRef.current = ""
     draftRef.current = ""
     setNoteDraft("")
@@ -397,11 +408,11 @@ export function useNoteSession({
     if (isTargetActive(snapTarget.itemKey, snapTarget.logicalId)) {
       setCreatingNew(false)
       setActiveNoteKey(savedNote.key)
-      activeTargetRef.current = {
+      setActiveTarget({
         itemKey: snapTarget.itemKey,
         noteKey: savedNote.key,
         logicalId: snapTarget.logicalId,
-      }
+      })
       lastCommittedRef.current = outcome.markdown
       if (!queue.hasPending(snapTarget.itemKey, snapTarget.logicalId) && draftRef.current === outcome.markdown) {
         setAutoSaveState("saved")
@@ -441,11 +452,11 @@ export function useNoteSession({
     const next = remaining[0] ?? null
     setCreatingNew(false)
     setActiveNoteKey(next?.key ?? null)
-    activeTargetRef.current = {
+    setActiveTarget({
       itemKey: deletedItemKey,
       noteKey: next?.key ?? null,
       logicalId: next?.key ?? createDraftTargetId(),
-    }
+    })
     if (next && typeof next.markdown === "string") {
       lastCommittedRef.current = next.markdown
       draftRef.current = next.markdown
@@ -472,11 +483,11 @@ export function useNoteSession({
     onPaperResetUi?.()
     setCreatingNew(false)
     setActiveNoteKey(nextNote?.key ?? null)
-    activeTargetRef.current = {
+    setActiveTarget({
       itemKey: item.key,
       noteKey: nextNote?.key ?? null,
       logicalId: nextNote?.key ?? createDraftTargetId(),
-    }
+    })
     const initialBody = nextNote?.markdown ?? ""
     lastCommittedRef.current = initialBody
     draftRef.current = initialBody
@@ -520,7 +531,7 @@ export function useNoteSession({
     const hasLoadedMarkdown = typeof activeNote?.markdown === "string"
     if (!hasLoadedMarkdown && bridgeAvailable()) {
       const seq = (noteLoadSeqRef.current += 1)
-      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey, logicalId: resolvedKey }
+      setActiveTarget({ itemKey: item.key, noteKey: resolvedKey, logicalId: resolvedKey })
       lastCommittedRef.current = ""
       draftRef.current = ""
       setNoteDraft("")
@@ -557,14 +568,14 @@ export function useNoteSession({
     setLoadStateSync("ready")
     if (activeTargetRef.current.itemKey === item.key && activeTargetRef.current.noteKey !== resolvedKey) {
       if (queue.resolveNoteKey(item.key, activeTargetRef.current.logicalId) === resolvedKey) {
-        activeTargetRef.current = {
+        setActiveTarget({
           itemKey: item.key,
           noteKey: resolvedKey,
           logicalId: activeTargetRef.current.logicalId,
-        }
+        })
         return
       }
-      activeTargetRef.current = { itemKey: item.key, noteKey: resolvedKey, logicalId: resolvedKey }
+      setActiveTarget({ itemKey: item.key, noteKey: resolvedKey, logicalId: resolvedKey })
       lastCommittedRef.current = incoming
       draftRef.current = incoming
       setNoteDraft(incoming)
@@ -590,6 +601,7 @@ export function useNoteSession({
   }, [])
 
   return {
+    sessionKey,
     activeNoteKey,
     creatingNew,
     setCreatingNew,

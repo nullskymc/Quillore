@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import {
   canDropOnCollection,
+  canMoveToCollection,
   collectionDrop,
   deleteCollection,
   deleteTagGlobal,
@@ -51,11 +52,11 @@ import {
 import type { Collection, GoogleDriveStatus, SyncStatus } from "../types"
 import { isIdentifierTag } from "../venue-tags"
 import {
-  getContextMenuTriggerState,
   handleContextMenuKeyDown,
   openContextMenu,
   openContextMenuForElement,
   toContextMenuId,
+  useContextMenuTriggerState,
   type ContextMenuItem,
 } from "./ContextMenu"
 import {
@@ -217,16 +218,6 @@ export function SyncStatusBlock({
     if (polite.length > 0) announcePolite(polite.join(" · "))
     if (assertive.length > 0) announceAssertive(assertive.join(" · "))
   }, [status.state, status.message, status.conflicts])
-  const dot =
-    status.state === "syncing"
-      ? "sync-dot syncing"
-      : status.conflicts > 0
-        ? "sync-dot conflict"
-        : status.state === "error" || phase === "error"
-          ? "sync-dot bad"
-          : status.state === "idle"
-            ? "sync-dot live"
-            : "sync-dot"
   const title =
     phase === "ready"
       ? vaultName.value || t("libraryDefaultName")
@@ -258,7 +249,20 @@ export function SyncStatusBlock({
             : syncedLabel(status.lastSyncedAt)
   return (
     <>
-      <span className={dot} aria-hidden="true" />
+      <span
+        className={
+          status.state === "syncing"
+            ? "sync-dot syncing"
+            : status.conflicts > 0
+              ? "sync-dot conflict"
+              : status.state === "error" || phase === "error"
+                ? "sync-dot bad"
+                : status.state === "idle"
+                  ? "sync-dot live"
+                  : "sync-dot"
+        }
+        aria-hidden="true"
+      />
       <span className="sync-copy">
         <span className="sync-title">{title}</span>
         <span className="sync-sub" title={librarySub}>{librarySub}</span>
@@ -355,7 +359,7 @@ function NavRow({
   }, [])
   const hasMenu = Boolean(collection) || id === "all"
   const menuId = toContextMenuId("collection-menu", id)
-  const menuTrigger = hasMenu ? getContextMenuTriggerState(menuId) : null
+  const menuTrigger = useContextMenuTriggerState(hasMenu ? menuId : null)
 
   const buildNavMenuItems = (): ContextMenuItem[] => {
     if (collection) {
@@ -403,7 +407,7 @@ function NavRow({
       onDragOver={(event) => {
         if (!canDropOnCollection(id) || !dragCarriesItem(event.dataTransfer)) return
         event.preventDefault()
-        const move = event.altKey
+        const move = canMoveToCollection(id, event.altKey)
         if (event.dataTransfer) event.dataTransfer.dropEffect = move ? "move" : "copy"
         const current = collectionDrop.value
         if (!current || current.key !== id || current.move !== move) collectionDrop.value = { key: id, move }
@@ -462,7 +466,7 @@ function NavRow({
           <span className="nav-count">{collectionCount(id)}</span>
         )}
       </button>
-      {hasMenu && menuTrigger ? (
+      {hasMenu ? (
         <MenuTriggerIconButton
           size="1"
           variant="ghost"
@@ -509,6 +513,58 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
 }
 
 const TAG_POPOVER_IGNORE_SELECTORS = [".ctx-menu"] as const
+
+function SidebarTagFilterItem({ tag, count, active }: { tag: string; count: number; active: boolean }) {
+  const tagMenuId = toContextMenuId("tag-menu", tag)
+  const tagMenuTrigger = useContextMenuTriggerState(tagMenuId)
+  const buildTagMenuItems = (): ContextMenuItem[] => [
+    { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
+    { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
+    { type: "separator" },
+    { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
+  ]
+  return (
+    <span
+      className="tag-filter-item"
+      onContextMenu={(event) => {
+        openContextMenu(event, buildTagMenuItems(), { triggerId: tagMenuId, menuId: tagMenuId })
+      }}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, buildTagMenuItems, { triggerId: tagMenuId, menuId: tagMenuId })
+      }}
+    >
+      <button
+        type="button"
+        className={active ? "tag-filter active" : "tag-filter"}
+        style={{ "--tag-hue": tagHue(tag) }}
+        aria-pressed={active}
+        title={`${tag} (${formatItemCount(count)})`}
+        onClick={() => toggleTagFilter(tag)}
+      >
+        <span className="tag-filter-name">{tag}</span>
+        <span className="tag-filter-count">{count}</span>
+      </button>
+      <MenuTriggerIconButton
+        size="1"
+        variant="ghost"
+        color="gray"
+        className="tag-filter-more"
+        label={t("tagActionsAria", tag)}
+        expanded={tagMenuTrigger.expanded}
+        controls={tagMenuTrigger.controls}
+        onClick={(event) => {
+          event.stopPropagation()
+          openContextMenuForElement(event.currentTarget as HTMLElement, buildTagMenuItems(), {
+            triggerId: tagMenuId,
+            menuId: tagMenuId,
+          })
+        }}
+      >
+        <MoreHorizontalIcon size={11} />
+      </MenuTriggerIconButton>
+    </span>
+  )
+}
 
 function SidebarTagPanel() {
   const [open, setOpen] = useState(false)
@@ -620,59 +676,9 @@ function SidebarTagPanel() {
           {filtered.length === 0 ? (
             <p className="tag-empty">{combined.length === 0 ? t("noTagsInCollection") : t("noMatchingTags")}</p>
           ) : (
-            filtered.map(({ tag, count }) => {
-              const active = activeTags.includes(tag)
-              const tagMenuId = toContextMenuId("tag-menu", tag)
-              const tagMenuTrigger = getContextMenuTriggerState(tagMenuId)
-              const buildTagMenuItems = (): ContextMenuItem[] => [
-                { type: "item", label: t("renameTagAction"), onSelect: () => openTagModal("rename", tag) },
-                { type: "item", label: t("mergeTagAction"), onSelect: () => openTagModal("merge", tag) },
-                { type: "separator" },
-                { type: "item", label: t("deleteTagAction"), danger: true, onSelect: () => void deleteTagGlobal(tag) },
-              ]
-              return (
-                <span
-                  key={tag}
-                  className="tag-filter-item"
-                  onContextMenu={(event) => {
-                    openContextMenu(event, buildTagMenuItems(), { triggerId: tagMenuId, menuId: tagMenuId })
-                  }}
-                  onKeyDown={(event) => {
-                    handleContextMenuKeyDown(event, buildTagMenuItems, { triggerId: tagMenuId, menuId: tagMenuId })
-                  }}
-                >
-                  <button
-                    type="button"
-                    className={active ? "tag-filter active" : "tag-filter"}
-                    style={{ "--tag-hue": tagHue(tag) }}
-                    aria-pressed={active}
-                    title={`${tag} (${formatItemCount(count)})`}
-                    onClick={() => toggleTagFilter(tag)}
-                  >
-                    <span className="tag-filter-name">{tag}</span>
-                    <span className="tag-filter-count">{count}</span>
-                  </button>
-                  <MenuTriggerIconButton
-                    size="1"
-                    variant="ghost"
-                    color="gray"
-                    className="tag-filter-more"
-                    label={t("tagActionsAria", tag)}
-                    expanded={tagMenuTrigger.expanded}
-                    controls={tagMenuTrigger.controls}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      openContextMenuForElement(event.currentTarget as HTMLElement, buildTagMenuItems(), {
-                        triggerId: tagMenuId,
-                        menuId: tagMenuId,
-                      })
-                    }}
-                  >
-                    <MoreHorizontalIcon size={11} />
-                  </MenuTriggerIconButton>
-                </span>
-              )
-            })
+            filtered.map(({ tag, count }) => (
+              <SidebarTagFilterItem key={tag} tag={tag} count={count} active={activeTags.includes(tag)} />
+            ))
           )}
         </div>
         {!needle && hiddenIdCount > 0 ? (

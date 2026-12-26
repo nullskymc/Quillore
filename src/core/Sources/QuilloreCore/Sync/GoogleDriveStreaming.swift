@@ -117,11 +117,24 @@ struct GoogleDriveFileDigest: Equatable, Sendable {
         if let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(fileSize) != count {
             throw BlobStoreError.io("Read \(count) of \(fileSize) bytes from \(url.lastPathComponent)")
         }
+        ContentHash.notifyFileHash(url: url, bytes: count)
         return GoogleDriveFileDigest(
             sha256: GoogleDriveHex.encode(sha.finalize()),
             md5: GoogleDriveHex.encode(md5.finalize()),
             byteCount: count
         )
+    }
+
+    static func computeMD5(file url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var md5 = Insecure.MD5()
+        while true {
+            let chunk = try handle.read(upToCount: 1024 * 1024)
+            guard let chunk, !chunk.isEmpty else { break }
+            md5.update(data: chunk)
+        }
+        return GoogleDriveHex.encode(md5.finalize())
     }
 
     static func readChunk(file url: URL, offset: Int64, length: Int) throws -> Data {
@@ -170,5 +183,36 @@ final class GoogleDriveIncrementalDigest: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (GoogleDriveHex.encode(sha.finalize()), GoogleDriveHex.encode(md5.finalize()), count)
+    }
+}
+
+/// Incrementally computes MD5 across uploaded byte ranges without a separate upfront disk pass.
+/// Handles overlapping retries by only hashing bytes beyond `nextOffset`.
+final class GoogleDriveUploadMD5Tracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var md5 = Insecure.MD5()
+    private var nextOffset: Int64 = 0
+
+    func observe(offset: Int64, data: Data) {
+        if data.isEmpty { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard offset <= nextOffset else { return }
+        let end = offset + Int64(data.count)
+        guard end > nextOffset else { return }
+        let skip = Int(nextOffset - offset)
+        if skip == 0 {
+            md5.update(data: data)
+        } else {
+            md5.update(data: data.dropFirst(skip))
+        }
+        nextOffset = end
+    }
+
+    func finishIfComplete(totalBytes: Int64) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard nextOffset == totalBytes else { return nil }
+        return GoogleDriveHex.encode(md5.finalize())
     }
 }

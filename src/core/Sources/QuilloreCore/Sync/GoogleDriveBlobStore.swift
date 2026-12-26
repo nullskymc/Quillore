@@ -128,12 +128,47 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         sha256: String,
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?
     ) async throws -> BlobDescriptor {
+        try await put(
+            localURL: localURL,
+            objectKey: objectKey,
+            contentType: contentType,
+            sha256: sha256,
+            expectedSizeBytes: nil,
+            onProgress: onProgress
+        )
+    }
+
+    public func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        expectedSizeBytes: Int64?,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
         try BlobObjectKey.validate(objectKey)
-        let digest = try GoogleDriveFileDigest.compute(file: localURL)
-        guard digest.sha256.caseInsensitiveCompare(sha256) == .orderedSame else {
-            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256.lowercased(), actual: digest.sha256)
+        let trimmedSHA = sha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSHA: String
+        let totalBytes: Int64
+        let precomputedMD5: String?
+        let preMtime: Date?
+        if trimmedSHA.isEmpty {
+            let computed = try GoogleDriveFileDigest.compute(file: localURL)
+            resolvedSHA = computed.sha256
+            totalBytes = computed.byteCount
+            precomputedMD5 = computed.md5
+            preMtime = try fileStat(localURL).modifiedAt
+        } else {
+            let stat = try fileStat(localURL)
+            resolvedSHA = trimmedSHA.lowercased()
+            totalBytes = stat.size
+            precomputedMD5 = nil
+            preMtime = stat.modifiedAt
         }
-        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: digest.byteCount))
+        if let expectedSizeBytes, totalBytes != expectedSizeBytes {
+            throw BlobStoreError.io("File size mismatch for \(objectKey): expected \(expectedSizeBytes), got \(totalBytes)")
+        }
+        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: totalBytes))
         let engine = GoogleDriveResumableUpload(
             chunkSize: transfer.chunkSize,
             maxAttempts: transfer.maxResumeAttempts,
@@ -141,25 +176,33 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
             sleeper: sleeper,
             resumeDirectory: transfer.resumeDirectory,
             objectKey: objectKey,
-            totalBytes: digest.byteCount
+            totalBytes: totalBytes
         )
+        let md5Tracker = GoogleDriveUploadMD5Tracker()
         let transmit: @Sendable (HTTPRequest, Int64?, Int) async throws -> HTTPResponse = { [self] request, offset, length in
-            try await self.transmitUpload(request, fileURL: localURL, offset: offset, length: length)
+            try await self.transmitUpload(request, fileURL: localURL, offset: offset, length: length, md5Tracker: md5Tracker)
         }
         let body = try await uploadBody(
             engine: engine,
-            localDigest: digest,
+            sha256: resolvedSHA,
+            totalBytes: totalBytes,
             objectKey: objectKey,
             contentType: contentType,
             onProgress: onProgress,
             transmit: transmit
         )
+        let postStat = try fileStat(localURL)
+        if postStat.size != totalBytes || postStat.modifiedAt != preMtime {
+            throw BlobStoreError.io("Local file modified during upload for \(objectKey): expected \(totalBytes) bytes, got \(postStat.size)")
+        }
         let descriptor = try completeUpload(
             data: body,
+            localURL: localURL,
             objectKey: objectKey,
-            sha256: digest.sha256,
-            md5: digest.md5,
-            totalBytes: digest.byteCount
+            sha256: resolvedSHA,
+            precomputedMD5: precomputedMD5,
+            md5Tracker: md5Tracker,
+            totalBytes: totalBytes
         )
         onProgress?(BlobTransferProgress(bytesCompleted: descriptor.sizeBytes, totalBytes: descriptor.sizeBytes))
         return descriptor
@@ -400,7 +443,8 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
 
     private func uploadBody(
         engine: GoogleDriveResumableUpload,
-        localDigest: GoogleDriveFileDigest,
+        sha256: String,
+        totalBytes: Int64,
         objectKey: String,
         contentType: String,
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?,
@@ -409,8 +453,8 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         if let saved = try GoogleDriveUploadCheckpointStore.load(
             directory: transfer.resumeDirectory,
             objectKey: objectKey,
-            sha256: localDigest.sha256,
-            totalBytes: localDigest.byteCount,
+            sha256: sha256,
+            totalBytes: totalBytes,
             now: clock.now(),
             lifetime: transfer.sessionLifetime
         ), let sessionURL = URL(string: saved.sessionURI) {
@@ -428,8 +472,8 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         let sessionURL = try await openUploadSession(
             objectKey: objectKey,
             contentType: contentType,
-            totalBytes: localDigest.byteCount,
-            sha256: localDigest.sha256
+            totalBytes: totalBytes,
+            sha256: sha256
         )
         return try await engine.transfer(sessionURL: sessionURL, from: 0, onProgress: onProgress, transmit: transmit)
     }
@@ -502,13 +546,20 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         return url
     }
 
-    private func transmitUpload(_ request: HTTPRequest, fileURL: URL, offset: Int64?, length: Int) async throws -> HTTPResponse {
+    private func transmitUpload(
+        _ request: HTTPRequest,
+        fileURL: URL,
+        offset: Int64?,
+        length: Int,
+        md5Tracker: GoogleDriveUploadMD5Tracker
+    ) async throws -> HTTPResponse {
         if let offset, length > 0, let streaming = transport as? GoogleDriveStreamingTransport {
             return try await sendStreamingChunk(streaming, request: request, fileURL: fileURL, offset: UInt64(offset), length: length)
         }
         var request = request
         if let offset, length > 0 {
             let data = try GoogleDriveFileDigest.readChunk(file: fileURL, offset: offset, length: length)
+            md5Tracker.observe(offset: offset, data: data)
             request.body = data
             request.headers["Content-Length"] = String(data.count)
         } else if request.body == nil {
@@ -539,7 +590,15 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         return try await streaming.uploadFileChunk(second, fileURL: fileURL, offset: offset, length: length)
     }
 
-    private func completeUpload(data: Data, objectKey: String, sha256: String, md5: String, totalBytes: Int64) throws -> BlobDescriptor {
+    private func completeUpload(
+        data: Data,
+        localURL: URL,
+        objectKey: String,
+        sha256: String,
+        precomputedMD5: String?,
+        md5Tracker: GoogleDriveUploadMD5Tracker,
+        totalBytes: Int64
+    ) throws -> BlobDescriptor {
         let file = try decodeFile(data)
         guard let sizeText = file.size, let size = Int64(sizeText), size == totalBytes else {
             throw BlobStoreError.io("Drive upload size mismatch for \(objectKey): expected \(totalBytes), got \(file.size ?? "missing")")
@@ -549,11 +608,26 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
             throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256, actual: remoteSHA.lowercased())
         }
         if let remoteMD5 = file.md5Checksum?.trimmingCharacters(in: .whitespacesAndNewlines), !remoteMD5.isEmpty {
-            guard remoteMD5.caseInsensitiveCompare(md5) == .orderedSame else {
-                throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: md5, actual: remoteMD5.lowercased())
+            let expectedMD5: String
+            if let precomputedMD5 {
+                expectedMD5 = precomputedMD5
+            } else if let incrementalMD5 = md5Tracker.finishIfComplete(totalBytes: totalBytes) {
+                expectedMD5 = incrementalMD5
+            } else {
+                expectedMD5 = try GoogleDriveFileDigest.computeMD5(file: localURL)
+            }
+            guard remoteMD5.caseInsensitiveCompare(expectedMD5) == .orderedSame else {
+                throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: expectedMD5, actual: remoteMD5.lowercased())
             }
         }
         return try descriptor(objectKey: objectKey, file: file, fallbackSHA256: sha256, fallbackSize: totalBytes)
+    }
+
+    private func fileStat(_ url: URL) throws -> (size: Int64, modifiedAt: Date?) {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modifiedAt = attrs[.modificationDate] as? Date
+        return (size, modifiedAt)
     }
 
     private func download(

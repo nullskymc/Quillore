@@ -333,7 +333,7 @@ struct AutoExportBibSchedulerTests {
                 key: itemKey,
                 starred: true,
                 readStatus: .set("reading"),
-                coverAnnotationKey: .set("ANN_STATE")
+                coverAnnotationKey: .unchanged
             )
         }
         var savedNoteKey: String?

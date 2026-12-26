@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct S3Configuration: Sendable, Equatable {
@@ -91,18 +92,55 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         sha256: String,
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?
     ) async throws -> BlobDescriptor {
+        try await put(
+            localURL: localURL,
+            objectKey: objectKey,
+            contentType: contentType,
+            sha256: sha256,
+            expectedSizeBytes: nil,
+            onProgress: onProgress
+        )
+    }
+
+    public func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        expectedSizeBytes: Int64?,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
         try BlobObjectKey.validate(objectKey)
-        let data = try Data(contentsOf: localURL)
-        let digest = ContentHash.sha256Hex(data: data)
-        guard digest.caseInsensitiveCompare(sha256) == .orderedSame else {
-            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256.lowercased(), actual: digest)
-        }
-        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: Int64(data.count)))
-        let descriptor: BlobDescriptor
-        if data.count > configuration.multipartThreshold {
-            descriptor = try await putMultipart(data: data, objectKey: objectKey, contentType: contentType, sha256: digest)
+        let trimmedSHA = sha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest: String
+        if trimmedSHA.isEmpty {
+            digest = try ContentHash.sha256Hex(file: localURL)
         } else {
-            descriptor = try await putSingle(data: data, objectKey: objectKey, contentType: contentType, sha256: digest)
+            digest = trimmedSHA.lowercased()
+        }
+        let preStat = try fileStat(localURL)
+        if let expectedSizeBytes, preStat.size != expectedSizeBytes {
+            throw BlobStoreError.io("File size mismatch for \(objectKey): expected \(expectedSizeBytes), got \(preStat.size)")
+        }
+        onProgress?(BlobTransferProgress(bytesCompleted: 0, totalBytes: preStat.size))
+        let descriptor: BlobDescriptor
+        if preStat.size > Int64(configuration.multipartThreshold) {
+            descriptor = try await putMultipart(
+                localURL: localURL,
+                fileSize: preStat.size,
+                objectKey: objectKey,
+                contentType: contentType,
+                sha256: digest
+            )
+        } else {
+            descriptor = try await putSingle(
+                localURL: localURL,
+                fileSize: preStat.size,
+                preMtime: preStat.modifiedAt,
+                objectKey: objectKey,
+                contentType: contentType,
+                sha256: digest
+            )
         }
         onProgress?(BlobTransferProgress(bytesCompleted: descriptor.sizeBytes, totalBytes: descriptor.sizeBytes))
         return descriptor
@@ -185,21 +223,34 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         }
     }
 
-    private func putSingle(data: Data, objectKey: String, contentType: String, sha256: String) async throws -> BlobDescriptor {
+    private func putSingle(
+        localURL: URL,
+        fileSize: Int64,
+        preMtime: Date?,
+        objectKey: String,
+        contentType: String,
+        sha256: String
+    ) async throws -> BlobDescriptor {
         let target = try objectTarget(key: objectKey, query: [])
-        let response = try await signed(
+        let response = try await signedUpload(
             method: "PUT",
             target: target,
             headers: [
                 "content-type": contentType,
                 "x-amz-meta-sha256": sha256,
             ],
-            body: data
+            fileURL: localURL,
+            fileSize: fileSize,
+            payloadHash: sha256
         )
         try accept(response, allowing: [200])
+        let postStat = try fileStat(localURL)
+        if postStat.size != fileSize || postStat.modifiedAt != preMtime {
+            throw BlobStoreError.io("Local file modified during upload for \(objectKey): expected \(fileSize) bytes, got \(postStat.size)")
+        }
         return BlobDescriptor(
             objectKey: objectKey,
-            sizeBytes: Int64(data.count),
+            sizeBytes: fileSize,
             etag: stripQuotes(response.header("ETag")),
             sha256: sha256,
             providerId: nil,
@@ -207,7 +258,13 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         )
     }
 
-    private func putMultipart(data: Data, objectKey: String, contentType: String, sha256: String) async throws -> BlobDescriptor {
+    private func putMultipart(
+        localURL: URL,
+        fileSize: Int64,
+        objectKey: String,
+        contentType: String,
+        sha256: String
+    ) async throws -> BlobDescriptor {
         let partSize = max(1, configuration.multipartThreshold >= 16 * 1024 * 1024 ? 8 * 1024 * 1024 : configuration.multipartThreshold)
         let initiate = try objectTarget(key: objectKey, query: [("uploads", "")])
         let started = try await signed(
@@ -217,26 +274,47 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
                 "content-type": contentType,
                 "x-amz-meta-sha256": sha256,
             ],
-            body: Data()
+            body: Data(),
+            payloadHash: AWSSigV4.emptyPayloadHash
         )
         try accept(started, allowing: [200])
         let uploadID = xmlValue("UploadId", in: String(decoding: started.body, as: UTF8.self)) ?? ""
         guard !uploadID.isEmpty else {
             throw BlobStoreError.unexpectedStatus(backend: backendKind, status: started.statusCode, detail: "missing UploadId")
         }
+        let handle = try FileHandle(forReadingFrom: localURL)
+        defer { try? handle.close() }
+        var fullHasher = SHA256()
         var parts: [(Int, String)] = []
-        var offset = 0
+        var offset: Int64 = 0
         var partNumber = 1
-        while offset < data.count {
-            let end = min(offset + partSize, data.count)
-            let chunk = data.subdata(in: offset..<end)
+        while offset < fileSize {
+            let remaining = fileSize - offset
+            let expectedLength = Int(min(Int64(partSize), remaining))
+            let chunk = try readExact(from: handle, length: expectedLength, offset: offset, fileName: localURL.lastPathComponent)
+            fullHasher.update(data: chunk)
+            let partHash = ContentHash.sha256Hex(data: chunk)
             let part = try objectTarget(key: objectKey, query: [("partNumber", String(partNumber)), ("uploadId", uploadID)])
-            let response = try await signed(method: "PUT", target: part, headers: [:], body: chunk)
+            let response = try await signed(
+                method: "PUT",
+                target: part,
+                headers: [:],
+                body: chunk,
+                payloadHash: partHash
+            )
             try accept(response, allowing: [200])
             let etag = response.header("ETag") ?? ""
             parts.append((partNumber, etag))
-            offset = end
+            offset += Int64(chunk.count)
             partNumber += 1
+        }
+        let trailing = try handle.read(upToCount: 1)
+        if let trailing, !trailing.isEmpty {
+            throw BlobStoreError.io("Local file grew during multipart upload for \(objectKey)")
+        }
+        let actualDigest = fullHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actualDigest.caseInsensitiveCompare(sha256) == .orderedSame else {
+            throw BlobStoreError.checksumMismatch(objectKey: objectKey, expected: sha256.lowercased(), actual: actualDigest)
         }
         let completeBody = completeXML(parts)
         let complete = try objectTarget(key: objectKey, query: [("uploadId", uploadID)])
@@ -249,7 +327,7 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         try accept(finished, allowing: [200])
         return BlobDescriptor(
             objectKey: objectKey,
-            sizeBytes: Int64(data.count),
+            sizeBytes: fileSize,
             etag: stripQuotes(finished.header("ETag") ?? xmlValue("ETag", in: String(decoding: finished.body, as: UTF8.self))),
             sha256: sha256,
             providerId: nil,
@@ -257,8 +335,39 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         )
     }
 
-    private func signed(method: String, target: S3Target, headers: [String: String], body: Data) async throws -> HTTPResponse {
-        let payloadHash = ContentHash.sha256Hex(data: body)
+    private func signed(
+        method: String,
+        target: S3Target,
+        headers: [String: String],
+        body: Data,
+        payloadHash: String? = nil
+    ) async throws -> HTTPResponse {
+        let resolvedHash = payloadHash ?? (body.isEmpty ? AWSSigV4.emptyPayloadHash : ContentHash.sha256Hex(data: body))
+        let requestHeaders = signHeaders(method: method, target: target, headers: headers, payloadHash: resolvedHash)
+        let request = HTTPRequest(method: method, url: target.url, headers: requestHeaders, body: body.isEmpty && method != "PUT" && method != "POST" ? nil : body)
+        return try await client.send(request)
+    }
+
+    private func signedUpload(
+        method: String,
+        target: S3Target,
+        headers: [String: String],
+        fileURL: URL,
+        fileSize: Int64,
+        payloadHash: String
+    ) async throws -> HTTPResponse {
+        var requestHeaders = signHeaders(method: method, target: target, headers: headers, payloadHash: payloadHash)
+        requestHeaders["Content-Length"] = String(fileSize)
+        let request = HTTPRequest(method: method, url: target.url, headers: requestHeaders, body: nil)
+        return try await client.upload(request, fromFile: fileURL)
+    }
+
+    private func signHeaders(
+        method: String,
+        target: S3Target,
+        headers: [String: String],
+        payloadHash: String
+    ) -> [String: String] {
         var signedHeaders = headers
         signedHeaders["host"] = target.host
         signedHeaders["x-amz-content-sha256"] = payloadHash
@@ -277,8 +386,28 @@ public final class S3BlobStore: BlobStore, @unchecked Sendable {
         var requestHeaders = signedHeaders
         requestHeaders["x-amz-date"] = signature.amzDate
         requestHeaders["Authorization"] = signature.authorization
-        let request = HTTPRequest(method: method, url: target.url, headers: requestHeaders, body: body.isEmpty && method != "PUT" && method != "POST" ? nil : body)
-        return try await client.send(request)
+        return requestHeaders
+    }
+
+    private func fileStat(_ url: URL) throws -> (size: Int64, modifiedAt: Date?) {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modifiedAt = attrs[.modificationDate] as? Date
+        return (size, modifiedAt)
+    }
+
+    private func readExact(from handle: FileHandle, length: Int, offset: Int64, fileName: String) throws -> Data {
+        var buffer = Data()
+        buffer.reserveCapacity(length)
+        while buffer.count < length {
+            let slice = try handle.read(upToCount: length - buffer.count)
+            guard let slice, !slice.isEmpty else { break }
+            buffer.append(slice)
+        }
+        guard buffer.count == length else {
+            throw BlobStoreError.io("Short read at byte \(offset) in \(fileName): expected \(length), got \(buffer.count)")
+        }
+        return buffer
     }
 
     private func objectTarget(key: String, query: [(String, String)]) throws -> S3Target {

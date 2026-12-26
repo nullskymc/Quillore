@@ -1,20 +1,52 @@
-import { signal } from "@preact/signals"
+import { batch, signal } from "@preact/signals"
 import { bridgeAvailable } from "./bridge"
-import { collections as sampleCollections, libraryItems as sampleItems } from "./fixtures"
 import { t } from "./i18n"
 import type { Attachment, Collection, LibraryItem, LibrarySnapshot, LinkMode, LocalState, Note, PdfZoomMode, ReadStatus } from "./types"
 
 const liveAtStart = bridgeAvailable() || __QUILLORE_DEV_PDF__
 
 /** The collection tree the sidebar reads. Fixtures in the browser, the vault in the app. */
-export const collectionsSignal = signal<Collection[]>(liveAtStart ? [] : sampleCollections)
+export const collectionsSignal = signal<Collection[]>([])
 
 /** Top-level items, including every attachment and note. */
-export const itemsSignal = signal<LibraryItem[]>(liveAtStart ? [] : sampleItems)
+export const itemsSignal = signal<LibraryItem[]>([])
 
 export type LibraryPhase = "sample" | "loading" | "ready" | "unconfigured" | "error"
 
 export const libraryPhase = signal<LibraryPhase>(liveAtStart ? "loading" : "sample")
+
+let sampleFixturesModulePromise: Promise<typeof import("./fixtures")> | null = null
+
+/**
+ * Dynamically loads sample browser fixtures when running without the native
+ * bridge or dev vault. Desktop and dev-vault sessions never request this chunk.
+ */
+export function loadSampleFixtures(): Promise<void> {
+  if (bridgeAvailable() || __QUILLORE_DEV_PDF__) {
+    return Promise.resolve()
+  }
+  if (!sampleFixturesModulePromise) {
+    sampleFixturesModulePromise = import("./fixtures").catch((error: unknown) => {
+      sampleFixturesModulePromise = null
+      throw error
+    })
+  }
+  return sampleFixturesModulePromise
+    .then(({ collections, libraryItems }) => {
+      if (libraryPhase.value !== "sample") return
+      batch(() => {
+        if (collectionsSignal.value.length === 0) {
+          collectionsSignal.value = collections
+        }
+        if (itemsSignal.value.length === 0) {
+          itemsSignal.value = libraryItems
+        }
+      })
+    })
+    .catch((error: unknown) => {
+      console.error("[Quillore] Failed to load sample fixtures", error)
+    })
+}
 
 /** Last transient error message from a failed library snapshot refresh. */
 export const libraryError = signal<string | null>(null)

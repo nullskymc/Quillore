@@ -45,6 +45,25 @@ public struct URLSessionHTTPTransport: HTTPTransport {
             urlRequest.setValue(value, forHTTPHeaderField: field)
         }
         let (data, response) = try await session.data(for: urlRequest)
+        return try buildResponse(data: data, response: response)
+    }
+
+    public func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+        if let hostValidator {
+            try hostValidator.validate(request.url)
+        }
+        var urlRequest = URLRequest(url: request.url, timeoutInterval: session.configuration.timeoutIntervalForRequest)
+        urlRequest.httpMethod = request.method
+        urlRequest.httpBody = nil
+        urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        for (field, value) in request.headers {
+            urlRequest.setValue(value, forHTTPHeaderField: field)
+        }
+        let (data, response) = try await session.upload(for: urlRequest, fromFile: fileURL)
+        return try buildResponse(data: data, response: response)
+    }
+
+    private func buildResponse(data: Data, response: URLResponse) throws -> HTTPResponse {
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }

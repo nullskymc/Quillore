@@ -1,5 +1,5 @@
 import { TextField } from "@radix-ui/themes"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { hasClosingOccludingOverlay } from "./useAnimatedPresence"
 import {
@@ -40,13 +40,16 @@ import {
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { activePdfController, getPdfController, invokePdfController } from "../lib/pdfController"
+import { hasBlockingOverlay } from "../lib/blocking-overlay"
 import { selectPdfRenderMode } from "../lib/pdfMode"
+import { useNarrowViewport } from "../lib/viewport"
 import { annotations } from "../annotations-state"
 import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
+import { PdfOutlinePanel } from "./PdfOutlinePanel"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 import { DownloadPanel } from "./Annotations"
 import { contextMenuOpen } from "./ContextMenu"
-import { ChevronIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
 import "./reader-inspector.css"
 
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
@@ -61,7 +64,7 @@ function chosenPdf(item: LibraryItem): Attachment | null {
 }
 
 function downloadDemo(): "progress" | "failed" | null {
-  if (!import.meta.env.DEV) return null
+  if (!import.meta.env?.DEV) return null
   const demo = new URLSearchParams(window.location.search).get("demo")
   if (demo === "download") return "progress"
   if (demo === "download-failed") return "failed"
@@ -126,144 +129,13 @@ function parseOutlineResult(payload: unknown): PdfOutlineNode[] {
   return items.map(parseOutlineNode).filter((node): node is PdfOutlineNode => node !== null)
 }
 
-function activeOutlinePath(nodes: PdfOutlineNode[], currentPage: number, prefix = ""): string | null {
-  let active: string | null = null
-  nodes.forEach((node, index) => {
-    const path = prefix ? `${prefix}.${index}` : String(index)
-    if (node.page !== null && node.page <= currentPage) active = path
-    if (node.children.length > 0) {
-      const childActive = activeOutlinePath(node.children, currentPage, path)
-      if (childActive) active = childActive
-    }
-  })
-  return active
-}
-
-function OutlineBranch({
-  nodes,
-  depth,
-  prefix,
-  activePath,
-  collapsed,
-  onToggle,
-  onGoToPage,
-}: {
-  nodes: PdfOutlineNode[]
-  depth: number
-  prefix: string
-  activePath: string | null
-  collapsed: Set<string>
-  onToggle: (path: string) => void
-  onGoToPage: (page: number) => void
-}) {
-  const indent = Math.min(depth, 5) * 12
+export function isPdfFindBlocked(): boolean {
   return (
-    <ul className="pdf-outline-list">
-      {nodes.map((node, index) => {
-        const path = prefix ? `${prefix}.${index}` : String(index)
-        const hasChildren = node.children.length > 0
-        const isCollapsed = collapsed.has(path)
-        const isActive = activePath === path
-        return (
-          <li key={path}>
-            <div className="pdf-outline-row" style={{ paddingLeft: `${indent}px` }}>
-              {hasChildren ? (
-                <button
-                  type="button"
-                  className="pdf-outline-toggle"
-                  aria-label={isCollapsed ? t("expandSuboutline") : t("collapseSuboutline")}
-                  aria-expanded={!isCollapsed}
-                  onClick={() => onToggle(path)}
-                >
-                  <ChevronIcon open={!isCollapsed} size={11} />
-                </button>
-              ) : (
-                <span className="pdf-outline-spacer" aria-hidden="true" />
-              )}
-              <button
-                type="button"
-                className={isActive ? "pdf-outline-btn active" : "pdf-outline-btn"}
-                title={node.title}
-                disabled={node.page === null}
-                onClick={() => {
-                  if (node.page !== null) onGoToPage(node.page)
-                }}
-              >
-                <span className="pdf-outline-label">{node.title}</span>
-                {node.page !== null ? <span className="pdf-outline-page">{node.page}</span> : null}
-              </button>
-            </div>
-            {hasChildren && !isCollapsed ? (
-              <OutlineBranch
-                nodes={node.children}
-                depth={depth + 1}
-                prefix={path}
-                activePath={activePath}
-                collapsed={collapsed}
-                onToggle={onToggle}
-                onGoToPage={onGoToPage}
-              />
-            ) : null}
-          </li>
-        )
-      })}
-    </ul>
-  )
-}
-
-function OutlineSidebar({
-  attachmentKey,
-  items,
-  loading,
-  currentPage,
-  onGoToPage,
-}: {
-  attachmentKey: string
-  items: PdfOutlineNode[]
-  loading: boolean
-  currentPage: number
-  onGoToPage: (page: number) => void
-}) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
-
-  useEffect(() => {
-    setCollapsed(new Set())
-  }, [attachmentKey])
-
-  const activePath = useMemo(() => activeOutlinePath(items, currentPage), [items, currentPage])
-
-  const togglePath = (path: string) => {
-    setCollapsed((previous) => {
-      const next = new Set(previous)
-      if (next.has(path)) next.delete(path)
-      else next.add(path)
-      return next
-    })
-  }
-
-  return (
-    <aside className="pdf-outline-sidebar" aria-label={t("docOutlineAria")}>
-      <div className="pdf-outline-head">
-        <span className="pdf-outline-title">{t("outline")}</span>
-      </div>
-      <div className="pdf-outline-scroll">
-        {loading ? (
-          <p className="pdf-outline-empty">{t("loadingOutline")}</p>
-        ) : items.length === 0 ? (
-          <p className="pdf-outline-empty">{t("noOutlineInPdf")}</p>
-        ) : (
-          <OutlineBranch
-            nodes={items}
-            depth={0}
-            prefix=""
-            activePath={activePath}
-            collapsed={collapsed}
-            onToggle={togglePath}
-            onGoToPage={onGoToPage}
-          />
-        )}
-      </div>
-    </aside>
+    hasBlockingOverlay() ||
+    contextMenuOpen.value ||
+    externalDragActive.value !== null ||
+    isCompanionDrawerOpen() ||
+    hasClosingOccludingOverlay.value
   )
 }
 
@@ -287,9 +159,16 @@ export function PdfView({
   const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
   const findInputRef = useRef<HTMLInputElement>(null)
   const pdfJsFindStepperRef = useRef<((direction: "next" | "prev") => void) | null>(null)
+  const findRequestSeqRef = useRef(0)
   const demo = downloadDemo()
   const revision = vaultRevision.value
+  const isNarrowViewport = useNarrowViewport()
   const companionDrawer = isCompanionDrawerOpen()
+  const findOpen = studioFindOpen.value
+  const outlineOpen = outlineSidebarOpen.value
+  const nativeAvailable = bridgeAvailable()
+  const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
+  const outlineDrawer = !usePdfJs && phase === "ready" && outlineOpen && isNarrowViewport
   const occluded =
     settingsOpen.value ||
     editModalOpen.value ||
@@ -298,14 +177,11 @@ export function PdfView({
     contextMenuOpen.value ||
     externalDragActive.value !== null ||
     companionDrawer ||
+    outlineDrawer ||
     hasClosingOccludingOverlay.value
-  const findOpen = studioFindOpen.value
-  const outlineOpen = outlineSidebarOpen.value
   const companion = isCompanionVisible()
   const selecting = highlightMode.value
   const color = highlightColor.value
-  const nativeAvailable = bridgeAvailable()
-  const usePdfJs = selectPdfRenderMode({ nativeBridgeAvailable: nativeAvailable }) === "pdfjs"
   const nativePdfActive = nativeAvailable && !usePdfJs
   const activeController = activePdfController.value ?? getPdfController({ nativeBridgeAvailable: nativeAvailable })
   const [PdfJsStageMod, setPdfJsStageMod] = useState<typeof PdfJsStageComponent | null>(null)
@@ -541,8 +417,10 @@ export function PdfView({
 
   useEffect(() => {
     const onOpenFind = () => {
+      if (isPdfFindBlocked()) return
       studioFindOpen.value = true
       requestAnimationFrame(() => {
+        if (isPdfFindBlocked()) return
         findInputRef.current?.focus()
         findInputRef.current?.select()
       })
@@ -552,22 +430,31 @@ export function PdfView({
   }, [])
 
   useEffect(() => {
+    findRequestSeqRef.current += 1
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
   }, [attachment?.key])
 
   useEffect(() => {
-    if (!nativePdfActive || phase !== "ready" || !findOpen) return
+    if (!nativePdfActive || phase !== "ready" || !findOpen) {
+      findRequestSeqRef.current += 1
+      return
+    }
     const q = findText.trim()
     if (!q) {
+      findRequestSeqRef.current += 1
       setFindResult({ query: "", total: 0, current: 0, page: null })
       void callBridge("pdf.clearFind").catch(() => undefined)
       return
     }
+    let cancelled = false
     const timer = window.setTimeout(() => {
+      if (cancelled) return
+      const seq = ++findRequestSeqRef.current
       void callBridge("pdf.find", { query: q })
         .then((res) => {
+          if (cancelled || seq !== findRequestSeqRef.current) return
           if (res && typeof res === "object") {
             const r = res as Partial<PdfFindResult>
             setFindResult({
@@ -580,7 +467,11 @@ export function PdfView({
         })
         .catch(() => undefined)
     }, 140)
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      findRequestSeqRef.current += 1
+      window.clearTimeout(timer)
+    }
   }, [findText, findOpen, phase, nativePdfActive])
 
   useEffect(() => {
@@ -592,18 +483,21 @@ export function PdfView({
   }, [nativePdfActive, findOpen, findText, findResult])
 
   function stepFind(direction: "next" | "prev") {
-    if (!findText.trim()) return
+    const q = findText.trim()
+    if (!q) return
     if (usePdfJs) {
       pdfJsFindStepperRef.current?.(direction)
       return
     }
-    if (!nativePdfActive) return
+    if (!nativePdfActive || phase !== "ready" || !findOpen) return
+    const seq = ++findRequestSeqRef.current
     void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
       .then((res) => {
+        if (seq !== findRequestSeqRef.current) return
         if (res && typeof res === "object") {
           const r = res as Partial<PdfFindResult>
           setFindResult({
-            query: typeof r.query === "string" ? r.query : findText.trim(),
+            query: typeof r.query === "string" ? r.query : q,
             total: typeof r.total === "number" ? r.total : 0,
             current: typeof r.current === "number" ? r.current : 0,
             page: typeof r.page === "number" ? r.page : null,
@@ -614,6 +508,7 @@ export function PdfView({
   }
 
   function closeFind() {
+    findRequestSeqRef.current += 1
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
@@ -661,7 +556,7 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, attachment?.key, nativePdfActive])
+  }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, outlineDrawer, attachment?.key, nativePdfActive])
 
   function goToPage(target: number) {
     const total = studioPdfState.value.pageCount
@@ -819,8 +714,11 @@ export function PdfView({
         </div>
       ) : null}
       <div className="pdf-body">
-        {!usePdfJs && phase === "ready" && outlineOpen ? (
-          <OutlineSidebar
+        {!usePdfJs ? (
+          <PdfOutlinePanel
+            open={phase === "ready" && outlineOpen}
+            asDrawer={isNarrowViewport}
+            onClose={() => setOutlineSidebarOpen(false)}
             attachmentKey={attachment.key}
             items={outline}
             loading={outlineLoading}

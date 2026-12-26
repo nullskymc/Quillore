@@ -983,6 +983,35 @@ VALUES ($k, $ti, $cr, $ab, $no, $ta)";
         }
     }
 
+    private void MarkItemsDirty(SqliteTransaction? tx, IReadOnlyCollection<string> itemKeys, long updatedAt)
+    {
+        ArgumentNullException.ThrowIfNull(itemKeys);
+        if (itemKeys.Count == 0) return;
+
+        var uniqueKeys = new List<string>(itemKeys.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in itemKeys)
+        {
+            if (seen.Add(key)) uniqueKeys.Add(key);
+        }
+
+        for (int offset = 0; offset < uniqueKeys.Count; offset += SqliteInChunkSize)
+        {
+            var chunkCount = Math.Min(SqliteInChunkSize, uniqueKeys.Count - offset);
+            var inClause = string.Join(", ", Enumerable.Range(0, chunkCount).Select(i => $"$k{i}"));
+
+            using var upd = _conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = $"UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key IN ({inClause})";
+            upd.Parameters.AddWithValue("$t", updatedAt);
+            for (int i = 0; i < chunkCount; i++)
+            {
+                upd.Parameters.AddWithValue($"$k{i}", uniqueKeys[offset + i]);
+            }
+            upd.ExecuteNonQuery();
+        }
+    }
+
     public long GetDataVersion()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -2298,6 +2327,7 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 tCmd.ExecuteNonQuery();
             }
 
+            var changedItems = new List<string>();
             foreach (var itemKey in itemKeys.Distinct(StringComparer.Ordinal))
             {
                 bool changed = false;
@@ -2339,14 +2369,13 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 }
                 if (changed)
                 {
-                    using var upd = _conn.CreateCommand();
-                    upd.Transaction = tx;
-                    upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-                    upd.Parameters.AddWithValue("$t", now);
-                    upd.Parameters.AddWithValue("$k", itemKey);
-                    upd.ExecuteNonQuery();
-                    RefreshFtsItem(tx, itemKey);
+                    changedItems.Add(itemKey);
                 }
+            }
+            if (changedItems.Count > 0)
+            {
+                MarkItemsDirty(tx, changedItems, now);
+                RefreshFtsItems(tx, changedItems);
             }
             tx.Commit();
         }
@@ -2410,16 +2439,14 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 ins.ExecuteNonQuery();
             }
 
-            foreach (var ik in affectedItems)
+            if (affectedItems.Count > 0)
             {
-                using (var ins = _conn.CreateCommand())
-                {
-                    ins.Transaction = tx;
-                    ins.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) VALUES ($ik, $to, 0)";
-                    ins.Parameters.AddWithValue("$ik", ik);
-                    ins.Parameters.AddWithValue("$to", dst);
-                    ins.ExecuteNonQuery();
-                }
+                using var insMap = _conn.CreateCommand();
+                insMap.Transaction = tx;
+                insMap.CommandText = "INSERT OR IGNORE INTO item_tags (item_key, tag_name, tag_type) SELECT item_key, $to, 0 FROM item_tags WHERE tag_name = $from";
+                insMap.Parameters.AddWithValue("$to", dst);
+                insMap.Parameters.AddWithValue("$from", src);
+                insMap.ExecuteNonQuery();
             }
 
             using (var delMap = _conn.CreateCommand())
@@ -2437,15 +2464,10 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 delTag.ExecuteNonQuery();
             }
 
-            foreach (var ik in affectedItems)
+            if (affectedItems.Count > 0)
             {
-                using var upd = _conn.CreateCommand();
-                upd.Transaction = tx;
-                upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-                upd.Parameters.AddWithValue("$t", now);
-                upd.Parameters.AddWithValue("$k", ik);
-                upd.ExecuteNonQuery();
-                RefreshFtsItem(tx, ik);
+                MarkItemsDirty(tx, affectedItems, now);
+                RefreshFtsItems(tx, affectedItems);
             }
 
             tx.Commit();
@@ -2487,15 +2509,10 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
                 delTag.ExecuteNonQuery();
             }
 
-            foreach (var ik in affectedItems)
+            if (affectedItems.Count > 0)
             {
-                using var upd = _conn.CreateCommand();
-                upd.Transaction = tx;
-                upd.CommandText = "UPDATE items SET sync_state = 'dirty', updated_at = $t WHERE zotero_key = $k";
-                upd.Parameters.AddWithValue("$t", now);
-                upd.Parameters.AddWithValue("$k", ik);
-                upd.ExecuteNonQuery();
-                RefreshFtsItem(tx, ik);
+                MarkItemsDirty(tx, affectedItems, now);
+                RefreshFtsItems(tx, affectedItems);
             }
 
             tx.Commit();
@@ -3654,7 +3671,7 @@ ON CONFLICT(item_key, file_name) DO UPDATE SET updated_at = excluded.updated_at"
                     }
                 }
 
-                foreach (var ik in dirtyFts) RefreshFtsItem(tx, ik);
+                RefreshFtsItems(tx, dirtyFts);
                 tx.Commit();
             }
             return;

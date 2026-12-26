@@ -415,4 +415,187 @@ public sealed class S3BlobClientTests : IDisposable
         Assert.Equal(new[] { "HEAD", "PUT", "DELETE" }, requests.Select(r => r.Method).ToArray());
         Assert.Equal("/my-bucket/library/A/doc.pdf", requests[2].Path);
     }
+
+    [Fact]
+    public async Task PutObjectAsync_StreamsViaStreamContent_WithExplicitContentLength_AndReusesDigest()
+    {
+        var localFile = Path.Combine(_tempDir, "streamed.pdf");
+        var payload = new byte[512 * 1024 + 137];
+        new Random(42).NextBytes(payload);
+        await File.WriteAllBytesAsync(localFile, payload);
+        var expectedSha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        HttpContent? capturedContent = null;
+        long? capturedContentLength = null;
+        string? capturedPayloadHash = null;
+        string? capturedMetaSha = null;
+        byte[]? uploadedBytes = null;
+
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            capturedContent = req.Content;
+            capturedContentLength = req.Content?.Headers.ContentLength;
+            capturedPayloadHash = req.Headers.TryGetValues("x-amz-content-sha256", out var ph) ? ph.FirstOrDefault() : null;
+            capturedMetaSha = req.Headers.TryGetValues("x-amz-meta-sha256", out var ms) ? ms.FirstOrDefault() : null;
+            uploadedBytes = await req.Content!.ReadAsByteArrayAsync(ct);
+
+            var resp = new HttpResponseMessage(HttpStatusCode.OK);
+            resp.Headers.TryAddWithoutValidation("ETag", "\"streamed-etag\"");
+            return resp;
+        }));
+
+        var hashCalls = 0;
+        BlobFileHelper.SetFileHashObserver((_, _) => Interlocked.Increment(ref hashCalls));
+        try
+        {
+            var client = new S3BlobClient(http);
+            var desc = await client.PutObjectAsync(
+                "https://s3.example.com", "auto", "my-bucket", "library/ITEM1/streamed.pdf",
+                localFile, "application/pdf", expectedSha, "ak", "sk", keyPrefix: null, expectedSizeBytes: payload.LongLength);
+
+            Assert.Equal("streamed-etag", desc.Etag);
+            Assert.Equal(expectedSha, desc.Sha256);
+            Assert.Equal(payload.LongLength, desc.SizeBytes);
+            Assert.Equal(0, hashCalls);
+            Assert.IsType<StreamContent>(capturedContent);
+            Assert.Equal(payload.LongLength, capturedContentLength);
+            Assert.Equal(expectedSha, capturedPayloadHash);
+            Assert.Equal(expectedSha, capturedMetaSha);
+            Assert.Equal(payload, uploadedBytes);
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
+
+    [Fact]
+    public async Task PutObjectAsync_WithoutPrecomputedSha_FallsBackToSingleStreamingHashPass()
+    {
+        var localFile = Path.Combine(_tempDir, "fallback.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.7\nfallback-digest\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var expectedSha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        string? capturedPayloadHash = null;
+        using var http = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            capturedPayloadHash = req.Headers.TryGetValues("x-amz-content-sha256", out var ph) ? ph.FirstOrDefault() : null;
+            await req.Content!.CopyToAsync(Stream.Null, ct);
+            var resp = new HttpResponseMessage(HttpStatusCode.OK);
+            resp.Headers.TryAddWithoutValidation("ETag", "\"fallback-etag\"");
+            return resp;
+        }));
+
+        var hashCalls = 0;
+        BlobFileHelper.SetFileHashObserver((_, _) => Interlocked.Increment(ref hashCalls));
+        try
+        {
+            var client = new S3BlobClient(http);
+            var desc = await client.PutObjectAsync(
+                "https://s3.example.com", "us-east-1", "my-bucket", "library/ITEM1/fallback.pdf",
+                localFile, "application/pdf", sha256: "", "ak", "sk");
+
+            Assert.Equal(1, hashCalls);
+            Assert.Equal(expectedSha, desc.Sha256);
+            Assert.Equal(expectedSha, capturedPayloadHash);
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
+
+    [Fact]
+    public async Task PutObjectAsync_FailsOnExpectedSizeMismatch_BeforeSendingRequest()
+    {
+        var localFile = Path.Combine(_tempDir, "changed.pdf");
+        var payload = Encoding.UTF8.GetBytes("modified-content-longer");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var sent = false;
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) =>
+        {
+            sent = true;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }));
+
+        var client = new S3BlobClient(http);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.PutObjectAsync(
+            "https://s3.example.com", "us-east-1", "my-bucket", "library/ITEM1/changed.pdf",
+            localFile, "application/pdf", sha, "ak", "sk", keyPrefix: null, expectedSizeBytes: payload.LongLength - 5));
+        Assert.False(sent);
+    }
+
+    [Fact]
+    public async Task Benchmark_50MbS3Upload_BeforeBufferedVsAfterStreaming()
+    {
+        const int fileSize = 50 * 1024 * 1024;
+        var localFile = Path.Combine(_tempDir, "bench-50mb.pdf");
+        var block = new byte[1024 * 1024];
+        new Random(1234).NextBytes(block);
+        await using (var fs = new FileStream(localFile, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        {
+            for (var i = 0; i < 50; i++)
+                await fs.WriteAsync(block);
+        }
+
+        using var sinkHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Content is not null)
+                await req.Content.CopyToAsync(Stream.Null, ct);
+            var resp = new HttpResponseMessage(HttpStatusCode.OK);
+            resp.Headers.TryAddWithoutValidation("ETag", "\"bench-etag\"");
+            return resp;
+        }));
+
+        // BEFORE (legacy): caller hashes once, then PutObjectAsync calls File.ReadAllBytesAsync + ComputeBytesSha256Hex + SendSignedAsync HexHash + ByteArrayContent
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var proc = System.Diagnostics.Process.GetCurrentProcess();
+        var beforeAllocStart = GC.GetTotalAllocatedBytes(precise: true);
+        var beforeCpuStart = proc.TotalProcessorTime;
+        var beforeSw = System.Diagnostics.Stopwatch.StartNew();
+        {
+            var (callerSha, _, _) = BlobFileHelper.ComputeFileDigestAndMetadata(localFile);
+            var buffered = await File.ReadAllBytesAsync(localFile);
+            var secondSha = BlobFileHelper.ComputeBytesSha256Hex(buffered);
+            BlobFileHelper.VerifyDigest("library/ITEM1/bench-50mb.pdf", secondSha, callerSha);
+            _ = BlobFileHelper.ComputeBytesSha256Hex(buffered); // 3rd hash for x-amz-content-sha256
+            using var content = new ByteArrayContent(buffered);
+            await content.CopyToAsync(Stream.Null);
+        }
+        beforeSw.Stop();
+        var beforeCpuMs = (proc.TotalProcessorTime - beforeCpuStart).TotalMilliseconds;
+        var beforeAllocBytes = GC.GetTotalAllocatedBytes(precise: true) - beforeAllocStart;
+
+        // AFTER (streaming): caller hashes once, then S3BlobClient.PutObjectAsync streams FileStream via StreamContent and reuses caller digest
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var afterAllocStart = GC.GetTotalAllocatedBytes(precise: true);
+        var afterCpuStart = proc.TotalProcessorTime;
+        var afterSw = System.Diagnostics.Stopwatch.StartNew();
+        {
+            var (callerSha, sizeBytes, _) = BlobFileHelper.ComputeFileDigestAndMetadata(localFile);
+            var client = new S3BlobClient(sinkHttp);
+            var desc = await client.PutObjectAsync(
+                "https://s3.example.com", "auto", "my-bucket", "library/ITEM1/bench-50mb.pdf",
+                localFile, "application/pdf", callerSha, "ak", "sk", keyPrefix: null, expectedSizeBytes: sizeBytes);
+            Assert.Equal(fileSize, desc.SizeBytes);
+            Assert.Equal(callerSha, desc.Sha256);
+        }
+        afterSw.Stop();
+        var afterCpuMs = (proc.TotalProcessorTime - afterCpuStart).TotalMilliseconds;
+        var afterAllocBytes = GC.GetTotalAllocatedBytes(precise: true) - afterAllocStart;
+
+        Console.WriteLine(
+            $"[S3UploadBenchmark 50MB] BEFORE: alloc={beforeAllocBytes / (1024.0 * 1024.0):F2} MiB cpu={beforeCpuMs:F1}ms wall={beforeSw.Elapsed.TotalMilliseconds:F1}ms | " +
+            $"AFTER: alloc={afterAllocBytes / (1024.0 * 1024.0):F2} MiB cpu={afterCpuMs:F1}ms wall={afterSw.Elapsed.TotalMilliseconds:F1}ms");
+
+        Assert.True(beforeAllocBytes >= fileSize, $"Expected legacy path to buffer >= 50 MiB, got {beforeAllocBytes}");
+        Assert.True(afterAllocBytes < 10L * 1024 * 1024, $"Expected streaming path to allocate < 10 MiB, got {afterAllocBytes / (1024.0 * 1024.0):F2} MiB");
+    }
 }
