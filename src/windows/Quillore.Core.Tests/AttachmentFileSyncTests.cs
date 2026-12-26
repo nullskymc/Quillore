@@ -1443,4 +1443,113 @@ VALUES ('ATTDEL01', 'local', 'delete_canary.txt', $t);";
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             _handler(request, cancellationToken);
     }
+
+    [Fact]
+    public async Task RunAsync_WithS3AndGoogleDriveAdapters_HashesEachUploadedAttachmentExactlyOnce()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey1 = CreateItem(db, "S3 Paper");
+        var relPath1 = $"library/{itemKey1}/paper.pdf";
+        var fullPath1 = db.ResolveSafePath(relPath1);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath1)!);
+        var bytes1 = Encoding.UTF8.GetBytes("%PDF-1.7\ns3 single hash\n%%EOF");
+        await File.WriteAllBytesAsync(fullPath1, bytes1);
+        var sha1 = BlobFileHelper.ComputeBytesSha256Hex(bytes1);
+        InsertAttachmentRow(db, "ATTS3001", itemKey1, "paper.pdf", relPath1, "dirty");
+
+        using var s3Http = new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            Assert.IsType<StreamContent>(req.Content);
+            await req.Content!.CopyToAsync(Stream.Null, ct);
+            var resp = new HttpResponseMessage(HttpStatusCode.OK);
+            resp.Headers.TryAddWithoutValidation("ETag", "\"s3-etag\"");
+            return resp;
+        }));
+        var s3Store = new S3BlobStoreAdapter(new S3BlobClient(s3Http), "https://s3.example.com", "auto", "bucket", "ak", "sk");
+
+        var s3Hashes = new ConcurrentBag<string>();
+        BlobFileHelper.SetFileHashObserver((path, _) => s3Hashes.Add(Path.GetFullPath(path)));
+        try
+        {
+            var s3Report = await AttachmentFileSync.RunAsync(db, s3Store, cachePolicy: "full");
+            Assert.Equal(1, s3Report.Uploaded);
+            Assert.Empty(s3Report.Failed);
+            Assert.Equal(1, s3Hashes.Count(p => string.Equals(p, Path.GetFullPath(fullPath1), StringComparison.OrdinalIgnoreCase)));
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+
+        // Now verify Google Drive adapter hashes a dirty attachment exactly once as well.
+        var itemKey2 = CreateItem(db, "Drive Paper");
+        var relPath2 = $"library/{itemKey2}/drive.pdf";
+        var fullPath2 = db.ResolveSafePath(relPath2);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath2)!);
+        var bytes2 = Encoding.UTF8.GetBytes("%PDF-1.7\ndrive single hash\n%%EOF");
+        await File.WriteAllBytesAsync(fullPath2, bytes2);
+        var sha2 = BlobFileHelper.ComputeBytesSha256Hex(bytes2);
+        InsertAttachmentRow(db, "ATTGD001", itemKey2, "drive.pdf", relPath2, "dirty");
+
+        var creds = new InMemoryCredentialStore();
+        creds.Set(GoogleDriveClient.Service, "accessToken", "ya29.test-token");
+        creds.Set(GoogleDriveClient.Service, "accessTokenExpiresAt", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString());
+        creds.Set(GoogleDriveClient.Service, "rootFolderId", "root-folder");
+
+        using var gdHttp = new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-id","name":"folder"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/upload/drive/v3/files")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=sync-1");
+                return resp;
+            }
+            if (req.Method == HttpMethod.Put)
+            {
+                if (req.Content is not null)
+                    await req.Content.CopyToAsync(Stream.Null, ct);
+                var json = JsonSerializer.Serialize(new
+                {
+                    id = "gd-1",
+                    name = "drive.pdf",
+                    size = bytes2.Length.ToString(),
+                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = sha2 },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+        var gdStore = new GoogleDriveBlobStoreAdapter(new GoogleDriveClient(creds, gdHttp));
+
+        // Mark ATTS3001 as already synced to gdrive so only ATTGD001 uploads.
+        var gdHashes = new ConcurrentBag<string>();
+        BlobFileHelper.SetFileHashObserver((path, _) => gdHashes.Add(Path.GetFullPath(path)));
+        try
+        {
+            var gdReport = await AttachmentFileSync.RunAsync(db, gdStore, cachePolicy: "full");
+            Assert.Empty(gdReport.Failed);
+            Assert.Equal(1, gdHashes.Count(p => string.Equals(p, Path.GetFullPath(fullPath2), StringComparison.OrdinalIgnoreCase)));
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
 }

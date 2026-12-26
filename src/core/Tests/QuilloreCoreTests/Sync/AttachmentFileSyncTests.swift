@@ -992,6 +992,83 @@ final class AttachmentFileSyncTests: XCTestCase {
         XCTAssertEqual(report.failed, [])
         XCTAssertEqual(try String(contentsOf: item2MetaURL, encoding: .utf8), sentinel)
     }
+
+    func testS3AndGoogleDriveSyncHashEachUploadedAttachmentExactlyOnce() async throws {
+        // 1) S3BlobStore
+        let s3Box = try BlobSyncFixture.make()
+        let s3File = try BlobSyncFixture.addItem(s3Box, itemKey: "ITEMKEY1", attachmentKey: "ATTS3001")
+        let s3Transport = ScriptedHTTPTransport([
+            .init(status: 200, headers: ["ETag": "\"s3-etag\""]),
+        ])
+        let s3Store = try S3BlobStore(
+            configuration: S3Configuration(
+                endpoint: URL(string: "https://s3.test")!,
+                region: "auto",
+                bucket: "unit-bucket",
+                accessKeyID: "ak",
+                secretAccessKey: "sk"
+            ),
+            transport: s3Transport,
+            clock: FixedSyncClock(instant: syncFixedDate())
+        )
+
+        let s3Recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            s3Recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let s3Report = try await AttachmentFileSync.run(
+            vaultRoot: s3Box.root,
+            store: s3Store,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(s3Report.uploaded, 1)
+        XCTAssertEqual(s3Report.failed, [])
+        let s3FileHashes = s3Recorder.urls.filter { $0.standardizedFileURL == s3File.standardizedFileURL }
+        XCTAssertEqual(s3FileHashes.count, 1)
+
+        // 2) GoogleDriveBlobStore
+        let gdBox = try BlobSyncFixture.make()
+        let gdFile = try BlobSyncFixture.addItem(gdBox, itemKey: "ITEMKEY2", attachmentKey: "ATTGD001")
+        let gdBytes = try Data(contentsOf: gdFile)
+        let gdSHA = ContentHash.sha256Hex(data: gdBytes)
+        let gdMD5 = Insecure.MD5.hash(data: gdBytes).map { String(format: "%02x", $0) }.joined()
+        let uploadedJSON = #"{"id":"file-gd-1","name":"paper.pdf","size":"\#(gdBytes.count)","md5Checksum":"\#(gdMD5)","appProperties":{"quillore_sha256":"\#(gdSHA)"}}"#
+        let gdTransport = ScriptedHTTPTransport([
+            .init(status: 200, text: #"{"files":[]}"#),
+            .init(status: 200, text: #"{"files":[]}"#),
+            .init(status: 200, text: #"{"id":"fld-lib","name":"library"}"#),
+            .init(status: 200, text: #"{"files":[]}"#),
+            .init(status: 200, text: #"{"id":"fld-item","name":"item"}"#),
+            .init(status: 200, headers: ["Location": "https://drive.test/upload-session"]),
+            .init(status: 200, text: uploadedJSON),
+        ])
+        let gdStore = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: gdTransport
+        )
+
+        s3Recorder.reset()
+        let gdReport = try await AttachmentFileSync.run(
+            vaultRoot: gdBox.root,
+            store: gdStore,
+            cachePolicy: "full",
+            maxCacheGB: 10,
+            dryRun: false
+        )
+        XCTAssertEqual(gdReport.uploaded, 1)
+        XCTAssertEqual(gdReport.failed, [])
+        let gdFileHashes = s3Recorder.urls.filter { $0.standardizedFileURL == gdFile.standardizedFileURL }
+        XCTAssertEqual(gdFileHashes.count, 1)
+    }
 }
 
 final class FileHashRecorder: @unchecked Sendable {

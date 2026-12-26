@@ -324,6 +324,7 @@ public enum AttachmentFileSync {
             objectKey: row.relPath,
             contentType: defaultContentType(for: row),
             sha256: digest,
+            expectedSizeBytes: metadata.sizeBytes,
             onProgress: nil
         )
         let previousKey = row.remoteObjectKey
@@ -391,6 +392,7 @@ public enum AttachmentFileSync {
             objectKey: row.relPath,
             contentType: defaultContentType(for: row),
             sha256: digest,
+            expectedSizeBytes: metadata.sizeBytes,
             onProgress: nil
         )
         let previous = row.sha256

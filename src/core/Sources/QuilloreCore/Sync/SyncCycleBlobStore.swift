@@ -30,11 +30,30 @@ public final class SyncCycleBlobStore: BlobStore, @unchecked Sendable {
         sha256: String,
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?
     ) async throws -> BlobDescriptor {
+        try await put(
+            localURL: localURL,
+            objectKey: objectKey,
+            contentType: contentType,
+            sha256: sha256,
+            expectedSizeBytes: nil,
+            onProgress: onProgress
+        )
+    }
+
+    public func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        expectedSizeBytes: Int64?,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
         let descriptor = try await base.put(
             localURL: localURL,
             objectKey: objectKey,
             contentType: contentType,
             sha256: sha256,
+            expectedSizeBytes: expectedSizeBytes,
             onProgress: onProgress
         )
         recordPut(descriptor)
