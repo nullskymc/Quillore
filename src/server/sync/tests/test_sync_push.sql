@@ -252,6 +252,57 @@ BEGIN
     v_ms_2000_upd := ROUND(EXTRACT(EPOCH FROM (clock_timestamp() - v_t0)) * 1000, 2);
     ASSERT jsonb_array_length(v_res->'applied') = 2000, 'v1 bench 2000 update applied len';
 
+    -- 1.9 Interleaved multi-entity + duplicate-key ordinality and strictly increasing seq
+    v_muts := jsonb_build_array(
+        jsonb_build_object('entity', 'collections', 'key', 'ORD_C1',  'baseSeq', 0, 'updatedAt', 10000, 'payload', jsonb_build_object('name', 'First')),
+        jsonb_build_object('entity', 'items',       'key', 'ORD_I1',  'baseSeq', 0, 'updatedAt', 10001, 'payload', jsonb_build_object('title', 'Item 1')),
+        jsonb_build_object('entity', 'collections', 'key', 'ORD_C1',  'baseSeq', 0, 'updatedAt', 10002, 'payload', jsonb_build_object('name', 'Second')),
+        jsonb_build_object('entity', 'notes',       'key', 'ORD_N1',  'baseSeq', 0, 'updatedAt', 10003, 'payload', jsonb_build_object('title', 'Note 1')),
+        jsonb_build_object('entity', 'annotations', 'key', 'ORD_AN1', 'baseSeq', 0, 'updatedAt', 10004, 'payload', jsonb_build_object('comment', 'Ann 1')),
+        jsonb_build_object('entity', 'attachments', 'key', 'ORD_A1',  'baseSeq', 0, 'updatedAt', 10005, 'payload', jsonb_build_object('filename', 'a.pdf'))
+    );
+    v_res := api.sync_push('dev1', v_muts);
+    ASSERT jsonb_array_length(v_res->'applied') = 6, 'v1 interleaved applied len must be 6';
+    ASSERT v_res->'applied'->0->>'key' = 'ORD_C1'
+       AND v_res->'applied'->1->>'key' = 'ORD_I1'
+       AND v_res->'applied'->2->>'key' = 'ORD_C1'
+       AND v_res->'applied'->3->>'key' = 'ORD_N1'
+       AND v_res->'applied'->4->>'key' = 'ORD_AN1'
+       AND v_res->'applied'->5->>'key' = 'ORD_A1', 'v1 interleaved applied order preserved';
+    ASSERT (v_res->'applied'->0->>'seq')::bigint < (v_res->'applied'->1->>'seq')::bigint
+       AND (v_res->'applied'->1->>'seq')::bigint < (v_res->'applied'->2->>'seq')::bigint
+       AND (v_res->'applied'->2->>'seq')::bigint < (v_res->'applied'->3->>'seq')::bigint
+       AND (v_res->'applied'->3->>'seq')::bigint < (v_res->'applied'->4->>'seq')::bigint
+       AND (v_res->'applied'->4->>'seq')::bigint < (v_res->'applied'->5->>'seq')::bigint,
+        'v1 interleaved seq must be strictly increasing by input ordinality';
+    ASSERT (SELECT name FROM quillore.collections WHERE zotero_key = 'ORD_C1') = 'Second', 'v1 interleaved dup final value';
+
+    -- 1.10 Set-based scaling: constant staging-table scan count for 100-item vs 200-item batch
+    DECLARE
+        v_scans_before BIGINT;
+        v_scans_100 BIGINT;
+        v_scans_200 BIGINT;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_SC100_' || g, 'baseSeq', 0, 'updatedAt', 11000 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 100) g;
+        v_scans_before := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage'));
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_100 := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage')) - v_scans_before;
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_SC200_' || g, 'baseSeq', 0, 'updatedAt', 12000 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 200) g;
+        v_scans_before := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage'));
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_200 := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage')) - v_scans_before;
+
+        ASSERT v_scans_100 > 0 AND v_scans_100 <= 20 AND v_scans_200 <= v_scans_100,
+            format('v1 set-based scan count must be O(1) bounded (100-item=%s, 200-item=%s)', v_scans_100, v_scans_200);
+    END;
+
     RAISE NOTICE 'PASS: v1 api.sync_push regression tests (bench: 200_ins=% ms, 2000_ins=% ms, 2000_upd=% ms)',
         v_ms_200_ins, v_ms_2000_ins, v_ms_2000_upd;
 END
@@ -439,6 +490,87 @@ BEGIN
     v_res := api.sync_push('bench-v2', v_muts);
     v_ms_2000_upd := ROUND(EXTRACT(EPOCH FROM (clock_timestamp() - v_t0)) * 1000, 2);
     ASSERT jsonb_array_length(v_res->'applied') = 2000, 'v2 bench 2000 update applied len';
+
+    -- 2.9 Interleaved multi-entity + intra-batch duplicate keys in v2
+    PERFORM set_config('request.jwt.claims', '{"sub":"user-1","role":"quillore_api"}', true);
+    v_muts := jsonb_build_array(
+        jsonb_build_object('entity', 'collections', 'key', 'V2_DUP1', 'baseSeq', 0, 'updatedAt', 10000, 'payload', jsonb_build_object('name', 'First')),
+        jsonb_build_object('entity', 'items',       'key', 'V2_ORD1', 'baseSeq', 0, 'updatedAt', 10001, 'payload', jsonb_build_object('title', 'Item 1')),
+        jsonb_build_object('entity', 'collections', 'key', 'V2_DUP1', 'baseSeq', 0, 'updatedAt', 10100, 'payload', jsonb_build_object('name', 'Second')),
+        jsonb_build_object('entity', 'collections', 'key', 'V2_DUP1', 'baseSeq', 0, 'updatedAt', 10050, 'payload', jsonb_build_object('name', 'StaleThird'))
+    );
+    v_res := api.sync_push('dev1', v_muts);
+    ASSERT jsonb_array_length(v_res->'applied') = 3, 'v2 interleaved dup applied len must be 3';
+    ASSERT jsonb_array_length(v_res->'conflicts') = 1, 'v2 interleaved dup conflicts len must be 1';
+    ASSERT v_res->'applied'->0->>'key' = 'V2_DUP1'
+       AND v_res->'applied'->1->>'key' = 'V2_ORD1'
+       AND v_res->'applied'->2->>'key' = 'V2_DUP1', 'v2 interleaved dup order preserved';
+    ASSERT (v_res->'applied'->0->>'seq')::bigint < (v_res->'applied'->1->>'seq')::bigint
+       AND (v_res->'applied'->1->>'seq')::bigint < (v_res->'applied'->2->>'seq')::bigint,
+        'v2 interleaved dup seq strictly increasing';
+    ASSERT v_res->'conflicts'->0->'serverRow'->>'name' = 'Second'
+       AND NOT ((v_res->'conflicts'->0->'serverRow') ? 'user_id'),
+        'v2 interleaved dup conflict sees Second without user_id';
+
+    -- 2.10 Set-based scaling (constant scan count) and zero 5-table MAX(seq) index scans in v2
+    DECLARE
+        v_stage_before BIGINT;
+        v_stage_100 BIGINT;
+        v_stage_200 BIGINT;
+        v_seq_idx_before BIGINT;
+        v_seq_idx_after BIGINT;
+        v_expected_seq BIGINT;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_SC100_' || g, 'baseSeq', 0, 'updatedAt', 11000 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 100) g;
+        v_stage_before := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage'));
+        v_res := api.sync_push('dev1', v_muts);
+        v_stage_100 := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage')) - v_stage_before;
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_SC200_' || g, 'baseSeq', 0, 'updatedAt', 12000 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 200) g;
+
+        v_stage_before := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage'));
+        v_seq_idx_before :=
+            pg_stat_get_xact_numscans('quillore.idx_items_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_attachments_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_notes_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_annotations_user_seq'::regclass);
+
+        v_res := api.sync_push('dev1', v_muts);
+
+        v_stage_200 := pg_stat_get_xact_numscans(to_regclass('pg_temp._quillore_sync_push_stage')) - v_stage_before;
+        v_seq_idx_after :=
+            pg_stat_get_xact_numscans('quillore.idx_items_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_attachments_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_notes_user_seq'::regclass)
+          + pg_stat_get_xact_numscans('quillore.idx_annotations_user_seq'::regclass);
+
+        ASSERT v_stage_100 > 0 AND v_stage_100 <= 20 AND v_stage_200 <= v_stage_100,
+            format('v2 set-based scan count must be O(1) bounded (100-item=%s, 200-item=%s)', v_stage_100, v_stage_200);
+        ASSERT v_seq_idx_after = v_seq_idx_before,
+            format('v2 must avoid 5-table user_latest_seq scans when mutations are applied (inactive entity idx_*_user_seq delta=%s)',
+                   v_seq_idx_after - v_seq_idx_before);
+
+        v_expected_seq := (v_res->'applied'->199->>'seq')::bigint;
+        ASSERT (v_res->>'serverSeq')::bigint = v_expected_seq, 'v2 serverSeq matches max applied seq';
+
+        -- Empty batch and all-conflict batch still return exact user_latest_seq
+        v_res := api.sync_push('dev1', '[]'::jsonb);
+        ASSERT (v_res->>'serverSeq')::bigint = v_expected_seq, 'v2 empty batch serverSeq accurate';
+
+        v_muts := jsonb_build_array(
+            jsonb_build_object('entity', 'collections', 'key', 'V2_SC200_1', 'baseSeq', 0, 'updatedAt', 1, 'payload', jsonb_build_object('name', 'Stale'))
+        );
+        v_res := api.sync_push('dev2', v_muts);
+        ASSERT v_res->'applied' = '[]'::jsonb
+           AND jsonb_array_length(v_res->'conflicts') = 1
+           AND (v_res->>'serverSeq')::bigint = v_expected_seq, 'v2 all-conflict batch serverSeq accurate';
+    END;
 
     RAISE NOTICE 'PASS: v2 api.sync_push regression tests (bench: 200_ins=% ms, 2000_ins=% ms, 2000_upd=% ms)',
         v_ms_200_ins, v_ms_2000_ins, v_ms_2000_upd;
