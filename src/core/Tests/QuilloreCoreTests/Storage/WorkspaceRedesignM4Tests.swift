@@ -410,6 +410,183 @@ struct WorkspaceRedesignM4Tests {
         #expect(conflicts[0].id == "note:\(itemKey):\(conflictFile)")
         #expect(conflicts[0].remoteContent.contains("Pre-upgrade body"))
     }
+
+    @Test func bibTeXImportBatchesWritesAndReprojectForNewAndDuplicateEntries() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-m4-batch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try EmptyLibrary.create(at: root)
+
+        let recorder = M4SQLRecorder()
+        let store = try LibraryStore(vaultRoot: root, sqlObserver: { sql in
+            recorder.record(sql)
+        })
+
+        let colA = try store.createCollection(name: "BatchA", parentKey: nil)
+        let colB = try store.createCollection(name: "BatchB", parentKey: nil)
+
+        let entryCount = 20
+        let firstBib = (1...entryCount).map { idx in
+            """
+            @inproceedings{Author\(idx)2026Paper,
+              title = {Batched BibTeX Paper \(idx)},
+              author = {Alice Author\(idx) and Bob Coauthor\(idx)},
+              booktitle = {NeurIPS},
+              year = {2026},
+              doi = {10.1000/batch.\(idx)}
+            }
+            """
+        }.joined(separator: "\n\n")
+
+        recorder.reset()
+        let writeGenBeforeFirst = store.database.writeGeneration
+        let first = try store.importBibTeX(content: firstBib, collectionKeys: [colA.key], tags: ["batch-v1"])
+
+        #expect(first.importedCount == entryCount)
+        #expect(first.duplicateCount == 0)
+        #expect(first.errors.isEmpty)
+        #expect(first.itemKeys.count == entryCount)
+        #expect(store.database.writeGeneration == writeGenBeforeFirst + 1)
+
+        let firstStatements = recorder.snapshot()
+        let firstBeginWrites = firstStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }
+        let firstReprojects = firstStatements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
+        }
+        #expect(firstBeginWrites.count == 1)
+        #expect(firstReprojects.count == 1)
+
+        // Verify sidecar files, FTS, and sync outbox for imported items
+        let foldersByKey: [String: String] = try store.database.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path FROM items")
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0["zotero_key"] as String, $0["folder_rel_path"] as String) })
+        }
+        for key in first.itemKeys {
+            let folderRelPath = try #require(foldersByKey[key])
+            let folderURL = root.appendingPathComponent(folderRelPath)
+            #expect(FileManager.default.fileExists(atPath: folderURL.appendingPathComponent("meta.json").path))
+            #expect(FileManager.default.fileExists(atPath: folderURL.appendingPathComponent("notes.md").path))
+            #expect(FileManager.default.fileExists(atPath: folderURL.appendingPathComponent("annotations.json").path))
+        }
+        let ftsCount = try store.database.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM fts_items") ?? 0
+        }
+        #expect(ftsCount == entryCount)
+
+        // Second import: all 20 duplicates + 10 brand new entries, applying colB + batch-v2
+        let extraNewCount = 10
+        let extraBib = ((entryCount + 1)...(entryCount + extraNewCount)).map { idx in
+            """
+            @article{Author\(idx)2026Paper,
+              title = {Batched BibTeX Paper \(idx)},
+              author = {Carol Author\(idx)},
+              journal = {JMLR},
+              year = {2026},
+              doi = {10.1000/batch.\(idx)}
+            }
+            """
+        }.joined(separator: "\n\n")
+        let mixedBib = firstBib + "\n\n" + extraBib
+
+        recorder.reset()
+        let writeGenBeforeSecond = store.database.writeGeneration
+        let second = try store.importBibTeX(content: mixedBib, collectionKeys: [colB.key], tags: ["batch-v2"])
+
+        #expect(second.importedCount == extraNewCount)
+        #expect(second.duplicateCount == entryCount)
+        #expect(second.errors.isEmpty)
+        #expect(second.itemKeys.count == entryCount + extraNewCount)
+        #expect(store.database.writeGeneration == writeGenBeforeSecond + 1)
+
+        let secondStatements = recorder.snapshot()
+        let secondBeginWrites = secondStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }
+        let secondReprojects = secondStatements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
+        }
+        #expect(secondBeginWrites.count == 1)
+        #expect(secondReprojects.count == 1)
+
+        let snapshot = try store.appSnapshot()
+        #expect(snapshot.items.count == entryCount + extraNewCount)
+        let firstKeySet = Set(first.itemKeys)
+        for item in snapshot.items {
+            #expect(item.collectionKeys.contains(colB.key))
+            #expect(item.tags.contains("batch-v2"))
+            if firstKeySet.contains(item.key) {
+                #expect(item.collectionKeys.contains(colA.key))
+                #expect(item.tags.contains("batch-v1"))
+            }
+        }
+    }
+
+    @Test func bibTeXImportCapturesMalformedEntryErrorsWithoutAbortingValidEntries() throws {
+        let (root, store) = try makeTempVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let col = try store.createCollection(name: "MixedImport", parentKey: nil)
+        let bib = #"""
+        @article{ValidOne2026,
+          title = {First Valid Paper},
+          author = {Alice Smith},
+          year = {2026},
+          doi = {10.1000/valid.1}
+        }
+
+        @article{MissingTitle2026,
+          author = {Bob Builder},
+          year = {2026}
+        }
+
+        @article{BlankTitle2026,
+          title = {   },
+          author = {Eve Example},
+          year = {2026}
+        }
+
+        @inproceedings{ValidTwo2026,
+          title = {Second Valid Paper},
+          author = {Carol Jones},
+          booktitle = {ICML},
+          year = {2026},
+          doi = {10.1000/valid.2}
+        }
+        """#
+
+        let summary = try store.importBibTeX(content: bib, collectionKeys: [col.key], tags: ["valid"])
+        #expect(summary.importedCount == 2)
+        #expect(summary.duplicateCount == 0)
+        #expect(summary.itemKeys.count == 2)
+        #expect(summary.errors.count == 2)
+        #expect(summary.errors.contains { $0.contains("MissingTitle2026") })
+        #expect(summary.errors.contains { $0.contains("BlankTitle2026") })
+
+        let snapshot = try store.appSnapshot()
+        #expect(snapshot.items.count == 2)
+        #expect(Set(snapshot.items.map(\.title)) == Set(["First Valid Paper", "Second Valid Paper"]))
+    }
+}
+
+private final class M4SQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.lock()
+        statements.append(sql)
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        statements.removeAll()
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return statements
+    }
 }
 
 private struct MockBibCrossrefTransport: HTTPTransport {

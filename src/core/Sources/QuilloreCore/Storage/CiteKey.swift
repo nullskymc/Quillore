@@ -221,20 +221,25 @@ enum ZoteroTime {
     }
 }
 
-func uniqueCiteKey(_ db: Database, preferred: String, owner: String) throws -> String {
+func allocateUniqueCiteKey(preferred: String, used: inout Set<String>) -> String {
     let base = preferred.isEmpty ? "UnknownUntitled" : preferred
-    let used = Set(
-        try String.fetchAll(
-            db,
-            sql: "SELECT cite_key FROM items WHERE cite_key IS NOT NULL AND zotero_key != ?",
-            arguments: [owner]
-        )
-    )
     var candidate = base
     var suffixIndex = 0
     while used.contains(candidate) {
         candidate = base + CiteKey.letterSuffix(suffixIndex)
         suffixIndex += 1
     }
+    used.insert(candidate)
     return candidate
+}
+
+func uniqueCiteKey(_ db: Database, preferred: String, owner: String) throws -> String {
+    var used = Set(
+        try String.fetchAll(
+            db,
+            sql: "SELECT cite_key FROM items WHERE cite_key IS NOT NULL AND zotero_key != ?",
+            arguments: [owner]
+        )
+    )
+    return allocateUniqueCiteKey(preferred: preferred, used: &used)
 }
