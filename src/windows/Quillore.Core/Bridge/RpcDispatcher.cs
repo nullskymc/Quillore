@@ -178,7 +178,7 @@ public sealed class RpcDispatcher : IDisposable
         switch (method)
         {
             case "version":
-                return new { version = "0.9.2-win" };
+                return new { version = "0.10.0-win" };
 
             case "ping":
                 return new { pong = true };
@@ -186,7 +186,7 @@ public sealed class RpcDispatcher : IDisposable
             case "settings.get":
                 return await RunWithVaultAsync(lease => (object)new
                 {
-                    appVersion = "0.9.2",
+                    appVersion = "0.10.0",
                     appBuild = "win",
                     vault = new
                     {

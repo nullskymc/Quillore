@@ -15,7 +15,7 @@ public sealed record RemoteSearchServerConfiguration(
     int Port = RemoteSearchServer.DefaultPort,
     int IdleTimeoutSeconds = RemoteSearchServer.DefaultIdleTimeoutSeconds,
     int MaxRequestBodyBytes = 256 * 1024,
-    string Version = "0.9.2-win");
+    string Version = "0.10.0-win");
 
 /// <summary>
 /// Lightweight HTTP/1.1 + JSON-RPC 2.0 search server backed by <see cref="OnnxSearchService"/>,
