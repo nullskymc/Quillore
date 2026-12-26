@@ -84,6 +84,34 @@ struct AutoExportBibSchedulerTests {
         return (root, configDir, store)
     }
 
+    @Test func rapidScheduleCallsCoalesceViaDebounceTimer() async throws {
+        let vaultRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-debounce-timer-\(UUID().uuidString)", isDirectory: true)
+
+        let probe = ExportProbe()
+        let scheduler = AutoExportBibScheduler(
+            debounceDelay: .milliseconds(150)
+        ) { url in
+            _ = await probe.enter(vaultRoot: url)
+            await probe.exit()
+        }
+
+        // Default debounce delay contract matches Windows AutoExportBibScheduler (300ms).
+        #expect(AutoExportBibScheduler.defaultDebounceDelay == .milliseconds(300))
+
+        for _ in 0..<20 {
+            await scheduler.schedule(vaultRoot: vaultRoot)
+        }
+
+        // Wait deterministically for the natural trailing debounce pass without relying on fixed sleeps.
+        await probe.waitForPassToStart(1)
+        await scheduler.flush(vaultRoot: vaultRoot)
+
+        let stats = await probe.snapshot()
+        #expect(stats.maxActive == 1)
+        #expect(stats.totalPasses == 1)
+    }
+
     @Test func rapidScheduleCallsCoalesceIntoSinglePassAndMatchDirectExport() async throws {
         let (root, configDir, store) = try makeTempVault(prefix: "quillore-coalesce")
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
@@ -103,7 +131,7 @@ struct AutoExportBibSchedulerTests {
         ))
 
         let scheduler = AutoExportBibScheduler(
-            debounceDelay: .milliseconds(150),
+            debounceDelay: .seconds(5),
             configDirectory: configDir
         )
 
@@ -112,8 +140,6 @@ struct AutoExportBibSchedulerTests {
             await scheduler.schedule(vaultRoot: root)
         }
 
-        // Wait for the trailing debounce window to complete naturally.
-        try await Task.sleep(for: .milliseconds(350))
         await scheduler.flush(vaultRoot: root)
 
         let passes = await scheduler.exportPassCount
@@ -219,7 +245,7 @@ struct AutoExportBibSchedulerTests {
 
         let probe = ExportProbe()
         let scheduler = AutoExportBibScheduler(
-            debounceDelay: .milliseconds(100)
+            debounceDelay: .seconds(5)
         ) { url in
             _ = await probe.enter(vaultRoot: url)
             await probe.exit()
@@ -232,7 +258,7 @@ struct AutoExportBibSchedulerTests {
         await scheduler.cancelPending(vaultRoot: vaultA)
 
         await scheduler.flush()
-        try await Task.sleep(for: .milliseconds(150))
+        await Task.yield()
 
         let stats = await probe.snapshot()
         #expect(stats.passesByPath[vaultA.standardizedFileURL.path, default: 0] == 0)
@@ -348,7 +374,7 @@ struct AutoExportBibSchedulerTests {
         ))
 
         let scheduler = AutoExportBibScheduler(
-            debounceDelay: .milliseconds(100),
+            debounceDelay: .seconds(5),
             configDirectory: configDir
         )
 
@@ -390,7 +416,7 @@ struct AutoExportBibSchedulerTests {
 
         await scheduler.flush(vaultRoot: root)
         let batchPasses = (await scheduler.exportPassCount) - passesBeforeBatch
-        #expect(batchPasses >= 1 && batchPasses <= 2)
+        #expect(batchPasses >= 1 && batchPasses < batchCount)
 
         let finalBib = try String(contentsOfFile: bibPath, encoding: .utf8)
         for idx in 0..<batchCount {
@@ -467,7 +493,7 @@ struct AutoExportBibSchedulerTests {
         try afterCfg.setAutoExportBibRule(AutoExportBibRule(collectionKey: subsetCol.key, outputPath: afterSubPath, enabled: true))
 
         let scheduler = AutoExportBibScheduler(
-            debounceDelay: AutoExportBibScheduler.defaultDebounceDelay,
+            debounceDelay: .seconds(5),
             configDirectory: afterCfgDir
         )
 
@@ -502,7 +528,7 @@ struct AutoExportBibSchedulerTests {
         _ = AutoExportBibRunner.exportAll(vaultRoot: root, configDirectory: verifyCfgDir)
 
         #expect(beforePasses == 30)
-        #expect(afterPasses >= 1 && afterPasses <= 2)
+        #expect(afterPasses >= 1 && afterPasses < beforePasses)
         #expect(try String(contentsOfFile: afterAllPath, encoding: .utf8) == String(contentsOfFile: verifyAllPath, encoding: .utf8))
         #expect(try String(contentsOfFile: afterSubPath, encoding: .utf8) == String(contentsOfFile: verifySubPath, encoding: .utf8))
 

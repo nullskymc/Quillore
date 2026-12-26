@@ -527,7 +527,7 @@ public actor AutoExportBibScheduler {
 
             guard var state = states[key] else { return }
             if state.pending {
-                if state.flushRequested || debounceDelay == .zero {
+                if state.flushRequested || !state.idleWaiters.isEmpty || debounceDelay == .zero {
                     state.pending = false
                     state.flushRequested = false
                     states[key] = state
