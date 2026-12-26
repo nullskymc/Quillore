@@ -858,16 +858,41 @@ public sealed class GoogleDriveClient : IDisposable
         return null;
     }
 
+    public Task<BlobDescriptor> UploadFileAsync(
+        string localFilePath,
+        string objectKey,
+        string contentType,
+        string sha256,
+        CancellationToken ct = default) =>
+        UploadFileAsync(localFilePath, objectKey, contentType, sha256, expectedSizeBytes: null, ct);
+
     public async Task<BlobDescriptor> UploadFileAsync(
         string localFilePath,
         string objectKey,
         string contentType,
         string sha256,
+        long? expectedSizeBytes,
         CancellationToken ct = default)
     {
         BlobObjectKey.Validate(objectKey);
-        var (computedSha, totalBytes, _) = BlobFileHelper.ComputeFileDigestAndMetadata(localFilePath);
-        BlobFileHelper.VerifyDigest(objectKey, computedSha, sha256);
+        string computedSha;
+        long totalBytes;
+        long preMtimeMs;
+        if (string.IsNullOrWhiteSpace(sha256))
+        {
+            (computedSha, totalBytes, preMtimeMs) = BlobFileHelper.ComputeFileDigestAndMetadata(localFilePath);
+        }
+        else
+        {
+            computedSha = sha256.Trim().ToLowerInvariant();
+            (totalBytes, preMtimeMs) = BlobFileHelper.GetFileMetadata(localFilePath);
+        }
+
+        if (expectedSizeBytes.HasValue && totalBytes != expectedSizeBytes.Value)
+        {
+            throw new InvalidDataException(
+                $"File size mismatch for {objectKey}: expected {expectedSizeBytes.Value}, got {totalBytes}");
+        }
 
         var existing = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
         var parentFolderId = await EnsureParentFolderAsync(objectKey, ct).ConfigureAwait(false);
@@ -935,6 +960,13 @@ public sealed class GoogleDriveClient : IDisposable
         else
         {
             finalResponseBody = await UploadChunksAsync(localFilePath, sessionUri, resolvedContentType, totalBytes, ct).ConfigureAwait(false);
+        }
+
+        var (postSize, postMtimeMs) = BlobFileHelper.GetFileMetadata(localFilePath);
+        if (postSize != totalBytes || postMtimeMs != preMtimeMs)
+        {
+            throw new InvalidDataException(
+                $"Local file modified during upload for {objectKey}: expected size {totalBytes} (mtime {preMtimeMs}), got size {postSize} (mtime {postMtimeMs})");
         }
 
         using var finalDoc = JsonDocument.Parse(finalResponseBody);

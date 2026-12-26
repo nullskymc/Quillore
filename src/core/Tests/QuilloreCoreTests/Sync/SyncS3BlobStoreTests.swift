@@ -136,6 +136,115 @@ final class SyncS3BlobStoreTests: XCTestCase {
         XCTAssertEqual(requests[8].method, "DELETE")
     }
 
+    func testSinglePartStreamsFromFileReusesDigestAndRetriesCleanly() async throws {
+        let payload = Data(repeating: 0x5A, count: 64 * 1024 + 19)
+        let root = try SyncTestDirectory.make()
+        roots.append(root)
+        let file = root.appendingPathComponent("streamed.pdf")
+        try payload.write(to: file)
+        let sha = ContentHash.sha256Hex(data: payload)
+
+        let transport = StreamingS3SpyTransport([
+            .init(status: 503, headers: ["Retry-After": "2"]),
+            .init(status: 200, headers: ["ETag": "\"stream-etag\""]),
+        ])
+        let sleeper = RecordingSleeper()
+        let store = try S3BlobStore(
+            configuration: S3Configuration(
+                endpoint: URL(string: "https://s3.test")!,
+                region: "auto",
+                bucket: "unit-bucket",
+                accessKeyID: "unit-test-access",
+                secretAccessKey: "unit-test-secret"
+            ),
+            transport: transport,
+            sleeper: sleeper,
+            clock: FixedSyncClock(instant: syncFixedDate())
+        )
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let uploaded = try await store.put(
+            localURL: file,
+            objectKey: "library/streamed.pdf",
+            contentType: "application/pdf",
+            sha256: sha,
+            expectedSizeBytes: Int64(payload.count),
+            onProgress: nil
+        )
+
+        XCTAssertEqual(uploaded.etag, "stream-etag")
+        XCTAssertEqual(uploaded.sha256, sha)
+        XCTAssertEqual(uploaded.sizeBytes, Int64(payload.count))
+        XCTAssertEqual(recorder.calls, 0)
+        XCTAssertEqual(sleeper.recorded(), [2])
+        XCTAssertTrue(transport.bufferedRequests().isEmpty)
+        let uploads = transport.fileUploads()
+        XCTAssertEqual(uploads.count, 2)
+        for attempt in uploads {
+            XCTAssertNil(attempt.request.body)
+            XCTAssertEqual(attempt.fileURL.standardizedFileURL, file.standardizedFileURL)
+            XCTAssertEqual(attempt.request.header("Content-Length"), String(payload.count))
+            XCTAssertEqual(attempt.request.header("x-amz-content-sha256"), sha)
+            XCTAssertEqual(attempt.request.header("x-amz-meta-sha256"), sha)
+        }
+    }
+
+    func testPutWithoutShaFallsBackToSingleHashAndRejectsSizeMismatch() async throws {
+        let file = try write("fallback-payload")
+        let expectedSha = ContentHash.sha256Hex(data: Data("fallback-payload".utf8))
+        let transport = StreamingS3SpyTransport([
+            .init(status: 200, headers: ["ETag": "\"fallback-etag\""]),
+        ])
+        let store = try S3BlobStore(
+            configuration: S3Configuration(
+                endpoint: URL(string: "https://s3.test")!,
+                region: "auto",
+                bucket: "unit-bucket",
+                accessKeyID: "unit-test-access",
+                secretAccessKey: "unit-test-secret"
+            ),
+            transport: transport,
+            clock: FixedSyncClock(instant: syncFixedDate())
+        )
+
+        do {
+            _ = try await store.put(
+                localURL: file,
+                objectKey: "library/mismatch.pdf",
+                contentType: "application/pdf",
+                sha256: expectedSha,
+                expectedSizeBytes: 999,
+                onProgress: nil
+            )
+            XCTFail("expected size mismatch error")
+        } catch let error as BlobStoreError {
+            guard case .io = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertTrue(transport.fileUploads().isEmpty)
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let uploaded = try await store.put(
+            localURL: file,
+            objectKey: "library/fallback.pdf",
+            contentType: "application/pdf",
+            sha256: "",
+            onProgress: nil
+        )
+        XCTAssertEqual(recorder.calls, 1)
+        XCTAssertEqual(uploaded.sha256, expectedSha)
+        XCTAssertEqual(transport.fileUploads().first?.request.header("x-amz-content-sha256"), expectedSha)
+    }
+
     private func makeStore(transport: ScriptedHTTPTransport, threshold: Int = 16 * 1024 * 1024) throws -> S3BlobStore {
         try S3BlobStore(
             configuration: S3Configuration(
@@ -157,5 +266,58 @@ final class SyncS3BlobStoreTests: XCTestCase {
         let url = root.appendingPathComponent("blob.bin")
         try Data(text.utf8).write(to: url)
         return url
+    }
+}
+
+private final class StreamingS3SpyTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps: [ScriptedHTTPTransport.Step]
+    private var sends: [HTTPRequest] = []
+    private var uploads: [(request: HTTPRequest, fileURL: URL)] = []
+
+    init(_ steps: [ScriptedHTTPTransport.Step]) {
+        self.steps = steps
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try recordSend(request)
+    }
+
+    func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+        try recordUpload(request, fromFile: fileURL)
+    }
+
+    func bufferedRequests() -> [HTTPRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sends
+    }
+
+    func fileUploads() -> [(request: HTTPRequest, fileURL: URL)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return uploads
+    }
+
+    private func recordSend(_ request: HTTPRequest) throws -> HTTPResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        sends.append(request)
+        return try popStep(for: request)
+    }
+
+    private func recordUpload(_ request: HTTPRequest, fromFile fileURL: URL) throws -> HTTPResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        uploads.append((request, fileURL))
+        return try popStep(for: request)
+    }
+
+    private func popStep(for request: HTTPRequest) throws -> HTTPResponse {
+        guard !steps.isEmpty else {
+            throw ScriptedTransportError(message: "unexpected \(request.method) \(request.url.absoluteString)")
+        }
+        let step = steps.removeFirst()
+        return HTTPResponse(statusCode: step.status, headers: step.headers, body: step.body)
     }
 }

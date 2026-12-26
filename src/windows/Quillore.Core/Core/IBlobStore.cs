@@ -74,6 +74,15 @@ public interface IBlobStore
         string sha256,
         CancellationToken ct = default);
 
+    Task<BlobDescriptor> PutAsync(
+        string localFilePath,
+        string objectKey,
+        string contentType,
+        string sha256,
+        long? expectedSizeBytes,
+        CancellationToken ct = default) =>
+        PutAsync(localFilePath, objectKey, contentType, sha256, ct);
+
     Task<BlobDescriptor> GetToFileAsync(
         string objectKey,
         string? providerId,
@@ -219,7 +228,10 @@ public sealed class GoogleDriveBlobStoreAdapter : IBlobStore
         _client.StatFileAsync(objectKey, providerId, ct);
 
     public Task<BlobDescriptor> PutAsync(string localFilePath, string objectKey, string contentType, string sha256, CancellationToken ct = default) =>
-        _client.UploadFileAsync(localFilePath, objectKey, contentType, sha256, ct);
+        _client.UploadFileAsync(localFilePath, objectKey, contentType, sha256, expectedSizeBytes: null, ct);
+
+    public Task<BlobDescriptor> PutAsync(string localFilePath, string objectKey, string contentType, string sha256, long? expectedSizeBytes, CancellationToken ct = default) =>
+        _client.UploadFileAsync(localFilePath, objectKey, contentType, sha256, expectedSizeBytes, ct);
 
     public Task<BlobDescriptor> GetToFileAsync(string objectKey, string? providerId, string destinationPath, string? expectedSha256 = null, CancellationToken ct = default) =>
         _client.DownloadFileToPathAsync(providerId, objectKey, destinationPath, expectedSha256, ct);
@@ -265,7 +277,10 @@ public sealed class S3BlobStoreAdapter : IBlobStore
         _client.HeadObjectAsync(_endpoint, _region, _bucket, objectKey, _accessKey, _secretKey, _keyPrefix, ct);
 
     public Task<BlobDescriptor> PutAsync(string localFilePath, string objectKey, string contentType, string sha256, CancellationToken ct = default) =>
-        _client.PutObjectAsync(_endpoint, _region, _bucket, objectKey, localFilePath, contentType, sha256, _accessKey, _secretKey, _keyPrefix, ct);
+        _client.PutObjectAsync(_endpoint, _region, _bucket, objectKey, localFilePath, contentType, sha256, _accessKey, _secretKey, _keyPrefix, expectedSizeBytes: null, ct);
+
+    public Task<BlobDescriptor> PutAsync(string localFilePath, string objectKey, string contentType, string sha256, long? expectedSizeBytes, CancellationToken ct = default) =>
+        _client.PutObjectAsync(_endpoint, _region, _bucket, objectKey, localFilePath, contentType, sha256, _accessKey, _secretKey, _keyPrefix, expectedSizeBytes, ct);
 
     public Task<BlobDescriptor> GetToFileAsync(string objectKey, string? providerId, string destinationPath, string? expectedSha256 = null, CancellationToken ct = default) =>
         _client.GetObjectToFileAsync(_endpoint, _region, _bucket, objectKey, _accessKey, _secretKey, destinationPath, _keyPrefix, expectedSha256, ct);

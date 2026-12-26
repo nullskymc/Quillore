@@ -2368,4 +2368,151 @@ public sealed class GoogleDriveClientTests : IDisposable
                 expectedSha256: new string('0', 64)));
         Assert.Equal(0, listCalls);
     }
+
+    [Fact]
+    public async Task UploadFileAsync_ReusesCallerSha256_WithoutRehashingFile()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-folder");
+
+        var localFile = Path.Combine(_tempDir, "paper.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.7\nreuse-sha256-drive\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var expectedSha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        using var http = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1","name":"library"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/upload/drive/v3/files")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=reuse-1");
+                return resp;
+            }
+            if (req.Method == HttpMethod.Put)
+            {
+                var json = JsonSerializer.Serialize(new
+                {
+                    id = "drive-file-1",
+                    name = "paper.pdf",
+                    size = payload.Length.ToString(),
+                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = expectedSha },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var hashCalls = 0;
+        BlobFileHelper.SetFileHashObserver((_, _) => Interlocked.Increment(ref hashCalls));
+        try
+        {
+            var client = new GoogleDriveClient(store, http);
+            var desc = await client.UploadFileAsync(
+                localFile,
+                "library/paper.pdf",
+                "application/pdf",
+                expectedSha,
+                expectedSizeBytes: payload.LongLength);
+
+            Assert.Equal("drive-file-1", desc.ProviderId);
+            Assert.Equal(expectedSha, desc.Sha256);
+            Assert.Equal(0, hashCalls);
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
+
+    [Fact]
+    public async Task UploadFileAsync_WithoutPrecomputedSha_HashesOnce_AndSizeMismatchFailsBeforeNetwork()
+    {
+        var store = CreateSignedInStore();
+        store.Set(GoogleDriveClient.Service, "rootFolderId", "root-folder");
+
+        var localFile = Path.Combine(_tempDir, "fallback-drive.pdf");
+        var payload = Encoding.UTF8.GetBytes("%PDF-1.7\nfallback-drive\n%%EOF");
+        await File.WriteAllBytesAsync(localFile, payload);
+        var expectedSha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var networkCalls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            Interlocked.Increment(ref networkCalls);
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"files":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/drive/v3/files")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"folder-1","name":"library"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/upload/drive/v3/files")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=fallback-1");
+                return resp;
+            }
+            if (req.Method == HttpMethod.Put)
+            {
+                var json = JsonSerializer.Serialize(new
+                {
+                    id = "drive-file-2",
+                    name = "fallback-drive.pdf",
+                    size = payload.Length.ToString(),
+                    appProperties = new Dictionary<string, string> { ["quillore_sha256"] = expectedSha },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var client = new GoogleDriveClient(store, http);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.UploadFileAsync(
+            localFile,
+            "library/fallback-drive.pdf",
+            "application/pdf",
+            expectedSha,
+            expectedSizeBytes: payload.LongLength + 1));
+        Assert.Equal(0, networkCalls);
+
+        var hashCalls = 0;
+        BlobFileHelper.SetFileHashObserver((_, _) => Interlocked.Increment(ref hashCalls));
+        try
+        {
+            var desc = await client.UploadFileAsync(localFile, "library/fallback-drive.pdf", "application/pdf", sha256: "");
+            Assert.Equal(1, hashCalls);
+            Assert.Equal(expectedSha, desc.Sha256);
+        }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
+    }
 }
