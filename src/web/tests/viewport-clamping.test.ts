@@ -17,7 +17,7 @@ import {
   isNarrowViewportWidth,
 } from "../src/lib/viewport.ts"
 
-test("viewport drawer breakpoints: (0, 1060] desk drawer, (0, 640] narrow sidebar drawer, and (640, 900] companion", () => {
+test("viewport drawer breakpoints: (0, 1060] desk drawer, (0, 640] narrow sidebar drawer, and (0, 900] companion", () => {
   assert.equal(NARROW_STACKED_BREAKPOINT, 640)
 
   assert.equal(isDeskDrawerViewport(DESK_INSPECTOR_DRAWER_BREAKPOINT), true)
@@ -40,8 +40,12 @@ test("viewport drawer breakpoints: (0, 1060] desk drawer, (0, 640] narrow sideba
   assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT), true)
   assert.equal(isCompanionDrawerViewport(720), true)
   assert.equal(isCompanionDrawerViewport(NARROW_STACKED_BREAKPOINT + 1), true)
-  assert.equal(isCompanionDrawerViewport(NARROW_STACKED_BREAKPOINT), false)
-  assert.equal(isCompanionDrawerViewport(500), false)
+  assert.equal(isCompanionDrawerViewport(NARROW_STACKED_BREAKPOINT), true)
+  assert.equal(isCompanionDrawerViewport(500), true)
+  assert.equal(isCompanionDrawerViewport(320), true)
+  assert.equal(isCompanionDrawerViewport(1), true)
+  assert.equal(isCompanionDrawerViewport(0), false)
+  assert.equal(isCompanionDrawerViewport(-10), false)
   assert.equal(isCompanionDrawerViewport(COMPANION_DRAWER_BREAKPOINT + 1), false)
   assert.equal(isCompanionDrawerViewport(1280), false)
 })
