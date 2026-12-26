@@ -2,6 +2,7 @@ import { effect } from "@preact/signals"
 import { SegmentedControl } from "@radix-ui/themes"
 import type { JSX, RefObject } from "preact"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { TopicDeskSearchSkeleton } from "./LoadingSkeletons"
 import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
@@ -884,14 +885,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   </div>
                 </div>
               ) : filteredItems.length === 0 ? (
-                <div className="desk-empty">
-                  <p className="desk-empty-title">
-                    {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
-                  </p>
-                  <p className="desk-empty-sub">
-                    {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}
-                  </p>
-                </div>
+                searchBusy ? (
+                  <TopicDeskSearchSkeleton view={view} label={t("searching")} />
+                ) : (
+                  <div className="desk-empty">
+                    <p className="desk-empty-title">
+                      {usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
+                    </p>
+                    <p className="desk-empty-sub">
+                      {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}
+                    </p>
+                  </div>
+                )
               ) : view === "cards" ? (
                 <MinimalPaperGrid
                   groups={groups}
