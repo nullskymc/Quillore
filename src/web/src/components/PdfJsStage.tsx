@@ -12,6 +12,12 @@ import { AnchoredPopover } from "./AnchoredPopover"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import { getScrollBehavior } from "../lib/motion"
 import {
+  commitOffscreenToLiveCanvas,
+  computeBufferDimensions,
+  getCappedDevicePixelRatio,
+  releaseCanvasBuffer,
+} from "../lib/pdfCanvasBuffer"
+import {
   clearActivePdfController,
   createPdfJsController,
   setActivePdfController,
@@ -210,7 +216,12 @@ export const PdfJsPage = memo(function PdfJsPage({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
+  const renderedDocRef = useRef<any>(null)
+  const hasFrameRef = useRef(false)
+  const swapRafRef = useRef<number | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
+  const [rendered, setRendered] = useState(false)
+  const [swapping, setSwapping] = useState(false)
   const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
@@ -220,14 +231,38 @@ export const PdfJsPage = memo(function PdfJsPage({
   const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
+    return () => {
+      if (swapRafRef.current !== null) {
+        window.cancelAnimationFrame?.(swapRafRef.current)
+        swapRafRef.current = null
+      }
+      hasFrameRef.current = false
+      renderedDocRef.current = null
+      releaseCanvasBuffer(canvasRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     setTextLayerReady(false)
     if (!shouldRender || !doc || !pdfjs) {
+      hasFrameRef.current = false
+      renderedDocRef.current = null
+      setRendered(false)
+      setSwapping(false)
       setActiveViewport(null)
+      releaseCanvasBuffer(canvasRef.current)
       return
+    }
+    if (renderedDocRef.current !== doc) {
+      hasFrameRef.current = false
+      renderedDocRef.current = doc
+      setRendered(false)
+      setSwapping(false)
     }
     let cancelled = false
     let renderTask: { cancel: () => void; promise: Promise<unknown> } | null = null
     let textLayerInstance: { cancel?: () => void; render: () => Promise<unknown> } | null = null
+    let offscreenCanvas: HTMLCanvasElement | null = null
 
     ;(async () => {
       try {
@@ -246,19 +281,28 @@ export const PdfJsPage = memo(function PdfJsPage({
         const effectiveRot = computeEffectiveRotation(intrinsicRotation, rotation)
         const viewport = page.getViewport({ scale, rotation: effectiveRot })
         setActiveViewport(viewport)
-        const canvas = canvasRef.current
-        if (!canvas || cancelled) return
-        const ctx = canvas.getContext("2d")
-        if (!ctx) return
+        const liveCanvas = canvasRef.current
+        if (!liveCanvas || cancelled) return
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 3)
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
-        canvas.style.width = viewport.width + "px"
-        canvas.style.height = viewport.height + "px"
+        const dpr = getCappedDevicePixelRatio(window.devicePixelRatio)
+        const { width: targetWidth, height: targetHeight } = computeBufferDimensions(
+          viewport.width,
+          viewport.height,
+          dpr,
+        )
+
+        offscreenCanvas = document.createElement("canvas")
+        offscreenCanvas.width = targetWidth
+        offscreenCanvas.height = targetHeight
+        const offscreenCtx = offscreenCanvas.getContext("2d")
+        if (!offscreenCtx) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
 
         const renderParams: Record<string, unknown> = {
-          canvasContext: ctx,
+          canvasContext: offscreenCtx,
           viewport,
         }
         if (dpr !== 1) {
@@ -266,7 +310,41 @@ export const PdfJsPage = memo(function PdfJsPage({
         }
         renderTask = page.render(renderParams)
         await renderTask!.promise
-        if (cancelled) return
+        if (cancelled || !offscreenCanvas) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
+        const targetLiveCanvas = canvasRef.current
+        if (!targetLiveCanvas) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
+        const hadPreviousFrame = hasFrameRef.current
+        const committed = commitOffscreenToLiveCanvas(offscreenCanvas, targetLiveCanvas)
+        offscreenCanvas = null
+        if (!committed) return
+
+        hasFrameRef.current = true
+        if (hadPreviousFrame) {
+          if (swapRafRef.current !== null) {
+            window.cancelAnimationFrame?.(swapRafRef.current)
+            swapRafRef.current = null
+          }
+          if (typeof window.requestAnimationFrame === "function") {
+            setSwapping(true)
+            swapRafRef.current = window.requestAnimationFrame(() => {
+              swapRafRef.current = null
+              setSwapping(false)
+            })
+          } else {
+            setSwapping(false)
+          }
+        }
+        setRendered(true)
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -285,6 +363,8 @@ export const PdfJsPage = memo(function PdfJsPage({
           setTextLayerReady(true)
         }
       } catch (err: any) {
+        releaseCanvasBuffer(offscreenCanvas)
+        offscreenCanvas = null
         if (err?.name === "RenderingCancelledException") return
       }
     })()
@@ -301,6 +381,8 @@ export const PdfJsPage = memo(function PdfJsPage({
       } catch {
         // ignore cancellation errors
       }
+      releaseCanvasBuffer(offscreenCanvas)
+      offscreenCanvas = null
     }
   }, [shouldRender, doc, pdfjs, pageNum, scale, rotation])
 
@@ -455,7 +537,14 @@ export const PdfJsPage = memo(function PdfJsPage({
           onKeyUp={handleKeyUp}
           onKeyDown={handleKeyDown}
         >
-          <canvas ref={canvasRef} className="pdf-js-canvas" />
+          <canvas
+            ref={canvasRef}
+            className={
+              "pdf-js-canvas" +
+              (rendered ? " is-rendered" : "") +
+              (swapping ? " is-swapping" : "")
+            }
+          />
           <div className="pdf-js-annotation-layer">
             {activeViewport
               ? annotations.flatMap((ann) =>
