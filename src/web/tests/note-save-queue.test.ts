@@ -1324,3 +1324,188 @@ test("applyExcerptToActiveNote preserves offline local note creation fallback wh
     noteSaveQueue.reset()
   }
 })
+
+test("useNoteSession sessionKey changes on note switch, new note, delete, paper switch, and deep-link switch", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+
+  const paperA = makeItem({ key: "ITEM_SESSION_A" })
+  const paperB = makeItem({
+    key: "ITEM_SESSION_B",
+    notes: [
+      {
+        key: "NOTE_B1",
+        title: "Paper B Note",
+        markdown: "# Paper B Note\n\nBody B",
+        preview: "Body B",
+        updatedAt: "2026-01-03",
+      },
+    ],
+  })
+  itemsSignal.value = [paperA, paperB]
+
+  const transport = createMockTransport((req, t) => {
+    if (req.method === "notes.delete") {
+      t.respond(req.id, { ok: true })
+    }
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const session = mountSession({ item: paperA })
+    await flushEffects()
+
+    // Initial note
+    const initialKey = session.current.sessionKey
+    assert.equal(initialKey, "ITEM_SESSION_A:NOTE1")
+
+    // Switch to Note 2
+    session.current.selectNotePill(paperA.notes[1]!)
+    await flushEffects()
+    assert.equal(session.current.sessionKey, "ITEM_SESSION_A:NOTE2")
+    assert.notEqual(session.current.sessionKey, initialKey)
+
+    // Start a new note
+    session.current.startNewNote()
+    await flushEffects()
+    const newNoteKey1 = session.current.sessionKey
+    assert.ok(newNoteKey1.startsWith("ITEM_SESSION_A:draft:"))
+    assert.notEqual(newNoteKey1, "ITEM_SESSION_A:NOTE2")
+
+    // Start another new note from a new note -> distinct sessionKey
+    session.current.startNewNote()
+    await flushEffects()
+    const newNoteKey2 = session.current.sessionKey
+    assert.ok(newNoteKey2.startsWith("ITEM_SESSION_A:draft:"))
+    assert.notEqual(newNoteKey2, newNoteKey1)
+
+    // Deep-link switch to Note 1
+    session.rerender({ focusedNoteKey: "NOTE1" })
+    await flushEffects()
+    assert.equal(session.current.sessionKey, "ITEM_SESSION_A:NOTE1")
+
+    // Delete active note (NOTE1) -> falls back to NOTE2 with new sessionKey
+    const deleteNote1Promise = session.current.removeActiveNote()
+    await flushEffects(2)
+    resolveConfirm(true)
+    await deleteNote1Promise
+    await flushEffects()
+    assert.equal(session.current.activeNoteKey, "NOTE2")
+    assert.equal(session.current.sessionKey, "ITEM_SESSION_A:NOTE2")
+
+    // Delete remaining note (NOTE2) -> falls back to empty draft with fresh sessionKey
+    const updatedPaperA = itemsSignal.value.find((i) => i.key === paperA.key) ?? paperA
+    session.rerender({ item: updatedPaperA, focusedNoteKey: null })
+    await flushEffects()
+    const deleteNote2Promise = session.current.removeActiveNote()
+    await flushEffects(2)
+    resolveConfirm(true)
+    await deleteNote2Promise
+    await flushEffects()
+    assert.equal(session.current.activeNoteKey, null)
+    assert.ok(session.current.sessionKey.startsWith("ITEM_SESSION_A:draft:"))
+    assert.notEqual(session.current.sessionKey, "ITEM_SESSION_A:NOTE2")
+
+    // Switch papers -> new itemKey + noteKey in sessionKey
+    const beforePaperSwitch = session.current.sessionKey
+    session.rerender({ item: paperB, focusedNoteKey: null })
+    await flushEffects()
+    assert.equal(session.current.sessionKey, "ITEM_SESSION_B:NOTE_B1")
+    assert.notEqual(session.current.sessionKey, beforePaperSwitch)
+
+    session.unmount()
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})
+
+test("useNoteSession keeps sessionKey stable when a new draft receives its saved noteKey or same-note external sync arrives", async () => {
+  noteSaveQueue.reset()
+  dismissEditToast()
+  focusedChildKey.value = null
+
+  const item = makeItem({ key: "ITEM_STABLE_KEY" })
+  itemsSignal.value = [item]
+
+  let createdCount = 0
+  const transport = createMockTransport((req, t) => {
+    if (req.method === "notes.save") {
+      const params = (req.params ?? {}) as { noteKey?: string | null }
+      const assignedKey = params.noteKey ?? `NOTE_SAVED_${++createdCount}`
+      t.respond(req.id, { noteKey: assignedKey, updatedAt: "2026-12-25" })
+    }
+  })
+  setBridgeTransport(transport)
+
+  try {
+    const container = new MiniElement("div") as unknown as Element
+    let latest: SessionHandle | null = null
+    function LiveItemHarness() {
+      const liveItem = itemsSignal.value.find((entry) => entry.key === item.key) ?? item
+      latest = useNoteSession({ item: liveItem, viewingAnnotations: false })
+      return h("div", null, latest.sessionKey)
+    }
+    const getSession = (): SessionHandle => {
+      assert.ok(latest, "Session should be mounted")
+      return latest
+    }
+
+    render(h(LiveItemHarness, null), container)
+    await flushEffects()
+
+    // Start new note and commit via auto-save / flushNoteNow
+    getSession().startNewNote()
+    await flushEffects()
+    const draftSessionKey = getSession().sessionKey
+    assert.ok(draftSessionKey.startsWith("ITEM_STABLE_KEY:draft:"))
+
+    getSession().scheduleSave("# Fresh Draft\n\nParagraph one")
+    getSession().flushNoteNow()
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+
+    assert.equal(getSession().creatingNew, false)
+    assert.equal(getSession().activeNoteKey, "NOTE_SAVED_1")
+    assert.equal(getSession().sessionKey, draftSessionKey)
+
+    // Same-note external sync updates noteDraft without changing sessionKey
+    const currentItem = itemsSignal.value.find((i) => i.key === item.key) ?? item
+    const externallySyncedItem: Item = {
+      ...currentItem,
+      notes: currentItem.notes.map((n) =>
+        n.key === "NOTE_SAVED_1"
+          ? { ...n, markdown: "# Fresh Draft\n\nParagraph one\n\nSynced from disk" }
+          : n,
+      ),
+    }
+    itemsSignal.value = [externallySyncedItem]
+    await flushEffects()
+
+    assert.equal(getSession().noteDraft, "# Fresh Draft\n\nParagraph one\n\nSynced from disk")
+    assert.equal(getSession().sessionKey, draftSessionKey)
+
+    // Starting another new note and saving via applyExcerptToActiveNote also preserves sessionKey
+    getSession().startNewNote()
+    await flushEffects()
+    const excerptDraftKey = getSession().sessionKey
+    assert.notEqual(excerptDraftKey, draftSessionKey)
+
+    const saved = await getSession().applyExcerptToActiveNote("> Quoted passage")
+    await noteSaveQueue.waitForIdle()
+    await flushEffects()
+
+    assert.ok(saved)
+    assert.equal(saved.key, "NOTE_SAVED_2")
+    assert.equal(getSession().activeNoteKey, "NOTE_SAVED_2")
+    assert.equal(getSession().sessionKey, excerptDraftKey)
+
+    render(null, container)
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
+    noteSaveQueue.reset()
+  }
+})

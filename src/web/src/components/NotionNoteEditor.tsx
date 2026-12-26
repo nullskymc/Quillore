@@ -101,6 +101,7 @@ export function NotionNoteEditor({
   const noteTabRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const {
+    sessionKey,
     creatingNew,
     activeNote,
     noteDraft,
@@ -669,6 +670,7 @@ export function NotionNoteEditor({
     <div className="notion-editor-col">
       {!hasFrontMatter ? (
         <input
+          key={sessionKey}
           ref={titleInputRef}
           type="text"
           className="notion-title-input"
@@ -688,6 +690,7 @@ export function NotionNoteEditor({
 
       <div ref={bodyWrapRef} className="notion-body-wrap">
         <LiveMarkdownEditor
+          key={sessionKey}
           editorRef={liveEditorRef}
           value={docBody}
           ariaLabel={t("markdownNoteEditorLabel")}
