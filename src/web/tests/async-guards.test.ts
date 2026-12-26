@@ -69,6 +69,7 @@ class MiniElement extends MiniNode {
   namespaceURI = "http://www.w3.org/1999/xhtml"
   onclick: unknown = null
   disabled = false
+  value = ""
   scrollTop = 0
   attributes = new Map<string, string>()
   style: Record<string, unknown> = {
@@ -195,6 +196,10 @@ class MiniElement extends MiniNode {
     this.dispatchEvent({ type: "click" })
   }
 
+  focus(): void {}
+
+  select(): void {}
+
   getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
     return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
   }
@@ -248,9 +253,18 @@ if (typeof (globalThis as Record<string, unknown>).window === "undefined") {
     removeEventListener: () => {},
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
     confirm: () => true,
     matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
     getSelection: () => null,
+  }
+}
+if (typeof (globalThis as Record<string, unknown>).ResizeObserver === "undefined") {
+  ;(globalThis as Record<string, unknown>).ResizeObserver = class ResizeObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
   }
 }
 if (typeof (globalThis as Record<string, unknown>).localStorage === "undefined") {
@@ -280,6 +294,7 @@ const {
   deskYearFilter,
   selectedCollectionKey,
   selectedTags,
+  studioFindOpen,
   syncStatus,
 } = await import("../src/state.ts")
 const { SyncStatusBlock } = await import("../src/components/Collections.tsx")
@@ -288,6 +303,7 @@ const { CompanionPane } = await import("../src/components/CompanionPane.tsx")
 const { DeskInspector } = await import("../src/components/DeskInspector.tsx")
 const { TopicDesk } = await import("../src/components/TopicDesk.tsx")
 const { executeCreateHighlight } = await import("../src/components/PdfJsStage.tsx")
+const { PdfView } = await import("../src/components/PdfView.tsx")
 
 languagePref.value = "en"
 
@@ -998,5 +1014,341 @@ test("PdfJsStage executeCreateHighlight clears selection immediately after optim
     assert.equal(clearedPending, true)
     assert.equal(selectedRectCalled, true)
     assert.deepEqual(toasts, [])
+  }
+})
+
+function makePdfItem(itemKey: string, attachmentKey: string): LibraryItem {
+  return makeItem({
+    key: itemKey,
+    title: `Paper ${itemKey}`,
+    attachments: [
+      {
+        key: attachmentKey,
+        title: `${attachmentKey}.pdf`,
+        filename: `${attachmentKey}.pdf`,
+        contentType: "application/pdf",
+        linkMode: "imported_file",
+        localState: "present",
+        remoteBackend: null,
+        url: null,
+        sizeBytes: 2048,
+        pageCount: 10,
+        annotationCount: 0,
+      },
+    ],
+  })
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function getFindInput(container: MiniElement): MiniElement {
+  const inputs = container.querySelectorAll((el) => el.tagName === "INPUT")
+  assert.ok(inputs.length >= 1, "Expected find input element")
+  return inputs[0]
+}
+
+function getFindCountText(container: MiniElement): string {
+  const counts = container.querySelectorAll((el) => el.className.includes("pdf-find-count"))
+  assert.equal(counts.length, 1, "Expected single .pdf-find-count element")
+  return counts[0].textContent
+}
+
+function getButtonByLabel(container: MiniElement, label: string): MiniElement {
+  const buttons = container.querySelectorAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === label)
+  assert.equal(buttons.length, 1, `Expected single button with aria-label="${label}"`)
+  return buttons[0]
+}
+
+function typeFindQuery(input: MiniElement, value: string): void {
+  input.value = value
+  input.dispatchEvent({ type: "input", target: input, currentTarget: input })
+}
+
+test("PdfView native find ignores out-of-order pdf.find responses and late responses after clearing query", async () => {
+  const transport = new MockTransport()
+  const findRequests: Array<{ id: number; query: string }> = []
+  transport.onRequest = (req) => {
+    if (req.method === "pdf.open") {
+      transport.respond(req.id, { status: "ready", pageCount: 10, currentPage: 1 })
+    } else if (req.method === "pdf.find") {
+      findRequests.push({ id: req.id, query: (req.params as { query: string }).query })
+    } else if (req.method === "annotations.list" || req.method === "pdf.outline") {
+      transport.respond(req.id, [])
+    } else if (
+      req.method === "pdf.layout" ||
+      req.method === "pdf.setHighlightStyle" ||
+      req.method === "pdf.syncAnnotations" ||
+      req.method === "pdf.clearFind" ||
+      req.method === "pdf.close"
+    ) {
+      transport.respond(req.id, { ok: true })
+    }
+  }
+  setBridgeTransport(transport)
+  studioFindOpen.value = false
+
+  const container = miniDocument.createElement("div")
+  try {
+    render(h(PdfView, { item: makePdfItem("ITEM-PDF1", "ATT-PDF1") }), container as unknown as Element)
+    await flushMicrotasks()
+
+    studioFindOpen.value = true
+    await flushMicrotasks()
+
+    const input = getFindInput(container)
+    typeFindQuery(input, "alpha")
+    await waitMs(170)
+    assert.equal(findRequests.length, 1)
+    assert.equal(findRequests[0].query, "alpha")
+
+    typeFindQuery(input, "beta")
+    await waitMs(170)
+    assert.equal(findRequests.length, 2)
+    assert.equal(findRequests[1].query, "beta")
+
+    // Newer query resolves first -> updates count
+    transport.respond(findRequests[1].id, { query: "beta", total: 4, current: 1, page: 2 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "1 / 4")
+
+    // Older query resolves late -> must be ignored
+    transport.respond(findRequests[0].id, { query: "alpha", total: 9, current: 3, page: 7 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "1 / 4")
+
+    // Clearing query invalidates an in-flight search
+    typeFindQuery(input, "gamma")
+    await waitMs(170)
+    assert.equal(findRequests.length, 3)
+    assert.equal(findRequests[2].query, "gamma")
+
+    typeFindQuery(input, "")
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "")
+
+    transport.respond(findRequests[2].id, { query: "gamma", total: 5, current: 2, page: 3 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "")
+  } finally {
+    studioFindOpen.value = false
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("PdfView native stepFind ignores out-of-order pdf.findNext and pdf.findPrevious responses", async () => {
+  const transport = new MockTransport()
+  const stepRequests: Array<{ id: number; method: string }> = []
+  transport.onRequest = (req) => {
+    if (req.method === "pdf.open") {
+      transport.respond(req.id, { status: "ready", pageCount: 10, currentPage: 1 })
+    } else if (req.method === "pdf.find") {
+      const q = (req.params as { query: string }).query
+      transport.respond(req.id, { query: q, total: 5, current: 1, page: 1 })
+    } else if (req.method === "pdf.findNext" || req.method === "pdf.findPrevious") {
+      stepRequests.push({ id: req.id, method: req.method })
+    } else if (req.method === "annotations.list" || req.method === "pdf.outline") {
+      transport.respond(req.id, [])
+    } else if (
+      req.method === "pdf.layout" ||
+      req.method === "pdf.setHighlightStyle" ||
+      req.method === "pdf.syncAnnotations" ||
+      req.method === "pdf.clearFind" ||
+      req.method === "pdf.close"
+    ) {
+      transport.respond(req.id, { ok: true })
+    }
+  }
+  setBridgeTransport(transport)
+  studioFindOpen.value = false
+
+  const container = miniDocument.createElement("div")
+  try {
+    render(h(PdfView, { item: makePdfItem("ITEM-STEP", "ATT-STEP") }), container as unknown as Element)
+    await flushMicrotasks()
+
+    studioFindOpen.value = true
+    await flushMicrotasks()
+
+    const input = getFindInput(container)
+    typeFindQuery(input, "theorem")
+    await waitMs(170)
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "1 / 5")
+
+    const nextBtn = getButtonByLabel(container, t("findNext"))
+    const prevBtn = getButtonByLabel(container, t("findPrev"))
+
+    // Rapidly trigger two findNext calls
+    nextBtn.click()
+    nextBtn.click()
+    await flushMicrotasks()
+    assert.equal(stepRequests.length, 2)
+    assert.equal(stepRequests[0].method, "pdf.findNext")
+    assert.equal(stepRequests[1].method, "pdf.findNext")
+
+    // Second step resolves first -> count becomes 3 / 5
+    transport.respond(stepRequests[1].id, { query: "theorem", total: 5, current: 3, page: 4 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "3 / 5")
+
+    // First step resolves late -> must be ignored
+    transport.respond(stepRequests[0].id, { query: "theorem", total: 5, current: 2, page: 2 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "3 / 5")
+
+    // Rapidly trigger prev then next; next resolves first, prev resolves late -> must be ignored
+    prevBtn.click()
+    nextBtn.click()
+    await flushMicrotasks()
+    assert.equal(stepRequests.length, 4)
+    assert.equal(stepRequests[2].method, "pdf.findPrevious")
+    assert.equal(stepRequests[3].method, "pdf.findNext")
+
+    transport.respond(stepRequests[3].id, { query: "theorem", total: 5, current: 4, page: 6 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "4 / 5")
+
+    transport.respond(stepRequests[2].id, { query: "theorem", total: 5, current: 2, page: 2 })
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "4 / 5")
+  } finally {
+    studioFindOpen.value = false
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("PdfView native find ignores in-flight responses after closeFind or external studioFindOpen toggle", async () => {
+  const transport = new MockTransport()
+  const findRequests: Array<{ id: number; query: string }> = []
+  transport.onRequest = (req) => {
+    if (req.method === "pdf.open") {
+      transport.respond(req.id, { status: "ready", pageCount: 10, currentPage: 1 })
+    } else if (req.method === "pdf.find") {
+      findRequests.push({ id: req.id, query: (req.params as { query: string }).query })
+    } else if (req.method === "annotations.list" || req.method === "pdf.outline") {
+      transport.respond(req.id, [])
+    } else if (
+      req.method === "pdf.layout" ||
+      req.method === "pdf.setHighlightStyle" ||
+      req.method === "pdf.syncAnnotations" ||
+      req.method === "pdf.clearFind" ||
+      req.method === "pdf.close"
+    ) {
+      transport.respond(req.id, { ok: true })
+    }
+  }
+  setBridgeTransport(transport)
+  studioFindOpen.value = false
+
+  const container = miniDocument.createElement("div")
+  try {
+    render(h(PdfView, { item: makePdfItem("ITEM-CLOSE", "ATT-CLOSE") }), container as unknown as Element)
+    await flushMicrotasks()
+
+    // 1. Close via closeFind button while pdf.find is pending
+    studioFindOpen.value = true
+    await flushMicrotasks()
+    typeFindQuery(getFindInput(container), "alpha")
+    await waitMs(170)
+    assert.equal(findRequests.length, 1)
+
+    const closeBtn = getButtonByLabel(container, t("findClose"))
+    closeBtn.click()
+    await flushMicrotasks()
+    assert.equal(studioFindOpen.value, false)
+
+    // Late response resolves after closeFind -> must be ignored
+    transport.respond(findRequests[0].id, { query: "alpha", total: 6, current: 2, page: 3 })
+    await flushMicrotasks()
+
+    // Reopen find -> state must still be clean (Next disabled, empty count)
+    studioFindOpen.value = true
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "")
+    assert.equal(getButtonByLabel(container, t("findNext")).disabled, true)
+
+    // 2. Close externally via studioFindOpen.value = false (as in Reader.tsx) while pdf.find is pending
+    typeFindQuery(getFindInput(container), "beta")
+    await waitMs(170)
+    assert.equal(findRequests.length, 2)
+
+    studioFindOpen.value = false
+    await flushMicrotasks()
+
+    // Late response resolves after external close -> must be ignored
+    transport.respond(findRequests[1].id, { query: "beta", total: 7, current: 4, page: 5 })
+    await flushMicrotasks()
+
+    // Reopen find immediately (before new debounce fires) -> stale "4 / 7" must not appear
+    studioFindOpen.value = true
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), t("findNoMatches"))
+    assert.equal(getButtonByLabel(container, t("findNext")).disabled, true)
+  } finally {
+    studioFindOpen.value = false
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
+  }
+})
+
+test("PdfView native find ignores in-flight responses after switching attachment?.key mid-search", async () => {
+  const transport = new MockTransport()
+  const findRequests: Array<{ id: number; query: string }> = []
+  transport.onRequest = (req) => {
+    if (req.method === "pdf.open") {
+      transport.respond(req.id, { status: "ready", pageCount: 10, currentPage: 1 })
+    } else if (req.method === "pdf.find") {
+      findRequests.push({ id: req.id, query: (req.params as { query: string }).query })
+    } else if (req.method === "annotations.list" || req.method === "pdf.outline") {
+      transport.respond(req.id, [])
+    } else if (
+      req.method === "pdf.layout" ||
+      req.method === "pdf.setHighlightStyle" ||
+      req.method === "pdf.syncAnnotations" ||
+      req.method === "pdf.clearFind" ||
+      req.method === "pdf.close"
+    ) {
+      transport.respond(req.id, { ok: true })
+    }
+  }
+  setBridgeTransport(transport)
+  studioFindOpen.value = false
+
+  const itemA = makePdfItem("ITEM-A", "ATT-A")
+  const itemB = makePdfItem("ITEM-B", "ATT-B")
+  const container = miniDocument.createElement("div")
+  try {
+    render(h(PdfView, { item: itemA }), container as unknown as Element)
+    await flushMicrotasks()
+
+    studioFindOpen.value = true
+    await flushMicrotasks()
+
+    typeFindQuery(getFindInput(container), "matrix")
+    await waitMs(170)
+    assert.equal(findRequests.length, 1)
+
+    // Switch attachment while pdf.find for ATT-A is still in-flight
+    render(h(PdfView, { item: itemB }), container as unknown as Element)
+    await flushMicrotasks()
+    assert.equal(studioFindOpen.value, false)
+
+    // Late response from ATT-A resolves -> must be ignored
+    transport.respond(findRequests[0].id, { query: "matrix", total: 8, current: 3, page: 5 })
+    await flushMicrotasks()
+
+    // Open find on ATT-B -> stale result from ATT-A must not appear
+    studioFindOpen.value = true
+    await flushMicrotasks()
+    assert.equal(getFindCountText(container), "")
+    assert.equal(getButtonByLabel(container, t("findNext")).disabled, true)
+  } finally {
+    studioFindOpen.value = false
+    render(null, container as unknown as Element)
+    setBridgeTransport(null)
   }
 })
