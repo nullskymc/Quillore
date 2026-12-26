@@ -185,6 +185,7 @@ struct SettingsView: View {
                 s3Region = settings.region
                 s3Bucket = settings.bucket
                 s3Prefix = settings.prefix
+                await model.refreshCacheBytes()
             }
         }
     }

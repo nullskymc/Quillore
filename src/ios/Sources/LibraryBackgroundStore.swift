@@ -7,14 +7,12 @@ struct LibraryConfigSnapshot: Sendable {
     let postgresSyncURL: String?
     let pendingLegacyPostgresSyncURL: String?
     let postgresTokenConfigured: Bool
-    let localCacheBytes: Int64
 }
 
 struct LibraryDataSnapshot: Sendable {
     let collections: [AppCollection]
     let items: [AppLibraryItem]
     let lastSeq: Int64
-    let localCacheBytes: Int64
 }
 
 struct LibraryBootstrapResult: Sendable {
@@ -25,18 +23,24 @@ struct LibraryBootstrapResult: Sendable {
 struct LibrarySyncResult: Sendable {
     let pulled: BlobMetadataSyncReport
     let pushed: BlobMetadataSyncReport
-    let snapshot: LibraryDataSnapshot
+    let lastSeq: Int64
+    let snapshot: LibraryDataSnapshot?
+}
+
+struct MaterializePDFResult: Sendable {
+    let url: URL
+    let item: AppLibraryItem?
 }
 
 struct HighlightCreationResult: Sendable {
     let annotation: StoredAnnotation
     let annotations: [StoredAnnotation]
-    let snapshot: LibraryDataSnapshot
+    let item: AppLibraryItem?
 }
 
 struct AnnotationDeletionResult: Sendable {
     let annotations: [StoredAnnotation]?
-    let snapshot: LibraryDataSnapshot
+    let item: AppLibraryItem?
 }
 
 struct S3SettingsValues: Sendable {
@@ -96,8 +100,7 @@ actor LibraryBackgroundStore {
             snapshot: LibraryDataSnapshot(
                 collections: snap.collections,
                 items: activeItems,
-                lastSeq: lastSeq,
-                localCacheBytes: configSnapshot.localCacheBytes
+                lastSeq: lastSeq
             )
         )
     }
@@ -107,13 +110,11 @@ actor LibraryBackgroundStore {
         let pgURL = try? userConfigStore.resolvePostgresSyncURL(vaultRoot: vaultRoot)
         let pendingLegacy = try? userConfigStore.pendingLegacyPostgresSyncURL(vaultRoot: vaultRoot)
         let tokenConfigured = (try? PostgresSyncCredentials.loadToken(from: keychain, forEndpoint: pgURL)) != nil
-        let cacheBytes = computeCacheBytes()
         return LibraryConfigSnapshot(
             config: config,
             postgresSyncURL: pgURL,
             pendingLegacyPostgresSyncURL: pendingLegacy,
-            postgresTokenConfigured: tokenConfigured,
-            localCacheBytes: cacheBytes
+            postgresTokenConfigured: tokenConfigured
         )
     }
 
@@ -122,13 +123,15 @@ actor LibraryBackgroundStore {
         let snap = try store.appSnapshot()
         let activeItems = snap.items.filter { $0.trashedAt == nil }
         let lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? 0
-        let cacheBytes = computeCacheBytes()
         return LibraryDataSnapshot(
             collections: snap.collections,
             items: activeItems,
-            lastSeq: lastSeq,
-            localCacheBytes: cacheBytes
+            lastSeq: lastSeq
         )
+    }
+
+    func refreshCacheBytes() -> Int64 {
+        computeCacheBytes()
     }
 
     func loadPostgresToken(forEndpoint endpoint: String?) -> String? {
@@ -174,14 +177,29 @@ actor LibraryBackgroundStore {
         let client = try PostgresSyncClient(endpoint: endpoint, token: token, transport: transport)
         let pulled = try await PostgresMetadataSync.pull(vaultRoot: vaultRoot, client: client)
         let pushed = try await PostgresMetadataSync.push(vaultRoot: vaultRoot, client: client)
-        let snapshot = try loadSnapshot()
-        return LibrarySyncResult(pulled: pulled, pushed: pushed, snapshot: snapshot)
+        if pulled.pulled.total > 0 {
+            let snapshot = try loadSnapshot()
+            return LibrarySyncResult(
+                pulled: pulled,
+                pushed: pushed,
+                lastSeq: snapshot.lastSeq,
+                snapshot: snapshot
+            )
+        }
+        let store = try openStore()
+        let lastSeq = (try? PostgresMetadataSync.loadLastSeq(store: store)) ?? Int64(pushed.localSeq)
+        return LibrarySyncResult(
+            pulled: pulled,
+            pushed: pushed,
+            lastSeq: lastSeq,
+            snapshot: nil
+        )
     }
 
     func materializePDF(
         attachmentKey: String,
         transport: any HTTPTransport
-    ) async throws -> (url: URL, snapshot: LibraryDataSnapshot) {
+    ) async throws -> MaterializePDFResult {
         let cfg = try VaultBlobConfig.load(vaultRoot: vaultRoot)
         let blob = try await BlobStoreFactory.make(
             vaultRoot: vaultRoot,
@@ -191,20 +209,39 @@ actor LibraryBackgroundStore {
         )
         let materializer = AttachmentMaterializer(vaultRoot: vaultRoot, store: blob)
         let url = try await materializer.materialize(attachmentKey: attachmentKey, onProgress: nil)
-        let snapshot = try loadSnapshot()
-        return (url: url, snapshot: snapshot)
+        let store = try openStore()
+        let parentItemKey = try store.database.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT parent_item_key FROM attachments WHERE zotero_key = ?",
+                arguments: [attachmentKey]
+            )
+        }
+        let item = try parentItemKey.flatMap { try store.appItem(key: $0) }
+        return MaterializePDFResult(url: url, item: item)
     }
 
-    func saveNote(itemKey: String, noteKey: String?, markdown: String) throws -> LibraryDataSnapshot {
+    func saveNote(itemKey: String, noteKey: String?, markdown: String) throws -> AppLibraryItem? {
         let store = try openStore()
-        _ = try store.saveNote(itemKey: itemKey, noteKey: noteKey, markdown: markdown)
-        return try loadSnapshot()
+        let saved = try store.saveNote(itemKey: itemKey, noteKey: noteKey, markdown: markdown)
+        return try store.appItem(key: saved.itemKey)
     }
 
-    func deleteNote(noteKey: String) throws -> LibraryDataSnapshot {
+    func deleteNote(noteKey: String) throws -> AppLibraryItem? {
         let store = try openStore()
+        let trimmed = noteKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parentItemKey: String? = nil
+        if !trimmed.isEmpty {
+            parentItemKey = try store.database.read { db in
+                try String.fetchOne(
+                    db,
+                    sql: "SELECT parent_item_key FROM notes WHERE zotero_key = ?",
+                    arguments: [trimmed]
+                )
+            }
+        }
         try store.deleteNote(noteKey: noteKey)
-        return try loadSnapshot()
+        return try parentItemKey.flatMap { try store.appItem(key: $0) }
     }
 
     func createHighlight(
@@ -230,23 +267,24 @@ actor LibraryBackgroundStore {
             pageHeight: pageHeight
         )
         let updatedAnnotations = (try? annotationStore.list(attachmentKey: attachmentKey)) ?? []
-        let snapshot = try loadSnapshot()
+        let item = try store.appItem(key: ann.parentItemKey)
         return HighlightCreationResult(
             annotation: ann,
             annotations: updatedAnnotations,
-            snapshot: snapshot
+            item: item
         )
     }
 
     func deleteAnnotation(key: String, attachmentKey: String?) throws -> AnnotationDeletionResult {
         let store = try openStore()
         let annotationStore = AnnotationStore(library: store)
+        let parentItemKey = try annotationStore.annotation(key: key)?.parentItemKey
         try annotationStore.delete(key: key)
         let updatedAnnotations = attachmentKey.map {
             (try? annotationStore.list(attachmentKey: $0)) ?? []
         }
-        let snapshot = try loadSnapshot()
-        return AnnotationDeletionResult(annotations: updatedAnnotations, snapshot: snapshot)
+        let item = try parentItemKey.flatMap { try store.appItem(key: $0) }
+        return AnnotationDeletionResult(annotations: updatedAnnotations, item: item)
     }
 
     func scheduleReadingPage(attachmentKey: String, page: Int, sequence: UInt64) {
