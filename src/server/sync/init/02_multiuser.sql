@@ -290,394 +290,774 @@ AS $$
 DECLARE
     v_uid TEXT := quillore.current_user_id();
     v_device TEXT := COALESCE(NULLIF(trim(p_device_id), ''), 'unknown');
-    v_mut JSONB;
-    v_entity TEXT;
-    v_key TEXT;
-    v_base_seq BIGINT;
-    v_updated_at BIGINT;
-    v_deleted_at BIGINT;
-    v_payload JSONB;
-    v_has_payload BOOLEAN;
-    v_seq BIGINT;
-    v_applied JSONB[] := ARRAY[]::JSONB[];
-    v_conflicts JSONB[] := ARRAY[]::JSONB[];
-
-    v_existing_seq BIGINT;
-    v_existing_updated_at BIGINT;
-    v_col_name TEXT;
-    v_item_type TEXT;
-    v_item_title TEXT;
-    v_item_folder_rel_path TEXT;
-    v_parent_item_key TEXT;
-    v_att_filename TEXT;
-    v_att_rel_path TEXT;
-    v_ann_attachment_key TEXT;
-    v_ann_type TEXT;
-    v_server_row JSONB;
-    v_found BOOLEAN;
+    v_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint;
+    v_bad_key_entity TEXT;
+    v_bad_entity TEXT;
+    v_has_bad_key BOOLEAN := FALSE;
+    v_has_bad_entity BOOLEAN := FALSE;
+    v_max_wave INT := 0;
+    v_wave INT;
+    v_has_collections BOOLEAN := FALSE;
+    v_has_items BOOLEAN := FALSE;
+    v_has_attachments BOOLEAN := FALSE;
+    v_has_notes BOOLEAN := FALSE;
+    v_has_annotations BOOLEAN := FALSE;
+    v_applied JSONB := '[]'::jsonb;
+    v_conflicts JSONB := '[]'::jsonb;
+    v_max_applied_seq BIGINT;
+    v_server_seq BIGINT;
 BEGIN
     IF p_mutations IS NULL OR jsonb_typeof(p_mutations) <> 'array' THEN
         RAISE EXCEPTION 'p_mutations must be a JSON array' USING ERRCODE = '22023';
     END IF;
 
-    FOR v_mut IN SELECT value FROM jsonb_array_elements(p_mutations)
-    LOOP
-        v_entity := v_mut->>'entity';
-        v_key := v_mut->>'key';
-        v_base_seq := COALESCE((v_mut->>'baseSeq')::bigint, 0);
-        v_updated_at := COALESCE((v_mut->>'updatedAt')::bigint, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint);
-        IF v_mut ? 'deletedAt' AND jsonb_typeof(v_mut->'deletedAt') = 'number' THEN
-            v_deleted_at := (v_mut->>'deletedAt')::bigint;
-        ELSE
-            v_deleted_at := NULL;
+    IF jsonb_array_length(p_mutations) = 0 THEN
+        RETURN jsonb_build_object(
+            'schemaVersion', 2,
+            'userId', v_uid,
+            'serverSeq', quillore.user_latest_seq(v_uid),
+            'applied', '[]'::jsonb,
+            'conflicts', '[]'::jsonb
+        );
+    END IF;
+
+    -- Lazily create a session-scoped lightweight staging table (no wide payload column)
+    IF to_regclass('pg_temp._quillore_sync_push_stage') IS NULL THEN
+        CREATE TEMP TABLE _quillore_sync_push_stage (
+            ord INT PRIMARY KEY,
+            entity TEXT NOT NULL,
+            zotero_key TEXT NOT NULL,
+            base_seq BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            deleted_at BIGINT,
+            has_payload BOOLEAN NOT NULL,
+            wave INT NOT NULL,
+            action TEXT,
+            new_seq BIGINT,
+            server_row JSONB
+        ) ON COMMIT DELETE ROWS;
+    ELSE
+        TRUNCATE pg_temp._quillore_sync_push_stage;
+    END IF;
+
+    -- Parse mutation metadata once and partition intra-batch duplicate (entity, key) chains into monotonic waves
+    INSERT INTO pg_temp._quillore_sync_push_stage (
+        ord, entity, zotero_key, base_seq, updated_at, deleted_at, has_payload, wave
+    )
+    SELECT
+        d.ord,
+        d.entity,
+        d.zotero_key,
+        d.base_seq,
+        d.updated_at,
+        d.deleted_at,
+        d.has_payload,
+        (1 + SUM(d.is_dup) OVER (ORDER BY d.ord))::int
+    FROM (
+        SELECT
+            sub.*,
+            CASE
+                WHEN LAG(sub.ord) OVER (PARTITION BY sub.entity, sub.zotero_key ORDER BY sub.ord) IS NOT NULL
+                THEN 1
+                ELSE 0
+            END AS is_dup
+        FROM (
+            SELECT
+                r.ord::int AS ord,
+                COALESCE(r.entity, '') AS entity,
+                COALESCE(r.key, '') AS zotero_key,
+                COALESCE(r.base_seq, 0) AS base_seq,
+                COALESCE(r.updated_at, v_now_ms) AS updated_at,
+                CASE
+                    WHEN r.deleted_at IS NOT NULL AND jsonb_typeof(r.deleted_at) = 'number'
+                    THEN (r.deleted_at::text)::bigint
+                    ELSE NULL
+                END AS deleted_at,
+                CASE
+                    WHEN r.deleted_at IS NOT NULL AND jsonb_typeof(r.deleted_at) = 'number'
+                    THEN (
+                        (p_mutations->(r.ord::int - 1)->'payload') IS NOT NULL
+                        AND jsonb_typeof(p_mutations->(r.ord::int - 1)->'payload') = 'object'
+                        AND (p_mutations->(r.ord::int - 1)->'payload') <> '{}'::jsonb
+                    )
+                    ELSE TRUE
+                END AS has_payload
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (
+                    entity TEXT,
+                    key TEXT,
+                    "baseSeq" BIGINT,
+                    "updatedAt" BIGINT,
+                    "deletedAt" JSONB
+                )
+            ) WITH ORDINALITY AS r(entity, key, base_seq, updated_at, deleted_at, ord)
+            OFFSET 0
+        ) sub
+    ) d;
+
+    ANALYZE pg_temp._quillore_sync_push_stage;
+
+    -- Validate all staged rows before locking any target rows
+    SELECT
+        (SELECT s.entity FROM pg_temp._quillore_sync_push_stage s WHERE s.zotero_key = '' ORDER BY s.ord LIMIT 1),
+        (SELECT s.entity FROM pg_temp._quillore_sync_push_stage s
+         WHERE s.entity NOT IN ('collections', 'items', 'attachments', 'notes', 'annotations')
+         ORDER BY s.ord LIMIT 1),
+        BOOL_OR(zotero_key = ''),
+        BOOL_OR(entity NOT IN ('collections', 'items', 'attachments', 'notes', 'annotations')),
+        COALESCE(MAX(wave), 0),
+        COALESCE(BOOL_OR(entity = 'collections'), FALSE),
+        COALESCE(BOOL_OR(entity = 'items'), FALSE),
+        COALESCE(BOOL_OR(entity = 'attachments'), FALSE),
+        COALESCE(BOOL_OR(entity = 'notes'), FALSE),
+        COALESCE(BOOL_OR(entity = 'annotations'), FALSE)
+    INTO
+        v_bad_key_entity,
+        v_bad_entity,
+        v_has_bad_key,
+        v_has_bad_entity,
+        v_max_wave,
+        v_has_collections,
+        v_has_items,
+        v_has_attachments,
+        v_has_notes,
+        v_has_annotations
+    FROM pg_temp._quillore_sync_push_stage;
+
+    IF v_has_bad_key THEN
+        RAISE EXCEPTION 'mutation missing key for entity %', NULLIF(v_bad_key_entity, '') USING ERRCODE = '22023';
+    END IF;
+    IF v_has_bad_entity THEN
+        RAISE EXCEPTION 'Unknown entity: %', NULLIF(v_bad_entity, '') USING ERRCODE = '22023';
+    END IF;
+
+    -- Process waves (1 wave for all unique-key batches; sequential waves for duplicate keys)
+    FOR v_wave IN 1..v_max_wave LOOP
+        -- Step 1: Lock existing rows in deterministic zotero_key order and classify mutations
+        IF v_has_collections THEN
+            WITH locked AS MATERIALIZED (
+                SELECT t.zotero_key, t.seq, t.updated_at
+                FROM quillore.collections t
+                WHERE t.user_id = v_uid
+                  AND t.zotero_key IN (
+                    SELECT s0.zotero_key
+                    FROM pg_temp._quillore_sync_push_stage s0
+                    WHERE s0.wave = v_wave AND s0.entity = 'collections'
+                )
+                ORDER BY t.zotero_key
+                FOR UPDATE
+            )
+            UPDATE pg_temp._quillore_sync_push_stage s
+            SET
+                action = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at THEN 'conflict'
+                    WHEN m.existing_key IS NOT NULL AND NOT s.has_payload AND s.deleted_at IS NOT NULL THEN 'tombstone'
+                    WHEN m.existing_key IS NOT NULL THEN 'update'
+                    ELSE 'insert'
+                END,
+                server_row = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at
+                    THEN (SELECT to_jsonb(t) - 'user_id' FROM quillore.collections t WHERE t.user_id = v_uid AND t.zotero_key = m.existing_key)
+                    ELSE NULL
+                END
+            FROM (
+                SELECT s2.ord, l.zotero_key AS existing_key, l.seq AS existing_seq, l.updated_at AS existing_updated_at
+                FROM pg_temp._quillore_sync_push_stage s2
+                LEFT JOIN locked l ON l.zotero_key = s2.zotero_key
+                WHERE s2.wave = v_wave AND s2.entity = 'collections'
+            ) m
+            WHERE s.ord = m.ord;
         END IF;
-        v_payload := v_mut->'payload';
-        v_has_payload := (v_payload IS NOT NULL AND jsonb_typeof(v_payload) = 'object' AND v_payload <> '{}'::jsonb);
 
-        IF v_key IS NULL OR v_key = '' THEN
-            RAISE EXCEPTION 'mutation missing key for entity %', v_entity USING ERRCODE = '22023';
+        IF v_has_items THEN
+            WITH locked AS MATERIALIZED (
+                SELECT t.zotero_key, t.seq, t.updated_at
+                FROM quillore.items t
+                WHERE t.user_id = v_uid
+                  AND t.zotero_key IN (
+                    SELECT s0.zotero_key
+                    FROM pg_temp._quillore_sync_push_stage s0
+                    WHERE s0.wave = v_wave AND s0.entity = 'items'
+                )
+                ORDER BY t.zotero_key
+                FOR UPDATE
+            )
+            UPDATE pg_temp._quillore_sync_push_stage s
+            SET
+                action = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at THEN 'conflict'
+                    WHEN m.existing_key IS NOT NULL AND NOT s.has_payload AND s.deleted_at IS NOT NULL THEN 'tombstone'
+                    WHEN m.existing_key IS NOT NULL THEN 'update'
+                    ELSE 'insert'
+                END,
+                server_row = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at
+                    THEN (SELECT to_jsonb(t) - 'user_id' FROM quillore.items t WHERE t.user_id = v_uid AND t.zotero_key = m.existing_key)
+                    ELSE NULL
+                END
+            FROM (
+                SELECT s2.ord, l.zotero_key AS existing_key, l.seq AS existing_seq, l.updated_at AS existing_updated_at
+                FROM pg_temp._quillore_sync_push_stage s2
+                LEFT JOIN locked l ON l.zotero_key = s2.zotero_key
+                WHERE s2.wave = v_wave AND s2.entity = 'items'
+            ) m
+            WHERE s.ord = m.ord;
         END IF;
 
-        CASE v_entity
-            WHEN 'collections' THEN
-                SELECT seq, updated_at, name
-                INTO v_existing_seq, v_existing_updated_at, v_col_name
-                FROM quillore.collections
-                WHERE user_id = v_uid AND zotero_key = v_key
-                FOR UPDATE;
-                v_found := FOUND;
-                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
-                    SELECT to_jsonb(t) - 'user_id' INTO v_server_row
-                    FROM quillore.collections t
-                    WHERE t.user_id = v_uid AND t.zotero_key = v_key;
-                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
-                    ));
-                    CONTINUE;
-                END IF;
-                v_seq := nextval('quillore.sync_seq');
-                IF v_found AND NOT v_has_payload AND v_deleted_at IS NOT NULL THEN
-                    UPDATE quillore.collections
-                    SET deleted_at = v_deleted_at, updated_at = v_updated_at, updated_by = v_device, seq = v_seq
-                    WHERE user_id = v_uid AND zotero_key = v_key;
-                ELSE
-                    INSERT INTO quillore.collections (user_id, zotero_key, parent_key, name, updated_at, deleted_at, updated_by, seq)
-                    VALUES (
-                        v_uid,
-                        v_key,
-                        v_payload->>'parent_key',
-                        COALESCE(v_payload->>'name', CASE WHEN v_found THEN v_col_name ELSE '' END),
-                        v_updated_at,
-                        v_deleted_at,
-                        v_device,
-                        v_seq
-                    )
-                    ON CONFLICT (user_id, zotero_key) DO UPDATE SET
-                        parent_key = EXCLUDED.parent_key,
-                        name = EXCLUDED.name,
-                        updated_at = EXCLUDED.updated_at,
-                        deleted_at = EXCLUDED.deleted_at,
-                        updated_by = EXCLUDED.updated_by,
-                        seq = EXCLUDED.seq;
-                END IF;
+        IF v_has_attachments THEN
+            WITH locked AS MATERIALIZED (
+                SELECT t.zotero_key, t.seq, t.updated_at
+                FROM quillore.attachments t
+                WHERE t.user_id = v_uid
+                  AND t.zotero_key IN (
+                    SELECT s0.zotero_key
+                    FROM pg_temp._quillore_sync_push_stage s0
+                    WHERE s0.wave = v_wave AND s0.entity = 'attachments'
+                )
+                ORDER BY t.zotero_key
+                FOR UPDATE
+            )
+            UPDATE pg_temp._quillore_sync_push_stage s
+            SET
+                action = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at THEN 'conflict'
+                    WHEN m.existing_key IS NOT NULL AND NOT s.has_payload AND s.deleted_at IS NOT NULL THEN 'tombstone'
+                    WHEN m.existing_key IS NOT NULL THEN 'update'
+                    ELSE 'insert'
+                END,
+                server_row = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at
+                    THEN (SELECT to_jsonb(t) - 'user_id' FROM quillore.attachments t WHERE t.user_id = v_uid AND t.zotero_key = m.existing_key)
+                    ELSE NULL
+                END
+            FROM (
+                SELECT s2.ord, l.zotero_key AS existing_key, l.seq AS existing_seq, l.updated_at AS existing_updated_at
+                FROM pg_temp._quillore_sync_push_stage s2
+                LEFT JOIN locked l ON l.zotero_key = s2.zotero_key
+                WHERE s2.wave = v_wave AND s2.entity = 'attachments'
+            ) m
+            WHERE s.ord = m.ord;
+        END IF;
 
-            WHEN 'items' THEN
-                SELECT seq, updated_at, item_type, title, folder_rel_path
-                INTO v_existing_seq, v_existing_updated_at, v_item_type, v_item_title, v_item_folder_rel_path
-                FROM quillore.items
-                WHERE user_id = v_uid AND zotero_key = v_key
-                FOR UPDATE;
-                v_found := FOUND;
-                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
-                    SELECT to_jsonb(t) - 'user_id' INTO v_server_row
-                    FROM quillore.items t
-                    WHERE t.user_id = v_uid AND t.zotero_key = v_key;
-                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
-                    ));
-                    CONTINUE;
-                END IF;
-                v_seq := nextval('quillore.sync_seq');
-                IF v_found AND NOT v_has_payload AND v_deleted_at IS NOT NULL THEN
-                    UPDATE quillore.items
-                    SET deleted_at = v_deleted_at, updated_at = v_updated_at, updated_by = v_device, seq = v_seq
-                    WHERE user_id = v_uid AND zotero_key = v_key;
-                ELSE
-                    INSERT INTO quillore.items (
-                        user_id, zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id,
-                        url, abstract, cite_key, folder_rel_path, extra, raw_zotero_json,
-                        starred, read_status, trashed_at, cover_annotation_key, primary_attachment_key,
-                        collection_keys, tags, created_at, updated_at, deleted_at, updated_by, seq
-                    )
-                    VALUES (
-                        v_uid,
-                        v_key,
-                        COALESCE(v_payload->>'item_type', CASE WHEN v_found THEN v_item_type ELSE 'journalArticle' END),
-                        COALESCE(v_payload->>'title', CASE WHEN v_found THEN v_item_title ELSE '' END),
-                        CASE WHEN jsonb_typeof(v_payload->'creators_json') = 'array' THEN v_payload->'creators_json' ELSE '[]'::jsonb END,
-                        (v_payload->>'year')::int,
-                        v_payload->>'date_raw',
-                        v_payload->>'venue',
-                        v_payload->>'doi',
-                        v_payload->>'arxiv_id',
-                        v_payload->>'url',
-                        v_payload->>'abstract',
-                        v_payload->>'cite_key',
-                        COALESCE(v_payload->>'folder_rel_path', CASE WHEN v_found THEN v_item_folder_rel_path ELSE '' END),
-                        v_payload->>'extra',
-                        CASE WHEN jsonb_typeof(v_payload->'raw_zotero_json') = 'object' THEN v_payload->'raw_zotero_json' ELSE '{}'::jsonb END,
-                        COALESCE((v_payload->>'starred')::boolean, FALSE),
-                        v_payload->>'read_status',
-                        (v_payload->>'trashed_at')::bigint,
-                        v_payload->>'cover_annotation_key',
-                        v_payload->>'primary_attachment_key',
-                        CASE WHEN jsonb_typeof(v_payload->'collection_keys') = 'array' THEN v_payload->'collection_keys' ELSE '[]'::jsonb END,
-                        CASE WHEN jsonb_typeof(v_payload->'tags') = 'array' THEN v_payload->'tags' ELSE '[]'::jsonb END,
-                        COALESCE((v_payload->>'created_at')::bigint, v_updated_at),
-                        v_updated_at,
-                        v_deleted_at,
-                        v_device,
-                        v_seq
-                    )
-                    ON CONFLICT (user_id, zotero_key) DO UPDATE SET
-                        item_type = EXCLUDED.item_type,
-                        title = EXCLUDED.title,
-                        creators_json = EXCLUDED.creators_json,
-                        year = EXCLUDED.year,
-                        date_raw = EXCLUDED.date_raw,
-                        venue = EXCLUDED.venue,
-                        doi = EXCLUDED.doi,
-                        arxiv_id = EXCLUDED.arxiv_id,
-                        url = EXCLUDED.url,
-                        abstract = EXCLUDED.abstract,
-                        cite_key = EXCLUDED.cite_key,
-                        folder_rel_path = EXCLUDED.folder_rel_path,
-                        extra = EXCLUDED.extra,
-                        raw_zotero_json = EXCLUDED.raw_zotero_json,
-                        starred = EXCLUDED.starred,
-                        read_status = EXCLUDED.read_status,
-                        trashed_at = EXCLUDED.trashed_at,
-                        cover_annotation_key = EXCLUDED.cover_annotation_key,
-                        primary_attachment_key = EXCLUDED.primary_attachment_key,
-                        collection_keys = EXCLUDED.collection_keys,
-                        tags = EXCLUDED.tags,
-                        created_at = EXCLUDED.created_at,
-                        updated_at = EXCLUDED.updated_at,
-                        deleted_at = EXCLUDED.deleted_at,
-                        updated_by = EXCLUDED.updated_by,
-                        seq = EXCLUDED.seq;
-                END IF;
+        IF v_has_notes THEN
+            WITH locked AS MATERIALIZED (
+                SELECT t.zotero_key, t.seq, t.updated_at
+                FROM quillore.notes t
+                WHERE t.user_id = v_uid
+                  AND t.zotero_key IN (
+                    SELECT s0.zotero_key
+                    FROM pg_temp._quillore_sync_push_stage s0
+                    WHERE s0.wave = v_wave AND s0.entity = 'notes'
+                )
+                ORDER BY t.zotero_key
+                FOR UPDATE
+            )
+            UPDATE pg_temp._quillore_sync_push_stage s
+            SET
+                action = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at THEN 'conflict'
+                    WHEN m.existing_key IS NOT NULL AND NOT s.has_payload AND s.deleted_at IS NOT NULL THEN 'tombstone'
+                    WHEN m.existing_key IS NOT NULL THEN 'update'
+                    ELSE 'insert'
+                END,
+                server_row = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at
+                    THEN (SELECT to_jsonb(t) - 'user_id' FROM quillore.notes t WHERE t.user_id = v_uid AND t.zotero_key = m.existing_key)
+                    ELSE NULL
+                END
+            FROM (
+                SELECT s2.ord, l.zotero_key AS existing_key, l.seq AS existing_seq, l.updated_at AS existing_updated_at
+                FROM pg_temp._quillore_sync_push_stage s2
+                LEFT JOIN locked l ON l.zotero_key = s2.zotero_key
+                WHERE s2.wave = v_wave AND s2.entity = 'notes'
+            ) m
+            WHERE s.ord = m.ord;
+        END IF;
 
-            WHEN 'attachments' THEN
-                SELECT seq, updated_at, parent_item_key, filename, rel_path
-                INTO v_existing_seq, v_existing_updated_at, v_parent_item_key, v_att_filename, v_att_rel_path
-                FROM quillore.attachments
-                WHERE user_id = v_uid AND zotero_key = v_key
-                FOR UPDATE;
-                v_found := FOUND;
-                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
-                    SELECT to_jsonb(t) - 'user_id' INTO v_server_row
-                    FROM quillore.attachments t
-                    WHERE t.user_id = v_uid AND t.zotero_key = v_key;
-                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
-                    ));
-                    CONTINUE;
-                END IF;
-                v_seq := nextval('quillore.sync_seq');
-                IF v_found AND NOT v_has_payload AND v_deleted_at IS NOT NULL THEN
-                    UPDATE quillore.attachments
-                    SET deleted_at = v_deleted_at, updated_at = v_updated_at, updated_by = v_device, seq = v_seq
-                    WHERE user_id = v_uid AND zotero_key = v_key;
-                ELSE
-                    INSERT INTO quillore.attachments (
-                        user_id, zotero_key, parent_item_key, filename, content_type, rel_path,
-                        sha256, size_bytes, page_count, remote_backend, remote_object_key,
-                        remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path,
-                        last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop,
-                        updated_at, deleted_at, updated_by, seq
-                    )
-                    VALUES (
-                        v_uid,
-                        v_key,
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
-                        COALESCE(v_payload->>'filename', CASE WHEN v_found THEN v_att_filename ELSE '' END),
-                        COALESCE(v_payload->>'content_type', 'application/pdf'),
-                        COALESCE(v_payload->>'rel_path', CASE WHEN v_found THEN v_att_rel_path ELSE '' END),
-                        v_payload->>'sha256',
-                        (v_payload->>'size_bytes')::bigint,
-                        (v_payload->>'page_count')::int,
-                        v_payload->>'remote_backend',
-                        v_payload->>'remote_object_key',
-                        v_payload->>'remote_provider_id',
-                        v_payload->>'remote_etag',
-                        COALESCE(v_payload->>'zotero_link_mode', 'linked_url'),
-                        v_payload->>'title',
-                        v_payload->>'url',
-                        v_payload->>'linked_path',
-                        (v_payload->>'last_read_page')::int,
-                        (v_payload->>'last_read_scale')::double precision,
-                        v_payload->>'last_read_zoom_mode',
-                        (v_payload->>'last_read_dest_y')::double precision,
-                        (v_payload->>'auto_crop')::boolean,
-                        v_updated_at,
-                        v_deleted_at,
-                        v_device,
-                        v_seq
-                    )
-                    ON CONFLICT (user_id, zotero_key) DO UPDATE SET
-                        parent_item_key = EXCLUDED.parent_item_key,
-                        filename = EXCLUDED.filename,
-                        content_type = EXCLUDED.content_type,
-                        rel_path = EXCLUDED.rel_path,
-                        sha256 = EXCLUDED.sha256,
-                        size_bytes = EXCLUDED.size_bytes,
-                        page_count = EXCLUDED.page_count,
-                        remote_backend = EXCLUDED.remote_backend,
-                        remote_object_key = EXCLUDED.remote_object_key,
-                        remote_provider_id = EXCLUDED.remote_provider_id,
-                        remote_etag = EXCLUDED.remote_etag,
-                        zotero_link_mode = EXCLUDED.zotero_link_mode,
-                        title = EXCLUDED.title,
-                        url = EXCLUDED.url,
-                        linked_path = EXCLUDED.linked_path,
-                        last_read_page = EXCLUDED.last_read_page,
-                        last_read_scale = EXCLUDED.last_read_scale,
-                        last_read_zoom_mode = EXCLUDED.last_read_zoom_mode,
-                        last_read_dest_y = EXCLUDED.last_read_dest_y,
-                        auto_crop = EXCLUDED.auto_crop,
-                        updated_at = EXCLUDED.updated_at,
-                        deleted_at = EXCLUDED.deleted_at,
-                        updated_by = EXCLUDED.updated_by,
-                        seq = EXCLUDED.seq;
-                END IF;
+        IF v_has_annotations THEN
+            WITH locked AS MATERIALIZED (
+                SELECT t.zotero_key, t.seq, t.updated_at
+                FROM quillore.annotations t
+                WHERE t.user_id = v_uid
+                  AND t.zotero_key IN (
+                    SELECT s0.zotero_key
+                    FROM pg_temp._quillore_sync_push_stage s0
+                    WHERE s0.wave = v_wave AND s0.entity = 'annotations'
+                )
+                ORDER BY t.zotero_key
+                FOR UPDATE
+            )
+            UPDATE pg_temp._quillore_sync_push_stage s
+            SET
+                action = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at THEN 'conflict'
+                    WHEN m.existing_key IS NOT NULL AND NOT s.has_payload AND s.deleted_at IS NOT NULL THEN 'tombstone'
+                    WHEN m.existing_key IS NOT NULL THEN 'update'
+                    ELSE 'insert'
+                END,
+                server_row = CASE
+                    WHEN m.existing_key IS NOT NULL AND m.existing_seq > s.base_seq AND m.existing_updated_at > s.updated_at
+                    THEN (SELECT to_jsonb(t) - 'user_id' FROM quillore.annotations t WHERE t.user_id = v_uid AND t.zotero_key = m.existing_key)
+                    ELSE NULL
+                END
+            FROM (
+                SELECT s2.ord, l.zotero_key AS existing_key, l.seq AS existing_seq, l.updated_at AS existing_updated_at
+                FROM pg_temp._quillore_sync_push_stage s2
+                LEFT JOIN locked l ON l.zotero_key = s2.zotero_key
+                WHERE s2.wave = v_wave AND s2.entity = 'annotations'
+            ) m
+            WHERE s.ord = m.ord;
+        END IF;
 
-            WHEN 'notes' THEN
-                SELECT seq, updated_at, parent_item_key
-                INTO v_existing_seq, v_existing_updated_at, v_parent_item_key
-                FROM quillore.notes
-                WHERE user_id = v_uid AND zotero_key = v_key
-                FOR UPDATE;
-                v_found := FOUND;
-                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
-                    SELECT to_jsonb(t) - 'user_id' INTO v_server_row
-                    FROM quillore.notes t
-                    WHERE t.user_id = v_uid AND t.zotero_key = v_key;
-                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
-                    ));
-                    CONTINUE;
-                END IF;
-                v_seq := nextval('quillore.sync_seq');
-                IF v_found AND NOT v_has_payload AND v_deleted_at IS NOT NULL THEN
-                    UPDATE quillore.notes
-                    SET deleted_at = v_deleted_at, updated_at = v_updated_at, updated_by = v_device, seq = v_seq
-                    WHERE user_id = v_uid AND zotero_key = v_key;
-                ELSE
-                    INSERT INTO quillore.notes (
-                        user_id, zotero_key, parent_item_key, title, markdown, html_raw,
-                        updated_at, deleted_at, updated_by, seq
-                    )
-                    VALUES (
-                        v_uid,
-                        v_key,
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
-                        v_payload->>'title',
-                        COALESCE(v_payload->>'markdown', ''),
-                        v_payload->>'html_raw',
-                        v_updated_at,
-                        v_deleted_at,
-                        v_device,
-                        v_seq
-                    )
-                    ON CONFLICT (user_id, zotero_key) DO UPDATE SET
-                        parent_item_key = EXCLUDED.parent_item_key,
-                        title = EXCLUDED.title,
-                        markdown = EXCLUDED.markdown,
-                        html_raw = EXCLUDED.html_raw,
-                        updated_at = EXCLUDED.updated_at,
-                        deleted_at = EXCLUDED.deleted_at,
-                        updated_by = EXCLUDED.updated_by,
-                        seq = EXCLUDED.seq;
-                END IF;
+        -- Step 2: Assign strictly increasing seq values in input ordinality order for non-conflict rows
+        UPDATE pg_temp._quillore_sync_push_stage s
+        SET new_seq = seqs.new_seq
+        FROM (
+            SELECT o.ord, nextval('quillore.sync_seq') AS new_seq
+            FROM (
+                SELECT ord
+                FROM pg_temp._quillore_sync_push_stage
+                WHERE wave = v_wave AND action <> 'conflict'
+                ORDER BY ord ASC
+                OFFSET 0
+            ) o
+        ) seqs
+        WHERE s.ord = seqs.ord;
 
-            WHEN 'annotations' THEN
-                SELECT seq, updated_at, attachment_key, parent_item_key, annotation_type
-                INTO v_existing_seq, v_existing_updated_at, v_ann_attachment_key, v_parent_item_key, v_ann_type
-                FROM quillore.annotations
-                WHERE user_id = v_uid AND zotero_key = v_key
-                FOR UPDATE;
-                v_found := FOUND;
-                IF v_found AND v_existing_seq > v_base_seq AND v_existing_updated_at > v_updated_at THEN
-                    SELECT to_jsonb(t) - 'user_id' INTO v_server_row
-                    FROM quillore.annotations t
-                    WHERE t.user_id = v_uid AND t.zotero_key = v_key;
-                    v_conflicts := array_append(v_conflicts, jsonb_build_object(
-                        'entity', v_entity, 'key', v_key, 'reason', 'stale_update', 'serverRow', v_server_row
-                    ));
-                    CONTINUE;
-                END IF;
-                v_seq := nextval('quillore.sync_seq');
-                IF v_found AND NOT v_has_payload AND v_deleted_at IS NOT NULL THEN
-                    UPDATE quillore.annotations
-                    SET deleted_at = v_deleted_at, updated_at = v_updated_at, updated_by = v_device, seq = v_seq
-                    WHERE user_id = v_uid AND zotero_key = v_key;
-                ELSE
-                    INSERT INTO quillore.annotations (
-                        user_id, zotero_key, attachment_key, parent_item_key, annotation_type, color,
-                        page_index, text, comment, position_json, sort_index,
-                        updated_at, deleted_at, updated_by, seq
-                    )
-                    VALUES (
-                        v_uid,
-                        v_key,
-                        COALESCE(v_payload->>'attachment_key', CASE WHEN v_found THEN v_ann_attachment_key ELSE '' END),
-                        COALESCE(v_payload->>'parent_item_key', CASE WHEN v_found THEN v_parent_item_key ELSE '' END),
-                        COALESCE(v_payload->>'annotation_type', CASE WHEN v_found THEN v_ann_type ELSE 'highlight' END),
-                        COALESCE(v_payload->>'color', '#ffd400'),
-                        COALESCE((v_payload->>'page_index')::int, 0),
-                        v_payload->>'text',
-                        v_payload->>'comment',
-                        COALESCE(v_payload->'position_json', '{}'::jsonb),
-                        v_payload->>'sort_index',
-                        v_updated_at,
-                        v_deleted_at,
-                        v_device,
-                        v_seq
-                    )
-                    ON CONFLICT (user_id, zotero_key) DO UPDATE SET
-                        attachment_key = EXCLUDED.attachment_key,
-                        parent_item_key = EXCLUDED.parent_item_key,
-                        annotation_type = EXCLUDED.annotation_type,
-                        color = EXCLUDED.color,
-                        page_index = EXCLUDED.page_index,
-                        text = EXCLUDED.text,
-                        comment = EXCLUDED.comment,
-                        position_json = EXCLUDED.position_json,
-                        sort_index = EXCLUDED.sort_index,
-                        updated_at = EXCLUDED.updated_at,
-                        deleted_at = EXCLUDED.deleted_at,
-                        updated_by = EXCLUDED.updated_by,
-                        seq = EXCLUDED.seq;
-                END IF;
+        -- Step 3: Apply tombstones and upserts in set-based SQL per active entity
+        IF v_has_collections THEN
+            WITH tombstones AS (
+                UPDATE quillore.collections t
+                SET
+                    deleted_at = s.deleted_at,
+                    updated_at = s.updated_at,
+                    updated_by = v_device,
+                    seq = s.new_seq
+                FROM pg_temp._quillore_sync_push_stage s
+                WHERE s.wave = v_wave
+                  AND s.entity = 'collections'
+                  AND s.action = 'tombstone'
+                  AND t.user_id = v_uid
+                  AND t.zotero_key = s.zotero_key
+            )
+            INSERT INTO quillore.collections (
+                user_id, zotero_key, parent_key, name, updated_at, deleted_at, updated_by, seq
+            )
+            SELECT
+                v_uid,
+                s.zotero_key,
+                p.parent_key,
+                COALESCE(p.name, CASE WHEN e.zotero_key IS NOT NULL THEN e.name ELSE '' END),
+                s.updated_at,
+                s.deleted_at,
+                v_device,
+                s.new_seq
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (payload JSONB)
+            ) WITH ORDINALITY AS raw(payload, ord)
+            JOIN LATERAL (
+                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
+                FROM pg_temp._quillore_sync_push_stage s0
+                WHERE s0.ord = raw.ord::int
+                  AND s0.wave = v_wave
+                  AND s0.entity = 'collections'
+                  AND s0.action IN ('insert', 'update')
+                LIMIT 1
+            ) s ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT e0.zotero_key, e0.name
+                FROM quillore.collections e0
+                WHERE s.action = 'update' AND e0.user_id = v_uid AND e0.zotero_key = s.zotero_key
+                LIMIT 1
+            ) e ON TRUE
+            CROSS JOIN LATERAL jsonb_to_record(
+                CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
+            ) AS p(parent_key TEXT, name TEXT)
+            ON CONFLICT (user_id, zotero_key) DO UPDATE SET
+                parent_key = EXCLUDED.parent_key,
+                name = EXCLUDED.name,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at,
+                updated_by = EXCLUDED.updated_by,
+                seq = EXCLUDED.seq;
+        END IF;
 
-            ELSE
-                RAISE EXCEPTION 'Unknown entity: %', v_entity USING ERRCODE = '22023';
-        END CASE;
+        IF v_has_items THEN
+            WITH tombstones AS (
+                UPDATE quillore.items t
+                SET
+                    deleted_at = s.deleted_at,
+                    updated_at = s.updated_at,
+                    updated_by = v_device,
+                    seq = s.new_seq
+                FROM pg_temp._quillore_sync_push_stage s
+                WHERE s.wave = v_wave
+                  AND s.entity = 'items'
+                  AND s.action = 'tombstone'
+                  AND t.user_id = v_uid
+                  AND t.zotero_key = s.zotero_key
+            )
+            INSERT INTO quillore.items (
+                user_id, zotero_key, item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id,
+                url, abstract, cite_key, folder_rel_path, extra, raw_zotero_json,
+                starred, read_status, trashed_at, cover_annotation_key, primary_attachment_key,
+                collection_keys, tags, created_at, updated_at, deleted_at, updated_by, seq
+            )
+            SELECT
+                v_uid,
+                s.zotero_key,
+                COALESCE(p.item_type, CASE WHEN e.zotero_key IS NOT NULL THEN e.item_type ELSE 'journalArticle' END),
+                COALESCE(p.title, CASE WHEN e.zotero_key IS NOT NULL THEN e.title ELSE '' END),
+                CASE WHEN jsonb_typeof(p.creators_json) = 'array' THEN p.creators_json ELSE '[]'::jsonb END,
+                p.year,
+                p.date_raw,
+                p.venue,
+                p.doi,
+                p.arxiv_id,
+                p.url,
+                p.abstract,
+                p.cite_key,
+                COALESCE(p.folder_rel_path, CASE WHEN e.zotero_key IS NOT NULL THEN e.folder_rel_path ELSE '' END),
+                p.extra,
+                CASE WHEN jsonb_typeof(p.raw_zotero_json) = 'object' THEN p.raw_zotero_json ELSE '{}'::jsonb END,
+                COALESCE(p.starred, FALSE),
+                p.read_status,
+                p.trashed_at,
+                p.cover_annotation_key,
+                p.primary_attachment_key,
+                CASE WHEN jsonb_typeof(p.collection_keys) = 'array' THEN p.collection_keys ELSE '[]'::jsonb END,
+                CASE WHEN jsonb_typeof(p.tags) = 'array' THEN p.tags ELSE '[]'::jsonb END,
+                COALESCE(p.created_at, s.updated_at),
+                s.updated_at,
+                s.deleted_at,
+                v_device,
+                s.new_seq
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (payload JSONB)
+            ) WITH ORDINALITY AS raw(payload, ord)
+            JOIN LATERAL (
+                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
+                FROM pg_temp._quillore_sync_push_stage s0
+                WHERE s0.ord = raw.ord::int
+                  AND s0.wave = v_wave
+                  AND s0.entity = 'items'
+                  AND s0.action IN ('insert', 'update')
+                LIMIT 1
+            ) s ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT e0.zotero_key, e0.item_type, e0.title, e0.folder_rel_path
+                FROM quillore.items e0
+                WHERE s.action = 'update' AND e0.user_id = v_uid AND e0.zotero_key = s.zotero_key
+                LIMIT 1
+            ) e ON TRUE
+            CROSS JOIN LATERAL jsonb_to_record(
+                CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
+            ) AS p(
+                item_type TEXT, title TEXT, creators_json JSONB, year INT, date_raw TEXT, venue TEXT,
+                doi TEXT, arxiv_id TEXT, url TEXT, abstract TEXT, cite_key TEXT, folder_rel_path TEXT,
+                extra TEXT, raw_zotero_json JSONB, starred BOOLEAN, read_status TEXT, trashed_at BIGINT,
+                cover_annotation_key TEXT, primary_attachment_key TEXT, collection_keys JSONB, tags JSONB,
+                created_at BIGINT
+            )
+            ON CONFLICT (user_id, zotero_key) DO UPDATE SET
+                item_type = EXCLUDED.item_type,
+                title = EXCLUDED.title,
+                creators_json = EXCLUDED.creators_json,
+                year = EXCLUDED.year,
+                date_raw = EXCLUDED.date_raw,
+                venue = EXCLUDED.venue,
+                doi = EXCLUDED.doi,
+                arxiv_id = EXCLUDED.arxiv_id,
+                url = EXCLUDED.url,
+                abstract = EXCLUDED.abstract,
+                cite_key = EXCLUDED.cite_key,
+                folder_rel_path = EXCLUDED.folder_rel_path,
+                extra = EXCLUDED.extra,
+                raw_zotero_json = EXCLUDED.raw_zotero_json,
+                starred = EXCLUDED.starred,
+                read_status = EXCLUDED.read_status,
+                trashed_at = EXCLUDED.trashed_at,
+                cover_annotation_key = EXCLUDED.cover_annotation_key,
+                primary_attachment_key = EXCLUDED.primary_attachment_key,
+                collection_keys = EXCLUDED.collection_keys,
+                tags = EXCLUDED.tags,
+                created_at = EXCLUDED.created_at,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at,
+                updated_by = EXCLUDED.updated_by,
+                seq = EXCLUDED.seq;
+        END IF;
 
-        v_applied := array_append(v_applied, jsonb_build_object(
-            'entity', v_entity,
-            'key', v_key,
-            'seq', v_seq
-        ));
+        IF v_has_attachments THEN
+            WITH tombstones AS (
+                UPDATE quillore.attachments t
+                SET
+                    deleted_at = s.deleted_at,
+                    updated_at = s.updated_at,
+                    updated_by = v_device,
+                    seq = s.new_seq
+                FROM pg_temp._quillore_sync_push_stage s
+                WHERE s.wave = v_wave
+                  AND s.entity = 'attachments'
+                  AND s.action = 'tombstone'
+                  AND t.user_id = v_uid
+                  AND t.zotero_key = s.zotero_key
+            )
+            INSERT INTO quillore.attachments (
+                user_id, zotero_key, parent_item_key, filename, content_type, rel_path,
+                sha256, size_bytes, page_count, remote_backend, remote_object_key,
+                remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path,
+                last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop,
+                updated_at, deleted_at, updated_by, seq
+            )
+            SELECT
+                v_uid,
+                s.zotero_key,
+                COALESCE(p.parent_item_key, CASE WHEN e.zotero_key IS NOT NULL THEN e.parent_item_key ELSE '' END),
+                COALESCE(p.filename, CASE WHEN e.zotero_key IS NOT NULL THEN e.filename ELSE '' END),
+                COALESCE(p.content_type, 'application/pdf'),
+                COALESCE(p.rel_path, CASE WHEN e.zotero_key IS NOT NULL THEN e.rel_path ELSE '' END),
+                p.sha256,
+                p.size_bytes,
+                p.page_count,
+                p.remote_backend,
+                p.remote_object_key,
+                p.remote_provider_id,
+                p.remote_etag,
+                COALESCE(p.zotero_link_mode, 'linked_url'),
+                p.title,
+                p.url,
+                p.linked_path,
+                p.last_read_page,
+                p.last_read_scale,
+                p.last_read_zoom_mode,
+                p.last_read_dest_y,
+                p.auto_crop,
+                s.updated_at,
+                s.deleted_at,
+                v_device,
+                s.new_seq
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (payload JSONB)
+            ) WITH ORDINALITY AS raw(payload, ord)
+            JOIN LATERAL (
+                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
+                FROM pg_temp._quillore_sync_push_stage s0
+                WHERE s0.ord = raw.ord::int
+                  AND s0.wave = v_wave
+                  AND s0.entity = 'attachments'
+                  AND s0.action IN ('insert', 'update')
+                LIMIT 1
+            ) s ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT e0.zotero_key, e0.parent_item_key, e0.filename, e0.rel_path
+                FROM quillore.attachments e0
+                WHERE s.action = 'update' AND e0.user_id = v_uid AND e0.zotero_key = s.zotero_key
+                LIMIT 1
+            ) e ON TRUE
+            CROSS JOIN LATERAL jsonb_to_record(
+                CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
+            ) AS p(
+                parent_item_key TEXT, filename TEXT, content_type TEXT, rel_path TEXT,
+                sha256 TEXT, size_bytes BIGINT, page_count INT, remote_backend TEXT, remote_object_key TEXT,
+                remote_provider_id TEXT, remote_etag TEXT, zotero_link_mode TEXT, title TEXT, url TEXT,
+                linked_path TEXT, last_read_page INT, last_read_scale DOUBLE PRECISION,
+                last_read_zoom_mode TEXT, last_read_dest_y DOUBLE PRECISION, auto_crop BOOLEAN
+            )
+            ON CONFLICT (user_id, zotero_key) DO UPDATE SET
+                parent_item_key = EXCLUDED.parent_item_key,
+                filename = EXCLUDED.filename,
+                content_type = EXCLUDED.content_type,
+                rel_path = EXCLUDED.rel_path,
+                sha256 = EXCLUDED.sha256,
+                size_bytes = EXCLUDED.size_bytes,
+                page_count = EXCLUDED.page_count,
+                remote_backend = EXCLUDED.remote_backend,
+                remote_object_key = EXCLUDED.remote_object_key,
+                remote_provider_id = EXCLUDED.remote_provider_id,
+                remote_etag = EXCLUDED.remote_etag,
+                zotero_link_mode = EXCLUDED.zotero_link_mode,
+                title = EXCLUDED.title,
+                url = EXCLUDED.url,
+                linked_path = EXCLUDED.linked_path,
+                last_read_page = EXCLUDED.last_read_page,
+                last_read_scale = EXCLUDED.last_read_scale,
+                last_read_zoom_mode = EXCLUDED.last_read_zoom_mode,
+                last_read_dest_y = EXCLUDED.last_read_dest_y,
+                auto_crop = EXCLUDED.auto_crop,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at,
+                updated_by = EXCLUDED.updated_by,
+                seq = EXCLUDED.seq;
+        END IF;
+
+        IF v_has_notes THEN
+            WITH tombstones AS (
+                UPDATE quillore.notes t
+                SET
+                    deleted_at = s.deleted_at,
+                    updated_at = s.updated_at,
+                    updated_by = v_device,
+                    seq = s.new_seq
+                FROM pg_temp._quillore_sync_push_stage s
+                WHERE s.wave = v_wave
+                  AND s.entity = 'notes'
+                  AND s.action = 'tombstone'
+                  AND t.user_id = v_uid
+                  AND t.zotero_key = s.zotero_key
+            )
+            INSERT INTO quillore.notes (
+                user_id, zotero_key, parent_item_key, title, markdown, html_raw,
+                updated_at, deleted_at, updated_by, seq
+            )
+            SELECT
+                v_uid,
+                s.zotero_key,
+                COALESCE(p.parent_item_key, CASE WHEN e.zotero_key IS NOT NULL THEN e.parent_item_key ELSE '' END),
+                p.title,
+                COALESCE(p.markdown, ''),
+                p.html_raw,
+                s.updated_at,
+                s.deleted_at,
+                v_device,
+                s.new_seq
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (payload JSONB)
+            ) WITH ORDINALITY AS raw(payload, ord)
+            JOIN LATERAL (
+                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
+                FROM pg_temp._quillore_sync_push_stage s0
+                WHERE s0.ord = raw.ord::int
+                  AND s0.wave = v_wave
+                  AND s0.entity = 'notes'
+                  AND s0.action IN ('insert', 'update')
+                LIMIT 1
+            ) s ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT e0.zotero_key, e0.parent_item_key, e0.title
+                FROM quillore.notes e0
+                WHERE s.action = 'update' AND e0.user_id = v_uid AND e0.zotero_key = s.zotero_key
+                LIMIT 1
+            ) e ON TRUE
+            CROSS JOIN LATERAL jsonb_to_record(
+                CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
+            ) AS p(parent_item_key TEXT, title TEXT, markdown TEXT, html_raw TEXT)
+            ON CONFLICT (user_id, zotero_key) DO UPDATE SET
+                parent_item_key = EXCLUDED.parent_item_key,
+                title = EXCLUDED.title,
+                markdown = EXCLUDED.markdown,
+                html_raw = EXCLUDED.html_raw,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at,
+                updated_by = EXCLUDED.updated_by,
+                seq = EXCLUDED.seq;
+        END IF;
+
+        IF v_has_annotations THEN
+            WITH tombstones AS (
+                UPDATE quillore.annotations t
+                SET
+                    deleted_at = s.deleted_at,
+                    updated_at = s.updated_at,
+                    updated_by = v_device,
+                    seq = s.new_seq
+                FROM pg_temp._quillore_sync_push_stage s
+                WHERE s.wave = v_wave
+                  AND s.entity = 'annotations'
+                  AND s.action = 'tombstone'
+                  AND t.user_id = v_uid
+                  AND t.zotero_key = s.zotero_key
+            )
+            INSERT INTO quillore.annotations (
+                user_id, zotero_key, attachment_key, parent_item_key, annotation_type, color,
+                page_index, text, comment, position_json, sort_index,
+                updated_at, deleted_at, updated_by, seq
+            )
+            SELECT
+                v_uid,
+                s.zotero_key,
+                COALESCE(p.attachment_key, CASE WHEN e.zotero_key IS NOT NULL THEN e.attachment_key ELSE '' END),
+                COALESCE(p.parent_item_key, CASE WHEN e.zotero_key IS NOT NULL THEN e.parent_item_key ELSE '' END),
+                COALESCE(p.annotation_type, CASE WHEN e.zotero_key IS NOT NULL THEN e.annotation_type ELSE 'highlight' END),
+                COALESCE(p.color, '#ffd400'),
+                COALESCE(p.page_index, 0),
+                p.text,
+                p.comment,
+                COALESCE(p.position_json, '{}'::jsonb),
+                p.sort_index,
+                s.updated_at,
+                s.deleted_at,
+                v_device,
+                s.new_seq
+            FROM ROWS FROM (
+                jsonb_to_recordset(p_mutations) AS (payload JSONB)
+            ) WITH ORDINALITY AS raw(payload, ord)
+            JOIN LATERAL (
+                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
+                FROM pg_temp._quillore_sync_push_stage s0
+                WHERE s0.ord = raw.ord::int
+                  AND s0.wave = v_wave
+                  AND s0.entity = 'annotations'
+                  AND s0.action IN ('insert', 'update')
+                LIMIT 1
+            ) s ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT e0.zotero_key, e0.attachment_key, e0.parent_item_key, e0.annotation_type
+                FROM quillore.annotations e0
+                WHERE s.action = 'update' AND e0.user_id = v_uid AND e0.zotero_key = s.zotero_key
+                LIMIT 1
+            ) e ON TRUE
+            CROSS JOIN LATERAL jsonb_to_record(
+                CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
+            ) AS p(
+                attachment_key TEXT, parent_item_key TEXT, annotation_type TEXT, color TEXT,
+                page_index INT, text TEXT, comment TEXT, position_json JSONB, sort_index TEXT
+            )
+            ON CONFLICT (user_id, zotero_key) DO UPDATE SET
+                attachment_key = EXCLUDED.attachment_key,
+                parent_item_key = EXCLUDED.parent_item_key,
+                annotation_type = EXCLUDED.annotation_type,
+                color = EXCLUDED.color,
+                page_index = EXCLUDED.page_index,
+                text = EXCLUDED.text,
+                comment = EXCLUDED.comment,
+                position_json = EXCLUDED.position_json,
+                sort_index = EXCLUDED.sort_index,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at,
+                updated_by = EXCLUDED.updated_by,
+                seq = EXCLUDED.seq;
+        END IF;
     END LOOP;
+
+    SELECT
+        COALESCE(
+            jsonb_agg(
+                jsonb_build_object('entity', entity, 'key', zotero_key, 'seq', new_seq)
+                ORDER BY ord
+            ) FILTER (WHERE action <> 'conflict'),
+            '[]'::jsonb
+        ),
+        COALESCE(
+            jsonb_agg(
+                jsonb_build_object('entity', entity, 'key', zotero_key, 'reason', 'stale_update', 'serverRow', server_row)
+                ORDER BY ord
+            ) FILTER (WHERE action = 'conflict'),
+            '[]'::jsonb
+        ),
+        MAX(new_seq) FILTER (WHERE action <> 'conflict')
+    INTO v_applied, v_conflicts, v_max_applied_seq
+    FROM pg_temp._quillore_sync_push_stage;
+
+    -- Skip the 5-table MAX(seq) scan whenever at least one mutation was applied
+    v_server_seq := COALESCE(v_max_applied_seq, quillore.user_latest_seq(v_uid));
 
     RETURN jsonb_build_object(
         'schemaVersion', 2,
         'userId', v_uid,
-        'serverSeq', quillore.user_latest_seq(v_uid),
-        'applied', to_jsonb(v_applied),
-        'conflicts', to_jsonb(v_conflicts)
+        'serverSeq', v_server_seq,
+        'applied', v_applied,
+        'conflicts', v_conflicts
     );
 END;
 $$;
