@@ -9,8 +9,17 @@ import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import type { AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { PdfOutlinePanel } from "./PdfOutlinePanel"
 import { getPdfAssetBase } from "../lib/assetUrl"
+import { hasBlockingOverlay } from "../lib/blocking-overlay"
 import { getScrollBehavior } from "../lib/motion"
+import { useNarrowViewport } from "../lib/viewport"
+import {
+  commitOffscreenToLiveCanvas,
+  computeBufferDimensions,
+  getCappedDevicePixelRatio,
+  releaseCanvasBuffer,
+} from "../lib/pdfCanvasBuffer"
 import {
   clearActivePdfController,
   createPdfJsController,
@@ -68,6 +77,17 @@ type PdfJsStageProps = {
   onFindResult: (result: PdfFindResult) => void
   onRegisterFindStepper?: (stepper: ((direction: "next" | "prev") => void) | null) => void
   onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
+}
+
+export function handlePdfJsFindKeyDown(event: KeyboardEvent): boolean {
+  if (event.defaultPrevented) return false
+  if (hasBlockingOverlay()) return false
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    event.preventDefault()
+    window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
+    return true
+  }
+  return false
 }
 
 export async function executeCreateHighlight(options: {
@@ -210,7 +230,12 @@ export const PdfJsPage = memo(function PdfJsPage({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
+  const renderedDocRef = useRef<any>(null)
+  const hasFrameRef = useRef(false)
+  const swapRafRef = useRef<number | null>(null)
   const [dims, setDims] = useState<PageDimensions>(defaultDims)
+  const [rendered, setRendered] = useState(false)
+  const [swapping, setSwapping] = useState(false)
   const [textLayerReady, setTextLayerReady] = useState(false)
   const [activeViewport, setActiveViewport] = useState<PdfJsViewportLike | null>(null)
 
@@ -220,14 +245,38 @@ export const PdfJsPage = memo(function PdfJsPage({
   const viewportHeight = Math.max(1, Math.round(displayDims.height * scale))
 
   useEffect(() => {
+    return () => {
+      if (swapRafRef.current !== null) {
+        window.cancelAnimationFrame?.(swapRafRef.current)
+        swapRafRef.current = null
+      }
+      hasFrameRef.current = false
+      renderedDocRef.current = null
+      releaseCanvasBuffer(canvasRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     setTextLayerReady(false)
     if (!shouldRender || !doc || !pdfjs) {
+      hasFrameRef.current = false
+      renderedDocRef.current = null
+      setRendered(false)
+      setSwapping(false)
       setActiveViewport(null)
+      releaseCanvasBuffer(canvasRef.current)
       return
+    }
+    if (renderedDocRef.current !== doc) {
+      hasFrameRef.current = false
+      renderedDocRef.current = doc
+      setRendered(false)
+      setSwapping(false)
     }
     let cancelled = false
     let renderTask: { cancel: () => void; promise: Promise<unknown> } | null = null
     let textLayerInstance: { cancel?: () => void; render: () => Promise<unknown> } | null = null
+    let offscreenCanvas: HTMLCanvasElement | null = null
 
     ;(async () => {
       try {
@@ -246,19 +295,28 @@ export const PdfJsPage = memo(function PdfJsPage({
         const effectiveRot = computeEffectiveRotation(intrinsicRotation, rotation)
         const viewport = page.getViewport({ scale, rotation: effectiveRot })
         setActiveViewport(viewport)
-        const canvas = canvasRef.current
-        if (!canvas || cancelled) return
-        const ctx = canvas.getContext("2d")
-        if (!ctx) return
+        const liveCanvas = canvasRef.current
+        if (!liveCanvas || cancelled) return
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 3)
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
-        canvas.style.width = viewport.width + "px"
-        canvas.style.height = viewport.height + "px"
+        const dpr = getCappedDevicePixelRatio(window.devicePixelRatio)
+        const { width: targetWidth, height: targetHeight } = computeBufferDimensions(
+          viewport.width,
+          viewport.height,
+          dpr,
+        )
+
+        offscreenCanvas = document.createElement("canvas")
+        offscreenCanvas.width = targetWidth
+        offscreenCanvas.height = targetHeight
+        const offscreenCtx = offscreenCanvas.getContext("2d")
+        if (!offscreenCtx) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
 
         const renderParams: Record<string, unknown> = {
-          canvasContext: ctx,
+          canvasContext: offscreenCtx,
           viewport,
         }
         if (dpr !== 1) {
@@ -266,7 +324,41 @@ export const PdfJsPage = memo(function PdfJsPage({
         }
         renderTask = page.render(renderParams)
         await renderTask!.promise
-        if (cancelled) return
+        if (cancelled || !offscreenCanvas) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
+        const targetLiveCanvas = canvasRef.current
+        if (!targetLiveCanvas) {
+          releaseCanvasBuffer(offscreenCanvas)
+          offscreenCanvas = null
+          return
+        }
+
+        const hadPreviousFrame = hasFrameRef.current
+        const committed = commitOffscreenToLiveCanvas(offscreenCanvas, targetLiveCanvas)
+        offscreenCanvas = null
+        if (!committed) return
+
+        hasFrameRef.current = true
+        if (hadPreviousFrame) {
+          if (swapRafRef.current !== null) {
+            window.cancelAnimationFrame?.(swapRafRef.current)
+            swapRafRef.current = null
+          }
+          if (typeof window.requestAnimationFrame === "function") {
+            setSwapping(true)
+            swapRafRef.current = window.requestAnimationFrame(() => {
+              swapRafRef.current = null
+              setSwapping(false)
+            })
+          } else {
+            setSwapping(false)
+          }
+        }
+        setRendered(true)
 
         const textEl = textLayerRef.current
         if (textEl && pdfjs.TextLayer) {
@@ -285,6 +377,8 @@ export const PdfJsPage = memo(function PdfJsPage({
           setTextLayerReady(true)
         }
       } catch (err: any) {
+        releaseCanvasBuffer(offscreenCanvas)
+        offscreenCanvas = null
         if (err?.name === "RenderingCancelledException") return
       }
     })()
@@ -301,6 +395,8 @@ export const PdfJsPage = memo(function PdfJsPage({
       } catch {
         // ignore cancellation errors
       }
+      releaseCanvasBuffer(offscreenCanvas)
+      offscreenCanvas = null
     }
   }, [shouldRender, doc, pdfjs, pageNum, scale, rotation])
 
@@ -455,7 +551,14 @@ export const PdfJsPage = memo(function PdfJsPage({
           onKeyUp={handleKeyUp}
           onKeyDown={handleKeyDown}
         >
-          <canvas ref={canvasRef} className="pdf-js-canvas" />
+          <canvas
+            ref={canvasRef}
+            className={
+              "pdf-js-canvas" +
+              (rendered ? " is-rendered" : "") +
+              (swapping ? " is-swapping" : "")
+            }
+          />
           <div className="pdf-js-annotation-layer">
             {activeViewport
               ? annotations.flatMap((ann) =>
@@ -501,50 +604,6 @@ export const PdfJsPage = memo(function PdfJsPage({
     </div>
   )
 })
-
-function OutlineTree({
-  items,
-  depth,
-  currentPage,
-  onNavigate,
-}: {
-  items: PdfOutlineItem[]
-  depth: number
-  currentPage: number
-  onNavigate: (page: number) => void
-}) {
-  return (
-    <ul className="pdf-js-outline-list" style={{ paddingLeft: depth === 0 ? "0px" : "12px" }}>
-      {items.map((node, idx) => (
-        <li key={depth + "-" + idx + "-" + node.title} className="pdf-js-outline-item">
-          <button
-            type="button"
-            className={
-              "pdf-js-outline-btn" +
-              (node.page !== null && node.page === currentPage ? " is-active" : "")
-            }
-            disabled={node.page === null}
-            onClick={() => {
-              if (node.page !== null) onNavigate(node.page)
-            }}
-            title={node.title}
-          >
-            <span className="pdf-js-outline-title">{node.title}</span>
-            {node.page !== null ? <span className="pdf-js-outline-page">{node.page}</span> : null}
-          </button>
-          {node.children.length > 0 ? (
-            <OutlineTree
-              items={node.children}
-              depth={depth + 1}
-              currentPage={currentPage}
-              onNavigate={onNavigate}
-            />
-          ) : null}
-        </li>
-      ))}
-    </ul>
-  )
-}
 
 export type PdfHighlightBarProps = {
   barRef?: { current: HTMLDivElement | null }
@@ -651,7 +710,9 @@ export function PdfJsStage({
   const [focusedAnnotationKey, setFocusedAnnotationKey] = useState<string | null>(null)
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([Math.max(1, initialPage)]))
 
+  const isNarrowViewport = useNarrowViewport()
   const [outline, setOutline] = useState<PdfOutlineItem[]>([])
+  const [outlineLoading, setOutlineLoading] = useState(false)
   const [internalOutlineOpen, setInternalOutlineOpen] = useState(false)
   const outlineOpen = controlledOutlineOpen ?? internalOutlineOpen
   const setOutlineOpen = useCallback(
@@ -864,6 +925,7 @@ export function PdfJsStage({
     setErrorMsg("")
     setPageCount(0)
     setOutline([])
+    setOutlineLoading(true)
     setMatches([])
     setActiveMatchIdx(-1)
     activeMatchRef.current = null
@@ -942,6 +1004,8 @@ export function PdfJsStage({
             if (!cancelled && !abortController.signal.aborted) setOutline(normalized)
           } catch {
             // Outline is optional
+          } finally {
+            if (!cancelled && !abortController.signal.aborted) setOutlineLoading(false)
           }
         })()
 
@@ -962,6 +1026,7 @@ export function PdfJsStage({
         }
       } catch (err) {
         if (!cancelled) {
+          setOutlineLoading(false)
           setStatus("error")
           setErrorMsg(err instanceof Error ? err.message : String(err))
         }
@@ -1094,11 +1159,7 @@ export function PdfJsStage({
   // Ctrl+F / Cmd+F keyboard shortcut opens PdfView's unified find bar when not already handled
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
-        event.preventDefault()
-        window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
-      }
+      handlePdfJsFindKeyDown(event)
     }
     window.addEventListener("keydown", onKeyDown)
     return () => {
@@ -1434,31 +1495,16 @@ export function PdfJsStage({
         <div className="pdf-status-inline" role="alert" lang={errorMsg && locale.value === "zh" ? "en" : undefined}>{errorMsg || t("pdfRenderError")}</div>
       ) : (
         <div className="pdf-js-body">
-          {outlineOpen ? (
-            <aside className="pdf-js-outline-drawer" aria-label={t("docOutlineAria")}>
-              <div className="pdf-js-outline-header">
-                <span>{t("outline")}</span>
-                <button
-                  type="button"
-                  className="pdf-js-btn"
-                  onClick={() => setOutlineOpen(false)}
-                  aria-label={t("hideOutline")}
-                >
-                  ×
-                </button>
-              </div>
-              {outline.length === 0 ? (
-                <div className="pdf-js-outline-empty">{t("noOutlineInPdf")}</div>
-              ) : (
-                <OutlineTree
-                  items={outline}
-                  depth={0}
-                  currentPage={currentPage}
-                  onNavigate={(p) => scrollToPage(p)}
-                />
-              )}
-            </aside>
-          ) : null}
+          <PdfOutlinePanel
+            open={outlineOpen}
+            asDrawer={isNarrowViewport}
+            onClose={() => setOutlineOpen(false)}
+            attachmentKey={attachmentKey}
+            items={outline}
+            loading={outlineLoading}
+            currentPage={currentPage}
+            onGoToPage={(p) => scrollToPage(p)}
+          />
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (

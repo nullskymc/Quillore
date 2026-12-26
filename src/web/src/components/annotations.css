@@ -298,78 +298,6 @@
   overflow: hidden;
 }
 
-.pdf-js-outline-drawer {
-  flex: none;
-  width: 240px;
-  min-height: 0;
-  overflow: auto;
-  border-right: 1px solid var(--hairline-strong);
-  background: var(--list);
-  padding: 8px;
-  font-size: 12px;
-}
-
-.pdf-js-outline-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-weight: 600;
-  margin-bottom: 8px;
-  padding: 0 4px;
-}
-
-.pdf-js-outline-empty {
-  padding: 8px 4px;
-  opacity: 0.65;
-}
-
-.pdf-js-outline-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.pdf-js-outline-item {
-  margin: 1px 0;
-}
-
-.pdf-js-outline-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  text-align: left;
-  border: 0;
-  border-radius: var(--radius-1);
-  padding: 4px 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-
-.pdf-js-outline-btn:hover:not(:disabled) {
-  background: var(--raised);
-}
-
-.pdf-js-outline-btn.is-active {
-  background: var(--raised);
-  font-weight: 600;
-}
-
-.pdf-js-outline-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pdf-js-outline-page {
-  flex: none;
-  opacity: 0.6;
-  font-variant-numeric: tabular-nums;
-}
-
 .pdf-js-viewport {
   flex: 1 1 auto;
   min-width: 0;
@@ -413,6 +341,29 @@
 
 .pdf-js-canvas {
   display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.pdf-js-canvas.is-rendered {
+  opacity: 1;
+}
+
+.pdf-js-canvas.is-swapping {
+  opacity: 0.92;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-js-canvas {
+    transition: none;
+  }
+
+  .pdf-js-canvas.is-swapping {
+    opacity: 1;
+  }
 }
 
 .pdf-js-annotation-layer {

@@ -490,6 +490,66 @@ final class SyncGoogleDriveResumableTests: XCTestCase {
         XCTAssertFalse(streaming.sentBodies.contains { $0.count == 4 && $0 == Data("pdf!".utf8) })
     }
 
+    func testPutReusesCallerSha256WithoutUpfrontRehashAndPreservesMD5Check() async throws {
+        let file = try writeText("drive-reuse-payload")
+        let digest = try GoogleDriveFileDigest.compute(file: file)
+        let transport = DriveScript()
+        transport.handler = { request in
+            if request.method == "GET" {
+                return HTTPResponse(statusCode: 200, body: Data(#"{"files":[]}"#.utf8))
+            }
+            if request.url.absoluteString.contains("uploadType=resumable") {
+                return HTTPResponse(statusCode: 200, headers: ["Location": "https://drive.test/upload-session"])
+            }
+            return HTTPResponse(statusCode: 200, body: fileResource(digest: digest))
+        }
+        let store = try makeStore(transport: transport)
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let uploaded = try await store.put(
+            localURL: file,
+            objectKey: "paper.pdf",
+            contentType: "application/pdf",
+            sha256: digest.sha256,
+            expectedSizeBytes: digest.byteCount,
+            onProgress: nil
+        )
+        XCTAssertEqual(uploaded.sha256, digest.sha256)
+        XCTAssertEqual(recorder.calls, 0)
+
+        // Direct caller without precomputed sha256 falls back to a single streaming hash pass.
+        _ = try await store.put(
+            localURL: file,
+            objectKey: "paper.pdf",
+            contentType: "application/pdf",
+            sha256: "",
+            onProgress: nil
+        )
+        XCTAssertEqual(recorder.calls, 1)
+
+        // Mismatched expectedSizeBytes fails before any network call.
+        let beforeCount = transport.recorded().count
+        do {
+            _ = try await store.put(
+                localURL: file,
+                objectKey: "paper.pdf",
+                contentType: "application/pdf",
+                sha256: digest.sha256,
+                expectedSizeBytes: digest.byteCount + 1,
+                onProgress: nil
+            )
+            XCTFail("expected size mismatch")
+        } catch let error as BlobStoreError {
+            guard case .io = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(transport.recorded().count, beforeCount)
+    }
+
     private func expectUploadFailure(
         file: URL,
         digest: GoogleDriveFileDigest,

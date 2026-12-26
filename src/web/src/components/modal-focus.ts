@@ -443,6 +443,13 @@ export function createModalStackManager(doc: ModalDocumentLike | null, win: Moda
       const idx = findTopBlockingIndex()
       return idx >= 0 ? stack[idx].kind : null
     },
+    getBlockingLayerCount: (): number => {
+      let count = 0
+      for (let i = 0; i < stack.length; i += 1) {
+        if (stack[i].inertSiblings) count += 1
+      }
+      return count
+    },
     hasBlockingLayer: (): boolean => findTopBlockingIndex() >= 0,
   }
 }

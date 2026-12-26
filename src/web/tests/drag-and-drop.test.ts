@@ -42,6 +42,7 @@ const {
 const {
   activeDragItemKeySet,
   activeDragItemKeys,
+  canMoveToCollection,
   collectionDrop,
   dismissEditToast,
   dragCarriesItem,
@@ -336,6 +337,37 @@ test("dropItemsOnCollection files multi-item copy and move via items.batchOrgani
   await Promise.resolve()
   assert.equal(calls.length, 0)
   assert.equal(editToast.value?.message, "Already in this collection")
+})
+
+test("canMoveToCollection allows moving only between distinct real collections when move is true", () => {
+  resetState([makeItem("P1", { collectionKeys: ["COL_SRC"] })], "COL_SRC")
+
+  // Distinct real collections with move === true
+  assert.equal(canMoveToCollection("COL_PARENT", true), true)
+  assert.equal(canMoveToCollection("COL_CHILD", true), true)
+
+  // move === false always disables moving
+  assert.equal(canMoveToCollection("COL_PARENT", false), false)
+  assert.equal(canMoveToCollection("COL_CHILD", false), false)
+
+  // Same-collection target disables moving
+  assert.equal(canMoveToCollection("COL_SRC", true), false)
+
+  // Virtual or unknown target disables moving
+  for (const targetKey of ["all", "recent", "starred", "unfiled", "trash", "UNKNOWN_COL"]) {
+    assert.equal(canMoveToCollection(targetKey, true), false)
+  }
+
+  // Virtual sources disable moving even to a real target with move === true
+  for (const virtualSource of ["all", "recent", "starred", "unfiled", "trash"]) {
+    selectedCollectionKey.value = virtualSource
+    assert.equal(canMoveToCollection("COL_PARENT", true), false)
+    assert.equal(canMoveToCollection("COL_SRC", true), false)
+  }
+
+  // Deleted/unknown source disables moving
+  selectedCollectionKey.value = "DELETED_COL"
+  assert.equal(canMoveToCollection("COL_PARENT", true), false)
 })
 
 test("editing.css defines grab/grabbing cursors, dragging source feedback, and preview badge styles", () => {

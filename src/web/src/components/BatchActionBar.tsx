@@ -1,7 +1,7 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
-import { buildCollectionMenuItems, getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { buildCollectionMenuItems, openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import {
   batchOrganizeItems,
   openBatchTagModal,
@@ -13,14 +13,17 @@ import {
 import { t } from "../i18n"
 import { bibtex, citeKey } from "../library"
 import { collectionsSignal, itemsSignal } from "../library-data"
+import { useNarrowViewport } from "../lib/viewport"
 import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
-import { CloseIcon, CopyIcon, FolderIcon, RestoreIcon, TrashIcon } from "./Icons"
+import { CloseIcon, CopyIcon, FolderIcon, MoreHorizontalIcon, RestoreIcon, TrashIcon } from "./Icons"
 import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 
 const BATCH_COLLECTIONS_MENU_ID = "batch-collections-menu"
 const BATCH_TAGS_MENU_ID = "batch-tags-menu"
+const BATCH_MORE_MENU_ID = "batch-more-menu"
 
 export function BatchActionBar(): JSX.Element | null {
+  const isNarrowViewport = useNarrowViewport()
   const visibleKeys = visibleSelectedItemKeys.value
   const currentPayload = (() => {
     if (visibleKeys.length === 0) return null
@@ -36,13 +39,14 @@ export function BatchActionBar(): JSX.Element | null {
 
   const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(currentPayload))
   const snapshot = usePresenceSnapshot(currentPayload, mounted)
+  const isVisible = Boolean(mounted && snapshot)
+  const collectionsMenu = useContextMenuTriggerState(isVisible ? BATCH_COLLECTIONS_MENU_ID : null)
+  const tagsMenu = useContextMenuTriggerState(isVisible ? BATCH_TAGS_MENU_ID : null)
+  const moreMenu = useContextMenuTriggerState(isVisible ? BATCH_MORE_MENU_ID : null)
   if (!mounted || !snapshot) return null
 
   const { selectedItems, keys, inTrash } = snapshot
   const isClosing = state === "closing"
-
-  const collectionsMenu = getContextMenuTriggerState(BATCH_COLLECTIONS_MENU_ID)
-  const tagsMenu = getContextMenuTriggerState(BATCH_TAGS_MENU_ID)
 
   function openCollectionsMenu(event: MouseEvent): void {
     const triggerElement = event.currentTarget as HTMLElement
@@ -117,6 +121,38 @@ export function BatchActionBar(): JSX.Element | null {
     )
   }
 
+  function openMoreMenu(event: MouseEvent): void {
+    const triggerElement = event.currentTarget as HTMLElement
+    const rect = triggerElement.getBoundingClientRect()
+    openContextMenuAt(
+      rect.left,
+      rect.top - 8,
+      [
+        {
+          type: "item",
+          label: t("batchCopyCite"),
+          onSelect: () => {
+            copyToClipboard(`\\cite{${selectedItems.map(citeKey).join(",")}}`)
+            showEditToast(t("copied"))
+          },
+        },
+        {
+          type: "item",
+          label: t("batchCopyBibtex"),
+          onSelect: () => {
+            copyToClipboard(selectedItems.map(bibtex).join("\n\n"))
+            showEditToast(t("copied"))
+          },
+        },
+      ],
+      {
+        triggerId: BATCH_MORE_MENU_ID,
+        menuId: BATCH_MORE_MENU_ID,
+        triggerElement,
+      },
+    )
+  }
+
   return (
     <div
       className="batch-bar"
@@ -160,27 +196,43 @@ export function BatchActionBar(): JSX.Element | null {
           >
             <span># {t("batchTags")}</span>
           </MenuTriggerButton>
-          <button
-            type="button"
-            className="batch-btn"
-            onClick={() => {
-              copyToClipboard(`\\cite{${selectedItems.map(citeKey).join(",")}}`)
-              showEditToast(t("copied"))
-            }}
-          >
-            <CopyIcon size={14} />
-            <span>{t("batchCopyCite")}</span>
-          </button>
-          <button
-            type="button"
-            className="batch-btn"
-            onClick={() => {
-              copyToClipboard(selectedItems.map(bibtex).join("\n\n"))
-              showEditToast(t("copied"))
-            }}
-          >
-            <span>{t("batchCopyBibtex")}</span>
-          </button>
+          {isNarrowViewport ? (
+            <MenuTriggerButton
+              as="native"
+              className="icon-btn batch-more"
+              label={t("batchMoreActions")}
+              title={t("batchMoreActions")}
+              expanded={moreMenu.expanded}
+              controls={moreMenu.controls}
+              onClick={openMoreMenu}
+            >
+              <MoreHorizontalIcon size={14} />
+            </MenuTriggerButton>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="batch-btn"
+                onClick={() => {
+                  copyToClipboard(`\\cite{${selectedItems.map(citeKey).join(",")}}`)
+                  showEditToast(t("copied"))
+                }}
+              >
+                <CopyIcon size={14} />
+                <span>{t("batchCopyCite")}</span>
+              </button>
+              <button
+                type="button"
+                className="batch-btn"
+                onClick={() => {
+                  copyToClipboard(selectedItems.map(bibtex).join("\n\n"))
+                  showEditToast(t("copied"))
+                }}
+              >
+                <span>{t("batchCopyBibtex")}</span>
+              </button>
+            </>
+          )}
           <button type="button" className="batch-btn danger" onClick={() => void trashItems(keys)}>
             <TrashIcon size={14} />
             <span>{t("moveToTrash")}</span>

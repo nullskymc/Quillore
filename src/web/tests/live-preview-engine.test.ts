@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { EditorSelection, EditorState } from "@codemirror/state"
+import { history, undo, undoDepth } from "@codemirror/commands"
+import { EditorSelection, EditorState, Transaction, type TransactionSpec } from "@codemirror/state"
 import type { DecorationSet, EditorView } from "@codemirror/view"
 
 if (typeof globalThis.window === "undefined") {
@@ -622,5 +623,69 @@ test("LiveEditorController.getCoordsAtPos reads active caret or explicit clamped
   // Null coords from CodeMirror propagates as null
   coordsResult = null
   assert.equal(ctrl.getCoordsAtPos(6), null)
+})
+
+test("LiveEditorController.syncExternalDoc updates document without adding undo history", () => {
+  let state = EditorState.create({
+    doc: "Note A body",
+    selection: { anchor: 11 },
+    extensions: [history()],
+  })
+  const observedHistoryAnnotations: Array<boolean | undefined> = []
+  const observedSuppressed: boolean[] = []
+  let ctrl!: InstanceType<typeof LiveEditorController>
+
+  const mockView = {
+    get state() {
+      return state
+    },
+    composing: false,
+    dispatch(spec: TransactionSpec) {
+      observedSuppressed.push(ctrl.isEmittingSuppressed)
+      const tr = state.update(spec)
+      observedHistoryAnnotations.push(tr.annotation(Transaction.addToHistory))
+      state = tr.state
+    },
+  } as unknown as EditorView
+
+  ctrl = new LiveEditorController(mockView)
+
+  // External sync replaces doc without entering undo history
+  ctrl.syncExternalDoc("Note B body")
+  assert.equal(state.doc.toString(), "Note B body")
+  assert.equal(ctrl.isEmittingSuppressed, false)
+  assert.deepEqual(observedSuppressed, [true])
+  assert.deepEqual(observedHistoryAnnotations, [false])
+  assert.equal(undoDepth(state), 0)
+
+  const undoneAfterSync = undo({
+    state,
+    dispatch(tr) {
+      state = tr.state
+    },
+  })
+  assert.equal(undoneAfterSync, false)
+  assert.equal(state.doc.toString(), "Note B body")
+
+  // Normal user edit enters history, and subsequent external sync does not add another history entry
+  state = state.update({
+    changes: { from: state.doc.length, to: state.doc.length, insert: " edited" },
+    selection: { anchor: state.doc.length + 7 },
+  }).state
+  assert.equal(undoDepth(state), 1)
+
+  ctrl.syncExternalDoc("Note B body edited + synced")
+  assert.equal(state.doc.toString(), "Note B body edited + synced")
+  assert.deepEqual(observedHistoryAnnotations, [false, false])
+  assert.equal(undoDepth(state), 0)
+
+  const undoneAfterSecondSync = undo({
+    state,
+    dispatch(tr) {
+      state = tr.state
+    },
+  })
+  assert.equal(undoneAfterSecondSync, false)
+  assert.equal(state.doc.toString(), "Note B body edited + synced")
 })
 

@@ -8,6 +8,8 @@ const stylesCss = readFileSync(resolve(WEB_SRC, "styles.css"), "utf8")
 const settingsCss = readFileSync(resolve(WEB_SRC, "components/settings/settings.css"), "utf8")
 const menusModalsCss = readFileSync(resolve(WEB_SRC, "components/menus-modals.css"), "utf8")
 const notionNoteCss = readFileSync(resolve(WEB_SRC, "components/notion-note.css"), "utf8")
+const readerInspectorCss = readFileSync(resolve(WEB_SRC, "components/reader-inspector.css"), "utf8")
+const annotationsCss = readFileSync(resolve(WEB_SRC, "components/annotations.css"), "utf8")
 const appTsx = readFileSync(resolve(WEB_SRC, "app.tsx"), "utf8")
 const topicDeskTsx = readFileSync(resolve(WEB_SRC, "components/TopicDesk.tsx"), "utf8")
 const readerTsx = readFileSync(resolve(WEB_SRC, "components/Reader.tsx"), "utf8")
@@ -15,6 +17,8 @@ const deskInspectorTsx = readFileSync(resolve(WEB_SRC, "components/DeskInspector
 const companionPaneTsx = readFileSync(resolve(WEB_SRC, "components/CompanionPane.tsx"), "utf8")
 const digestCardGridTsx = readFileSync(resolve(WEB_SRC, "components/DigestCardGrid.tsx"), "utf8")
 const pdfViewTsx = readFileSync(resolve(WEB_SRC, "components/PdfView.tsx"), "utf8")
+const pdfJsStageTsx = readFileSync(resolve(WEB_SRC, "components/PdfJsStage.tsx"), "utf8")
+const pdfOutlinePanelTsx = readFileSync(resolve(WEB_SRC, "components/PdfOutlinePanel.tsx"), "utf8")
 const slideOverDrawerTsx = readFileSync(resolve(WEB_SRC, "components/SlideOverDrawer.tsx"), "utf8")
 const conflictsModalTsx = readFileSync(resolve(WEB_SRC, "components/ConflictsModal.tsx"), "utf8")
 
@@ -66,6 +70,12 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const deskInspectorDrawer = extractBlock(narrowBlock, ".desk-inspector.is-drawer {")
   assert.match(deskInspectorDrawer, /width:\s*min\(420px,\s*100%\)/)
 
+  const paperRow = extractBlock(narrowBlock, ".paper-row {")
+  assert.match(paperRow, /flex-wrap:\s*wrap/)
+
+  const paperRowMeta = extractBlock(narrowBlock, ".paper-row-meta {")
+  assert.match(paperRowMeta, /flex:\s*1\s+0\s+100%/)
+
   const paperRowTitles = extractBlock(narrowBlock, ".paper-row-title-line,\n  .paper-row-title-btn {")
   assert.match(paperRowTitles, /white-space:\s*normal/)
   assert.match(paperRowTitles, /overflow-wrap:\s*anywhere/)
@@ -73,6 +83,10 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const paperRowAuthor = extractBlock(narrowBlock, ".paper-row-author {")
   assert.match(paperRowAuthor, /white-space:\s*normal/)
   assert.match(paperRowAuthor, /overflow-wrap:\s*anywhere/)
+
+  const batchBar = extractBlock(narrowBlock, ".batch-bar {")
+  assert.match(batchBar, /position:\s*static/)
+  assert.match(batchBar, /width:\s*100%/)
 
   const notesPillScroll = extractBlock(narrowBlock, ".notes-pill-scroll {")
   assert.match(notesPillScroll, /flex-wrap:\s*wrap/)
@@ -85,18 +99,17 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(studioTopbar, /flex-wrap:\s*wrap/)
   assert.match(studioTopbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
 
-  const studioBody = extractBlock(narrowBlock, ".studio-body {")
-  assert.match(studioBody, /flex-direction:\s*column/)
+  // Narrow viewport keeps studio-body horizontal and routes CompanionPane through SlideOverDrawer
+  assert.doesNotMatch(narrowBlock, /\.studio-body\s*\{[\s\S]*?flex-direction:\s*column/)
+  assert.doesNotMatch(narrowBlock, /\.companion-pane\s*\{[\s\S]*?position:\s*static/)
 
   const companionResizer = extractBlock(narrowBlock, ".companion-resizer {")
   assert.match(companionResizer, /display:\s*none/)
 
-  const companionPane = extractBlock(narrowBlock, ".companion-pane {")
-  assert.match(companionPane, /position:\s*static/)
-  assert.match(companionPane, /width:\s*100%/)
-  assert.match(companionPane, /min-width:\s*0/)
-  assert.match(companionPane, /max-width:\s*100%/)
-  assert.match(companionPane, /box-shadow:\s*none/)
+  const companionDrawer = extractBlock(narrowBlock, ".companion-pane.is-drawer {")
+  assert.match(companionDrawer, /width:\s*min\(420px,\s*100%\)/)
+  assert.match(companionDrawer, /max-width:\s*100%/)
+  assert.match(companionDrawer, /height:\s*100%/)
 })
 
 test("styles.css applies 1060px desk drawer media query down to the narrowest supported width", () => {
@@ -167,7 +180,10 @@ test("layout components suppress inline width overrides on narrow viewports", ()
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
   assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:\s*\{\s*"--companion-w":/)
-  assert.doesNotMatch(readerTsx, /<SlideOverDrawer[\s\S]*?panelStyle=/)
+  assert.match(
+    readerTsx,
+    /<SlideOverDrawer[\s\S]*?panelStyle=\{\s*isCompanionDrawer\s*&&\s*!isNarrowViewport\s*\?\s*\{\s*"--companion-w":\s*`\$\{effectiveCompanionWidth\}px`\s*\}\s*:\s*undefined\s*\}/,
+  )
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.doesNotMatch(companionPaneTsx, /<aside\b/)
@@ -188,6 +204,17 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.match(inlineHost, /display:\s*contents/)
   const hiddenHost = extractBlock(stylesCss, ".drawer-backdrop[hidden],\n.drawer-inline-host[hidden] {")
   assert.match(hiddenHost, /display:\s*none/)
+
+  // Drawer entry animations use backwards fill-mode so no transform remains after entry,
+  // while exit animations keep both so closing drawers stay off-screen until unmounted.
+  const deskDrawer = extractBlock(stylesCss, ".desk-inspector.is-drawer {")
+  assert.match(deskDrawer, /animation:\s*drawerSlideIn\s+var\(--dur-moderate\)\s+var\(--ease-enter-snappy\)\s+backwards/)
+  const deskDrawerClosing = extractBlock(stylesCss, '.desk-inspector.is-drawer[data-state="closing"] {')
+  assert.match(deskDrawerClosing, /animation:\s*drawerSlideOut\s+var\(--dur-basic\)\s+var\(--ease-exit-snappy\)\s+both/)
+  const companionDrawer = extractBlock(stylesCss, ".companion-pane.is-drawer {")
+  assert.match(companionDrawer, /animation:\s*drawerSlideIn\s+var\(--dur-moderate\)\s+var\(--ease-enter-snappy\)\s+backwards/)
+  const companionDrawerClosing = extractBlock(stylesCss, '.companion-pane.is-drawer[data-state="closing"] {')
+  assert.match(companionDrawerClosing, /animation:\s*drawerSlideOut\s+var\(--dur-basic\)\s+var\(--ease-exit-snappy\)\s+both/)
 
   // App, TopicDesk, and Reader route drawers through SlideOverDrawer
   assert.match(appTsx, /<SlideOverDrawer[\s\S]*?panelClassName="sidebar-drawer-panel"/)
@@ -313,3 +340,54 @@ test("ConflictsModal uses .modal-window surface, busy guard, and single-column n
   const narrowActions = extractBlock(narrowBlock, ".conflict-actions {")
   assert.match(narrowActions, /flex-wrap:\s*wrap/)
 })
+
+test("PDF outline unifies into shared PdfOutlinePanel routed through SlideOverDrawer with narrow occlusion and forced-colors border", () => {
+  // Shared PdfOutlinePanel routes through SlideOverDrawer with collapsible branches, close button, and auto-close in drawer mode
+  assert.match(
+    pdfOutlinePanelTsx,
+    /<SlideOverDrawer[\s\S]*?asDrawer=\{asDrawer\}[\s\S]*?panelClassName="pdf-outline-sidebar is-drawer"[\s\S]*?inlinePanelClassName="pdf-outline-sidebar"/,
+  )
+  assert.match(pdfOutlinePanelTsx, /aria-expanded=\{!isCollapsed\}/)
+  assert.match(pdfOutlinePanelTsx, /label=\{t\("hideOutline"\)\}/)
+  assert.match(pdfOutlinePanelTsx, /if\s*\(asDrawer\)\s*\{\s*onClose\(\)/)
+  assert.doesNotMatch(pdfOutlinePanelTsx, /role="dialog"|aria-modal=/)
+
+  // Both PdfView and PdfJsStage route their outlines through PdfOutlinePanel using useNarrowViewport()
+  assert.match(pdfViewTsx, /useNarrowViewport\(\)/)
+  assert.match(pdfViewTsx, /<PdfOutlinePanel[\s\S]*?asDrawer=\{isNarrowViewport\}/)
+  assert.doesNotMatch(pdfViewTsx, /\bOutlineSidebar\b/)
+
+  assert.match(pdfJsStageTsx, /useNarrowViewport\(\)/)
+  assert.match(pdfJsStageTsx, /<PdfOutlinePanel[\s\S]*?asDrawer=\{isNarrowViewport\}/)
+  assert.doesNotMatch(pdfJsStageTsx, /\bOutlineTree\b/)
+  assert.doesNotMatch(pdfJsStageTsx, /pdf-js-outline-drawer/)
+
+  // PdfView occludes native PDF surface when narrow-viewport outline drawer is open
+  assert.match(pdfViewTsx, /const outlineDrawer =[\s\S]*?outlineOpen[\s\S]*?isNarrowViewport/)
+  assert.match(pdfViewTsx, /const occluded =[\s\S]*?outlineDrawer/)
+  assert.match(
+    pdfViewTsx,
+    /\[\s*phase,\s*occluded,\s*outlineOpen,\s*findOpen,\s*companion,\s*companionDrawer,\s*outlineDrawer/,
+  )
+
+  // reader-inspector.css defines left-aligned bounded slide-over drawer styles and annotations.css removes duplicate outline rules
+  const outlineDrawer = extractBlock(readerInspectorCss, ".pdf-outline-sidebar.is-drawer {")
+  assert.match(outlineDrawer, /position:\s*absolute/)
+  assert.match(outlineDrawer, /left:\s*0/)
+  assert.match(outlineDrawer, /width:\s*min\(280px,\s*88vw\)/)
+  assert.match(outlineDrawer, /max-width:\s*100%/)
+
+  const outlineDrawerClosing = extractBlock(readerInspectorCss, '.pdf-outline-sidebar.is-drawer[data-state="closing"] {')
+  assert.match(outlineDrawerClosing, /pointer-events:\s*none/)
+
+  assert.doesNotMatch(annotationsCss, /\.pdf-js-outline-/)
+
+  // styles.css defines forced-colors right border and reduced-motion override for the outline drawer
+  const forcedColors = extractBlock(stylesCss, "@media (forced-colors: active)")
+  const forcedOutlineDrawer = extractBlock(forcedColors, ".pdf-outline-sidebar.is-drawer {")
+  assert.match(forcedOutlineDrawer, /border-right:\s*1px\s+solid\s+CanvasText/)
+
+  const reducedMotion = extractBlock(stylesCss, "@media (prefers-reduced-motion: reduce)")
+  assert.match(reducedMotion, /\.pdf-outline-sidebar\.is-drawer/)
+})
+

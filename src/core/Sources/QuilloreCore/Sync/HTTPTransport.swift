@@ -43,6 +43,15 @@ public struct HTTPResponse: Sendable, Equatable {
 /// Injected HTTP client. Production stores and the sync engine never open a connection themselves.
 public protocol HTTPTransport: Sendable {
     func send(_ request: HTTPRequest) async throws -> HTTPResponse
+    func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse
+}
+
+extension HTTPTransport {
+    public func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+        var buffered = request
+        buffered.body = try Data(contentsOf: fileURL)
+        return try await send(buffered)
+    }
 }
 
 public protocol RetrySleeper: Sendable {
@@ -108,6 +117,18 @@ public final class ResilientHTTPClient: @unchecked Sendable {
     }
 
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try await execute {
+            try await transport.send(request)
+        }
+    }
+
+    public func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+        try await execute {
+            try await transport.upload(request, fromFile: fileURL)
+        }
+    }
+
+    private func execute(_ operation: () async throws -> HTTPResponse) async throws -> HTTPResponse {
         let backoff = consumeBackoff()
         if backoff > 0 {
             try await sleeper.sleep(seconds: backoff)
@@ -115,7 +136,7 @@ public final class ResilientHTTPClient: @unchecked Sendable {
         var attempt = 0
         while true {
             attempt += 1
-            let response = try await transport.send(request)
+            let response = try await operation()
             if policy.retryStatuses.contains(response.statusCode), attempt < policy.maxAttempts {
                 let retryAfter = response.intHeader("Retry-After") ?? min(1 << (attempt - 1), 32)
                 if retryAfter > 0 {

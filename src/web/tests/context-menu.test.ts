@@ -352,6 +352,7 @@ Object.defineProperty(globalThis, "cancelAnimationFrame", {
 })
 Object.defineProperty(globalThis, "__QUILLORE_DEV_PDF__", { configurable: true, value: false })
 
+const { effect } = await import("@preact/signals")
 const {
   GlobalContextMenu,
   activeContextMenuId,
@@ -368,6 +369,7 @@ const {
   openContextMenuAt,
   openContextMenuForElement,
   toContextMenuId,
+  useContextMenuTriggerState,
 } = await import("../src/components/ContextMenu.tsx")
 const { getBridgeTransport, setBridgeTransport } = await import("../src/bridge.ts")
 
@@ -962,6 +964,122 @@ test("isContextMenuKeyEvent and handleContextMenuKeyDown open anchored menus on 
     await flush()
     assertActiveElement(trigger, "trigger")
   } finally {
+    cleanup()
+  }
+})
+
+test("useContextMenuTriggerState isolates re-renders to the active trigger and batches paired signal writes", async () => {
+  const { host, trigger, cleanup } = mountMenu()
+  const triggerHost = fakeDoc.createElement("div")
+  fakeDoc.body.appendChild(triggerHost)
+
+  const TRIGGER_COUNT = 50
+  const renderCounts = new Map<string, number>()
+  const latestStates = new Map<string, { expanded: boolean; controls: string | undefined }>()
+
+  function TriggerProbe({ id, triggerId }: { id: string; triggerId: string | null }) {
+    const state = useContextMenuTriggerState(triggerId)
+    renderCounts.set(id, (renderCounts.get(id) ?? 0) + 1)
+    latestStates.set(id, state)
+    return h("button", {
+      type: "button",
+      "data-probe": id,
+      "aria-expanded": state.expanded ? "true" : "false",
+      "aria-controls": state.controls,
+    })
+  }
+
+  function TriggerGrid() {
+    const children = []
+    for (let i = 0; i < TRIGGER_COUNT; i += 1) {
+      const id = `trigger-${i}`
+      children.push(h(TriggerProbe, { key: id, id, triggerId: id }))
+    }
+    children.push(h(TriggerProbe, { key: "disabled", id: "disabled", triggerId: null }))
+    return h("div", null, children)
+  }
+
+  let effectNotifications = 0
+  let stopEffect: (() => void) | null = null
+
+  try {
+    render(h(TriggerGrid, null), triggerHost as unknown as Element)
+    await flush()
+
+    // Reset counts after initial mount
+    for (const key of renderCounts.keys()) {
+      renderCounts.set(key, 0)
+    }
+
+    stopEffect = effect(() => {
+      void activeContextMenuTrigger.value
+      void activeContextMenuId.value
+      void contextMenuOpen.value
+      effectNotifications += 1
+    })
+    effectNotifications = 0
+
+    // Open menu on trigger-0 -> single batched notification, only trigger-0 re-renders
+    openContextMenuAt(
+      16,
+      24,
+      [{ type: "item", label: "Action A", onSelect: () => {} }],
+      {
+        triggerId: "trigger-0",
+        menuId: "trigger-0",
+        triggerElement: trigger as unknown as HTMLElement,
+      },
+    )
+    await flush()
+
+    assert.equal(effectNotifications, 1, "openContextMenuAt should notify subscribers once via batch()")
+    assert.equal(renderCounts.get("trigger-0"), 1, "active trigger should re-render once on open")
+    assert.deepEqual(latestStates.get("trigger-0"), { expanded: true, controls: "trigger-0" })
+    for (let i = 1; i < TRIGGER_COUNT; i += 1) {
+      assert.equal(renderCounts.get(`trigger-${i}`), 0, `unrelated trigger-${i} should not re-render on open`)
+    }
+    assert.equal(renderCounts.get("disabled"), 0, "null triggerId should never re-render")
+
+    // Switch menu directly from trigger-0 to trigger-1 -> single batched notification, only trigger-0 and trigger-1 re-render
+    effectNotifications = 0
+    openContextMenuAt(
+      32,
+      48,
+      [{ type: "item", label: "Action B", onSelect: () => {} }],
+      {
+        triggerId: "trigger-1",
+        menuId: "trigger-1",
+        triggerElement: trigger as unknown as HTMLElement,
+      },
+    )
+    await flush()
+
+    assert.equal(effectNotifications, 1, "switching menus should notify subscribers once via batch()")
+    assert.equal(renderCounts.get("trigger-0"), 2, "previously active trigger-0 should re-render once on switch")
+    assert.equal(renderCounts.get("trigger-1"), 1, "newly active trigger-1 should re-render once on switch")
+    assert.deepEqual(latestStates.get("trigger-0"), { expanded: false, controls: undefined })
+    assert.deepEqual(latestStates.get("trigger-1"), { expanded: true, controls: "trigger-1" })
+    for (let i = 2; i < TRIGGER_COUNT; i += 1) {
+      assert.equal(renderCounts.get(`trigger-${i}`), 0, `unrelated trigger-${i} should not re-render on switch`)
+    }
+    assert.equal(renderCounts.get("disabled"), 0, "null triggerId should never re-render on switch")
+
+    // Close menu -> single batched notification, only trigger-1 re-renders
+    effectNotifications = 0
+    closeContextMenu()
+    await flush()
+
+    assert.equal(effectNotifications, 1, "closeContextMenu should notify subscribers once via batch()")
+    assert.equal(renderCounts.get("trigger-0"), 2, "inactive trigger-0 should not re-render on close")
+    assert.equal(renderCounts.get("trigger-1"), 2, "active trigger-1 should re-render once on close")
+    assert.deepEqual(latestStates.get("trigger-1"), { expanded: false, controls: undefined })
+    for (let i = 2; i < TRIGGER_COUNT; i += 1) {
+      assert.equal(renderCounts.get(`trigger-${i}`), 0, `unrelated trigger-${i} should not re-render on close`)
+    }
+    assert.equal(renderCounts.get("disabled"), 0, "null triggerId should never re-render on close")
+  } finally {
+    stopEffect?.()
+    render(null, triggerHost as unknown as Element)
     cleanup()
   }
 })
