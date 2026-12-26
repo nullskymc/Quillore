@@ -1,7 +1,7 @@
 import type { JSX } from "preact"
 import { copyToClipboard } from "./Annotations"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
-import { buildCollectionMenuItems, getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { buildCollectionMenuItems, openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import {
   batchOrganizeItems,
   openBatchTagModal,
@@ -36,13 +36,13 @@ export function BatchActionBar(): JSX.Element | null {
 
   const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(currentPayload))
   const snapshot = usePresenceSnapshot(currentPayload, mounted)
+  const isVisible = Boolean(mounted && snapshot)
+  const collectionsMenu = useContextMenuTriggerState(isVisible ? BATCH_COLLECTIONS_MENU_ID : null)
+  const tagsMenu = useContextMenuTriggerState(isVisible ? BATCH_TAGS_MENU_ID : null)
   if (!mounted || !snapshot) return null
 
   const { selectedItems, keys, inTrash } = snapshot
   const isClosing = state === "closing"
-
-  const collectionsMenu = getContextMenuTriggerState(BATCH_COLLECTIONS_MENU_ID)
-  const tagsMenu = getContextMenuTriggerState(BATCH_TAGS_MENU_ID)
 
   function openCollectionsMenu(event: MouseEvent): void {
     const triggerElement = event.currentTarget as HTMLElement

@@ -19,15 +19,144 @@ import type { Attachment, LibraryItem } from "../types"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import {
-  getContextMenuTriggerState,
   handleContextMenuKeyDown,
   openContextMenuAt,
   toContextMenuId,
+  useContextMenuTriggerState,
   type ContextMenuItem,
   type OpenContextMenuOptions,
 } from "./ContextMenu"
 import { DocIcon, ExternalIcon, GlobeIcon, MoreHorizontalIcon, PaperclipIcon, PlusIcon, TrashIcon } from "./Icons"
 import "./attachment-list.css"
+
+interface AttachmentRowItemProps {
+  att: Attachment
+  isPrimary: boolean
+  isActive: boolean
+  isRenaming: boolean
+  renameDraft: string
+  onRenameDraftChange: (value: string) => void
+  onCommitRename: (att: Attachment) => void
+  onCancelRename: () => void
+  onOpen: (att: Attachment) => void
+  onOpenMenu: (att: Attachment, x: number, y: number, options?: OpenContextMenuOptions) => void
+  buildMenuItems: (att: Attachment) => ContextMenuItem[]
+  onDelete: (attKey: string, displayTitle: string) => void
+}
+
+function AttachmentRowItem({
+  att,
+  isPrimary,
+  isActive,
+  isRenaming,
+  renameDraft,
+  onRenameDraftChange,
+  onCommitRename,
+  onCancelRename,
+  onOpen,
+  onOpenMenu,
+  buildMenuItems,
+  onDelete,
+}: AttachmentRowItemProps): JSX.Element {
+  const kind = attachmentKind(att)
+  const displayTitle = att.title || att.filename || att.url || "Attachment"
+  const subtitle = attachmentSubtitle(att)
+  const menuId = toContextMenuId("att-menu", att.key)
+  const menuTrigger = useContextMenuTriggerState(menuId)
+
+  return (
+    <li
+      className={isActive ? "att-row active" : "att-row"}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        onOpenMenu(att, e.clientX, e.clientY, { triggerId: menuId, menuId })
+      }}
+      onKeyDown={(e) => {
+        if (isRenaming) return
+        handleContextMenuKeyDown(e, () => buildMenuItems(att), {
+          triggerId: menuId,
+          menuId,
+        })
+      }}
+    >
+      {isRenaming ? (
+        <TextField.Root
+          size="1"
+          type="text"
+          className="att-rename-input"
+          aria-label={t("attachRenameLabel")}
+          value={renameDraft}
+          autoFocus
+          onInput={(e) => onRenameDraftChange((e.currentTarget as HTMLInputElement).value)}
+          onBlur={() => onCommitRename(att)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault()
+              onCommitRename(att)
+            } else if (e.key === "Escape") {
+              e.preventDefault()
+              onCancelRename()
+            }
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          className="att-row-main"
+          onClick={() => onOpen(att)}
+          title={kind === "link" ? att.url ?? displayTitle : att.filename ?? displayTitle}
+        >
+          <span className="att-row-icon">
+            <AttachmentKindIcon att={att} />
+          </span>
+          <span className="att-row-body">
+            <span className="att-row-title-line">
+              <span className="att-row-title">{displayTitle}</span>
+              {isPrimary ? <Badge size="1" variant="soft">{t("attachPrimaryBadge")}</Badge> : null}
+            </span>
+            {subtitle ? <span className="att-row-sub">{subtitle}</span> : null}
+          </span>
+          {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
+        </button>
+      )}
+      <MenuTriggerIconButton
+        size="1"
+        variant="ghost"
+        color="gray"
+        className="att-row-more"
+        label={t("attachmentActionsAria", displayTitle)}
+        expanded={menuTrigger.expanded}
+        controls={menuTrigger.controls}
+        onClick={(e) => {
+          e.stopPropagation()
+          const triggerElement = e.currentTarget as HTMLElement
+          const rect = triggerElement.getBoundingClientRect()
+          onOpenMenu(att, rect.left, rect.bottom + 4, {
+            triggerId: menuId,
+            menuId,
+            triggerElement,
+          })
+        }}
+      >
+        <MoreHorizontalIcon size={13} />
+      </MenuTriggerIconButton>
+      <AccessibleIconButton
+        size="1"
+        variant="ghost"
+        color="red"
+        className="att-row-del"
+        label={t("attachDelete")}
+        onClick={(e) => {
+          e.stopPropagation()
+          onDelete(att.key, displayTitle)
+        }}
+      >
+        <TrashIcon size={12} />
+      </AccessibleIconButton>
+    </li>
+  )
+}
 
 function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return ""
@@ -410,108 +539,23 @@ export function AttachmentList({
         <p className="att-empty">{t("attachEmpty")}</p>
       ) : (
         <ul className="att-rows">
-          {item.attachments.map((att) => {
-            const kind = attachmentKind(att)
-            const isPrimary = mainPdf?.key === att.key
-            const isActive = mode === "studio" && activeAttachmentKey === att.key
-            const displayTitle = att.title || att.filename || att.url || "Attachment"
-            const subtitle = attachmentSubtitle(att)
-            const menuId = toContextMenuId("att-menu", att.key)
-            const menuTrigger = getContextMenuTriggerState(menuId)
-            return (
-              <li
-                key={att.key}
-                className={isActive ? "att-row active" : "att-row"}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  openMenu(att, e.clientX, e.clientY, { triggerId: menuId, menuId })
-                }}
-                onKeyDown={(e) => {
-                  if (renamingKey === att.key) return
-                  handleContextMenuKeyDown(e, () => buildAttachmentMenuItems(att), {
-                    triggerId: menuId,
-                    menuId,
-                  })
-                }}
-              >
-                {renamingKey === att.key ? (
-                  <TextField.Root
-                    size="1"
-                    type="text"
-                    className="att-rename-input"
-                    aria-label={t("attachRenameLabel")}
-                    value={renameDraft}
-                    autoFocus
-                    onInput={(e) => setRenameDraft((e.currentTarget as HTMLInputElement).value)}
-                    onBlur={() => void commitRename(att)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault()
-                        void commitRename(att)
-                      } else if (e.key === "Escape") {
-                        e.preventDefault()
-                        setRenamingKey(null)
-                      }
-                    }}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="att-row-main"
-                    onClick={() => handleOpen(att)}
-                    title={kind === "link" ? att.url ?? displayTitle : att.filename ?? displayTitle}
-                  >
-                    <span className="att-row-icon">
-                      <AttachmentKindIcon att={att} />
-                    </span>
-                    <span className="att-row-body">
-                      <span className="att-row-title-line">
-                        <span className="att-row-title">{displayTitle}</span>
-                        {isPrimary ? <Badge size="1" variant="soft">{t("attachPrimaryBadge")}</Badge> : null}
-                      </span>
-                      {subtitle ? <span className="att-row-sub">{subtitle}</span> : null}
-                    </span>
-                    {kind === "link" ? <ExternalIcon size={11} className="att-row-ext" /> : null}
-                  </button>
-                )}
-                <MenuTriggerIconButton
-                  size="1"
-                  variant="ghost"
-                  color="gray"
-                  className="att-row-more"
-                  label={t("attachmentActionsAria", displayTitle)}
-                  expanded={menuTrigger.expanded}
-                  controls={menuTrigger.controls}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    const triggerElement = e.currentTarget as HTMLElement
-                    const rect = triggerElement.getBoundingClientRect()
-                    openMenu(att, rect.left, rect.bottom + 4, {
-                      triggerId: menuId,
-                      menuId,
-                      triggerElement,
-                    })
-                  }}
-                >
-                  <MoreHorizontalIcon size={13} />
-                </MenuTriggerIconButton>
-                <AccessibleIconButton
-                  size="1"
-                  variant="ghost"
-                  color="red"
-                  className="att-row-del"
-                  label={t("attachDelete")}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void confirmDeleteAttachment(att.key, displayTitle)
-                  }}
-                >
-                  <TrashIcon size={12} />
-                </AccessibleIconButton>
-              </li>
-            )
-          })}
+          {item.attachments.map((att) => (
+            <AttachmentRowItem
+              key={att.key}
+              att={att}
+              isPrimary={mainPdf?.key === att.key}
+              isActive={mode === "studio" && activeAttachmentKey === att.key}
+              isRenaming={renamingKey === att.key}
+              renameDraft={renameDraft}
+              onRenameDraftChange={setRenameDraft}
+              onCommitRename={(target) => void commitRename(target)}
+              onCancelRename={() => setRenamingKey(null)}
+              onOpen={handleOpen}
+              onOpenMenu={openMenu}
+              buildMenuItems={buildAttachmentMenuItems}
+              onDelete={(attKey, title) => void confirmDeleteAttachment(attKey, title)}
+            />
+          ))}
         </ul>
       )}
     </div>

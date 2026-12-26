@@ -40,6 +40,7 @@ import {
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { activePdfController, getPdfController, invokePdfController } from "../lib/pdfController"
+import { hasBlockingOverlay } from "../lib/blocking-overlay"
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { useNarrowViewport } from "../lib/viewport"
 import { annotations } from "../annotations-state"
@@ -63,7 +64,7 @@ function chosenPdf(item: LibraryItem): Attachment | null {
 }
 
 function downloadDemo(): "progress" | "failed" | null {
-  if (!import.meta.env.DEV) return null
+  if (!import.meta.env?.DEV) return null
   const demo = new URLSearchParams(window.location.search).get("demo")
   if (demo === "download") return "progress"
   if (demo === "download-failed") return "failed"
@@ -128,6 +129,16 @@ function parseOutlineResult(payload: unknown): PdfOutlineNode[] {
   return items.map(parseOutlineNode).filter((node): node is PdfOutlineNode => node !== null)
 }
 
+export function isPdfFindBlocked(): boolean {
+  return (
+    hasBlockingOverlay() ||
+    contextMenuOpen.value ||
+    externalDragActive.value !== null ||
+    isCompanionDrawerOpen() ||
+    hasClosingOccludingOverlay.value
+  )
+}
+
 export function PdfView({
   item,
   initialPage = null,
@@ -148,6 +159,7 @@ export function PdfView({
   const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
   const findInputRef = useRef<HTMLInputElement>(null)
   const pdfJsFindStepperRef = useRef<((direction: "next" | "prev") => void) | null>(null)
+  const findRequestSeqRef = useRef(0)
   const demo = downloadDemo()
   const revision = vaultRevision.value
   const isNarrowViewport = useNarrowViewport()
@@ -405,8 +417,10 @@ export function PdfView({
 
   useEffect(() => {
     const onOpenFind = () => {
+      if (isPdfFindBlocked()) return
       studioFindOpen.value = true
       requestAnimationFrame(() => {
+        if (isPdfFindBlocked()) return
         findInputRef.current?.focus()
         findInputRef.current?.select()
       })
@@ -416,22 +430,31 @@ export function PdfView({
   }, [])
 
   useEffect(() => {
+    findRequestSeqRef.current += 1
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
   }, [attachment?.key])
 
   useEffect(() => {
-    if (!nativePdfActive || phase !== "ready" || !findOpen) return
+    if (!nativePdfActive || phase !== "ready" || !findOpen) {
+      findRequestSeqRef.current += 1
+      return
+    }
     const q = findText.trim()
     if (!q) {
+      findRequestSeqRef.current += 1
       setFindResult({ query: "", total: 0, current: 0, page: null })
       void callBridge("pdf.clearFind").catch(() => undefined)
       return
     }
+    let cancelled = false
     const timer = window.setTimeout(() => {
+      if (cancelled) return
+      const seq = ++findRequestSeqRef.current
       void callBridge("pdf.find", { query: q })
         .then((res) => {
+          if (cancelled || seq !== findRequestSeqRef.current) return
           if (res && typeof res === "object") {
             const r = res as Partial<PdfFindResult>
             setFindResult({
@@ -444,7 +467,11 @@ export function PdfView({
         })
         .catch(() => undefined)
     }, 140)
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      findRequestSeqRef.current += 1
+      window.clearTimeout(timer)
+    }
   }, [findText, findOpen, phase, nativePdfActive])
 
   useEffect(() => {
@@ -456,18 +483,21 @@ export function PdfView({
   }, [nativePdfActive, findOpen, findText, findResult])
 
   function stepFind(direction: "next" | "prev") {
-    if (!findText.trim()) return
+    const q = findText.trim()
+    if (!q) return
     if (usePdfJs) {
       pdfJsFindStepperRef.current?.(direction)
       return
     }
-    if (!nativePdfActive) return
+    if (!nativePdfActive || phase !== "ready" || !findOpen) return
+    const seq = ++findRequestSeqRef.current
     void callBridge(direction === "next" ? "pdf.findNext" : "pdf.findPrevious")
       .then((res) => {
+        if (seq !== findRequestSeqRef.current) return
         if (res && typeof res === "object") {
           const r = res as Partial<PdfFindResult>
           setFindResult({
-            query: typeof r.query === "string" ? r.query : findText.trim(),
+            query: typeof r.query === "string" ? r.query : q,
             total: typeof r.total === "number" ? r.total : 0,
             current: typeof r.current === "number" ? r.current : 0,
             page: typeof r.page === "number" ? r.page : null,
@@ -478,6 +508,7 @@ export function PdfView({
   }
 
   function closeFind() {
+    findRequestSeqRef.current += 1
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
