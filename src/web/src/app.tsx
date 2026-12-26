@@ -11,33 +11,46 @@ import {
   setPdfShortcutListener,
   vaultRevision,
 } from "./bridge"
-import { BatchTagModal } from "./components/BatchTagModal"
 import { Collections } from "./components/Collections"
-import { CommandPalette } from "./components/CommandPalette"
 import { ConfirmDialog } from "./components/ConfirmDialog"
-import { ConflictsModal } from "./components/ConflictsModal"
 import { GlobalContextMenu } from "./components/ContextMenu"
 import { EditToast } from "./components/EditToast"
 import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
-import { AddItemModal, CollectionModal, EditItemModal, TagModal } from "./components/ItemModals"
-import { Onboarding } from "./components/Onboarding"
+import { LazyOverlay } from "./components/LazyOverlay"
+import { LibraryBootSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
 import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
 import type { Reader as ReaderComponent } from "./components/Reader"
-import { SettingsPanel } from "./components/Settings"
 import { SlideOverDrawer } from "./components/SlideOverDrawer"
 import { TopicDesk } from "./components/TopicDesk"
-import { anyEditModalOpen, dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
+import {
+  addItemModalOpen,
+  batchTagModalKeys,
+  closeAddItemModal,
+  closeBatchTagModal,
+  closeCollectionModal,
+  closeEditItemModal,
+  closeTagModal,
+  collectionModalState,
+  dismissEditToast,
+  editItemTarget,
+  editToast,
+  openAddItemModal,
+  tagModalState,
+  trashItems,
+  triggerEditToastUndo,
+} from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
+import { canToggleCommandPalette, hasBlockingOverlay } from "./lib/blocking-overlay"
 import { scrollDeskToKey } from "./lib/desk-navigation"
 import { getPdfController, invokePdfController } from "./lib/pdfController"
 import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, isNarrowViewportWidth, useNarrowViewport } from "./lib/viewport"
 import { resolveNextKeyboardKey } from "./lib/virtual-list"
-import { libraryPhase, type LibraryPhase } from "./library-data"
+import { libraryPhase, loadSampleFixtures, type LibraryPhase } from "./library-data"
 import { refreshLibrary } from "./load-library"
 import {
   applyDeepLink,
@@ -84,6 +97,23 @@ import {
   visibleSelectedItemKeys,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
+
+const loadSettingsPanel = () => import("./components/Settings").then((m) => m.SettingsPanel)
+const loadAddItemModal = () => import("./components/ItemModals").then((m) => m.AddItemModal)
+const loadEditItemModal = () => import("./components/ItemModals").then((m) => m.EditItemModal)
+const loadCollectionModal = () => import("./components/ItemModals").then((m) => m.CollectionModal)
+const loadTagModal = () => import("./components/ItemModals").then((m) => m.TagModal)
+const loadBatchTagModal = () => import("./components/BatchTagModal").then((m) => m.BatchTagModal)
+const loadConflictsModal = () => import("./components/ConflictsModal").then((m) => m.ConflictsModal)
+const loadCommandPalette = () => import("./components/CommandPalette").then((m) => m.CommandPalette)
+const loadOnboarding = () => import("./components/Onboarding").then((m) => m.Onboarding)
+
+const closeConflictsModal = () => {
+  conflictsModalOpen.value = false
+}
+const closeCommandPalette = () => {
+  commandPaletteOpen.value = false
+}
 
 export function resolveBootGate(phase: LibraryPhase, preview: boolean): "boot" | "onboarding" | "main" {
   if (preview) return "onboarding"
@@ -133,13 +163,13 @@ if (startupInfo.standalone) {
   standaloneMode.value = true
 }
 
-function triggerShortcutKey(key: string): boolean {
-  if (settingsOpen.value || anyEditModalOpen()) return false
+export function triggerShortcutKey(key: string): boolean {
   if (key === "k") {
+    if (!canToggleCommandPalette()) return false
     commandPaletteOpen.value = !commandPaletteOpen.value
     return true
   }
-  if (commandPaletteOpen.value) return false
+  if (hasBlockingOverlay()) return false
   if (standaloneMode.value) {
     if (key === "f" && studioItemKey.value) {
       window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
@@ -207,12 +237,17 @@ function triggerShortcutKey(key: string): boolean {
 export function onKeyDown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   const mod = event.metaKey || event.ctrlKey
+  if (hasBlockingOverlay()) {
+    if (mod && !event.altKey && !event.shiftKey && !event.isComposing && event.key.toLowerCase() === "k" && triggerShortcutKey("k")) {
+      event.preventDefault()
+    }
+    return
+  }
   if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
     event.preventDefault()
     openSettings()
     return
   }
-  if (settingsOpen.value || anyEditModalOpen()) return
   if (
     mod &&
     !event.altKey &&
@@ -242,7 +277,12 @@ export function onKeyDown(event: KeyboardEvent): void {
       selectedItemKeys.value = [...new Set(deskOrderedKeys.value)]
       return
     }
-    if ((event.key === "Backspace" || event.key === "Delete") && !mod && visibleSelectedItemKeys.value.length > 0) {
+    if (
+      (event.key === "Backspace" || event.key === "Delete") &&
+      !mod &&
+      visibleSelectedItemKeys.value.length > 0 &&
+      selectedCollectionKey.value !== "trash"
+    ) {
       event.preventDefault()
       void trashItems(visibleSelectedItemKeys.value)
       return
@@ -456,7 +496,10 @@ export function App() {
 
   const revision = vaultRevision.value
   useEffect(() => {
-    if (!bridgeAvailable() && !__QUILLORE_DEV_PDF__) return
+    if (!bridgeAvailable() && !__QUILLORE_DEV_PDF__) {
+      void loadSampleFixtures()
+      return
+    }
     if (revision > 0 && lastVaultChange.value.source === "local") return
     void refreshLibrary()
   }, [revision])
@@ -554,11 +597,24 @@ export function App() {
 
   let shell: ComponentChildren
   if (gate === "onboarding") {
-    shell = <Onboarding preview={preview} onDone={() => setGate("main")} />
+    shell = (
+      <LazyOverlay
+        active
+        load={loadOnboarding}
+        paneName="Onboarding"
+        variant="root"
+        loadingFallback={
+          <div className="library-gate">
+            <p className="reader-empty-title">{t("loadingStatus")}</p>
+          </div>
+        }
+        componentProps={{ preview, onDone: () => setGate("main") }}
+      />
+    )
   } else if (gate === "boot") {
     shell = (
-      <div className="library-gate">
-        <p className="reader-empty-title">{t("openingLibrary")}</p>
+      <div className="library-gate library-gate-skeleton">
+        <LibraryBootSkeleton label={t("openingLibrary")} />
       </div>
     )
   } else if (startupInfo.standalone) {
@@ -577,13 +633,23 @@ export function App() {
           ) : ReaderMod ? (
             <ReaderMod standalone />
           ) : (
-            <div className="library-gate">
-              <p className="reader-empty-title">{t("loadingStatus")}</p>
+            <div className="library-gate library-gate-skeleton">
+              <StandaloneReaderSkeleton label={t("loadingStatus")} />
             </div>
           )}
         </div>
-        <EditItemModal />
-        <CommandPalette />
+        <LazyOverlay
+          active={editItemTarget.value !== null}
+          load={loadEditItemModal}
+          paneName="EditItemModal"
+          onDismiss={closeEditItemModal}
+        />
+        <LazyOverlay
+          active={commandPaletteOpen.value}
+          load={loadCommandPalette}
+          paneName="CommandPalette"
+          onDismiss={closeCommandPalette}
+        />
         <GlobalContextMenu />
       </>
     )
@@ -623,16 +689,54 @@ export function App() {
           </PaneErrorBoundary>
           <SidebarResizer onPointerDown={beginResize} />
         </div>
-        <PaneErrorBoundary paneName="SettingsPanel" variant="modal" onDismiss={closeSettings}>
-          <SettingsPanel />
-        </PaneErrorBoundary>
-        <AddItemModal />
-        <EditItemModal />
-        <CollectionModal />
-        <TagModal />
-        <BatchTagModal />
-        <ConflictsModal />
-        <CommandPalette />
+        <LazyOverlay
+          active={settingsOpen.value}
+          load={loadSettingsPanel}
+          paneName="SettingsPanel"
+          onDismiss={closeSettings}
+        />
+        <LazyOverlay
+          active={addItemModalOpen.value}
+          load={loadAddItemModal}
+          paneName="AddItemModal"
+          onDismiss={closeAddItemModal}
+        />
+        <LazyOverlay
+          active={editItemTarget.value !== null}
+          load={loadEditItemModal}
+          paneName="EditItemModal"
+          onDismiss={closeEditItemModal}
+        />
+        <LazyOverlay
+          active={collectionModalState.value !== null}
+          load={loadCollectionModal}
+          paneName="CollectionModal"
+          onDismiss={closeCollectionModal}
+        />
+        <LazyOverlay
+          active={tagModalState.value !== null}
+          load={loadTagModal}
+          paneName="TagModal"
+          onDismiss={closeTagModal}
+        />
+        <LazyOverlay
+          active={batchTagModalKeys.value !== null && batchTagModalKeys.value.length > 0}
+          load={loadBatchTagModal}
+          paneName="BatchTagModal"
+          onDismiss={closeBatchTagModal}
+        />
+        <LazyOverlay
+          active={conflictsModalOpen.value}
+          load={loadConflictsModal}
+          paneName="ConflictsModal"
+          onDismiss={closeConflictsModal}
+        />
+        <LazyOverlay
+          active={commandPaletteOpen.value}
+          load={loadCommandPalette}
+          paneName="CommandPalette"
+          onDismiss={closeCommandPalette}
+        />
         <GlobalContextMenu />
         <IngestQueuePill />
         {externalDragActive.value && externalDragActive.value.target !== "attachment" ? (

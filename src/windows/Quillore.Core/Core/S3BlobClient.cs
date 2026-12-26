@@ -389,7 +389,7 @@ public sealed class S3BlobClient : IDisposable
             ModifiedAt: resp.Content.Headers.LastModified);
     }
 
-    public async Task<BlobDescriptor> PutObjectAsync(
+    public Task<BlobDescriptor> PutObjectAsync(
         string endpoint,
         string region,
         string bucket,
@@ -400,22 +400,81 @@ public sealed class S3BlobClient : IDisposable
         string accessKey,
         string secretKey,
         string? keyPrefix = null,
+        CancellationToken ct = default) =>
+        PutObjectAsync(
+            endpoint,
+            region,
+            bucket,
+            objectKey,
+            localFilePath,
+            contentType,
+            sha256,
+            accessKey,
+            secretKey,
+            keyPrefix,
+            expectedSizeBytes: null,
+            ct);
+
+    public async Task<BlobDescriptor> PutObjectAsync(
+        string endpoint,
+        string region,
+        string bucket,
+        string objectKey,
+        string localFilePath,
+        string contentType,
+        string sha256,
+        string accessKey,
+        string secretKey,
+        string? keyPrefix,
+        long? expectedSizeBytes,
         CancellationToken ct = default)
     {
         var baseUri = ValidateRemoteEndpoint(endpoint);
         ValidateObjectKey(objectKey);
         var fullKey = ApplyKeyPrefix(keyPrefix, objectKey);
 
-        var bytes = await File.ReadAllBytesAsync(localFilePath, ct).ConfigureAwait(false);
-        var computedSha = BlobFileHelper.ComputeBytesSha256Hex(bytes);
-        BlobFileHelper.VerifyDigest(objectKey, computedSha, sha256);
+        string resolvedSha;
+        long fileSize;
+        long preMtimeMs;
+        if (string.IsNullOrWhiteSpace(sha256))
+        {
+            var (computedSha, computedSize, computedMtime) = BlobFileHelper.ComputeFileDigestAndMetadata(localFilePath);
+            resolvedSha = computedSha;
+            fileSize = computedSize;
+            preMtimeMs = computedMtime;
+        }
+        else
+        {
+            resolvedSha = sha256.Trim().ToLowerInvariant();
+            (fileSize, preMtimeMs) = BlobFileHelper.GetFileMetadata(localFilePath);
+        }
+
+        if (expectedSizeBytes.HasValue && fileSize != expectedSizeBytes.Value)
+        {
+            throw new InvalidDataException(
+                $"File size mismatch for {objectKey}: expected {expectedSizeBytes.Value}, got {fileSize}");
+        }
 
         var resolvedContentType = string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType.Trim();
         var extraHeaders = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["content-type"] = resolvedContentType,
-            ["x-amz-meta-sha256"] = computedSha,
+            ["x-amz-meta-sha256"] = resolvedSha,
         };
+
+        await using var fileStream = new FileStream(
+            localFilePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 81920,
+            useAsync: true);
+
+        if (fileStream.Length != fileSize)
+        {
+            throw new InvalidDataException(
+                $"File size changed before upload for {objectKey}: expected {fileSize}, got {fileStream.Length}");
+        }
 
         using var resp = await SendSignedAsync(
             HttpMethod.Put,
@@ -426,17 +485,28 @@ public sealed class S3BlobClient : IDisposable
             accessKey,
             secretKey,
             extraHeaders,
-            bodyBytes: bytes,
+            bodyBytes: null,
             contentType: resolvedContentType,
             HttpCompletionOption.ResponseContentRead,
-            ct).ConfigureAwait(false);
+            ct,
+            bodyStream: fileStream,
+            contentLength: fileSize,
+            payloadHash: resolvedSha).ConfigureAwait(false);
 
         resp.EnsureSuccessStatusCode();
+
+        var (postSize, postMtimeMs) = BlobFileHelper.GetFileMetadata(localFilePath);
+        if (postSize != fileSize || postMtimeMs != preMtimeMs)
+        {
+            throw new InvalidDataException(
+                $"Local file modified during upload for {objectKey}: expected size {fileSize} (mtime {preMtimeMs}), got size {postSize} (mtime {postMtimeMs})");
+        }
+
         return new BlobDescriptor(
             ObjectKey: objectKey,
-            SizeBytes: bytes.Length,
+            SizeBytes: fileSize,
             Etag: StripQuotes(GetHeader(resp, "ETag")),
-            Sha256: computedSha,
+            Sha256: resolvedSha,
             ProviderId: null,
             ModifiedAt: DateTimeOffset.UtcNow);
     }
@@ -542,7 +612,10 @@ public sealed class S3BlobClient : IDisposable
         byte[]? bodyBytes,
         string? contentType,
         HttpCompletionOption completionOption,
-        CancellationToken ct)
+        CancellationToken ct,
+        Stream? bodyStream = null,
+        long? contentLength = null,
+        string? payloadHash = null)
     {
         var escapedKey = EncodeKey(fullObjectKey);
         var targetUri = new Uri(baseUri, $"{Uri.EscapeDataString(bucket)}/{escapedKey}");
@@ -550,13 +623,15 @@ public sealed class S3BlobClient : IDisposable
         var now = DateTime.UtcNow;
         var amzDate = now.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
         var dateStamp = now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-        var payloadHash = HexHash(bodyBytes ?? Array.Empty<byte>());
+        var resolvedPayloadHash = !string.IsNullOrWhiteSpace(payloadHash)
+            ? payloadHash.Trim().ToLowerInvariant()
+            : HexHash(bodyBytes ?? Array.Empty<byte>());
         var host = targetUri.IsDefaultPort ? targetUri.Host : $"{targetUri.Host}:{targetUri.Port}";
 
         var headersToSign = new SortedDictionary<string, string>(StringComparer.Ordinal)
         {
             ["host"] = host,
-            ["x-amz-content-sha256"] = payloadHash,
+            ["x-amz-content-sha256"] = resolvedPayloadHash,
             ["x-amz-date"] = amzDate,
         };
         if (extraHeaders is not null)
@@ -576,7 +651,7 @@ public sealed class S3BlobClient : IDisposable
         }
 
         var signedHeaders = string.Join(";", signedHeaderNames);
-        var canonicalRequest = $"{method.Method}\n{targetUri.AbsolutePath}\n\n{canonicalHeadersBuilder}\n{signedHeaders}\n{payloadHash}";
+        var canonicalRequest = $"{method.Method}\n{targetUri.AbsolutePath}\n\n{canonicalHeadersBuilder}\n{signedHeaders}\n{resolvedPayloadHash}";
         var scope = $"{dateStamp}/{region}/s3/aws4_request";
         var stringToSign = $"AWS4-HMAC-SHA256\n{amzDate}\n{scope}\n{HexHash(Encoding.UTF8.GetBytes(canonicalRequest))}";
 
@@ -585,7 +660,20 @@ public sealed class S3BlobClient : IDisposable
         var auth = $"AWS4-HMAC-SHA256 Credential={accessKey}/{scope}, SignedHeaders={signedHeaders}, Signature={signature}";
 
         using var req = new HttpRequestMessage(method, targetUri);
-        if (bodyBytes is not null)
+        if (bodyStream is not null)
+        {
+            var streamContent = new StreamContent(bodyStream, bufferSize: 81920);
+            if (contentLength.HasValue)
+            {
+                streamContent.Headers.ContentLength = contentLength.Value;
+            }
+            if (!string.IsNullOrWhiteSpace(contentType))
+            {
+                streamContent.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+            }
+            req.Content = streamContent;
+        }
+        else if (bodyBytes is not null)
         {
             req.Content = new ByteArrayContent(bodyBytes);
             if (!string.IsNullOrWhiteSpace(contentType))
@@ -595,7 +683,7 @@ public sealed class S3BlobClient : IDisposable
         }
 
         req.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
-        req.Headers.TryAddWithoutValidation("x-amz-content-sha256", payloadHash);
+        req.Headers.TryAddWithoutValidation("x-amz-content-sha256", resolvedPayloadHash);
         req.Headers.TryAddWithoutValidation("Authorization", auth);
         if (extraHeaders is not null)
         {

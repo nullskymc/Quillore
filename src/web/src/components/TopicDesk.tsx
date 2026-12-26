@@ -2,6 +2,7 @@ import { effect } from "@preact/signals"
 import { SegmentedControl } from "@radix-ui/themes"
 import type { JSX, RefObject } from "preact"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { TopicDeskSearchSkeleton } from "./LoadingSkeletons"
 import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable } from "../bridge"
@@ -58,7 +59,7 @@ import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
-import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { SlideOverDrawer } from "./SlideOverDrawer"
 import { usePresenceSnapshot } from "./useAnimatedPresence"
@@ -485,7 +486,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const hasActiveDeskFilter = yearFilter !== null || currentGroupBy !== "none"
   const filterTooltip = `${t("sortButtonPrefix", sortLabel)} · ${yearLabel} · ${groupLabel}`
 
-  const filterMenu = getContextMenuTriggerState(DESK_FILTER_MENU_ID)
+  const filterMenu = useContextMenuTriggerState(DESK_FILTER_MENU_ID)
 
   function openFilterMenu(event: MouseEvent): void {
     const triggerElement = event.currentTarget as HTMLElement
@@ -884,14 +885,18 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   </div>
                 </div>
               ) : filteredItems.length === 0 ? (
-                <div className="desk-empty">
-                  <p className="desk-empty-title">
-                    {searchBusy ? t("searching") : usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
-                  </p>
-                  <p className="desk-empty-sub">
-                    {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}
-                  </p>
-                </div>
+                searchBusy ? (
+                  <TopicDeskSearchSkeleton view={view} label={t("searching")} />
+                ) : (
+                  <div className="desk-empty">
+                    <p className="desk-empty-title">
+                      {usingBackendHits ? t("noSearchHits") : t("noMatchingItems")}
+                    </p>
+                    <p className="desk-empty-sub">
+                      {usingBackendHits ? t("emptyHintQuery") : t("emptyHintTags")}
+                    </p>
+                  </div>
+                )
               ) : view === "cards" ? (
                 <MinimalPaperGrid
                   groups={groups}

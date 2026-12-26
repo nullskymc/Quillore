@@ -1,9 +1,9 @@
 import {
   RangeSetBuilder,
   StateField,
+  Transaction,
   type EditorState,
   type Range,
-  type Transaction,
 } from "@codemirror/state"
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view"
 import {
@@ -1350,6 +1350,7 @@ export class LiveEditorController implements LiveMarkdownEditorHandle {
       this.view.dispatch({
         changes: { from: 0, to: current.length, insert: value },
         selection: { anchor: clampedAnchor },
+        annotations: Transaction.addToHistory.of(false),
       })
     } finally {
       this.suppressEmit = false

@@ -1,6 +1,6 @@
-import { computed, signal } from "@preact/signals"
+import { batch, computed, signal } from "@preact/signals"
 import type { JSX } from "preact"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { childCollections } from "../library"
 import type { Collection } from "../types"
@@ -89,6 +89,35 @@ export function getContextMenuTriggerState(triggerId: string): {
   const webMenu = menuState.value
   const controls = expanded && webMenu?.menuId ? webMenu.menuId : undefined
   return { expanded, controls }
+}
+
+export function useContextMenuTriggerState(triggerId: string | null): {
+  expanded: boolean
+  controls: string | undefined
+} {
+  try {
+    const expandedSig = useMemo(
+      () => computed(() => triggerId !== null && activeMenuState.value?.triggerId === triggerId),
+      [triggerId],
+    )
+    const controlsSig = useMemo(
+      () =>
+        computed(() => {
+          if (triggerId === null || activeMenuState.value?.triggerId !== triggerId) return undefined
+          return menuState.value?.menuId || undefined
+        }),
+      [triggerId],
+    )
+    return {
+      expanded: expandedSig.value,
+      controls: controlsSig.value,
+    }
+  } catch {
+    if (triggerId === null) {
+      return { expanded: false, controls: undefined }
+    }
+    return getContextMenuTriggerState(triggerId)
+  }
 }
 
 export function isContextMenuItemDisabled(item: ContextMenuItem): boolean {
@@ -214,16 +243,20 @@ export function openContextMenuAt(
   bridgeMenuSeq += 1
   const normalized = normalizeItems(items)
   if (normalized.length === 0) {
-    menuState.value = null
-    activeMenuState.value = null
+    batch(() => {
+      menuState.value = null
+      activeMenuState.value = null
+    })
     return
   }
   const triggerElement = options?.triggerElement ?? captureTriggerElement()
   const menuId = options?.menuId ?? null
   const triggerId = options?.triggerId ?? menuId
   if (bridgeAvailable()) {
-    menuState.value = null
-    activeMenuState.value = { triggerId, menuId, triggerElement, mode: "native" }
+    batch(() => {
+      menuState.value = null
+      activeMenuState.value = { triggerId, menuId, triggerElement, mode: "native" }
+    })
     const seq = bridgeMenuSeq
     const callbacks = new Map<string, () => void>()
     const serialized = serializeMenuItems(normalized, callbacks)
@@ -242,20 +275,24 @@ export function openContextMenuAt(
       })
       .catch(() => {
         if (bridgeMenuSeq !== seq) return
-        menuState.value = { x, y, items: normalized, triggerElement, triggerId, menuId }
-        activeMenuState.value = { triggerId, menuId, triggerElement, mode: "web" }
+        batch(() => {
+          menuState.value = { x, y, items: normalized, triggerElement, triggerId, menuId }
+          activeMenuState.value = { triggerId, menuId, triggerElement, mode: "web" }
+        })
       })
     return
   }
-  menuState.value = {
-    x,
-    y,
-    items: normalized,
-    triggerElement,
-    triggerId,
-    menuId,
-  }
-  activeMenuState.value = { triggerId, menuId, triggerElement, mode: "web" }
+  batch(() => {
+    menuState.value = {
+      x,
+      y,
+      items: normalized,
+      triggerElement,
+      triggerId,
+      menuId,
+    }
+    activeMenuState.value = { triggerId, menuId, triggerElement, mode: "web" }
+  })
 }
 
 export function openContextMenu(
@@ -361,8 +398,10 @@ export function handleContextMenuKeyDown(
 export function closeContextMenu(options?: { restoreFocus?: boolean }): void {
   bridgeMenuSeq += 1
   const prev = menuState.value
-  menuState.value = null
-  activeMenuState.value = null
+  batch(() => {
+    menuState.value = null
+    activeMenuState.value = null
+  })
   if (!options?.restoreFocus) return
   const trigger = prev?.triggerElement
   if (!trigger || !trigger.isConnected) return

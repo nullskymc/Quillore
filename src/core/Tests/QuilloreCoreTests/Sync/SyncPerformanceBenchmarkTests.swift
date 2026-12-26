@@ -131,6 +131,86 @@ final class SyncPerformanceBenchmarkTests: XCTestCase {
         XCTAssertLessThan(optMs, baseMs)
     }
 
+    func testBeforeAndAfter50MBS3UploadBenchmark() async throws {
+        let fileSize = 50 * 1024 * 1024
+        let dir = try SyncTestDirectory.make()
+        tempDirs.append(dir)
+        let fileURL = dir.appendingPathComponent("bench-50mb.pdf")
+        let oneMB = Data(repeating: 0x42, count: 1024 * 1024)
+        FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        let writeHandle = try FileHandle(forWritingTo: fileURL)
+        for _ in 0..<50 {
+            try writeHandle.write(contentsOf: oneMB)
+        }
+        try writeHandle.close()
+
+        // BEFORE (legacy): caller hashes once, then S3BlobStore.put buffers full file with Data(contentsOf:)
+        // and hashes a 2nd time, then signed() hashes a 3rd time for x-amz-content-sha256.
+        let beforeStart = ContinuousClock.now
+        let beforePeakBufferedBytes: Int = try {
+            let callerSha = try ContentHash.sha256Hex(file: fileURL)
+            let buffered = try Data(contentsOf: fileURL)
+            let secondSha = ContentHash.sha256Hex(data: buffered)
+            XCTAssertEqual(secondSha, callerSha)
+            let thirdSha = ContentHash.sha256Hex(data: buffered)
+            XCTAssertEqual(thirdSha, callerSha)
+            return buffered.count
+        }()
+        let beforeElapsed = ContinuousClock.now - beforeStart
+
+        // AFTER (streaming): caller hashes once, then S3BlobStore.put streams from localURL via upload(_:fromFile:)
+        // and reuses the caller SHA-256 without loading the file into memory or rehashing.
+        let streamingTransport = StreamingSinkTransport()
+        let store = try S3BlobStore(
+            configuration: S3Configuration(
+                endpoint: URL(string: "https://s3.bench")!,
+                region: "auto",
+                bucket: "bench-bucket",
+                accessKeyID: "bench-ak",
+                secretAccessKey: "bench-sk",
+                multipartThreshold: 64 * 1024 * 1024
+            ),
+            transport: streamingTransport,
+            clock: FixedSyncClock(instant: syncFixedDate())
+        )
+
+        let recorder = FileHashRecorder()
+        ContentHash.setFileHashObserver { url, bytes in
+            recorder.record(url: url, bytes: bytes)
+        }
+        defer { ContentHash.setFileHashObserver(nil) }
+
+        let afterStart = ContinuousClock.now
+        let callerSha = try ContentHash.sha256Hex(file: fileURL)
+        let uploaded = try await store.put(
+            localURL: fileURL,
+            objectKey: "library/ITEM1/bench-50mb.pdf",
+            contentType: "application/pdf",
+            sha256: callerSha,
+            expectedSizeBytes: Int64(fileSize),
+            onProgress: nil
+        )
+        let afterElapsed = ContinuousClock.now - afterStart
+
+        XCTAssertEqual(uploaded.sizeBytes, Int64(fileSize))
+        XCTAssertEqual(uploaded.sha256, callerSha)
+        XCTAssertEqual(recorder.calls, 1)
+        XCTAssertEqual(streamingTransport.maxBufferedBodyBytes, 0)
+        XCTAssertEqual(streamingTransport.streamedFileUploads, 1)
+
+        let beforeMs = durationMilliseconds(beforeElapsed)
+        let afterMs = durationMilliseconds(afterElapsed)
+        print(
+            String(
+                format: "[S3UploadBenchmark 50MB] before: buffered=%dB hashes=3 elapsed=%.1fms | after: buffered=%dB hashes=%d elapsed=%.1fms",
+                beforePeakBufferedBytes, beforeMs,
+                streamingTransport.maxBufferedBodyBytes, recorder.calls, afterMs
+            )
+        )
+        XCTAssertEqual(beforePeakBufferedBytes, fileSize)
+        XCTAssertLessThan(afterMs, beforeMs)
+    }
+
     private func runBaselineCycle(vaultRoot: URL, transport: SimulatedDriveTransport) async throws -> Int {
         let library = try LibraryStore(vaultRoot: vaultRoot)
         let counter = BenchmarkReadCounter()
@@ -420,3 +500,52 @@ private final class SimulatedDriveTransport: HTTPTransport, @unchecked Sendable 
         lock.unlock()
     }
 }
+
+private final class StreamingSinkTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var maxBuffered = 0
+    private var fileUploads = 0
+
+    var maxBufferedBodyBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxBuffered
+    }
+
+    var streamedFileUploads: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return fileUploads
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        recordSend(bodySize: request.body?.count ?? 0)
+        return HTTPResponse(statusCode: 200, headers: ["ETag": "\"bench-etag\""], body: Data())
+    }
+
+    func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+        recordUpload(bodySize: request.body?.count ?? 0)
+
+        // Drain the file in bounded 256 KiB chunks to simulate streaming upload I/O without full-file buffering.
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            _ = chunk.count
+        }
+        return HTTPResponse(statusCode: 200, headers: ["ETag": "\"bench-etag\""], body: Data())
+    }
+
+    private func recordSend(bodySize: Int) {
+        lock.lock()
+        maxBuffered = max(maxBuffered, bodySize)
+        lock.unlock()
+    }
+
+    private func recordUpload(bodySize: Int) {
+        lock.lock()
+        maxBuffered = max(maxBuffered, bodySize)
+        fileUploads += 1
+        lock.unlock()
+    }
+}
+

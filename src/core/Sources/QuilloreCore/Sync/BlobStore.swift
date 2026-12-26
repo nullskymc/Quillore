@@ -159,6 +159,15 @@ public protocol BlobStore: Sendable {
         onProgress: (@Sendable (BlobTransferProgress) -> Void)?
     ) async throws -> BlobDescriptor
 
+    func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        expectedSizeBytes: Int64?,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor
+
     func get(
         objectKey: String,
         providerId: String?,
@@ -181,6 +190,23 @@ extension BlobStore {
     /// Alias for `stat`. The storage doc names this operation `stat`; callers that say head use this.
     public func head(objectKey: String, providerId: String?) async throws -> BlobDescriptor? {
         try await stat(objectKey: objectKey, providerId: providerId)
+    }
+
+    public func put(
+        localURL: URL,
+        objectKey: String,
+        contentType: String,
+        sha256: String,
+        expectedSizeBytes: Int64?,
+        onProgress: (@Sendable (BlobTransferProgress) -> Void)?
+    ) async throws -> BlobDescriptor {
+        try await put(
+            localURL: localURL,
+            objectKey: objectKey,
+            contentType: contentType,
+            sha256: sha256,
+            onProgress: onProgress
+        )
     }
 
     public func listNotes() async throws -> [BlobDescriptor] {
@@ -225,11 +251,15 @@ public enum ContentHash {
             hasher.update(data: chunk)
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        notifyFileHash(url: url, bytes: totalBytes)
+        return digest
+    }
+
+    static func notifyFileHash(url: URL, bytes: Int64) {
         observerLock.lock()
         let observer = fileHashObserver
         observerLock.unlock()
-        observer?(url, totalBytes)
-        return digest
+        observer?(url, bytes)
     }
 }
 

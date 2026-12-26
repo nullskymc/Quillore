@@ -260,6 +260,189 @@ def run_suite(base_url: str, screenshot_dir: str | None = None):
                 assert win_top >= 140, f"Windows overlay inset dropped on .studio-topbar at {w}px: {win_top}"
 
             ctx_desktop.close()
+            # --- 4. 320x568 & 375x812 Reader Companion Drawer, Library Two-Band Rows, Header <= 80px, Docked BatchActionBar ---
+            for vw, vh, min_title_w in ((320, 568, 200), (375, 812, 250)):
+                ctx_n = browser.new_context(viewport={"width": vw, "height": vh})
+                npage = ctx_n.new_page()
+                npage.goto(base_url, wait_until="domcontentloaded")
+                npage.locator(".desk-main-col").wait_for(state="visible", timeout=15000)
+                npage.locator(".paper-row").first.wait_for(state="visible", timeout=10000)
+                npage.wait_for_timeout(150)
+
+                # Desk header height <= 80px at 320x568 and zero horizontal overflow
+                header_box = assert_positive_box(npage, ".desk-header", f"desk-header@{vw}x{vh}", vw)
+                if vw == 320:
+                    assert header_box["height"] <= 80.5, f".desk-header too tall at {vw}x{vh}: {header_box}"
+
+                # Focus first paper row title button and verify readable width + zero virtual row overlap
+                first_title_btn = npage.locator(".paper-row-title-btn").first
+                first_title_btn.focus()
+                npage.wait_for_timeout(150)
+                row_metrics = npage.evaluate("""(vw) => {
+                    const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw);
+                    const focusedBtn = document.activeElement;
+                    const focusedRect = focusedBtn ? focusedBtn.getBoundingClientRect() : null;
+                    const rows = Array.from(document.querySelectorAll('.paper-row'))
+                        .map(r => r.getBoundingClientRect())
+                        .sort((a, b) => a.top - b.top);
+                    let rowOverlaps = 0;
+                    for (let i = 0; i + 1 < rows.length; i++) {
+                        if (rows[i].bottom > rows[i + 1].top + 1.0) rowOverlaps++;
+                    }
+                    return {
+                        docOverflowX,
+                        focusedWidth: focusedRect ? focusedRect.width : 0,
+                        rowCount: rows.length,
+                        rowOverlaps,
+                    };
+                }""", vw)
+                assert row_metrics["docOverflowX"] == 0, f"Horizontal overflow at {vw}x{vh}: {row_metrics}"
+                assert row_metrics["focusedWidth"] >= min_title_w, (
+                    f"Focused .paper-row-title-btn too narrow at {vw}x{vh}: "
+                    f"{row_metrics['focusedWidth']:.1f}px < {min_title_w}px"
+                )
+                assert row_metrics["rowOverlaps"] == 0, f"Overlapping virtual rows at {vw}x{vh}: {row_metrics}"
+
+                if screenshot_dir:
+                    npage.screenshot(path=os.path.join(screenshot_dir, f"quillore-{vw}x{vh}-library-focused.png"))
+
+                # Select two papers -> docked .batch-bar with zero overlap against paper row buttons
+                select_boxes = npage.locator(".paper-row .digest-select-box")
+                select_boxes.nth(0).click(force=True)
+                select_boxes.nth(1).click(force=True)
+                npage.locator(".batch-bar").wait_for(state="visible", timeout=5000)
+                npage.wait_for_timeout(200)
+
+                batch_metrics = npage.evaluate("""(vw) => {
+                    const bar = document.querySelector('.batch-bar');
+                    const body = document.querySelector('.desk-body');
+                    if (!bar || !body) return { error: 'missing elements' };
+                    const barRect = bar.getBoundingClientRect();
+                    const bodyRect = body.getBoundingClientRect();
+                    const rowBtns = Array.from(document.querySelectorAll('.paper-row button'))
+                        .map(b => {
+                            const r = b.getBoundingClientRect();
+                            return {
+                                left: Math.max(r.left, bodyRect.left),
+                                right: Math.min(r.right, bodyRect.right),
+                                top: Math.max(r.top, bodyRect.top),
+                                bottom: Math.min(r.bottom, bodyRect.bottom),
+                            };
+                        })
+                        .filter(r => r.right > r.left && r.bottom > r.top);
+                    let overlapCount = 0;
+                    for (const r of rowBtns) {
+                        const horiz = r.left < barRect.right && r.right > barRect.left;
+                        const vert = r.top < barRect.bottom && r.bottom > barRect.top;
+                        if (horiz && vert) overlapCount++;
+                    }
+                    return {
+                        docOverflowX: Math.max(0, document.documentElement.scrollWidth - vw),
+                        position: getComputedStyle(bar).position,
+                        barTop: barRect.top,
+                        bodyBottom: bodyRect.bottom,
+                        overlapCount,
+                        hasMoreBtn: Boolean(bar.querySelector('.batch-more')),
+                    };
+                }""", vw)
+                assert batch_metrics["docOverflowX"] == 0, f"Batch bar overflow at {vw}x{vh}: {batch_metrics}"
+                assert batch_metrics["position"] == "static", f"Batch bar not docked in flow at {vw}x{vh}: {batch_metrics}"
+                assert batch_metrics["barTop"] >= batch_metrics["bodyBottom"] - 1.0, (
+                    f"Batch bar overlaps .desk-body at {vw}x{vh}: {batch_metrics}"
+                )
+                assert batch_metrics["overlapCount"] == 0, f"Batch bar overlaps row buttons at {vw}x{vh}: {batch_metrics}"
+                assert batch_metrics["hasMoreBtn"], f"Expected overflow menu button in BatchActionBar at {vw}x{vh}"
+
+                if screenshot_dir:
+                    npage.screenshot(path=os.path.join(screenshot_dir, f"quillore-{vw}x{vh}-library-batch-bar.png"))
+
+                # Open overflow menu and verify Copy \cite & Copy BibTeX are accessible
+                npage.locator(".batch-bar .batch-more").click()
+                npage.locator(".ctx-menu").wait_for(state="visible", timeout=5000)
+                menu_text = npage.locator(".ctx-menu").inner_text()
+                assert "cite" in menu_text.lower() and "bibtex" in menu_text.lower(), (
+                    f"Overflow menu missing secondary batch actions at {vw}x{vh}: {menu_text!r}"
+                )
+                npage.keyboard.press("Escape")
+                ctx_n.close()
+
+                # Reader at vw x vh: Companion opens as full-height drawer with .cm-editor > 200px visible
+                ctx_r = browser.new_context(viewport={"width": vw, "height": vh})
+                nrpage = ctx_r.new_page()
+                nrpage.goto(f"{base_url}/?standalone=1&item=TENT2021&tab=notes", wait_until="domcontentloaded")
+                drawer = nrpage.locator(".companion-pane.is-drawer[role='dialog'][aria-modal='true']")
+                drawer.wait_for(state="visible", timeout=15000)
+                nrpage.locator(".cm-editor").first.wait_for(state="visible", timeout=15000)
+                nrpage.wait_for_timeout(300)
+
+                editor_metrics = nrpage.evaluate("""([vw, vh]) => {
+                    const drawer = document.querySelector('.companion-pane.is-drawer');
+                    const cm = document.querySelector('.cm-editor');
+                    const dr = drawer ? drawer.getBoundingClientRect() : null;
+                    const cr = cm ? cm.getBoundingClientRect() : null;
+                    const visibleH = cr ? Math.max(0, Math.min(cr.bottom, vh) - Math.max(cr.top, 0)) : 0;
+                    return {
+                        docOverflowX: Math.max(0, document.documentElement.scrollWidth - vw),
+                        drawerW: dr ? dr.width : 0,
+                        drawerH: dr ? dr.height : 0,
+                        cmHeight: cr ? cr.height : 0,
+                        cmVisibleH: visibleH,
+                    };
+                }""", [vw, vh])
+                assert editor_metrics["docOverflowX"] == 0, f"Reader drawer overflows at {vw}x{vh}: {editor_metrics}"
+                assert editor_metrics["cmVisibleH"] > 200, (
+                    f".cm-editor visible height <= 200px at {vw}x{vh}: {editor_metrics}"
+                )
+
+                if screenshot_dir:
+                    nrpage.screenshot(path=os.path.join(screenshot_dir, f"quillore-{vw}x{vh}-reader-drawer.png"))
+
+                # Escape closes Companion drawer and restores full-height PDF stage without vertical stacking
+                nrpage.keyboard.press("Escape")
+                nrpage.wait_for_timeout(300)
+                closed_metrics = nrpage.evaluate("""([vw, vh]) => {
+                    const body = document.querySelector('.studio-body');
+                    const stage = document.querySelector('.studio-main-stage');
+                    const br = body ? body.getBoundingClientRect() : null;
+                    const sr = stage ? stage.getBoundingClientRect() : null;
+                    return {
+                        flexDirection: body ? getComputedStyle(body).flexDirection : '',
+                        bodyH: br ? br.height : 0,
+                        stageH: sr ? sr.height : 0,
+                        openDialogs: document.querySelectorAll('.companion-pane.is-drawer[role="dialog"]:not([hidden])').length,
+                    };
+                }""", [vw, vh])
+                assert closed_metrics["flexDirection"] != "column", (
+                    f".studio-body stacked vertically at {vw}x{vh}: {closed_metrics}"
+                )
+                assert closed_metrics["stageH"] >= closed_metrics["bodyH"] - 2.0 and closed_metrics["stageH"] > 300, (
+                    f"PDF stage did not restore full height at {vw}x{vh}: {closed_metrics}"
+                )
+
+                if screenshot_dir:
+                    nrpage.screenshot(path=os.path.join(screenshot_dir, f"quillore-{vw}x{vh}-reader-closed.png"))
+                ctx_r.close()
+
+            # --- 5. 768x1024 Tablet & 1280x800 Desktop Regression Checks ---
+            ctx_tab = browser.new_context(viewport={"width": 768, "height": 1024})
+            tpage = ctx_tab.new_page()
+            tpage.goto(f"{base_url}/?standalone=1&item=TENT2021&tab=notes", wait_until="domcontentloaded")
+            tpage.locator(".companion-pane.is-drawer[role='dialog']").wait_for(state="visible", timeout=15000)
+            assert tpage.evaluate("document.documentElement.scrollWidth") <= 768
+            ctx_tab.close()
+
+            ctx_wide = browser.new_context(viewport={"width": 1280, "height": 800})
+            wpage = ctx_wide.new_page()
+            wpage.goto(f"{base_url}/?standalone=1&item=TENT2021&tab=notes", wait_until="domcontentloaded")
+            wpage.locator(".companion-pane:not(.is-drawer)").wait_for(state="visible", timeout=15000)
+            assert wpage.evaluate("document.documentElement.scrollWidth") <= 1280
+            wpage.goto(base_url, wait_until="domcontentloaded")
+            wpage.locator(".paper-row").first.wait_for(state="visible", timeout=15000)
+            wpage.locator(".paper-row .digest-select-box").first.click(force=True)
+            wpage.locator(".batch-bar").wait_for(state="visible", timeout=5000)
+            assert wpage.locator(".batch-bar .batch-more").count() == 0, "Desktop BatchActionBar should show inline actions"
+            ctx_wide.close()
+
             print("ALL PLAYWRIGHT NARROW-VIEWPORT REFLOW & INSET CHECKS PASSED")
         finally:
             browser.close()

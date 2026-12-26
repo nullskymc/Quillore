@@ -250,6 +250,7 @@ const {
   usePresenceSnapshot,
 } = await import("../src/components/useAnimatedPresence.ts")
 const { ModalDialog } = await import("../src/components/ModalDialog.tsx")
+const { SlideOverDrawer } = await import("../src/components/SlideOverDrawer.tsx")
 const { modalStack } = await import("../src/components/modal-focus.ts")
 
 const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -500,4 +501,156 @@ test("overlay stylesheets use --ease-enter-snappy and --ease-exit-snappy and dis
     assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, `${rel} should disable animations under reduced motion`)
     assert.match(css, /\[data-state="closing"\]/, `${rel} should style closing state`)
   }
+})
+
+test("SlideOverDrawer disables pointer events on closing backdrop and panel and unmounts on backdrop animationend", async () => {
+  const host = createHost()
+  const trigger = miniDoc.createElement("button")
+  miniDoc.body.appendChild(trigger)
+  try {
+    trigger.focus()
+    assert.equal(modalStack.getStackSize(), 0)
+    assert.equal(hasClosingOccludingOverlay.value, false)
+
+    const renderDrawer = (open: boolean) => {
+      render(
+        h(
+          SlideOverDrawer,
+          {
+            open,
+            onClose: () => {},
+            backdropClassName: "sidebar-drawer-backdrop",
+            panelClassName: "sidebar-drawer-panel",
+            ariaLabel: "Collections",
+          },
+          h("button", { type: "button" }, "All Papers"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    renderDrawer(true)
+    await flush()
+    assert.equal(modalStack.getStackSize(), 1)
+    const backdrop = miniDoc.body.children.find((el) =>
+      el.className.split(/\s+/).includes("sidebar-drawer-backdrop"),
+    )
+    assert.ok(backdrop, "SlideOverDrawer should portal backdrop to body")
+    const panel = backdrop.children[0]!
+    assert.equal(backdrop.getAttribute("data-state"), "open")
+    assert.equal(panel.getAttribute("data-state"), "open")
+    assert.notEqual(backdrop.style.pointerEvents, "none")
+    assert.notEqual(panel.style.pointerEvents, "none")
+
+    // Close -> backdrop and panel synchronize closing state and block pointer events immediately
+    renderDrawer(false)
+    await flush()
+    assert.equal(modalStack.getStackSize(), 0)
+    assert.equal(backdrop.getAttribute("data-state"), "closing")
+    assert.equal(panel.getAttribute("data-state"), "closing")
+    assert.equal(backdrop.getAttribute("aria-hidden"), "true")
+    assert.equal(backdrop.style.pointerEvents, "none")
+    assert.equal(panel.style.pointerEvents, "none")
+    assert.equal(hasClosingOccludingOverlay.value, true)
+
+    // Bubbled animationend from panel must not unmount prematurely
+    backdrop.dispatchEvent("animationend", { target: panel, currentTarget: backdrop })
+    await flush()
+    assert.ok(miniDoc.body.children.includes(backdrop))
+
+    // Backdrop animationend unmounts cleanly and clears occlusion flag
+    backdrop.dispatchEvent("animationend", { target: backdrop, currentTarget: backdrop })
+    await flush()
+    assert.ok(!miniDoc.body.children.includes(backdrop))
+    assert.equal(hasClosingOccludingOverlay.value, false)
+  } finally {
+    cleanupHost(host)
+    if (trigger.parentNode) trigger.parentNode.removeChild(trigger)
+  }
+})
+
+test("usePresenceSnapshot preserves note menu items on close while still showing empty state for live zero-match wiki queries", async () => {
+  const host = createHost()
+  try {
+    let observedItems: string[] = []
+    function MenuDemo({ open, items }: { open: boolean; items: string[] }) {
+      const { mounted, state, onAnimationEnd } = useAnimatedPresence(open, { timeoutMs: 300 })
+      const displayed = usePresenceSnapshot(open ? items : null, true) ?? []
+      observedItems = displayed
+      if (!mounted) return null
+      return h(
+        "div",
+        { className: "anchored-popover notion-popover", "data-state": state, onAnimationEnd },
+        displayed.length === 0
+          ? h("div", { className: "notion-popover-empty" }, "No matching papers")
+          : displayed.map((label) => h("button", { key: label, type: "button" }, label)),
+      )
+    }
+
+    // Open with items
+    render(h(MenuDemo, { open: true, items: ["Paper A", "Paper B"] }), host as unknown as Element)
+    await flush()
+    assert.deepEqual(observedItems, ["Paper A", "Paper B"])
+    assert.equal(host.children[0]!.children.length, 2)
+
+    // Live zero-match query while still open -> shows empty state
+    render(h(MenuDemo, { open: true, items: [] }), host as unknown as Element)
+    await flush()
+    assert.deepEqual(observedItems, [])
+    assert.equal(host.children[0]!.children[0]!.className, "notion-popover-empty")
+
+    // Live query matches again
+    render(h(MenuDemo, { open: true, items: ["Paper A"] }), host as unknown as Element)
+    await flush()
+    assert.deepEqual(observedItems, ["Paper A"])
+
+    // Dismiss (open=false, live items cleared to []) -> retains ["Paper A"] during closing with no empty-state flash
+    render(h(MenuDemo, { open: false, items: [] }), host as unknown as Element)
+    await flush()
+    assert.equal(host.children.length, 1)
+    assert.equal(host.children[0]!.getAttribute("data-state"), "closing")
+    assert.deepEqual(observedItems, ["Paper A"])
+    assert.equal(host.children[0]!.children[0]!.tagName, "BUTTON")
+
+    const root = host.children[0]!
+    root.dispatchEvent("animationend", { target: root, currentTarget: root })
+    await flush()
+    assert.equal(host.children.length, 0)
+  } finally {
+    cleanupHost(host)
+  }
+})
+
+test("styles.css and NotionNoteEditor enforce shared popover defaults, sidebar drawer exit motion, and snapshot retention", () => {
+  const stylesCss = fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8")
+  const noteEditorTsx = fs.readFileSync(path.join(WEB_SRC_DIR, "components/NotionNoteEditor.tsx"), "utf8")
+
+  // Shared anchored-popover default rules appear before consumer popover rules so consumers can override
+  const anchoredOpenIdx = stylesCss.indexOf('.anchored-popover[data-state="open"]')
+  const anchoredClosingIdx = stylesCss.indexOf('.anchored-popover[data-state="closing"]')
+  const tagPopoverIdx = stylesCss.indexOf(".tag-popover {")
+  assert.notEqual(anchoredOpenIdx, -1, "styles.css must define .anchored-popover[data-state='open']")
+  assert.notEqual(anchoredClosingIdx, -1, "styles.css must define .anchored-popover[data-state='closing']")
+  assert.ok(anchoredOpenIdx < tagPopoverIdx, ".anchored-popover defaults must precede consumer popover rules")
+  assert.ok(anchoredClosingIdx < tagPopoverIdx, ".anchored-popover closing rule must precede consumer popover rules")
+  assert.match(stylesCss, /\.anchored-popover\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;/s)
+  assert.match(stylesCss, /\.anchored-popover\[data-state="closing"\]\s*\{[^}]*animation:\s*popoverOut\s+var\(--dur-fast\)\s+var\(--ease-exit-snappy\)\s+both;/s)
+
+  // Shared closing drawer pointer blocking and sidebar drawer left-edge exit motion
+  assert.match(stylesCss, /\.drawer-backdrop\[data-state="closing"\]\s*>\s*\*\s*\{[^}]*pointer-events:\s*none;/s)
+  assert.match(stylesCss, /@keyframes\s+sidebarDrawerSlideOut\s*\{[\s\S]*?translateX\(-100%\)/)
+  assert.match(
+    stylesCss,
+    /\.sidebar-drawer-panel\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;[^}]*animation:\s*sidebarDrawerSlideOut\s+var\(--dur-basic\)\s+var\(--ease-exit-snappy\)\s+both;/s,
+  )
+
+  // Forced-colors border for sidebar-drawer-panel
+  const forcedIdx = stylesCss.indexOf("@media (forced-colors: active)")
+  assert.notEqual(forcedIdx, -1)
+  const forcedBlock = stylesCss.slice(forcedIdx, stylesCss.indexOf("@media (prefers-reduced-motion: reduce)"))
+  assert.match(forcedBlock, /\.sidebar-drawer-panel\s*\{[^}]*border-right:\s*1px\s+solid\s+CanvasText;/s)
+
+  // NotionNoteEditor uses usePresenceSnapshot for slash and wiki popover lists
+  assert.match(noteEditorTsx, /usePresenceSnapshot\(slashOpen\s*\?\s*filteredSlash\s*:\s*null/)
+  assert.match(noteEditorTsx, /usePresenceSnapshot\(wikiOpen\s*\?\s*filteredWikiItems\s*:\s*null/)
 })

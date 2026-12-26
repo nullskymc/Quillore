@@ -70,11 +70,15 @@ function SlideOverDrawerSurface({
     : "drawer-inline-host"
   const activePanelClassName = asDrawer ? panelClassName : (inlinePanelClassName ?? panelClassName)
   const isClosing = asDrawer && presenceState === "closing"
+  const activePanelStyle: JSX.CSSProperties | undefined = isClosing
+    ? { ...panelStyle, pointerEvents: "none" }
+    : panelStyle
 
   const surface = (
     <div
       ref={backdropRef}
       className={rootClassName}
+      style={isClosing ? { pointerEvents: "none" } : undefined}
       hidden={hidden}
       data-state={asDrawer && !hidden ? presenceState : undefined}
       aria-hidden={isClosing ? "true" : undefined}
@@ -91,7 +95,7 @@ function SlideOverDrawerSurface({
       <aside
         ref={activePanelRef}
         className={activePanelClassName}
-        style={panelStyle}
+        style={activePanelStyle}
         data-state={asDrawer && !hidden ? presenceState : undefined}
         role={asDrawer ? "dialog" : undefined}
         aria-modal={asDrawer ? "true" : undefined}

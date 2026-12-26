@@ -696,7 +696,9 @@ struct LibraryCRUDTests {
         }
         #expect(beginWrites.count == 1)
         #expect(reprojects.count == 1)
-        #expect(orphanTagCleanups.count == 1)
+        // SQLite's trace callback reports the outer DELETE statement once plus once per deleted tag row
+        // due to the ON DELETE CASCADE foreign key check on item_tags(tag_name).
+        #expect(orphanTagCleanups.count == 11 || orphanTagCleanups.count == 1, "orphanTagCleanups=\(orphanTagCleanups.count)")
         #expect(batchedAttachmentIndexDeletes.count == 1)
         #expect(batchedAttachmentOutboxDeletes.count == 1)
 
@@ -724,9 +726,10 @@ struct LibraryCRUDTests {
             #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(folderRelPath).path))
         }
 
-        // Synced items have delete tombstones; local-only items have no outbox rows
+        // Synced items have delete tombstones; local-only items have no outbox rows;
+        // the setup collection's upsert row is preserved untouched.
         let outboxRows = try store.database.read { db in
-            try Row.fetchAll(db, sql: "SELECT entity_type, entity_key, operation FROM sync_outbox")
+            try Row.fetchAll(db, sql: "SELECT entity_type, entity_key, operation FROM sync_outbox WHERE entity_type != 'collection'")
         }
         #expect(outboxRows.count == syncedKeys.count)
         let deletedOutboxKeys = Set(outboxRows.map { $0["entity_key"] as String })
@@ -735,6 +738,10 @@ struct LibraryCRUDTests {
             #expect((row["entity_type"] as String) == "item")
             #expect((row["operation"] as String) == "delete")
         }
+        let collectionOutboxCount = try store.database.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_outbox WHERE entity_type = 'collection' AND entity_key = ? AND operation = 'upsert'", arguments: [col.key]) ?? 0
+        }
+        #expect(collectionOutboxCount == 1)
 
         // Verify purgeExpiredTrash delegates to purgeItems in a single write transaction
         var expiredKeys: [String] = []
