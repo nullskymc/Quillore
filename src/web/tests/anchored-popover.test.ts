@@ -770,7 +770,7 @@ test("AnchoredPopover falls back to focusing popover container with tabIndex=-1 
     )
     await flushEffects()
 
-    const popoverEl = env.body.children.find((el) => el.className === "empty-popover")
+    const popoverEl = env.body.children.find((el) => el.className.split(/\s+/).includes("empty-popover"))
     assert.ok(popoverEl)
     assert.equal(popoverEl.tabIndex, -1)
     assert.equal(popoverEl.focusCount, 1)
@@ -1086,7 +1086,7 @@ test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hid
     renderPopover()
     await flushEffects()
 
-    const popoverEl = env.body.children.find((el) => el.className === "virtual-caret-popover")
+    const popoverEl = env.body.children.find((el) => el.className.split(/\s+/).includes("virtual-caret-popover"))
     assert.ok(popoverEl)
     // Positioned below the virtual caret rect (200 + 6 = 206)
     assert.equal(popoverEl.style.left, "240px")
@@ -1127,4 +1127,70 @@ test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hid
     assert.equal(closeCount, 0)
   })
 })
+
+test("AnchoredPopover applies shared base class, blocks pointer events while closing, and unmounts on root animationend", async () => {
+  await withMiniDom(async (env) => {
+    const trigger = new MiniElement("button")
+    trigger.rect = { left: 100, top: 80, right: 160, bottom: 110, width: 60, height: 30 }
+    env.root.appendChild(trigger)
+    const triggerRef = { current: trigger as unknown as HTMLButtonElement }
+
+    const renderPopover = (open: boolean) => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {},
+            anchorRef: triggerRef,
+            triggerRef,
+            className: "pdf-js-highlight-bar-portal",
+            autoFocusOnOpen: false,
+            restoreFocusOnClose: false,
+          },
+          h("button", { type: "button", className: "inner-btn" }, "Highlight"),
+        ),
+        env.root as unknown as Element,
+      )
+    }
+
+    renderPopover(true)
+    await flushEffects()
+
+    const popoverEl = env.body.children.find((el) =>
+      el.className.split(/\s+/).includes("pdf-js-highlight-bar-portal"),
+    )
+    assert.ok(popoverEl, "popover should mount in portal")
+    assert.ok(
+      popoverEl.className.split(/\s+/).includes("anchored-popover"),
+      "AnchoredPopover must apply shared anchored-popover base class",
+    )
+    assert.equal(popoverEl.getAttribute("data-state"), "open")
+    assert.equal(popoverEl.getAttribute("aria-hidden"), null)
+    assert.notEqual(popoverEl.style.pointerEvents, "none")
+
+    // Close -> enters closing state, blocks pointer events immediately, marks aria-hidden
+    renderPopover(false)
+    await flushEffects()
+    assert.equal(popoverEl.getAttribute("data-state"), "closing")
+    assert.equal(popoverEl.getAttribute("aria-hidden"), "true")
+    assert.equal(popoverEl.style.pointerEvents, "none")
+
+    // Bubbled animationend from child must not unmount
+    const innerBtn = popoverEl.children[0]!
+    for (const fn of [...(popoverEl.listeners.get("animationend") ?? [])]) {
+      fn.call(popoverEl, { type: "animationend", target: innerBtn, currentTarget: popoverEl })
+    }
+    await flushEffects()
+    assert.ok(env.body.children.includes(popoverEl))
+
+    // Root animationend unmounts immediately without waiting for 300ms fallback
+    for (const fn of [...(popoverEl.listeners.get("animationend") ?? [])]) {
+      fn.call(popoverEl, { type: "animationend", target: popoverEl, currentTarget: popoverEl })
+    }
+    await flushEffects()
+    assert.ok(!env.body.children.includes(popoverEl))
+  })
+})
+
 
