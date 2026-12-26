@@ -55,7 +55,7 @@ test("note-label helper stays lightweight and formats note titles via MarkdownNo
   assert.equal(label, "Method Notes")
 })
 
-test("eager entry assets in dist/index.html exclude reader, editor, markdown, and KaTeX bundles", () => {
+test("eager entry assets in dist/index.html exclude reader, editor, markdown, KaTeX, overlays, and fixtures bundles", () => {
   const html = ensureBuiltDist()
   const { scripts, stylesheets } = extractEntryAssets(html)
 
@@ -71,6 +71,13 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, an
     ["katex", /KaTeX_Main|katex-display|\bkatex\b/i],
     ["marked", /markedjs|marked-tokenizer|\bmarked\b/i],
     ["dompurify", /dompurify|DOMPurify/],
+    ["Settings", /settings-backdrop|settings-window/],
+    ["ItemModals", /collection-modal-title|add-item-modal|edit-item-modal/],
+    ["CommandPalette", /command-palette-results|palette-option-action-/],
+    ["Onboarding", /onboarding\.inspect|onboarding\.chooseLocation/],
+    ["BatchTagModal", /batch-tag-modal-title|batch-tag-suggestions/],
+    ["ConflictsModal", /sync\.listConflicts|sync\.resolveConflict/],
+    ["fixtures", /COLTTA00|COLSURV0|COLSFDA2/],
   ]
 
   for (const [label, pattern] of forbiddenJsPatterns) {
@@ -88,6 +95,7 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, an
   const forbiddenCssPatterns: Array<[string, RegExp]> = [
     ["KaTeX styles", /KaTeX_Main|\.katex-display/],
     ["note editor styles", /\.lm-editor-host|\.notion-note/],
+    ["settings styles", /\.settings-backdrop\b|\.settings-window\b|@keyframes settings-window-in\b/],
     ["Radix utility padding/margin classes", /\.rt-r-p-1\b|\.rt-r-m-1\b/],
     ["unused Radix Select styles", /\.rt-SelectTrigger\b/],
     ["unused Radix Switch styles", /\.rt-SwitchRoot\b/],
@@ -139,12 +147,16 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, an
   const eagerTotalBytes = eagerJsBytes + eagerCssBytes
 
   assert.ok(
-    eagerCssBytes <= 250 * 1024,
-    `Eager entry CSS (${(eagerCssBytes / 1024).toFixed(1)} KB) exceeded 250.0 KB budget`,
+    eagerJsBytes <= 400 * 1024,
+    `Eager entry JS (${(eagerJsBytes / 1024).toFixed(1)} KB) exceeded 400.0 KB budget`,
   )
   assert.ok(
-    eagerTotalBytes < 800 * 1024,
-    `Eager entry bundle (${(eagerTotalBytes / 1024).toFixed(1)} KB) exceeded 800.0 KB budget`,
+    eagerCssBytes <= 230 * 1024,
+    `Eager entry CSS (${(eagerCssBytes / 1024).toFixed(1)} KB) exceeded 230.0 KB budget`,
+  )
+  assert.ok(
+    eagerTotalBytes < 640 * 1024,
+    `Eager entry bundle (${(eagerTotalBytes / 1024).toFixed(1)} KB) exceeded 640.0 KB budget`,
   )
 })
 
@@ -201,4 +213,37 @@ test("build emits split Reader and NotionNoteEditor chunks with woff2-only KaTeX
   const katexLegacy = assets.filter((f) => /^KaTeX_.*\.(?:woff|ttf)$/.test(f))
   assert.ok(katexWoff2.length > 0, "Expected KaTeX .woff2 font assets")
   assert.deepEqual(katexLegacy, [], "Expected zero KaTeX .woff or .ttf font assets")
+})
+
+test("build emits separate lazy chunks for Settings, ItemModals, CommandPalette, Onboarding, BatchTagModal, ConflictsModal, and fixtures", () => {
+  ensureBuiltDist()
+  const assets = readdirSync(assetsDir)
+
+  const expectedJsChunks: Array<[string, RegExp, RegExp]> = [
+    ["Settings", /^Settings-.*\.js$/, /settings-backdrop|settings-window/],
+    ["ItemModals", /^ItemModals-.*\.js$/, /collection-modal-title|add-item-modal|edit-item-modal/],
+    ["CommandPalette", /^CommandPalette-.*\.js$/, /command-palette-results|palette-option-action-/],
+    ["Onboarding", /^Onboarding-.*\.js$/, /onboarding\.inspect|onboarding\.chooseLocation/],
+    ["BatchTagModal", /^BatchTagModal-.*\.js$/, /batch-tag-modal-title|batch-tag-suggestions/],
+    ["ConflictsModal", /^ConflictsModal-.*\.js$/, /sync\.listConflicts|sync\.resolveConflict/],
+    ["fixtures", /^fixtures-.*\.js$/, /COLTTA00|COLSURV0|COLSFDA2/],
+  ]
+
+  for (const [label, filePattern, contentPattern] of expectedJsChunks) {
+    const chunk = assets.find((f) => filePattern.test(f))
+    assert.ok(chunk, `Expected separate lazy JS chunk for ${label}`)
+    const content = readFileSync(path.join(assetsDir, chunk), "utf8")
+    assert.ok(
+      contentPattern.test(content),
+      `Expected split ${label} chunk (${chunk}) to contain its module code`,
+    )
+  }
+
+  const settingsCss = assets.find((f) => /^Settings-.*\.css$/.test(f))
+  assert.ok(settingsCss, "Expected separate lazy CSS chunk for Settings")
+  const settingsCssContent = readFileSync(path.join(assetsDir, settingsCss), "utf8")
+  assert.ok(
+    /\.settings-backdrop\b|\.settings-window\b/.test(settingsCssContent),
+    `Expected split Settings CSS chunk (${settingsCss}) to contain settings.css rules`,
+  )
 })
