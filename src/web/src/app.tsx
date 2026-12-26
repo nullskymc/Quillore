@@ -31,9 +31,10 @@ import type { Reader as ReaderComponent } from "./components/Reader"
 import { SettingsPanel } from "./components/Settings"
 import { SlideOverDrawer } from "./components/SlideOverDrawer"
 import { TopicDesk } from "./components/TopicDesk"
-import { anyEditModalOpen, dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
+import { dismissEditToast, editToast, openAddItemModal, trashItems, triggerEditToastUndo } from "./edit-state"
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
+import { canToggleCommandPalette, hasBlockingOverlay } from "./lib/blocking-overlay"
 import { scrollDeskToKey } from "./lib/desk-navigation"
 import { getPdfController, invokePdfController } from "./lib/pdfController"
 import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, isNarrowViewportWidth, useNarrowViewport } from "./lib/viewport"
@@ -71,7 +72,6 @@ import {
   setSidebarDrawerMode,
   setSidebarDrawerOpen,
   setSidebarWidth,
-  settingsOpen,
   SIDEBAR_WIDTH_DEFAULT,
   SIDEBAR_WIDTH_MIN,
   sidebarDrawerOpen,
@@ -134,13 +134,13 @@ if (startupInfo.standalone) {
   standaloneMode.value = true
 }
 
-function triggerShortcutKey(key: string): boolean {
-  if (settingsOpen.value || anyEditModalOpen()) return false
+export function triggerShortcutKey(key: string): boolean {
   if (key === "k") {
+    if (!canToggleCommandPalette()) return false
     commandPaletteOpen.value = !commandPaletteOpen.value
     return true
   }
-  if (commandPaletteOpen.value) return false
+  if (hasBlockingOverlay()) return false
   if (standaloneMode.value) {
     if (key === "f" && studioItemKey.value) {
       window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
@@ -208,12 +208,17 @@ function triggerShortcutKey(key: string): boolean {
 export function onKeyDown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   const mod = event.metaKey || event.ctrlKey
+  if (hasBlockingOverlay()) {
+    if (mod && !event.altKey && !event.shiftKey && !event.isComposing && event.key.toLowerCase() === "k" && triggerShortcutKey("k")) {
+      event.preventDefault()
+    }
+    return
+  }
   if (mod && event.key === "," && !event.altKey && !event.shiftKey && !standaloneMode.value) {
     event.preventDefault()
     openSettings()
     return
   }
-  if (settingsOpen.value || anyEditModalOpen()) return
   if (
     mod &&
     !event.altKey &&
@@ -243,7 +248,12 @@ export function onKeyDown(event: KeyboardEvent): void {
       selectedItemKeys.value = [...new Set(deskOrderedKeys.value)]
       return
     }
-    if ((event.key === "Backspace" || event.key === "Delete") && !mod && visibleSelectedItemKeys.value.length > 0) {
+    if (
+      (event.key === "Backspace" || event.key === "Delete") &&
+      !mod &&
+      visibleSelectedItemKeys.value.length > 0 &&
+      selectedCollectionKey.value !== "trash"
+    ) {
       event.preventDefault()
       void trashItems(visibleSelectedItemKeys.value)
       return

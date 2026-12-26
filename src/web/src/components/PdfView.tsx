@@ -40,6 +40,7 @@ import {
 } from "../state"
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { activePdfController, getPdfController, invokePdfController } from "../lib/pdfController"
+import { hasBlockingOverlay } from "../lib/blocking-overlay"
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { annotations } from "../annotations-state"
 import type { PdfJsStage as PdfJsStageComponent } from "./PdfJsStage"
@@ -264,6 +265,16 @@ function OutlineSidebar({
         )}
       </div>
     </aside>
+  )
+}
+
+export function isPdfFindBlocked(): boolean {
+  return (
+    hasBlockingOverlay() ||
+    contextMenuOpen.value ||
+    externalDragActive.value !== null ||
+    isCompanionDrawerOpen() ||
+    hasClosingOccludingOverlay.value
   )
 }
 
@@ -542,8 +553,10 @@ export function PdfView({
 
   useEffect(() => {
     const onOpenFind = () => {
+      if (isPdfFindBlocked()) return
       studioFindOpen.value = true
       requestAnimationFrame(() => {
+        if (isPdfFindBlocked()) return
         findInputRef.current?.focus()
         findInputRef.current?.select()
       })

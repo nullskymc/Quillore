@@ -899,7 +899,11 @@ export async function updateItemState(
 }
 
 export async function trashItems(itemKeys: string[]): Promise<void> {
-  const keys = [...new Set(itemKeys.filter(Boolean))]
+  const itemByKey = new Map(itemsSignal.value.map((item) => [item.key, item]))
+  const keys = [...new Set(itemKeys.filter(Boolean))].filter((key) => {
+    const item = itemByKey.get(key)
+    return item === undefined || item.trashedAt == null
+  })
   if (keys.length === 0) return
   const now = Date.now()
   await runOptimisticMutation<{ delta?: unknown }>({
