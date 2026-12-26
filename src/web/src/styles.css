@@ -4365,17 +4365,72 @@ html[data-titlebar-overlay="true"] {
   button[aria-expanded="true"],
   .rt-IconButton[aria-pressed="true"],
   .rt-Button[aria-pressed="true"],
+  [aria-current="true"],
+  [aria-current="page"],
+  [role="tab"][aria-selected="true"],
+  [role="option"][aria-selected="true"],
   .desk-scope-btn.active,
   .nav-line.active,
-  .nav-row.selected,
-  .paper-row.selected {
-    border: 1px solid Highlight;
+  .nav-row.selected {
+    border: 1px solid var(--hc-active-border);
+  }
+
+  .paper-row,
+  .palette-row-wrapper,
+  .conflict-item,
+  .segment,
+  .nav-row {
+    border: 1px solid transparent;
+  }
+
+  .minimal-card,
+  .segmented,
+  .chip,
+  .desk-tag-chip {
+    border: 1px solid var(--hc-control-border);
+  }
+
+  .paper-row.focused,
+  .minimal-card.focused,
+  .palette-row-wrapper.active,
+  .conflict-item.active,
+  .segment.active {
+    border: 1px solid var(--hc-active-border);
+  }
+
+  .paper-row.selected,
+  .minimal-card.selected {
+    border: 1px solid var(--hc-active-border);
+    border-left-width: 4px;
   }
 
   .rt-IconButton,
   .rt-Button,
-  .desk-scope-btn {
-    border: 1px solid ButtonText;
+  .desk-scope-btn,
+  .paper-row-open-btn,
+  .tool-btn {
+    border: 1px solid var(--hc-control-text-border, ButtonText);
+  }
+
+  .tool-btn.active,
+  .tool-btn.primary {
+    border: 1px solid var(--hc-active-border);
+  }
+
+  .sync-dot {
+    background: var(--hc-status-muted-fill);
+    border: 1px solid var(--hc-status-border);
+    box-shadow: none;
+  }
+
+  .sync-dot.live,
+  .sync-dot.syncing,
+  .sync-dot.bad,
+  .sync-dot.conflict,
+  .paper-row-dot {
+    background: var(--hc-status-fill);
+    border: 1px solid var(--hc-status-border);
+    box-shadow: none;
   }
 
   .bib-bound-dot {

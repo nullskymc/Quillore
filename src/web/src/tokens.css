@@ -224,6 +224,12 @@
     --accent-text: Highlight;
     --accent-ring: Highlight;
     --status-bound: Highlight;
+    --hc-active-border: Highlight;
+    --hc-control-border: ButtonBorder;
+    --hc-control-text-border: ButtonText;
+    --hc-status-fill: Highlight;
+    --hc-status-muted-fill: CanvasText;
+    --hc-status-border: CanvasText;
   }
 }
 
