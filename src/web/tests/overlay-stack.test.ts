@@ -131,7 +131,21 @@ class FakeNode {
 class FakeElement extends FakeNode {
   readonly tagName: string
   readonly localName: string
-  style: Record<string, string> = {}
+  style: Record<string, string> & {
+    setProperty: (name: string, value: string) => void
+    getPropertyValue: (name: string) => string
+    removeProperty: (name: string) => void
+  } = Object.assign({} as Record<string, string>, {
+    setProperty(this: Record<string, string>, name: string, value: string) {
+      this[name] = value
+    },
+    getPropertyValue(this: Record<string, string>, name: string) {
+      return this[name] ?? ""
+    },
+    removeProperty(this: Record<string, string>, name: string) {
+      delete this[name]
+    },
+  })
   attrs = new Map<string, string>()
   private listeners = new Map<string, Set<EventListenerFn>>()
   disabled = false
@@ -433,6 +447,7 @@ const { GlobalContextMenu, openContextMenuAt, closeContextMenu, contextMenuOpen 
   "../src/components/ContextMenu.tsx"
 )
 const { EditToast } = await import("../src/components/EditToast.tsx")
+const { WikiHoverCard } = await import("../src/components/CompanionPane.tsx")
 const { LiveAnnouncer } = await import("../src/components/a11y/LiveAnnouncer.tsx")
 const { restorePopoverFocus } = await import("../src/components/popover-focus.ts")
 const editState = await import("../src/edit-state.ts")
@@ -1195,6 +1210,104 @@ test("z-index tokens and stylesheets layer toasts and modal popovers above --z-m
   assert.match(editingCss, /\.toast-layer\s*\{[\s\S]*?z-index:\s*var\(--z-toast\)/)
   assert.match(editingCss, /\.edit-toast\s*\{[\s\S]*?z-index:\s*var\(--z-toast\)/)
   assert.match(stylesCss, /\.drawer-backdrop\s*\{[\s\S]*?position:\s*fixed/)
+  assert.match(stylesCss, /\.wiki-hover-card\s*\{[\s\S]*?z-index:\s*var\(--z-popover\)/)
   assert.match(appTsx, /data-toast-layer=""/)
   assert.match(appTsx, /<EditToast\s*\/>/)
+})
+
+test("WikiHoverCard portals to .radix-themes with data-inert-exempt and stays interactive above SlideOverDrawer", async () => {
+  const { getThemeRoot, renderInTheme, cleanup } = createThemeMount()
+  try {
+    let drawerOpen = false
+    let drawerCloses = 0
+    let tooltipOpen = false
+    let enterCount = 0
+    let leaveCount = 0
+
+    const tooltip = {
+      title: "Test Paper",
+      excerpt: "Preview excerpt",
+      anchorRect: { left: 500, top: 200, right: 620, bottom: 220, width: 120, height: 20 } as DOMRect,
+    }
+
+    const renderApp = () => {
+      renderInTheme([
+        h("div", { className: "app" }),
+        h(
+          SlideOverDrawer,
+          {
+            open: drawerOpen,
+            asDrawer: true,
+            onClose: () => {
+              drawerCloses += 1
+              drawerOpen = false
+            },
+            backdropClassName: "companion-drawer-backdrop",
+            panelClassName: "companion-pane is-drawer",
+            panelStyle: { "--companion-w": "360px" },
+            ariaLabel: "Companion",
+          },
+          h("button", { type: "button" }, "Note Link"),
+          tooltipOpen
+            ? h(WikiHoverCard, {
+                tooltip,
+                id: "wiki-hover-tooltip",
+                onMouseEnter: () => {
+                  enterCount += 1
+                },
+                onMouseLeave: () => {
+                  leaveCount += 1
+                },
+              })
+            : null,
+        ),
+      ])
+    }
+
+    renderApp()
+    await flush()
+
+    drawerOpen = true
+    tooltipOpen = true
+    renderApp()
+    await flush()
+
+    const themeRoot = getThemeRoot()
+    const appEl = themeRoot.children.find((el) => el.className === "app")!
+    const drawerBackdrop = themeRoot.children.find((el) => el.className.includes("companion-drawer-backdrop"))!
+    const drawerPanel = drawerBackdrop.querySelector(".companion-pane")!
+    const hoverCard = themeRoot.children.find((el) => el.className === "wiki-hover-card")
+
+    // Drawer panel receives forwarded --companion-w style across the portal
+    assert.equal(drawerPanel.style["--companion-w"], "360px")
+
+    // WikiHoverCard is portaled directly into .radix-themes (outside .companion-pane.is-drawer)
+    assert.ok(hoverCard, "WikiHoverCard must portal into .radix-themes")
+    assert.equal(hoverCard.parentElement, themeRoot)
+    assert.equal(drawerBackdrop.contains(hoverCard), false)
+    assert.equal(hoverCard.hasAttribute("data-inert-exempt"), true)
+    assert.equal(hoverCard.getAttribute("role"), "tooltip")
+
+    // Outer app is inert, but drawer and data-inert-exempt hover card remain interactive
+    assert.equal(appEl.inert, true)
+    assert.equal(drawerBackdrop.inert, false)
+    assert.equal(hoverCard.inert, false)
+
+    // Pointer entering/leaving or clicking on the portaled hover card does not dismiss the drawer
+    hoverCard.dispatchEvent(new FakeEvent("mouseenter", { bubbles: false }))
+    hoverCard.dispatchEvent(new FakeEvent("mousedown", { bubbles: true }))
+    hoverCard.dispatchEvent(new FakeEvent("mouseleave", { bubbles: false }))
+    assert.equal(enterCount, 1)
+    assert.equal(leaveCount, 1)
+    assert.equal(drawerCloses, 0)
+    assert.equal(drawerOpen, true)
+
+    tooltipOpen = false
+    drawerOpen = false
+    renderApp()
+    await flush()
+    assert.equal(modalStack.getStackSize(), 0)
+  } finally {
+    cleanup()
+  }
 })
