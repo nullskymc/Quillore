@@ -541,8 +541,12 @@ public sealed class S3BlobClientTests : IDisposable
                 await fs.WriteAsync(block);
         }
 
+        HttpContent? capturedContent = null;
+        long? capturedContentLength = null;
         using var sinkHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
         {
+            capturedContent = req.Content;
+            capturedContentLength = req.Content?.Headers.ContentLength;
             if (req.Content is not null)
                 await req.Content.CopyToAsync(Stream.Null, ct);
             var resp = new HttpResponseMessage(HttpStatusCode.OK);
@@ -578,6 +582,9 @@ public sealed class S3BlobClientTests : IDisposable
         var afterAllocStart = GC.GetTotalAllocatedBytes(precise: true);
         var afterCpuStart = proc.TotalProcessorTime;
         var afterSw = System.Diagnostics.Stopwatch.StartNew();
+        var hashCalls = 0;
+        BlobFileHelper.SetFileHashObserver((_, _) => Interlocked.Increment(ref hashCalls));
+        try
         {
             var (callerSha, sizeBytes, _) = BlobFileHelper.ComputeFileDigestAndMetadata(localFile);
             var client = new S3BlobClient(sinkHttp);
@@ -587,6 +594,10 @@ public sealed class S3BlobClientTests : IDisposable
             Assert.Equal(fileSize, desc.SizeBytes);
             Assert.Equal(callerSha, desc.Sha256);
         }
+        finally
+        {
+            BlobFileHelper.SetFileHashObserver(null);
+        }
         afterSw.Stop();
         var afterCpuMs = (proc.TotalProcessorTime - afterCpuStart).TotalMilliseconds;
         var afterAllocBytes = GC.GetTotalAllocatedBytes(precise: true) - afterAllocStart;
@@ -595,7 +606,8 @@ public sealed class S3BlobClientTests : IDisposable
             $"[S3UploadBenchmark 50MB] BEFORE: alloc={beforeAllocBytes / (1024.0 * 1024.0):F2} MiB cpu={beforeCpuMs:F1}ms wall={beforeSw.Elapsed.TotalMilliseconds:F1}ms | " +
             $"AFTER: alloc={afterAllocBytes / (1024.0 * 1024.0):F2} MiB cpu={afterCpuMs:F1}ms wall={afterSw.Elapsed.TotalMilliseconds:F1}ms");
 
-        Assert.True(beforeAllocBytes >= fileSize, $"Expected legacy path to buffer >= 50 MiB, got {beforeAllocBytes}");
-        Assert.True(afterAllocBytes < 10L * 1024 * 1024, $"Expected streaming path to allocate < 10 MiB, got {afterAllocBytes / (1024.0 * 1024.0):F2} MiB");
+        Assert.IsType<StreamContent>(capturedContent);
+        Assert.Equal(fileSize, capturedContentLength);
+        Assert.Equal(1, hashCalls);
     }
 }

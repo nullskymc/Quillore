@@ -32,6 +32,12 @@ public static class PdfTextExtractor
     internal const int MaxBookmarkEntries = 4096;
 
     public static List<string> ExtractPages(string pdfPath, CancellationToken ct = default)
+        => ExtractPages(pdfPath, ct, onPageExtracted: null);
+
+    internal static List<string> ExtractPages(
+        string pdfPath,
+        CancellationToken ct,
+        Action<int>? onPageExtracted)
     {
         ct.ThrowIfCancellationRequested();
         if (!File.Exists(pdfPath))
@@ -67,6 +73,7 @@ public static class PdfTextExtractor
                     pages.Add("");
                 }
             }
+            onPageExtracted?.Invoke(pages.Count);
         }
         return pages;
     }

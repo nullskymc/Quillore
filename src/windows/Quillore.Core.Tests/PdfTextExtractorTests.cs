@@ -99,12 +99,19 @@ public sealed class PdfTextExtractorTests : IDisposable
         Assert.Equal(25, pages.Count);
         Assert.Contains("Page 1 content", pages[0], StringComparison.Ordinal);
 
-        // Mid-extraction cancellation on a larger PDF stops promptly with OperationCanceledException.
-        var largePdfPath = Path.Combine(_tempDir, "large-multi-page.pdf");
-        CreateMultiPagePdf(largePdfPath, pageCount: 400);
-        using var midRunCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1));
+        // Mid-extraction cancellation stops promptly on the next page boundary.
+        using var midRunCts = new CancellationTokenSource();
+        var extractedBeforeCancel = 0;
         Assert.Throws<OperationCanceledException>(() =>
-            PdfTextExtractor.ExtractPages(largePdfPath, midRunCts.Token));
+            PdfTextExtractor.ExtractPages(
+                pdfPath,
+                midRunCts.Token,
+                count =>
+                {
+                    extractedBeforeCancel = count;
+                    if (count == 5) midRunCts.Cancel();
+                }));
+        Assert.Equal(5, extractedBeforeCancel);
     }
 
     [Fact]
