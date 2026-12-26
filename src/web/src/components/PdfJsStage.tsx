@@ -9,8 +9,10 @@ import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import type { AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { PdfOutlinePanel } from "./PdfOutlinePanel"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import { getScrollBehavior } from "../lib/motion"
+import { useNarrowViewport } from "../lib/viewport"
 import {
   clearActivePdfController,
   createPdfJsController,
@@ -502,50 +504,6 @@ export const PdfJsPage = memo(function PdfJsPage({
   )
 })
 
-function OutlineTree({
-  items,
-  depth,
-  currentPage,
-  onNavigate,
-}: {
-  items: PdfOutlineItem[]
-  depth: number
-  currentPage: number
-  onNavigate: (page: number) => void
-}) {
-  return (
-    <ul className="pdf-js-outline-list" style={{ paddingLeft: depth === 0 ? "0px" : "12px" }}>
-      {items.map((node, idx) => (
-        <li key={depth + "-" + idx + "-" + node.title} className="pdf-js-outline-item">
-          <button
-            type="button"
-            className={
-              "pdf-js-outline-btn" +
-              (node.page !== null && node.page === currentPage ? " is-active" : "")
-            }
-            disabled={node.page === null}
-            onClick={() => {
-              if (node.page !== null) onNavigate(node.page)
-            }}
-            title={node.title}
-          >
-            <span className="pdf-js-outline-title">{node.title}</span>
-            {node.page !== null ? <span className="pdf-js-outline-page">{node.page}</span> : null}
-          </button>
-          {node.children.length > 0 ? (
-            <OutlineTree
-              items={node.children}
-              depth={depth + 1}
-              currentPage={currentPage}
-              onNavigate={onNavigate}
-            />
-          ) : null}
-        </li>
-      ))}
-    </ul>
-  )
-}
-
 export type PdfHighlightBarProps = {
   barRef?: { current: HTMLDivElement | null }
   selectedColor: string
@@ -651,7 +609,9 @@ export function PdfJsStage({
   const [focusedAnnotationKey, setFocusedAnnotationKey] = useState<string | null>(null)
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([Math.max(1, initialPage)]))
 
+  const isNarrowViewport = useNarrowViewport()
   const [outline, setOutline] = useState<PdfOutlineItem[]>([])
+  const [outlineLoading, setOutlineLoading] = useState(false)
   const [internalOutlineOpen, setInternalOutlineOpen] = useState(false)
   const outlineOpen = controlledOutlineOpen ?? internalOutlineOpen
   const setOutlineOpen = useCallback(
@@ -864,6 +824,7 @@ export function PdfJsStage({
     setErrorMsg("")
     setPageCount(0)
     setOutline([])
+    setOutlineLoading(true)
     setMatches([])
     setActiveMatchIdx(-1)
     activeMatchRef.current = null
@@ -942,6 +903,8 @@ export function PdfJsStage({
             if (!cancelled && !abortController.signal.aborted) setOutline(normalized)
           } catch {
             // Outline is optional
+          } finally {
+            if (!cancelled && !abortController.signal.aborted) setOutlineLoading(false)
           }
         })()
 
@@ -962,6 +925,7 @@ export function PdfJsStage({
         }
       } catch (err) {
         if (!cancelled) {
+          setOutlineLoading(false)
           setStatus("error")
           setErrorMsg(err instanceof Error ? err.message : String(err))
         }
@@ -1434,31 +1398,16 @@ export function PdfJsStage({
         <div className="pdf-status-inline" role="alert" lang={errorMsg && locale.value === "zh" ? "en" : undefined}>{errorMsg || t("pdfRenderError")}</div>
       ) : (
         <div className="pdf-js-body">
-          {outlineOpen ? (
-            <aside className="pdf-js-outline-drawer" aria-label={t("docOutlineAria")}>
-              <div className="pdf-js-outline-header">
-                <span>{t("outline")}</span>
-                <button
-                  type="button"
-                  className="pdf-js-btn"
-                  onClick={() => setOutlineOpen(false)}
-                  aria-label={t("hideOutline")}
-                >
-                  ×
-                </button>
-              </div>
-              {outline.length === 0 ? (
-                <div className="pdf-js-outline-empty">{t("noOutlineInPdf")}</div>
-              ) : (
-                <OutlineTree
-                  items={outline}
-                  depth={0}
-                  currentPage={currentPage}
-                  onNavigate={(p) => scrollToPage(p)}
-                />
-              )}
-            </aside>
-          ) : null}
+          <PdfOutlinePanel
+            open={outlineOpen}
+            asDrawer={isNarrowViewport}
+            onClose={() => setOutlineOpen(false)}
+            attachmentKey={attachmentKey}
+            items={outline}
+            loading={outlineLoading}
+            currentPage={currentPage}
+            onGoToPage={(p) => scrollToPage(p)}
+          />
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (

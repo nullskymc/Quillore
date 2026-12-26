@@ -12,6 +12,24 @@
   background: var(--reader);
 }
 
+.pdf-outline-sidebar.is-drawer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: var(--z-popover);
+  width: min(280px, 88vw);
+  min-width: 0;
+  max-width: 100%;
+  box-shadow: var(--shadow-drawer);
+  animation: sidebarDrawerSlideIn var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+
+.pdf-outline-sidebar.is-drawer[data-state="closing"] {
+  pointer-events: none;
+  animation: sidebarDrawerSlideOut var(--dur-basic) var(--ease-exit-snappy) both;
+}
+
 .pdf-outline-head {
   flex: none;
   display: flex;
