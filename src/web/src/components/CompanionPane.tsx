@@ -1,4 +1,5 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
+import { createPortal } from "preact/compat"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -38,7 +39,7 @@ type RefreshPreview = {
   changes: MetadataDiff[]
 }
 
-function WikiHoverCard({
+export function WikiHoverCard({
   tooltip,
   id,
   onMouseEnter,
@@ -76,12 +77,13 @@ function WikiHoverCard({
     return () => window.removeEventListener("resize", update)
   }, [tooltip])
 
-  return (
+  const card = (
     <div
       ref={cardRef}
       id={id}
       className="wiki-hover-card"
       data-side={pos?.side ?? "top"}
+      data-inert-exempt=""
       style={
         pos
           ? { left: `${pos.left}px`, top: `${pos.top}px` }
@@ -95,6 +97,17 @@ function WikiHoverCard({
       {tooltip.excerpt ? <div className="wiki-hover-insight">{tooltip.excerpt}</div> : null}
     </div>
   )
+
+  const portalTarget =
+    typeof document !== "undefined"
+      ? (typeof document.querySelector === "function" ? document.querySelector(".radix-themes") : null) ?? document.body
+      : null
+
+  if (portalTarget) {
+    return createPortal(card, portalTarget)
+  }
+
+  return card
 }
 
 export function CompanionPane({

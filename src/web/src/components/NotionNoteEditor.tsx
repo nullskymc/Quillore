@@ -18,6 +18,7 @@ import {
 import type { LibraryItem } from "../types"
 import { isRectVisibleInContainer, type AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
 import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
@@ -613,6 +614,10 @@ export function NotionNoteEditor({
   }, [trigger])
   const activeSlashIdx = slashOpen ? Math.min(menuIndex, filteredSlash.length - 1) : 0
   const activeWikiIdx = wikiOpen && filteredWikiItems.length > 0 ? Math.min(menuIndex, filteredWikiItems.length - 1) : 0
+  const displayedSlash = usePresenceSnapshot(slashOpen ? filteredSlash : null, true) ?? []
+  const displayedSlashIdx = usePresenceSnapshot(slashOpen ? activeSlashIdx : null, true) ?? 0
+  const displayedWikiItems = usePresenceSnapshot(wikiOpen ? filteredWikiItems : null, true) ?? []
+  const displayedWikiIdx = usePresenceSnapshot(wikiOpen ? activeWikiIdx : null, true) ?? 0
 
   const editorComboboxProps: LiveEditorComboboxProps | undefined = slashOpen
     ? {
@@ -729,14 +734,14 @@ export function NotionNoteEditor({
             role="listbox"
             aria-label={t("noteSlashListboxAria")}
           >
-            {filteredSlash.map((cmd, idx) => (
+            {displayedSlash.map((cmd, idx) => (
               <button
                 key={cmd.id}
                 id={`notion-slash-option-${cmd.id}`}
                 type="button"
                 role="option"
-                aria-selected={idx === activeSlashIdx}
-                className={idx === activeSlashIdx ? "notion-popover-item active" : "notion-popover-item"}
+                aria-selected={idx === displayedSlashIdx}
+                className={idx === displayedSlashIdx ? "notion-popover-item active" : "notion-popover-item"}
                 onMouseDown={(e) => {
                   e.preventDefault()
                   applySlashCommand(cmd)
@@ -777,12 +782,12 @@ export function NotionNoteEditor({
             role="listbox"
             aria-label={t("noteWikiListboxAria")}
           >
-            {filteredWikiItems.length === 0 ? (
+            {displayedWikiItems.length === 0 ? (
               <div className="notion-popover-empty" role="presentation">
                 {t("noteWikiEmpty")}
               </div>
             ) : (
-              filteredWikiItems.map((candidate, idx) => {
+              displayedWikiItems.map((candidate, idx) => {
                 const key = citeKey(candidate)
                 return (
                   <button
@@ -790,8 +795,8 @@ export function NotionNoteEditor({
                     id={`notion-wiki-option-${candidate.key}`}
                     type="button"
                     role="option"
-                    aria-selected={idx === activeWikiIdx}
-                    className={idx === activeWikiIdx ? "notion-popover-item active" : "notion-popover-item"}
+                    aria-selected={idx === displayedWikiIdx}
+                    className={idx === displayedWikiIdx ? "notion-popover-item active" : "notion-popover-item"}
                     onMouseDown={(e) => {
                       e.preventDefault()
                       applyWikiSelection(candidate)

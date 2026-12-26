@@ -118,6 +118,7 @@ test("styles.css places consolidated reduced-motion overrides after all drawer a
   const reducedIdx = reducedMatches[0].index ?? -1
   const laterRules = [
     ".drawer-backdrop {",
+    ".sidebar-drawer-panel {",
     ".desk-inspector.is-drawer {",
     ".companion-pane.is-drawer {",
     ".palette-backdrop {",
@@ -138,8 +139,11 @@ test("styles.css places consolidated reduced-motion overrides after all drawer a
   const reducedBlock = stylesCss.slice(reducedIdx)
   for (const selector of [
     ".drawer-backdrop",
+    ".sidebar-drawer-panel",
+    ".sidebar-drawer-panel[data-state]",
     ".desk-inspector.is-drawer",
     ".companion-pane.is-drawer",
+    ".anchored-popover[data-state]",
     ".palette-backdrop",
     ".palette-sheet",
     ".sync-dot.syncing",

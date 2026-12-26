@@ -10,6 +10,7 @@ import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import type { AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
 import { getPdfAssetBase } from "../lib/assetUrl"
+import { hasBlockingOverlay } from "../lib/blocking-overlay"
 import { getScrollBehavior } from "../lib/motion"
 import {
   commitOffscreenToLiveCanvas,
@@ -74,6 +75,17 @@ type PdfJsStageProps = {
   onFindResult: (result: PdfFindResult) => void
   onRegisterFindStepper?: (stepper: ((direction: "next" | "prev") => void) | null) => void
   onSelectRect?: (pageIndex: number, rect: [number, number, number, number], text: string) => void
+}
+
+export function handlePdfJsFindKeyDown(event: KeyboardEvent): boolean {
+  if (event.defaultPrevented) return false
+  if (hasBlockingOverlay()) return false
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    event.preventDefault()
+    window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
+    return true
+  }
+  return false
 }
 
 export async function executeCreateHighlight(options: {
@@ -1183,11 +1195,7 @@ export function PdfJsStage({
   // Ctrl+F / Cmd+F keyboard shortcut opens PdfView's unified find bar when not already handled
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
-        event.preventDefault()
-        window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
-      }
+      handlePdfJsFindKeyDown(event)
     }
     window.addEventListener("keydown", onKeyDown)
     return () => {

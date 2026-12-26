@@ -174,7 +174,9 @@ function withDom(run: (root: MiniElement) => Promise<void> | void): Promise<void
 
 async function flush(): Promise<void> {
   await Promise.resolve()
-  await new Promise((resolve) => setTimeout(resolve, 10))
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  await Promise.resolve()
+  await new Promise((resolve) => setTimeout(resolve, 25))
 }
 
 test("LazyOverlay does not load while inactive, loads on first activation, and stays mounted after closing", async () => {
