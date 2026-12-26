@@ -280,17 +280,11 @@ private final class StreamingS3SpyTransport: HTTPTransport, @unchecked Sendable 
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        lock.lock()
-        defer { lock.unlock() }
-        sends.append(request)
-        return try popStep(for: request)
+        try recordSend(request)
     }
 
     func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
-        lock.lock()
-        defer { lock.unlock() }
-        uploads.append((request, fileURL))
-        return try popStep(for: request)
+        try recordUpload(request, fromFile: fileURL)
     }
 
     func bufferedRequests() -> [HTTPRequest] {
@@ -303,6 +297,20 @@ private final class StreamingS3SpyTransport: HTTPTransport, @unchecked Sendable 
         lock.lock()
         defer { lock.unlock() }
         return uploads
+    }
+
+    private func recordSend(_ request: HTTPRequest) throws -> HTTPResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        sends.append(request)
+        return try popStep(for: request)
+    }
+
+    private func recordUpload(_ request: HTTPRequest, fromFile fileURL: URL) throws -> HTTPResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        uploads.append((request, fileURL))
+        return try popStep(for: request)
     }
 
     private func popStep(for request: HTTPRequest) throws -> HTTPResponse {

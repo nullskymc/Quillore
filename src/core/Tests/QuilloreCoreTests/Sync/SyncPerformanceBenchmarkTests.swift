@@ -519,19 +519,12 @@ private final class StreamingSinkTransport: HTTPTransport, @unchecked Sendable {
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        let bodySize = request.body?.count ?? 0
-        lock.lock()
-        maxBuffered = max(maxBuffered, bodySize)
-        lock.unlock()
+        recordSend(bodySize: request.body?.count ?? 0)
         return HTTPResponse(statusCode: 200, headers: ["ETag": "\"bench-etag\""], body: Data())
     }
 
     func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
-        let bodySize = request.body?.count ?? 0
-        lock.lock()
-        maxBuffered = max(maxBuffered, bodySize)
-        fileUploads += 1
-        lock.unlock()
+        recordUpload(bodySize: request.body?.count ?? 0)
 
         // Drain the file in bounded 256 KiB chunks to simulate streaming upload I/O without full-file buffering.
         let handle = try FileHandle(forReadingFrom: fileURL)
@@ -540,6 +533,19 @@ private final class StreamingSinkTransport: HTTPTransport, @unchecked Sendable {
             _ = chunk.count
         }
         return HTTPResponse(statusCode: 200, headers: ["ETag": "\"bench-etag\""], body: Data())
+    }
+
+    private func recordSend(bodySize: Int) {
+        lock.lock()
+        maxBuffered = max(maxBuffered, bodySize)
+        lock.unlock()
+    }
+
+    private func recordUpload(bodySize: Int) {
+        lock.lock()
+        maxBuffered = max(maxBuffered, bodySize)
+        fileUploads += 1
+        lock.unlock()
     }
 }
 
