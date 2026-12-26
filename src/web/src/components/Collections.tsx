@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge, shellVersion, vaultRevision } from "../bridge"
 import {
   canDropOnCollection,
+  canMoveToCollection,
   collectionDrop,
   deleteCollection,
   deleteTagGlobal,
@@ -403,7 +404,7 @@ function NavRow({
       onDragOver={(event) => {
         if (!canDropOnCollection(id) || !dragCarriesItem(event.dataTransfer)) return
         event.preventDefault()
-        const move = event.altKey
+        const move = canMoveToCollection(id, event.altKey)
         if (event.dataTransfer) event.dataTransfer.dropEffect = move ? "move" : "copy"
         const current = collectionDrop.value
         if (!current || current.key !== id || current.move !== move) collectionDrop.value = { key: id, move }
