@@ -997,7 +997,6 @@ extension EditBridge {
                     if let updated = try store.appItem(key: itemKey) {
                         delta = AppLibraryDelta(upsertItems: [updated])
                     }
-                    _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
                 }
                 return .success(MetadataRefreshReply(
                     source: proposal.source,
@@ -1205,7 +1204,6 @@ final class IngestQueueManager {
                         collectionKeys: spec.collectionKeys,
                         tags: spec.tags
                     )
-                    _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
                     return .success(summary)
                 } catch {
                     return .failure(error)
@@ -1222,6 +1220,7 @@ final class IngestQueueManager {
                     duplicate: summary.importedCount == 0 && summary.duplicateCount > 0
                 )
                 notifyVaultUpdated()
+                await AutoExportBibScheduler.shared.schedule(vaultRoot: vaultRoot)
             case .failure(let error):
                 emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: String(describing: error))
             }
@@ -1237,7 +1236,6 @@ final class IngestQueueManager {
                     tags: spec.tags,
                     allowLocalFiles: !spec.fromDeepLink
                 )
-                _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot)
                 return .success(summary)
             } catch {
                 return .failure(error)
@@ -1255,6 +1253,7 @@ final class IngestQueueManager {
                 duplicate: summary.duplicate
             )
             notifyVaultUpdated()
+            await AutoExportBibScheduler.shared.schedule(vaultRoot: vaultRoot)
         case .failure(let error):
             let msg = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             emit(jobId: spec.jobId, source: spec.source, title: spec.title, status: "failed", error: msg)

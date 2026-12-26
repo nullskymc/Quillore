@@ -78,11 +78,17 @@ final class QuilloreBridge: NSObject {
                     self.deliver(id: requestID, ok: true, result: ["cancelled": true], error: nil)
                     return
                 }
+                let previousVault = QuilloreVaultRoot.currentPath()
                 let box = await Task.detached { SettingsBridge.chooseVault(path) }.value
                 self.deliver(box, id: requestID)
                 if box.ok,
                    let object = try? JSONSerialization.jsonObject(with: box.json) as? [String: Any],
                    (object["cancelled"] as? Bool) != true {
+                    if let previousVault {
+                        await AutoExportBibScheduler.shared.cancelPending(
+                            vaultRoot: URL(fileURLWithPath: previousVault, isDirectory: true)
+                        )
+                    }
                     self.notifyVaultDidChange()
                 }
             }
@@ -192,7 +198,7 @@ final class QuilloreBridge: NSObject {
             let updateStateID = id
             do {
                 let parsed = try EditBridge.parseUpdateItemState(params)
-                mutate(updateStateID) {
+                mutate(updateStateID, triggersAutoExport: false) {
                     EditBridge.updateItemState(
                         key: parsed.itemKey,
                         starred: parsed.starred,
@@ -239,7 +245,7 @@ final class QuilloreBridge: NSObject {
             let renameTagID = id
             do {
                 let parsed = try EditBridge.parseRenameTag(params)
-                mutate(renameTagID) { EditBridge.renameTag(from: parsed.from, to: parsed.to) }
+                mutate(renameTagID, triggersAutoExport: false) { EditBridge.renameTag(from: parsed.from, to: parsed.to) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -247,7 +253,7 @@ final class QuilloreBridge: NSObject {
             let deleteTagID = id
             do {
                 let tag = try EditBridge.requiredString(params, key: "tag", message: "请指定标签")
-                mutate(deleteTagID) { EditBridge.deleteTag(tag) }
+                mutate(deleteTagID, triggersAutoExport: false) { EditBridge.deleteTag(tag) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -397,7 +403,7 @@ final class QuilloreBridge: NSObject {
                 let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
                 let url = try EditBridge.requiredString(params, key: "url", message: "请输入链接地址")
                 let title = params["title"] as? String
-                mutate(reqID) {
+                mutate(reqID, triggersAutoExport: false) {
                     EditBridge.addLinkAttachment(itemKey: itemKey, url: url, title: title)
                 }
             } catch {
@@ -408,7 +414,7 @@ final class QuilloreBridge: NSObject {
             do {
                 let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
                 let title = try EditBridge.requiredString(params, key: "title", message: "附件名称不能为空")
-                mutate(reqID) {
+                mutate(reqID, triggersAutoExport: false) {
                     EditBridge.renameAttachment(attachmentKey: attachmentKey, title: title)
                 }
             } catch {
@@ -419,7 +425,7 @@ final class QuilloreBridge: NSObject {
             do {
                 let itemKey = try EditBridge.requiredString(params, key: "itemKey", message: "请指定文献")
                 let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
-                mutate(reqID) {
+                mutate(reqID, triggersAutoExport: false) {
                     EditBridge.setPrimaryAttachment(itemKey: itemKey, attachmentKey: attachmentKey)
                 }
             } catch {
@@ -429,7 +435,7 @@ final class QuilloreBridge: NSObject {
             let reqID = id
             do {
                 let attachmentKey = try EditBridge.requiredString(params, key: "attachmentKey", message: "请指定附件")
-                mutate(reqID) {
+                mutate(reqID, triggersAutoExport: false) {
                     EditBridge.deleteAttachment(attachmentKey: attachmentKey)
                 }
             } catch {
@@ -538,7 +544,7 @@ final class QuilloreBridge: NSObject {
             let createCollectionID = id
             do {
                 let parsed = try EditBridge.parseCreateCollection(params)
-                mutate(createCollectionID) {
+                mutate(createCollectionID, triggersAutoExport: false) {
                     EditBridge.createCollection(name: parsed.name, parentKey: parsed.parentKey)
                 }
             } catch {
@@ -548,7 +554,7 @@ final class QuilloreBridge: NSObject {
             let renameCollectionID = id
             do {
                 let parsed = try EditBridge.parseRenameCollection(params)
-                mutate(renameCollectionID) {
+                mutate(renameCollectionID, triggersAutoExport: false) {
                     EditBridge.renameCollection(collectionKey: parsed.collectionKey, name: parsed.name)
                 }
             } catch {
@@ -574,7 +580,7 @@ final class QuilloreBridge: NSObject {
             let saveID = id
             do {
                 let saveRequest = try LibraryEditRequest.noteSave(from: params)
-                mutate(saveID) { EditBridge.saveNote(saveRequest) }
+                mutate(saveID, triggersAutoExport: false) { EditBridge.saveNote(saveRequest) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -582,7 +588,7 @@ final class QuilloreBridge: NSObject {
             let deleteID = id
             do {
                 let noteKey = try LibraryEditRequest.noteDeleteKey(from: params)
-                mutate(deleteID) { EditBridge.deleteNote(noteKey: noteKey) }
+                mutate(deleteID, triggersAutoExport: false) { EditBridge.deleteNote(noteKey: noteKey) }
             } catch {
                 deliver(EditBridge.reply(for: error), id: id)
             }
@@ -752,9 +758,17 @@ final class QuilloreBridge: NSObject {
             let createPath = params["path"] as? String ?? ""
             let createID = id
             Task { @MainActor in
+                let previousVault = QuilloreVaultRoot.currentPath()
                 let box = await Task.detached { OnboardingBridge.createEmpty(path: createPath) }.value
                 self.deliver(box, id: createID)
-                if box.ok { self.notifyVaultDidChange() }
+                if box.ok {
+                    if let previousVault {
+                        await AutoExportBibScheduler.shared.cancelPending(
+                            vaultRoot: URL(fileURLWithPath: previousVault, isDirectory: true)
+                        )
+                    }
+                    self.notifyVaultDidChange()
+                }
             }
         case "onboarding.openExisting":
             let openID = id
@@ -763,9 +777,17 @@ final class QuilloreBridge: NSObject {
                     self.deliver(.success(VaultChoiceResult.cancelledChoice), id: openID)
                     return
                 }
+                let previousVault = QuilloreVaultRoot.currentPath()
                 let box = await Task.detached { OnboardingBridge.openExisting(path: path) }.value
                 self.deliver(box, id: openID)
-                if box.ok { self.notifyVaultDidChange() }
+                if box.ok {
+                    if let previousVault {
+                        await AutoExportBibScheduler.shared.cancelPending(
+                            vaultRoot: URL(fileURLWithPath: previousVault, isDirectory: true)
+                        )
+                    }
+                    self.notifyVaultDidChange()
+                }
             }
         default:
             let text = method.isEmpty ? "Unknown method" : "Unknown method: \(method)"
@@ -934,16 +956,20 @@ final class QuilloreBridge: NSObject {
         }
     }
 
-    private func mutate(_ id: Any, _ work: @escaping @Sendable () async -> SettingsReply) {
+    private func mutate(
+        _ id: Any,
+        triggersAutoExport: Bool = true,
+        _ work: @escaping @Sendable () async -> SettingsReply
+    ) {
         Task { @MainActor in
             let reply = await Task.detached(operation: work).value
             self.deliver(reply, id: id)
             if reply.ok {
                 self.notifyLocalMutation()
-                Task.detached(priority: .utility) {
-                    if let vault = QuilloreVaultRoot.currentPath() {
-                        _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
-                    }
+                if triggersAutoExport, let vault = QuilloreVaultRoot.currentPath() {
+                    await AutoExportBibScheduler.shared.schedule(
+                        vaultRoot: URL(fileURLWithPath: vault, isDirectory: true)
+                    )
                 }
             }
         }
