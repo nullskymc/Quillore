@@ -41,8 +41,28 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
     private let client: ResilientHTTPClient
     private let sleeper: any RetrySleeper
     private let clock: any SyncClock
+    private final class FolderWaiter: @unchecked Sendable {
+        let id = UUID()
+        var continuation: CheckedContinuation<String, Error>?
+        var canceled = false
+        var resumed = false
+    }
+
+    private final class InFlightFolderResolution: @unchecked Sendable {
+        let id = UUID()
+        var task: Task<String, Error>?
+        var waiters: [UUID: FolderWaiter] = [:]
+        var result: Result<String, Error>?
+    }
+
+    private enum FolderResolution {
+        case cached(String)
+        case inFlight(InFlightFolderResolution)
+    }
+
     private let cacheLock = NSLock()
     private var folderIDs: [String: String] = [:]
+    private var inFlightFolders: [String: InFlightFolderResolution] = [:]
 
     public init(
         configuration: GoogleDriveConfiguration,
@@ -436,7 +456,11 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
 
     private func openUploadSession(objectKey: String, contentType: String, totalBytes: Int64, sha256: String) async throws -> URL {
         let existing = try await stat(objectKey: objectKey, providerId: nil)
-        let parent = try await ensureParentFolder(objectKey: objectKey)
+        let fileID = existing?.providerId
+        var parent: String?
+        if fileID == nil {
+            parent = try await ensureParentFolder(objectKey: objectKey)
+        }
         let fileName = objectKey.split(separator: "/").last.map(String.init) ?? objectKey
         let built = Self.fileMetadataProperties(
             objectKey: objectKey,
@@ -450,8 +474,7 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         if let description = built.description {
             metadata["description"] = description
         }
-        let fileID = existing?.providerId
-        if fileID == nil {
+        if let parent {
             metadata["parents"] = [parent]
         }
         let body = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
@@ -679,30 +702,161 @@ public final class GoogleDriveBlobStore: BlobStore, @unchecked Sendable {
         for part in parts {
             walked.append(part)
             let relative = walked.joined(separator: "/")
-            if let cached = cachedFolder(relative) {
-                parent = cached
-                continue
-            }
-            let query = "name = '\(escapeQuery(part))' and mimeType = 'application/vnd.google-apps.folder' and '\(escapeQuery(parent))' in parents and trashed = false"
-            let existing = try await listFiles(query: query)
-            if let found = existing.first {
-                storeFolder(relative, id: found.id)
-                parent = found.id
-                continue
-            }
-            let body = try JSONSerialization.data(withJSONObject: [
-                "name": part,
-                "mimeType": "application/vnd.google-apps.folder",
-                "parents": [parent],
-            ], options: [.sortedKeys])
-            let url = try filesURL(path: "", query: [])
-            let response = try await send(method: "POST", url: url, headers: ["Content-Type": "application/json; charset=UTF-8"], body: body)
-            try accept(response, allowing: [200, 201])
-            let created = try decodeFile(response.body)
-            storeFolder(relative, id: created.id)
-            parent = created.id
+            parent = try await resolveFolderSegment(relative: relative, part: part, parent: parent)
         }
         return parent
+    }
+
+    private func resolveFolderSegment(relative: String, part: String, parent: String) async throws -> String {
+        try Task.checkCancellation()
+        let waiter = FolderWaiter()
+        switch acquireFolderResolution(relative: relative, part: part, parent: parent, waiter: waiter) {
+        case .cached(let id):
+            return id
+        case .inFlight(let flight):
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    attachFolderWaiter(waiter, continuation: continuation, to: flight)
+                }
+            } onCancel: {
+                cancelFolderWaiter(waiter, relative: relative, flight: flight)
+            }
+        }
+    }
+
+    private func acquireFolderResolution(
+        relative: String,
+        part: String,
+        parent: String,
+        waiter: FolderWaiter
+    ) -> FolderResolution {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = folderIDs[relative] {
+            return .cached(cached)
+        }
+        if let existing = inFlightFolders[relative] {
+            existing.waiters[waiter.id] = waiter
+            return .inFlight(existing)
+        }
+        let flight = InFlightFolderResolution()
+        flight.waiters[waiter.id] = waiter
+        inFlightFolders[relative] = flight
+        flight.task = Task<String, Error> { [self, flight] in
+            do {
+                let id = try await self.lookupOrCreateFolder(part: part, parent: parent)
+                self.finishFolderResolution(relative: relative, flight: flight, result: .success(id))
+                return id
+            } catch {
+                self.finishFolderResolution(relative: relative, flight: flight, result: .failure(error))
+                throw error
+            }
+        }
+        return .inFlight(flight)
+    }
+
+    private func attachFolderWaiter(
+        _ waiter: FolderWaiter,
+        continuation: CheckedContinuation<String, Error>,
+        to flight: InFlightFolderResolution
+    ) {
+        let immediateResult: Result<String, Error>?
+        cacheLock.lock()
+        if waiter.canceled {
+            waiter.resumed = true
+            flight.waiters.removeValue(forKey: waiter.id)
+            immediateResult = .failure(CancellationError())
+        } else if let result = flight.result {
+            waiter.resumed = true
+            flight.waiters.removeValue(forKey: waiter.id)
+            immediateResult = result
+        } else {
+            waiter.continuation = continuation
+            immediateResult = nil
+        }
+        cacheLock.unlock()
+
+        if let immediateResult {
+            continuation.resume(with: immediateResult)
+        }
+    }
+
+    private func cancelFolderWaiter(
+        _ waiter: FolderWaiter,
+        relative: String,
+        flight: InFlightFolderResolution
+    ) {
+        var continuationToResume: CheckedContinuation<String, Error>?
+        var taskToCancel: Task<String, Error>?
+
+        cacheLock.lock()
+        if !waiter.resumed && !waiter.canceled {
+            waiter.canceled = true
+            flight.waiters.removeValue(forKey: waiter.id)
+            if let continuation = waiter.continuation {
+                waiter.resumed = true
+                waiter.continuation = nil
+                continuationToResume = continuation
+            }
+            if flight.waiters.isEmpty && flight.result == nil {
+                if let current = inFlightFolders[relative], current.id == flight.id {
+                    inFlightFolders.removeValue(forKey: relative)
+                }
+                taskToCancel = flight.task
+            }
+        }
+        cacheLock.unlock()
+
+        continuationToResume?.resume(throwing: CancellationError())
+        taskToCancel?.cancel()
+    }
+
+    private func finishFolderResolution(
+        relative: String,
+        flight: InFlightFolderResolution,
+        result: Result<String, Error>
+    ) {
+        var continuations: [CheckedContinuation<String, Error>] = []
+        cacheLock.lock()
+        if case .success(let folderID) = result {
+            folderIDs[relative] = folderID
+        }
+        flight.result = result
+        flight.task = nil
+        if let current = inFlightFolders[relative], current.id == flight.id {
+            inFlightFolders.removeValue(forKey: relative)
+        }
+        for waiter in flight.waiters.values where !waiter.resumed && !waiter.canceled {
+            if let continuation = waiter.continuation {
+                waiter.resumed = true
+                waiter.continuation = nil
+                continuations.append(continuation)
+            }
+        }
+        flight.waiters.removeAll()
+        cacheLock.unlock()
+
+        for continuation in continuations {
+            continuation.resume(with: result)
+        }
+    }
+
+    private func lookupOrCreateFolder(part: String, parent: String) async throws -> String {
+        let query = "name = '\(escapeQuery(part))' and mimeType = 'application/vnd.google-apps.folder' and '\(escapeQuery(parent))' in parents and trashed = false"
+        let existing = try await listFiles(query: query)
+        if let found = existing.first {
+            return found.id
+        }
+        let body = try JSONSerialization.data(withJSONObject: [
+            "name": part,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [parent],
+        ], options: [.sortedKeys])
+        let url = try filesURL(path: "", query: [])
+        let response = try await send(method: "POST", url: url, headers: ["Content-Type": "application/json; charset=UTF-8"], body: body)
+        try accept(response, allowing: [200, 201])
+        let created = try decodeFile(response.body)
+        return created.id
     }
 
     private func findFolder(named name: String, parentID: String, relativePath: String) async throws -> String? {

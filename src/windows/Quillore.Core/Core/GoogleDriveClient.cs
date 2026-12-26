@@ -70,15 +70,33 @@ public sealed class GoogleDriveClient : IDisposable
     public const string UnauthorizedClientMessage =
         "SyncServer rejected this Google OAuth client (client_id_not_allowed). To sync, switch to Quillore's built-in Google sign-in, add your custom client ID to ALLOWED_GOOGLE_CLIENT_IDS on a self-hosted SyncServer, or configure a static sync token.";
 
+    private const string RootFolderFlightKey = "\0__root__";
+
+    private sealed class InFlightFolderResolution
+    {
+        public long Generation { get; }
+        public CancellationTokenSource Cts { get; }
+        public TaskCompletionSource<string?> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int ActiveWaiters;
+        public bool Completed;
+
+        public InFlightFolderResolution(long generation, CancellationTokenSource cts)
+        {
+            Generation = generation;
+            Cts = cts;
+        }
+    }
+
     private readonly ICredentialStore _credentials;
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly Action<string> _openBrowser;
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
-    private readonly SemaphoreSlim _folderLock = new(1, 1);
     private readonly object _folderCacheLock = new();
     private readonly Dictionary<string, string> _folderCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, InFlightFolderResolution> _inFlightFolders = new(StringComparer.Ordinal);
+    private long _folderCacheGeneration;
     private CancellationTokenSource? _loginCts;
     private int _disposed;
 
@@ -205,13 +223,15 @@ public sealed class GoogleDriveClient : IDisposable
 
     private void ClearAccountScopedState()
     {
-        _credentials.Delete(Service, AccRootFolderId);
-        _credentials.Delete(Service, AccEmail);
-        _credentials.Delete(Service, AccName);
         lock (_folderCacheLock)
         {
+            _folderCacheGeneration++;
             _folderCache.Clear();
+            _inFlightFolders.Clear();
+            _credentials.Delete(Service, AccRootFolderId);
         }
+        _credentials.Delete(Service, AccEmail);
+        _credentials.Delete(Service, AccName);
     }
 
     private void ClearSessionOnly()
@@ -870,7 +890,11 @@ public sealed class GoogleDriveClient : IDisposable
         BlobFileHelper.VerifyDigest(objectKey, computedSha, sha256);
 
         var existing = await StatFileAsync(objectKey, null, ct).ConfigureAwait(false);
-        var parentFolderId = await EnsureParentFolderAsync(objectKey, ct).ConfigureAwait(false);
+        string? parentFolderId = null;
+        if (existing?.ProviderId is null)
+        {
+            parentFolderId = await EnsureParentFolderAsync(objectKey, ct).ConfigureAwait(false);
+        }
         var fileName = objectKey.Split('/').LastOrDefault() ?? objectKey;
         var resolvedContentType = string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType.Trim();
 
@@ -883,7 +907,7 @@ public sealed class GoogleDriveClient : IDisposable
         if (description is not null)
             metadata["description"] = description;
         if (existing?.ProviderId is null)
-            metadata["parents"] = new[] { parentFolderId };
+            metadata["parents"] = new[] { parentFolderId! };
 
         var metadataJson = JsonSerializer.Serialize(metadata);
         var initMethod = existing?.ProviderId is null ? HttpMethod.Post : HttpMethod.Patch;
@@ -1405,6 +1429,138 @@ public sealed class GoogleDriveClient : IDisposable
         return TimeSpan.FromSeconds(Math.Min(1 << shift, 32));
     }
 
+    private async Task<string?> ResolveFolderSingleFlightAsync(
+        string flightKey,
+        Func<string?> tryGetCachedLocked,
+        Func<CancellationToken, Task<string?>> resolveAsync,
+        Action<string> storeResultLocked,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        InFlightFolderResolution flight;
+        bool isOwner = false;
+        lock (_folderCacheLock)
+        {
+            var cached = tryGetCachedLocked();
+            if (cached is not null)
+                return cached;
+
+            if (!_inFlightFolders.TryGetValue(flightKey, out flight!))
+            {
+                flight = new InFlightFolderResolution(_folderCacheGeneration, new CancellationTokenSource());
+                _inFlightFolders[flightKey] = flight;
+                isOwner = true;
+            }
+
+            flight.ActiveWaiters++;
+        }
+
+        if (isOwner)
+        {
+            _ = ExecuteFolderFlightAsync(flightKey, flight, resolveAsync, storeResultLocked);
+        }
+
+        try
+        {
+            return await flight.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            CancellationTokenSource? ctsToCancel = null;
+            bool shouldDisposeCts = false;
+            lock (_folderCacheLock)
+            {
+                flight.ActiveWaiters--;
+                if (flight.ActiveWaiters == 0)
+                {
+                    if (flight.Completed)
+                    {
+                        shouldDisposeCts = true;
+                    }
+                    else
+                    {
+                        if (_inFlightFolders.TryGetValue(flightKey, out var current) && ReferenceEquals(current, flight))
+                        {
+                            _inFlightFolders.Remove(flightKey);
+                        }
+                        ctsToCancel = flight.Cts;
+                    }
+                }
+            }
+
+            if (ctsToCancel is not null)
+            {
+                try { ctsToCancel.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            if (shouldDisposeCts)
+            {
+                flight.Cts.Dispose();
+            }
+        }
+    }
+
+    private async Task ExecuteFolderFlightAsync(
+        string flightKey,
+        InFlightFolderResolution flight,
+        Func<CancellationToken, Task<string?>> resolveAsync,
+        Action<string> storeResultLocked)
+    {
+        bool shouldDisposeCts = false;
+        try
+        {
+            var resolved = await resolveAsync(flight.Cts.Token).ConfigureAwait(false);
+            lock (_folderCacheLock)
+            {
+                if (resolved is not null && _folderCacheGeneration == flight.Generation)
+                {
+                    storeResultLocked(resolved);
+                }
+                flight.Completed = true;
+                if (_inFlightFolders.TryGetValue(flightKey, out var current) && ReferenceEquals(current, flight))
+                {
+                    _inFlightFolders.Remove(flightKey);
+                }
+                shouldDisposeCts = flight.ActiveWaiters == 0;
+            }
+            flight.Completion.TrySetResult(resolved);
+        }
+        catch (OperationCanceledException oce)
+        {
+            lock (_folderCacheLock)
+            {
+                flight.Completed = true;
+                if (_inFlightFolders.TryGetValue(flightKey, out var current) && ReferenceEquals(current, flight))
+                {
+                    _inFlightFolders.Remove(flightKey);
+                }
+                shouldDisposeCts = flight.ActiveWaiters == 0;
+            }
+            flight.Completion.TrySetCanceled(oce.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            lock (_folderCacheLock)
+            {
+                flight.Completed = true;
+                if (_inFlightFolders.TryGetValue(flightKey, out var current) && ReferenceEquals(current, flight))
+                {
+                    _inFlightFolders.Remove(flightKey);
+                }
+                shouldDisposeCts = flight.ActiveWaiters == 0;
+            }
+            flight.Completion.TrySetException(ex);
+            _ = flight.Completion.Task.Exception;
+        }
+        finally
+        {
+            if (shouldDisposeCts)
+            {
+                flight.Cts.Dispose();
+            }
+        }
+    }
+
     private async Task<string> EnsureParentFolderAsync(string objectKey, CancellationToken ct)
     {
         var rootFolderId = await EnsureRootFolderAsync(ct).ConfigureAwait(false)
@@ -1421,94 +1577,75 @@ public sealed class GoogleDriveClient : IDisposable
             var part = segments[i];
             walked.Add(part);
             var relative = string.Join("/", walked);
+            var currentParentId = parentId;
 
-            lock (_folderCacheLock)
-            {
-                if (_folderCache.TryGetValue(relative, out var cached))
-                {
-                    parentId = cached;
-                    continue;
-                }
-            }
+            var foundId = await ResolveFolderSingleFlightAsync(
+                flightKey: relative,
+                tryGetCachedLocked: () => _folderCache.TryGetValue(relative, out var cached) ? cached : null,
+                resolveAsync: flightCt => FindOrCreateFolderSegmentAsync(part, currentParentId, flightCt),
+                storeResultLocked: id => _folderCache[relative] = id,
+                ct: ct).ConfigureAwait(false);
 
-            string foundId;
-            await _folderLock.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                lock (_folderCacheLock)
-                {
-                    if (_folderCache.TryGetValue(relative, out var cached))
-                    {
-                        parentId = cached;
-                        continue;
-                    }
-                }
-
-                var folderQuery = $"name = '{EscapeDriveQueryLiteral(part)}' and mimeType = 'application/vnd.google-apps.folder' and '{EscapeDriveQueryLiteral(parentId)}' in parents and trashed = false";
-                string? searchedId = null;
-                using (var searchResp = await SendWithAuthRetryAsync(
-                    token =>
-                    {
-                        var req = new HttpRequestMessage(
-                            HttpMethod.Get,
-                            $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(folderQuery)}&fields=files(id)&pageSize=1&spaces=drive");
-                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                        return req;
-                    },
-                    HttpCompletionOption.ResponseContentRead,
-                    ct).ConfigureAwait(false))
-                {
-                    searchResp.EnsureSuccessStatusCode();
-                    using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                    if (doc.RootElement.TryGetProperty("files", out var files)
-                        && files.ValueKind == JsonValueKind.Array
-                        && files.GetArrayLength() > 0)
-                    {
-                        searchedId = NonEmpty(files[0].GetProperty("id").GetString());
-                    }
-                }
-
-                if (searchedId is null)
-                {
-                    var createBody = JsonSerializer.Serialize(new
-                    {
-                        name = part,
-                        mimeType = "application/vnd.google-apps.folder",
-                        parents = new[] { parentId },
-                    });
-                    using var createResp = await SendWithAuthRetryAsync(
-                        token =>
-                        {
-                            var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
-                            {
-                                Content = new StringContent(createBody, Encoding.UTF8, "application/json"),
-                            };
-                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                            return req;
-                        },
-                        HttpCompletionOption.ResponseContentRead,
-                        ct).ConfigureAwait(false);
-
-                    createResp.EnsureSuccessStatusCode();
-                    using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                    searchedId = NonEmpty(doc.RootElement.GetProperty("id").GetString())
-                        ?? throw new InvalidOperationException($"Failed to create Google Drive folder '{part}'.");
-                }
-
-                foundId = searchedId;
-                lock (_folderCacheLock)
-                {
-                    _folderCache[relative] = foundId;
-                }
-            }
-            finally
-            {
-                _folderLock.Release();
-            }
-            parentId = foundId;
+            parentId = foundId ?? throw new InvalidOperationException($"Failed to resolve Google Drive folder '{part}'.");
         }
 
         return parentId;
+    }
+
+    private async Task<string?> FindOrCreateFolderSegmentAsync(string part, string parentId, CancellationToken ct)
+    {
+        var folderQuery = $"name = '{EscapeDriveQueryLiteral(part)}' and mimeType = 'application/vnd.google-apps.folder' and '{EscapeDriveQueryLiteral(parentId)}' in parents and trashed = false";
+        string? searchedId = null;
+        using (var searchResp = await SendWithAuthRetryAsync(
+            token =>
+            {
+                var req = new HttpRequestMessage(
+                    HttpMethod.Get,
+                    $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(folderQuery)}&fields=files(id)&pageSize=1&spaces=drive");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                return req;
+            },
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false))
+        {
+            searchResp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("files", out var files)
+                && files.ValueKind == JsonValueKind.Array
+                && files.GetArrayLength() > 0)
+            {
+                searchedId = NonEmpty(files[0].GetProperty("id").GetString());
+            }
+        }
+
+        if (searchedId is null)
+        {
+            var createBody = JsonSerializer.Serialize(new
+            {
+                name = part,
+                mimeType = "application/vnd.google-apps.folder",
+                parents = new[] { parentId },
+            });
+            using var createResp = await SendWithAuthRetryAsync(
+                token =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
+                    {
+                        Content = new StringContent(createBody, Encoding.UTF8, "application/json"),
+                    };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    return req;
+                },
+                HttpCompletionOption.ResponseContentRead,
+                ct).ConfigureAwait(false);
+
+            createResp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            searchedId = NonEmpty(doc.RootElement.GetProperty("id").GetString())
+                ?? throw new InvalidOperationException($"Failed to create Google Drive folder '{part}'.");
+        }
+
+        return searchedId;
     }
 
     private async Task<HttpResponseMessage> SendWithAuthRetryAsync(
@@ -1657,90 +1794,76 @@ public sealed class GoogleDriveClient : IDisposable
         return q;
     }
 
-    private async Task<string?> EnsureRootFolderAsync(CancellationToken ct)
+    private Task<string?> EnsureRootFolderAsync(CancellationToken ct) =>
+        ResolveFolderSingleFlightAsync(
+            flightKey: RootFolderFlightKey,
+            tryGetCachedLocked: () => NonEmpty(_credentials.Get(Service, AccRootFolderId)),
+            resolveAsync: FindOrCreateRootFolderAsync,
+            storeResultLocked: id => _credentials.Set(Service, AccRootFolderId, id),
+            ct: ct);
+
+    private async Task<string?> FindOrCreateRootFolderAsync(CancellationToken ct)
     {
-        var cachedRootId = NonEmpty(_credentials.Get(Service, AccRootFolderId));
-        if (cachedRootId is not null)
-            return cachedRootId;
-
-        await _folderLock.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var q = $"mimeType = 'application/vnd.google-apps.folder' and name = '{RootFolderName}' and trashed = false";
+        var searchUrl = $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(q)}&fields=files(id)&pageSize=1";
+        using (var resp = await SendWithAuthRetryAsync(
+            token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, searchUrl);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                return req;
+            },
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false))
         {
-            cachedRootId = NonEmpty(_credentials.Get(Service, AccRootFolderId));
-            if (cachedRootId is not null)
-                return cachedRootId;
+            if (!resp.IsSuccessStatusCode)
+                return null;
 
-            var q = $"mimeType = 'application/vnd.google-apps.folder' and name = '{RootFolderName}' and trashed = false";
-            var searchUrl = $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(q)}&fields=files(id)&pageSize=1";
-            using (var resp = await SendWithAuthRetryAsync(
-                token =>
-                {
-                    var req = new HttpRequestMessage(HttpMethod.Get, searchUrl);
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                    return req;
-                },
-                HttpCompletionOption.ResponseContentRead,
-                ct).ConfigureAwait(false))
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("files", out var files)
+                && files.ValueKind == JsonValueKind.Array
+                && files.GetArrayLength() > 0
+                && files[0].TryGetProperty("id", out var existingIdEl)
+                && existingIdEl.ValueKind == JsonValueKind.String)
             {
-                if (!resp.IsSuccessStatusCode)
-                    return null;
-
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                if (doc.RootElement.TryGetProperty("files", out var files)
-                    && files.ValueKind == JsonValueKind.Array
-                    && files.GetArrayLength() > 0
-                    && files[0].TryGetProperty("id", out var existingIdEl)
-                    && existingIdEl.ValueKind == JsonValueKind.String)
-                {
-                    var id = NonEmpty(existingIdEl.GetString());
-                    if (id is not null)
-                    {
-                        _credentials.Set(Service, AccRootFolderId, id);
-                        return id;
-                    }
-                }
+                var id = NonEmpty(existingIdEl.GetString());
+                if (id is not null)
+                    return id;
             }
-
-            var meta = JsonSerializer.Serialize(new
-            {
-                name = RootFolderName,
-                mimeType = "application/vnd.google-apps.folder",
-                appProperties = new { quillore_root = "1" },
-            });
-            using var createResp = await SendWithAuthRetryAsync(
-                token =>
-                {
-                    var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
-                    {
-                        Content = new StringContent(meta, Encoding.UTF8, "application/json"),
-                    };
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                    return req;
-                },
-                HttpCompletionOption.ResponseContentRead,
-                ct).ConfigureAwait(false);
-
-            if (createResp.IsSuccessStatusCode)
-            {
-                using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                if (doc.RootElement.TryGetProperty("id", out var createdIdEl)
-                    && createdIdEl.ValueKind == JsonValueKind.String)
-                {
-                    var id = NonEmpty(createdIdEl.GetString());
-                    if (id is not null)
-                    {
-                        _credentials.Set(Service, AccRootFolderId, id);
-                        return id;
-                    }
-                }
-            }
-
-            return null;
         }
-        finally
+
+        var meta = JsonSerializer.Serialize(new
         {
-            _folderLock.Release();
+            name = RootFolderName,
+            mimeType = "application/vnd.google-apps.folder",
+            appProperties = new { quillore_root = "1" },
+        });
+        using var createResp = await SendWithAuthRetryAsync(
+            token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, "https://www.googleapis.com/drive/v3/files?fields=id")
+                {
+                    Content = new StringContent(meta, Encoding.UTF8, "application/json"),
+                };
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                return req;
+            },
+            HttpCompletionOption.ResponseContentRead,
+            ct).ConfigureAwait(false);
+
+        if (createResp.IsSuccessStatusCode)
+        {
+            using var doc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("id", out var createdIdEl)
+                && createdIdEl.ValueKind == JsonValueKind.String)
+            {
+                var id = NonEmpty(createdIdEl.GetString());
+                if (id is not null)
+                    return id;
+            }
         }
+
+        return null;
     }
 
     private (string clientId, string? clientSecret, string tokenEndpoint, bool isCustom) ResolveOAuth()
