@@ -51,6 +51,26 @@ final class LibraryModel {
     private var activeSearchQuery = ""
     private var searchGeneration: UInt64 = 0
     private var readingProgressSequence: UInt64 = 0
+    private static let deferredSyncDebounceNanoseconds: UInt64 = 500_000_000
+    @ObservationIgnored private var _syncScheduler: DeferredSyncScheduler?
+
+    private var syncScheduler: DeferredSyncScheduler {
+        if let existing = _syncScheduler {
+            return existing
+        }
+        let scheduler = DeferredSyncScheduler(
+            debounceNanoseconds: Self.deferredSyncDebounceNanoseconds,
+            onSyncingChanged: { [weak self] syncing in
+                self?.isSyncing = syncing
+            },
+            performSync: { [weak self] in
+                guard let self else { return false }
+                return await self.executeSyncPass()
+            }
+        )
+        _syncScheduler = scheduler
+        return scheduler
+    }
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -121,16 +141,22 @@ final class LibraryModel {
     }
 
     func syncNow() async {
-        guard !isSyncing else { return }
+        await syncScheduler.runNow()
+    }
+
+    private func scheduleDeferredSync() {
+        guard let endpoint = postgresSyncURL, !endpoint.isEmpty else { return }
+        syncScheduler.schedule()
+    }
+
+    private func executeSyncPass() async -> Bool {
         guard let endpoint = postgresSyncURL, !endpoint.isEmpty else {
             syncStatusText = "PG sync not configured"
-            return
+            return false
         }
-        isSyncing = true
-        defer { isSyncing = false }
         guard let token = await backgroundStore.loadPostgresToken(forEndpoint: endpoint), !token.isEmpty else {
             syncStatusText = "Missing JWT token"
-            return
+            return false
         }
         lastError = nil
         syncStatusText = "Syncing…"
@@ -140,12 +166,18 @@ final class LibraryModel {
                 token: token,
                 transport: transport
             )
-            applySnapshot(result.snapshot)
-            await refreshActiveSearchIfNeeded()
+            if let snapshot = result.snapshot {
+                applySnapshot(snapshot)
+                await refreshActiveSearchIfNeeded()
+            } else {
+                lastSeq = result.lastSeq
+            }
             syncStatusText = "seq \(result.pushed.localSeq) · ↓\(result.pulled.pulled.total) ↑\(result.pushed.pushed)"
+            return true
         } catch {
             lastError = error.localizedDescription
             syncStatusText = "Sync failed"
+            return false
         }
     }
 
@@ -154,26 +186,26 @@ final class LibraryModel {
             attachmentKey: attachmentKey,
             transport: transport
         )
-        applySnapshot(result.snapshot)
+        applyItemPatch(result.item)
         return result.url
     }
 
     func saveNote(itemKey: String, noteKey: String?, markdown: String) async throws {
-        let snapshot = try await backgroundStore.saveNote(
+        let updatedItem = try await backgroundStore.saveNote(
             itemKey: itemKey,
             noteKey: noteKey,
             markdown: markdown
         )
-        applySnapshot(snapshot)
+        applyItemPatch(updatedItem)
         await refreshActiveSearchIfNeeded()
-        await syncNow()
+        scheduleDeferredSync()
     }
 
     func deleteNote(noteKey: String) async throws {
-        let snapshot = try await backgroundStore.deleteNote(noteKey: noteKey)
-        applySnapshot(snapshot)
+        let updatedItem = try await backgroundStore.deleteNote(noteKey: noteKey)
+        applyItemPatch(updatedItem)
         await refreshActiveSearchIfNeeded()
-        await syncNow()
+        scheduleDeferredSync()
     }
 
     func createHighlight(
@@ -195,8 +227,9 @@ final class LibraryModel {
             color: color
         )
         annotationsByAttachment[attachmentKey] = result.annotations
-        applySnapshot(result.snapshot)
-        await syncNow()
+        applyItemPatch(result.item)
+        await refreshActiveSearchIfNeeded()
+        scheduleDeferredSync()
         return result.annotation
     }
 
@@ -212,8 +245,9 @@ final class LibraryModel {
                 annotationsByAttachment[existingKey]?.removeAll { $0.key == key }
             }
         }
-        applySnapshot(result.snapshot)
-        await syncNow()
+        applyItemPatch(result.item)
+        await refreshActiveSearchIfNeeded()
+        scheduleDeferredSync()
     }
 
     func scheduleReadingPage(attachmentKey: String, page: Int) {
@@ -284,9 +318,14 @@ final class LibraryModel {
         applyConfig(cfg)
     }
 
+    func refreshCacheBytes() async {
+        localCacheBytes = await backgroundStore.refreshCacheBytes()
+    }
+
     func clearPDFCache() async throws {
         let snapshot = try await backgroundStore.clearPDFCache()
         applySnapshot(snapshot)
+        await refreshCacheBytes()
     }
 
     private func applyConfig(_ cfg: LibraryConfigSnapshot) {
@@ -294,14 +333,16 @@ final class LibraryModel {
         postgresSyncURL = cfg.postgresSyncURL
         pendingLegacyPostgresSyncURL = cfg.pendingLegacyPostgresSyncURL
         postgresTokenConfigured = cfg.postgresTokenConfigured
-        localCacheBytes = cfg.localCacheBytes
     }
 
     private func applySnapshot(_ snapshot: LibraryDataSnapshot) {
         collections = snapshot.collections
         items = snapshot.items
         lastSeq = snapshot.lastSeq
-        localCacheBytes = snapshot.localCacheBytes
+    }
+
+    private func applyItemPatch(_ item: AppLibraryItem?) {
+        AppLibraryItemPatcher.apply(item, to: &items)
     }
 
     private func refreshActiveSearchIfNeeded() async {
