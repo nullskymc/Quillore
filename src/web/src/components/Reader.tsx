@@ -38,7 +38,7 @@ import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
-import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import {
   ChevronIcon,
   ChevronLeftIcon,
@@ -195,9 +195,9 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
 
-  const attachmentMenu = getContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
-  const viewAndPaperMenu = getContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
-  const citeMenu = getContextMenuTriggerState(READER_CITE_MENU_ID)
+  const attachmentMenu = useContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
+  const viewAndPaperMenu = useContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
+  const citeMenu = useContextMenuTriggerState(READER_CITE_MENU_ID)
   const zoomPercentLabel = pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"
 
   function openViewAndPaperMenu(event: MouseEvent) {
