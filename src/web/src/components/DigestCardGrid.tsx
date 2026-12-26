@@ -6,7 +6,7 @@ import { bridgeAvailable, callBridge } from "../bridge"
 import { copyToClipboard, safeExternalUrl } from "./Annotations"
 import {
   buildCollectionMenuItems,
-  getContextMenuTriggerState,
+  useContextMenuTriggerState,
   handleContextMenuKeyDown,
   openContextMenu,
   openContextMenuForElement,
@@ -414,7 +414,7 @@ const PaperRow = memo(function PaperRow({
   const moreCol = isTrashed ? actionCol + 1 : starCol + 1
   const hasMetadata = showReadingProgress || Boolean(badge)
   const menuId = toContextMenuId("paper-menu", item.key)
-  const menuTrigger = getContextMenuTriggerState(menuId)
+  const menuTrigger = useContextMenuTriggerState(menuId)
 
   const rowRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -1183,7 +1183,7 @@ const MinimalCard = memo(function MinimalCard({
   const headingId = cardHeadingId(item.key)
   const cellTabIndex = isActiveCell ? 0 : -1
   const menuId = toContextMenuId("paper-card-menu", item.key)
-  const menuTrigger = getContextMenuTriggerState(menuId)
+  const menuTrigger = useContextMenuTriggerState(menuId)
 
   return (
     <article

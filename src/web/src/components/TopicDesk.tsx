@@ -58,7 +58,7 @@ import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
 import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
-import { getContextMenuTriggerState, openContextMenuAt } from "./ContextMenu"
+import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
 import { SlideOverDrawer } from "./SlideOverDrawer"
 import { usePresenceSnapshot } from "./useAnimatedPresence"
@@ -485,7 +485,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   const hasActiveDeskFilter = yearFilter !== null || currentGroupBy !== "none"
   const filterTooltip = `${t("sortButtonPrefix", sortLabel)} · ${yearLabel} · ${groupLabel}`
 
-  const filterMenu = getContextMenuTriggerState(DESK_FILTER_MENU_ID)
+  const filterMenu = useContextMenuTriggerState(DESK_FILTER_MENU_ID)
 
   function openFilterMenu(event: MouseEvent): void {
     const triggerElement = event.currentTarget as HTMLElement
