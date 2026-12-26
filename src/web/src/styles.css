@@ -3683,13 +3683,8 @@ button.tag {
 }
 @media (max-width: 720px) {
   .studio-topbar {
-    display: flex;
-    flex-wrap: wrap;
-    height: auto;
-    min-height: 44px;
     padding: 6px max(12px, var(--titlebar-inset-end)) 6px max(12px, var(--titlebar-inset-start));
     gap: 4px 6px;
-    justify-content: space-between;
   }
   .studio-top-left {
     flex: 1 1 100%;
@@ -4537,7 +4532,6 @@ html[data-titlebar-overlay="true"] {
   }
   .app.browse.focus {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr);
   }
   .pane-resizer {
     display: none;
@@ -4556,7 +4550,7 @@ html[data-titlebar-overlay="true"] {
     flex-wrap: wrap;
     overflow: visible;
     padding: 8px max(12px, var(--titlebar-inset-end)) 8px max(12px, var(--titlebar-inset-start));
-    gap: 8px;
+    gap: 6px;
   }
   .desk-header.traffic-pad {
     padding-left: max(12px, var(--titlebar-inset-start));
@@ -4572,12 +4566,14 @@ html[data-titlebar-overlay="true"] {
     flex: 1 1 100%;
     flex-wrap: wrap;
     min-width: 0;
-    gap: 6px;
+    gap: 4px;
   }
   .desk-search {
-    flex: 1 1 140px;
+    flex: 1 1 88px;
     min-width: 0;
     max-width: 100%;
+    height: 26px;
+    padding: 0 6px;
   }
   .desk-search-bar {
     flex-wrap: wrap;
@@ -4593,12 +4589,30 @@ html[data-titlebar-overlay="true"] {
     gap: 8px;
     padding: 8px 12px;
   }
-  .desk-trash-banner-actions {
+  .desk-trash-banner-actions,
+  .desk-insp-top-actions,
+  .studio-no-pdf-actions {
     flex-wrap: wrap;
   }
 
   .paper-row {
+    flex-wrap: wrap;
     align-items: flex-start;
+    gap: 4px 8px;
+  }
+  .paper-row-main {
+    flex: 1 1 calc(100% - var(--target-min) - 8px);
+    min-width: 0;
+  }
+  .paper-row-meta {
+    flex: 1 0 100%;
+    padding-left: calc(var(--target-min) + 8px);
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px 6px;
+  }
+  .paper-row-actions-cell {
+    margin-left: auto;
   }
   .paper-row-title-line,
   .paper-row-title-btn {
@@ -4611,6 +4625,37 @@ html[data-titlebar-overlay="true"] {
     margin-left: 4px;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+  .desk-body.has-batch-bar {
+    padding-bottom: 16px;
+  }
+  .batch-bar {
+    position: static;
+    transform: none;
+    flex: none;
+    width: 100%;
+    max-width: none;
+    justify-content: flex-start;
+    padding: 6px 8px;
+    border-radius: 0;
+    border-top: 0.5px solid var(--hairline);
+    background: var(--chrome);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+  .batch-bar[data-state="open"] {
+    animation-name: popoverIn;
+  }
+  .batch-bar[data-state="closing"] {
+    animation-name: popoverOut;
+  }
+  .batch-btn {
+    min-height: var(--target-min);
+    padding: 0 7px;
+  }
+  .batch-clear {
+    margin-left: auto;
   }
   .minimal-card-grid {
     grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
@@ -4627,9 +4672,6 @@ html[data-titlebar-overlay="true"] {
     min-height: var(--bar-h);
     flex-wrap: wrap;
     padding: 6px 12px;
-  }
-  .desk-insp-top-actions {
-    flex-wrap: wrap;
   }
 
   .notes-pill-scroll {
@@ -4651,12 +4693,7 @@ html[data-titlebar-overlay="true"] {
   }
 
   .studio-topbar {
-    height: auto;
-    min-height: 44px;
-    display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
     gap: 6px;
     padding: 6px max(12px, var(--titlebar-inset-end)) 6px max(12px, var(--titlebar-inset-start));
     overflow: visible;
@@ -4668,38 +4705,16 @@ html[data-titlebar-overlay="true"] {
     min-width: 0;
     max-width: 100%;
   }
-  .studio-top-right {
-    justify-content: flex-start;
-  }
-  .studio-body {
-    flex-direction: column;
-    overflow-y: auto;
-    overflow-x: hidden;
-  }
-  .studio-main-stage {
-    flex: 1 0 42vh;
-    min-height: 220px;
-    width: 100%;
-  }
   .studio-no-pdf {
     padding: 16px 12px;
-  }
-  .studio-no-pdf-actions {
-    flex-wrap: wrap;
   }
   .companion-resizer {
     display: none;
   }
-  .companion-pane {
-    position: static;
-    width: 100%;
-    min-width: 0;
+  .companion-pane.is-drawer {
+    width: min(420px, 100%);
     max-width: 100%;
-    flex: 1 0 48vh;
-    min-height: 260px;
-    border-left: 0;
-    border-top: 0.5px solid var(--hairline);
-    box-shadow: none;
+    height: 100%;
   }
   .companion-tabs {
     flex-wrap: wrap;

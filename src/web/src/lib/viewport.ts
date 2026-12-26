@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 
 export const NARROW_STACKED_BREAKPOINT = 640
 export const NARROW_VIEWPORT_MEDIA_QUERY = `(max-width: ${NARROW_STACKED_BREAKPOINT}px)`
@@ -22,7 +22,19 @@ function matchesNarrowViewport(): boolean {
   return window.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY).matches
 }
 
+function isInsidePreactRender(): boolean {
+  try {
+    useRef<null>(null)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function useNarrowViewport(): boolean {
+  if (!isInsidePreactRender()) {
+    return matchesNarrowViewport()
+  }
   const [narrow, setNarrow] = useState<boolean>(matchesNarrowViewport)
 
   useEffect(() => {
@@ -58,7 +70,7 @@ export function isDeskDrawerViewport(width: number): boolean {
 export function isCompanionDrawerViewport(width: number): boolean {
   return (
     Number.isFinite(width) &&
-    width > NARROW_STACKED_BREAKPOINT &&
+    width > 0 &&
     width <= COMPANION_DRAWER_BREAKPOINT
   )
 }

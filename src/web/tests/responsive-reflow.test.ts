@@ -70,6 +70,12 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const deskInspectorDrawer = extractBlock(narrowBlock, ".desk-inspector.is-drawer {")
   assert.match(deskInspectorDrawer, /width:\s*min\(420px,\s*100%\)/)
 
+  const paperRow = extractBlock(narrowBlock, ".paper-row {")
+  assert.match(paperRow, /flex-wrap:\s*wrap/)
+
+  const paperRowMeta = extractBlock(narrowBlock, ".paper-row-meta {")
+  assert.match(paperRowMeta, /flex:\s*1\s+0\s+100%/)
+
   const paperRowTitles = extractBlock(narrowBlock, ".paper-row-title-line,\n  .paper-row-title-btn {")
   assert.match(paperRowTitles, /white-space:\s*normal/)
   assert.match(paperRowTitles, /overflow-wrap:\s*anywhere/)
@@ -77,6 +83,10 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   const paperRowAuthor = extractBlock(narrowBlock, ".paper-row-author {")
   assert.match(paperRowAuthor, /white-space:\s*normal/)
   assert.match(paperRowAuthor, /overflow-wrap:\s*anywhere/)
+
+  const batchBar = extractBlock(narrowBlock, ".batch-bar {")
+  assert.match(batchBar, /position:\s*static/)
+  assert.match(batchBar, /width:\s*100%/)
 
   const notesPillScroll = extractBlock(narrowBlock, ".notes-pill-scroll {")
   assert.match(notesPillScroll, /flex-wrap:\s*wrap/)
@@ -89,18 +99,17 @@ test("styles.css defines narrow-viewport reflow breakpoint below 640px for brows
   assert.match(studioTopbar, /flex-wrap:\s*wrap/)
   assert.match(studioTopbar, /padding:\s*6px\s+max\(12px,\s*var\(--titlebar-inset-end\)\)\s+6px\s+max\(12px,\s*var\(--titlebar-inset-start\)\)/)
 
-  const studioBody = extractBlock(narrowBlock, ".studio-body {")
-  assert.match(studioBody, /flex-direction:\s*column/)
+  // Narrow viewport keeps studio-body horizontal and routes CompanionPane through SlideOverDrawer
+  assert.doesNotMatch(narrowBlock, /\.studio-body\s*\{[\s\S]*?flex-direction:\s*column/)
+  assert.doesNotMatch(narrowBlock, /\.companion-pane\s*\{[\s\S]*?position:\s*static/)
 
   const companionResizer = extractBlock(narrowBlock, ".companion-resizer {")
   assert.match(companionResizer, /display:\s*none/)
 
-  const companionPane = extractBlock(narrowBlock, ".companion-pane {")
-  assert.match(companionPane, /position:\s*static/)
-  assert.match(companionPane, /width:\s*100%/)
-  assert.match(companionPane, /min-width:\s*0/)
-  assert.match(companionPane, /max-width:\s*100%/)
-  assert.match(companionPane, /box-shadow:\s*none/)
+  const companionDrawer = extractBlock(narrowBlock, ".companion-pane.is-drawer {")
+  assert.match(companionDrawer, /width:\s*min\(420px,\s*100%\)/)
+  assert.match(companionDrawer, /max-width:\s*100%/)
+  assert.match(companionDrawer, /height:\s*100%/)
 })
 
 test("styles.css applies 1060px desk drawer media query down to the narrowest supported width", () => {
