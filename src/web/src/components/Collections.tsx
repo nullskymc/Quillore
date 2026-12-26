@@ -218,16 +218,6 @@ export function SyncStatusBlock({
     if (polite.length > 0) announcePolite(polite.join(" · "))
     if (assertive.length > 0) announceAssertive(assertive.join(" · "))
   }, [status.state, status.message, status.conflicts])
-  const dot =
-    status.state === "syncing"
-      ? "sync-dot syncing"
-      : status.conflicts > 0
-        ? "sync-dot conflict"
-        : status.state === "error" || phase === "error"
-          ? "sync-dot bad"
-          : status.state === "idle"
-            ? "sync-dot live"
-            : "sync-dot"
   const title =
     phase === "ready"
       ? vaultName.value || t("libraryDefaultName")
@@ -259,7 +249,20 @@ export function SyncStatusBlock({
             : syncedLabel(status.lastSyncedAt)
   return (
     <>
-      <span className={dot} aria-hidden="true" />
+      <span
+        className={
+          status.state === "syncing"
+            ? "sync-dot syncing"
+            : status.conflicts > 0
+              ? "sync-dot conflict"
+              : status.state === "error" || phase === "error"
+                ? "sync-dot bad"
+                : status.state === "idle"
+                  ? "sync-dot live"
+                  : "sync-dot"
+        }
+        aria-hidden="true"
+      />
       <span className="sync-copy">
         <span className="sync-title">{title}</span>
         <span className="sync-sub" title={librarySub}>{librarySub}</span>
