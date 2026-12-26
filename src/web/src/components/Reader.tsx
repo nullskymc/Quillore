@@ -692,6 +692,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             backdropClassName="companion-drawer-backdrop"
             panelClassName="companion-pane is-drawer"
             inlinePanelClassName="companion-pane"
+            panelStyle={
+              isCompanionDrawer && !isNarrowViewport
+                ? { "--companion-w": `${effectiveCompanionWidth}px` }
+                : undefined
+            }
             ariaLabel={t("companionToggle")}
           >
             <PaneErrorBoundary

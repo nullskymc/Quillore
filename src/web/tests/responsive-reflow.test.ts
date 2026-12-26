@@ -167,7 +167,10 @@ test("layout components suppress inline width overrides on narrow viewports", ()
 
   assert.match(readerTsx, /useNarrowViewport\(\)/)
   assert.match(readerTsx, /style=\{isNarrowViewport\s*\?\s*undefined\s*:\s*\{\s*"--companion-w":/)
-  assert.doesNotMatch(readerTsx, /<SlideOverDrawer[\s\S]*?panelStyle=/)
+  assert.match(
+    readerTsx,
+    /<SlideOverDrawer[\s\S]*?panelStyle=\{\s*isCompanionDrawer\s*&&\s*!isNarrowViewport\s*\?\s*\{\s*"--companion-w":\s*`\$\{effectiveCompanionWidth\}px`\s*\}\s*:\s*undefined\s*\}/,
+  )
   assert.match(readerTsx, /width=\{isNarrowViewport\s*\?\s*null\s*:\s*(?:currentCompanionWidth|effectiveCompanionWidth)\}/)
 
   assert.doesNotMatch(companionPaneTsx, /<aside\b/)
@@ -188,6 +191,17 @@ test("SlideOverDrawer unifies drawer focus management, DigestCardGrid uses isDes
   assert.match(inlineHost, /display:\s*contents/)
   const hiddenHost = extractBlock(stylesCss, ".drawer-backdrop[hidden],\n.drawer-inline-host[hidden] {")
   assert.match(hiddenHost, /display:\s*none/)
+
+  // Drawer entry animations use backwards fill-mode so no transform remains after entry,
+  // while exit animations keep both so closing drawers stay off-screen until unmounted.
+  const deskDrawer = extractBlock(stylesCss, ".desk-inspector.is-drawer {")
+  assert.match(deskDrawer, /animation:\s*drawerSlideIn\s+var\(--dur-moderate\)\s+var\(--ease-enter-snappy\)\s+backwards/)
+  const deskDrawerClosing = extractBlock(stylesCss, '.desk-inspector.is-drawer[data-state="closing"] {')
+  assert.match(deskDrawerClosing, /animation:\s*drawerSlideOut\s+var\(--dur-basic\)\s+var\(--ease-exit-snappy\)\s+both/)
+  const companionDrawer = extractBlock(stylesCss, ".companion-pane.is-drawer {")
+  assert.match(companionDrawer, /animation:\s*drawerSlideIn\s+var\(--dur-moderate\)\s+var\(--ease-enter-snappy\)\s+backwards/)
+  const companionDrawerClosing = extractBlock(stylesCss, '.companion-pane.is-drawer[data-state="closing"] {')
+  assert.match(companionDrawerClosing, /animation:\s*drawerSlideOut\s+var\(--dur-basic\)\s+var\(--ease-exit-snappy\)\s+both/)
 
   // App, TopicDesk, and Reader route drawers through SlideOverDrawer
   assert.match(appTsx, /<SlideOverDrawer[\s\S]*?panelClassName="sidebar-drawer-panel"/)
