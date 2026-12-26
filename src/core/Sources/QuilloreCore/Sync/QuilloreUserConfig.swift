@@ -317,6 +317,246 @@ public enum AutoExportBibRunner {
     }
 }
 
+/// Classifies bridge mutation methods by whether they can change exported BibTeX output.
+/// Non-BibTeX mutations (reading state, notes, attachments, tags, collection creates/renames)
+/// skip auto-export scheduling to avoid redundant full-library SQLite reads and disk writes.
+public enum AutoExportBibMutationPolicy: Sendable {
+    public static let nonBibTeXMethods: Set<String> = [
+        "items.updateState",
+        "notes.save",
+        "notes.delete",
+        "attachments.addLink",
+        "attachments.rename",
+        "attachments.setPrimary",
+        "attachments.delete",
+        "tags.rename",
+        "tags.delete",
+        "collections.create",
+        "collections.rename",
+    ]
+
+    public static let bibTeXMethods: Set<String> = [
+        "items.create",
+        "items.update",
+        "items.trash",
+        "items.restore",
+        "items.purge",
+        "items.organize",
+        "items.batchOrganize",
+        "items.ingest",
+        "items.refreshMetadata",
+        "collections.delete",
+    ]
+
+    public static func triggersAutoExport(forMethod method: String) -> Bool {
+        !nonBibTeXMethods.contains(method)
+    }
+}
+
+/// Coalesces BibTeX auto-export triggers per vault onto a single-flight background worker
+/// with a trailing debounce window.
+///
+/// Export I/O runs inside a detached utility task so actor isolation is never held across
+/// SQLite reads or atomic file writes, and `@MainActor` callers are never blocked.
+public actor AutoExportBibScheduler {
+    public static let shared = AutoExportBibScheduler()
+    public static let defaultDebounceDelay: Duration = .milliseconds(300)
+
+    public typealias ExportHandler = @Sendable (URL) async -> Void
+
+    private struct VaultState {
+        var vaultRoot: URL
+        var generation: UInt64 = 0
+        var pending: Bool = false
+        var running: Bool = false
+        var flushRequested: Bool = false
+        var debounceTask: Task<Void, Never>?
+        var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let debounceDelay: Duration
+    private let exportHandler: ExportHandler
+    private var states: [String: VaultState] = [:]
+    private var totalExportPassCount: Int = 0
+
+    /// Total number of export passes started by this scheduler instance.
+    public var exportPassCount: Int {
+        totalExportPassCount
+    }
+
+    public init(
+        debounceDelay: Duration = AutoExportBibScheduler.defaultDebounceDelay,
+        configDirectory: URL = QuilloreUserConfigStore.defaultDirectory(),
+        exportHandler: ExportHandler? = nil
+    ) {
+        self.debounceDelay = debounceDelay < .zero ? .zero : debounceDelay
+        if let exportHandler {
+            self.exportHandler = exportHandler
+        } else {
+            self.exportHandler = { vaultRoot in
+                await Task.detached(priority: .utility) {
+                    _ = AutoExportBibRunner.exportAll(vaultRoot: vaultRoot, configDirectory: configDirectory)
+                }.value
+            }
+        }
+    }
+
+    /// Schedules a debounced background BibTeX auto-export pass for `vaultRoot`.
+    /// Rapid triggers coalesce into a single trailing pass; triggers arriving while a pass is
+    /// actively running schedule one trailing pass after the active pass finishes.
+    public func schedule(vaultRoot: URL) {
+        let key = Self.vaultKey(for: vaultRoot)
+        var state = states[key] ?? VaultState(vaultRoot: vaultRoot)
+        state.vaultRoot = vaultRoot
+        state.pending = true
+        state.generation &+= 1
+
+        if state.running {
+            states[key] = state
+            return
+        }
+
+        startDebounce(key: key, state: &state)
+        states[key] = state
+    }
+
+    /// Cancels any pending (not yet started) debounced export pass for `vaultRoot`,
+    /// e.g. when switching vaults.
+    public func cancelPending(vaultRoot: URL) {
+        let key = Self.vaultKey(for: vaultRoot)
+        guard var state = states[key] else { return }
+
+        state.pending = false
+        state.flushRequested = false
+        state.generation &+= 1
+        state.debounceTask?.cancel()
+        state.debounceTask = nil
+
+        if !state.running {
+            let waiters = state.idleWaiters
+            state.idleWaiters.removeAll()
+            states.removeValue(forKey: key)
+            for waiter in waiters {
+                waiter.resume()
+            }
+        } else {
+            states[key] = state
+        }
+    }
+
+    /// Deterministically flushes pending or in-flight auto-export work, bypassing any remaining
+    /// debounce delay and awaiting completion of active and trailing passes.
+    public func flush(vaultRoot: URL? = nil) async {
+        if let vaultRoot {
+            await flushKey(Self.vaultKey(for: vaultRoot))
+            return
+        }
+        let keys = Array(states.keys)
+        for key in keys {
+            await flushKey(key)
+        }
+    }
+
+    private func flushKey(_ key: String) async {
+        guard var state = states[key], state.pending || state.running else {
+            return
+        }
+
+        if state.pending && !state.running {
+            state.debounceTask?.cancel()
+            state.debounceTask = nil
+            state.generation &+= 1
+            state.running = true
+            state.pending = false
+            state.flushRequested = true
+            states[key] = state
+            Task { [weak self] in
+                await self?.runLoop(key: key)
+            }
+        } else if state.running {
+            state.flushRequested = true
+            states[key] = state
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if var current = states[key], current.pending || current.running {
+                current.idleWaiters.append(continuation)
+                states[key] = current
+            } else {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func startDebounce(key: String, state: inout VaultState) {
+        state.debounceTask?.cancel()
+        state.debounceTask = nil
+        let generation = state.generation
+        let delay = debounceDelay
+        state.debounceTask = Task { [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self?.debounceFired(key: key, generation: generation)
+        }
+    }
+
+    private func debounceFired(key: String, generation: UInt64) async {
+        guard var state = states[key] else { return }
+        guard state.generation == generation, state.pending, !state.running else { return }
+
+        state.debounceTask = nil
+        state.running = true
+        state.pending = false
+        state.flushRequested = false
+        states[key] = state
+
+        await runLoop(key: key)
+    }
+
+    private func runLoop(key: String) async {
+        while true {
+            guard let vaultRoot = states[key]?.vaultRoot else { return }
+            totalExportPassCount += 1
+            await exportHandler(vaultRoot)
+
+            guard var state = states[key] else { return }
+            if state.pending {
+                if state.flushRequested || debounceDelay == .zero {
+                    state.pending = false
+                    state.flushRequested = false
+                    states[key] = state
+                    continue
+                }
+
+                state.running = false
+                startDebounce(key: key, state: &state)
+                states[key] = state
+                return
+            }
+
+            state.running = false
+            state.flushRequested = false
+            let waiters = state.idleWaiters
+            state.idleWaiters.removeAll()
+            states.removeValue(forKey: key)
+            for waiter in waiters {
+                waiter.resume()
+            }
+            return
+        }
+    }
+
+    private static func vaultKey(for vaultRoot: URL) -> String {
+        vaultRoot.standardizedFileURL.path
+    }
+}
+
 public struct VaultSnapshot: Codable, Equatable, Sendable {
     public var path: String?
     public var exists: Bool

@@ -137,9 +137,7 @@ final class BackgroundSync {
         case .synced(let at, let notice, let didWrite):
             if didWrite {
                 DarwinVaultChangeNotifier().vaultDidChange()
-                Task.detached(priority: .utility) {
-                    _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
-                }
+                await AutoExportBibScheduler.shared.schedule(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
             }
             next = SyncStatusSnapshot(state: "idle", lastSyncedAt: at, message: notice, conflicts: counts.conflicts, pending: counts.pending)
         case .offline:
@@ -147,9 +145,7 @@ final class BackgroundSync {
         case .failed(let message, let didWrite):
             if didWrite {
                 DarwinVaultChangeNotifier().vaultDidChange()
-                Task.detached(priority: .utility) {
-                    _ = AutoExportBibRunner.exportAll(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
-                }
+                await AutoExportBibScheduler.shared.schedule(vaultRoot: URL(fileURLWithPath: vault, isDirectory: true))
             }
             next = SyncStatusSnapshot(state: "error", lastSyncedAt: status.lastSyncedAt, message: message, conflicts: counts.conflicts, pending: counts.pending)
         }
