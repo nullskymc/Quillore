@@ -303,6 +303,194 @@ final class SyncGoogleDriveBlobStoreTests: XCTestCase {
         }
     }
 
+    func testConcurrentUploadsCoalesceSharedColdPrefixAndItemFolder() async throws {
+        let transport = ConcurrentDriveFolderTransport(sharedStatTarget: 4)
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+        let file = try write("pdf!")
+        let sha = try ContentHash.sha256Hex(file: file)
+
+        try await withThrowingTaskGroup(of: BlobDescriptor.self) { group in
+            for i in 1...4 {
+                group.addTask {
+                    try await store.put(
+                        localURL: file,
+                        objectKey: "library/SHARED_ITEM/file\(i).pdf",
+                        contentType: "application/pdf",
+                        sha256: sha,
+                        onProgress: nil
+                    )
+                }
+            }
+            var count = 0
+            for try await descriptor in group {
+                XCTAssertNotNil(descriptor.providerId)
+                count += 1
+            }
+            XCTAssertEqual(count, 4)
+        }
+
+        XCTAssertEqual(transport.folderSearchCount(named: "library"), 1)
+        XCTAssertEqual(transport.folderCreateCount(named: "library"), 1)
+        XCTAssertEqual(transport.folderSearchCount(named: "SHARED_ITEM"), 1)
+        XCTAssertEqual(transport.folderCreateCount(named: "SHARED_ITEM"), 1)
+        XCTAssertEqual(transport.recordedParents(), ["fld-SHARED_ITEM", "fld-SHARED_ITEM", "fld-SHARED_ITEM", "fld-SHARED_ITEM"])
+    }
+
+    func testConcurrentUploadsToDistinctFoldersCoalesceSharedPrefixAndRunLeafFoldersConcurrently() async throws {
+        let transport = ConcurrentDriveFolderTransport(leafConcurrencyTarget: 4)
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+        let file = try write("pdf!")
+        let sha = try ContentHash.sha256Hex(file: file)
+
+        try await withThrowingTaskGroup(of: BlobDescriptor.self) { group in
+            for i in 1...4 {
+                group.addTask {
+                    try await store.put(
+                        localURL: file,
+                        objectKey: "library/ITEM\(i)/paper.pdf",
+                        contentType: "application/pdf",
+                        sha256: sha,
+                        onProgress: nil
+                    )
+                }
+            }
+            var count = 0
+            for try await descriptor in group {
+                XCTAssertNotNil(descriptor.providerId)
+                count += 1
+            }
+            XCTAssertEqual(count, 4)
+        }
+
+        XCTAssertEqual(transport.folderSearchCount(named: "library"), 1)
+        XCTAssertEqual(transport.folderCreateCount(named: "library"), 1)
+        XCTAssertEqual(transport.maxLeafInFlight(), 4)
+    }
+
+    func testUpdateExistingRemoteFileSkipsParentFolderResolution() async throws {
+        let file = try write("updated!")
+        let sha = try ContentHash.sha256Hex(file: file)
+        let md5 = Insecure.MD5.hash(data: Data("updated!".utf8)).map { String(format: "%02x", $0) }.joined()
+        let existingJSON = #"{"files":[{"id":"existing-file-42","name":"paper.pdf","size":"8","md5Checksum":"old","appProperties":{"quillore_sha256":"old"}}]}"#
+        let uploadedJSON = #"{"id":"existing-file-42","name":"paper.pdf","size":"8","md5Checksum":"\#(md5)","appProperties":{"quillore_sha256":"\#(sha)"}}"#
+
+        let transport = ScriptedHTTPTransport([
+            .init(status: 200, text: existingJSON),
+            .init(status: 200, headers: ["Location": "https://drive.test/upload-session-update"], text: ""),
+            .init(status: 200, text: uploadedJSON),
+        ])
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+
+        let updated = try await store.put(
+            localURL: file,
+            objectKey: "library/EXISTING_ITEM/paper.pdf",
+            contentType: "application/pdf",
+            sha256: sha,
+            onProgress: nil
+        )
+        XCTAssertEqual(updated.providerId, "existing-file-42")
+
+        let requests = transport.recorded()
+        XCTAssertEqual(requests.count, 3)
+        let folderRequests = requests.filter { req in
+            let q = URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+            return q.contains("application/vnd.google-apps.folder")
+                || (req.method == "POST" && !req.url.absoluteString.contains("uploadType"))
+        }
+        XCTAssertTrue(folderRequests.isEmpty)
+        XCTAssertEqual(requests[1].method, "PATCH")
+        XCTAssertTrue(requests[1].url.absoluteString.contains("/drive/v3/files/existing-file-42"))
+        let startBody = String(decoding: requests[1].body ?? Data(), as: UTF8.self)
+        XCTAssertFalse(startBody.contains("\"parents\""))
+    }
+
+    func testInFlightFolderFailureAndCancellationAllowCleanRetryAndProtectActiveWaiters() async throws {
+        let transport = FailureAndCancellationDriveTransport()
+        let store = try GoogleDriveBlobStore(
+            configuration: GoogleDriveConfiguration(
+                accessToken: "test-token",
+                rootFolderId: "root-folder",
+                apiBaseURL: URL(string: "https://drive.test")!,
+                uploadBaseURL: URL(string: "https://drive.test/upload")!
+            ),
+            transport: transport
+        )
+        let file = try write("pdf!")
+        let sha = try ContentHash.sha256Hex(file: file)
+
+        // 1. Failure removes in-flight entry so subsequent caller retries cleanly.
+        do {
+            _ = try await store.put(localURL: file, objectKey: "library/FAIL_ONCE/paper.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+            XCTFail("Expected initial folder lookup failure")
+        } catch {
+            // Expected HTTP 400 failure.
+        }
+        let recovered = try await store.put(localURL: file, objectKey: "library/FAIL_ONCE/paper.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+        XCTAssertNotNil(recovered.providerId)
+        XCTAssertEqual(transport.folderSearchCount(named: "FAIL_ONCE"), 2)
+
+        // 2. Canceling one waiter does not cancel shared in-flight request while another waiter is active.
+        let waiter1 = Task {
+            try await store.put(localURL: file, objectKey: "library/CANCEL_SHARED/a.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+        }
+        let waiter2 = Task {
+            try await store.put(localURL: file, objectKey: "library/CANCEL_SHARED/b.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+        }
+        await transport.waitForSharedSearchEntered()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            XCTFail("Expected waiter1 cancellation")
+        } catch is CancellationError {
+            // Expected.
+        }
+        await transport.releaseSharedSearch()
+        let waiter2Result = try await waiter2.value
+        XCTAssertNotNil(waiter2Result.providerId)
+        XCTAssertEqual(transport.folderSearchCount(named: "CANCEL_SHARED"), 1)
+
+        // 3. Canceling the sole waiter cleans up the in-flight entry so a later caller can retry cleanly.
+        let soleTask = Task {
+            try await store.put(localURL: file, objectKey: "library/CANCEL_SOLE/a.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+        }
+        await transport.waitForSoleSearchEntered()
+        soleTask.cancel()
+        do {
+            _ = try await soleTask.value
+            XCTFail("Expected soleTask cancellation")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let afterSoleCancel = try await store.put(localURL: file, objectKey: "library/CANCEL_SOLE/b.pdf", contentType: "application/pdf", sha256: sha, onProgress: nil)
+        XCTAssertNotNil(afterSoleCancel.providerId)
+        XCTAssertEqual(transport.folderSearchCount(named: "CANCEL_SOLE"), 2)
+    }
+
     private func write(_ text: String) throws -> URL {
         let root = try SyncTestDirectory.make()
         roots.append(root)
@@ -383,5 +571,273 @@ private final class DriveUploadFixture: HTTPTransport, @unchecked Sendable {
         defer { lock.unlock() }
         creates += 1
         return creates
+    }
+}
+
+private actor AsyncGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { continuation in
+            if opened {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    func open() {
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
+private actor AsyncBarrier {
+    private let target: Int
+    private var count = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(target: Int) {
+        self.target = target
+    }
+
+    func arriveAndWait() async {
+        count += 1
+        if count >= target {
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+            return
+        }
+        await withCheckedContinuation { continuation in
+            if count >= target {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+}
+
+private func extractDriveFolderName(from query: String) -> String? {
+    let marker = "name = '"
+    guard let startRange = query.range(of: marker) else { return nil }
+    let rest = query[startRange.upperBound...]
+    guard let endIdx = rest.firstIndex(of: "'") else { return nil }
+    return String(rest[..<endIdx])
+}
+
+private func makeUploadedFileResponse(body: Data) -> HTTPResponse {
+    let sha = ContentHash.sha256Hex(data: body)
+    let md5 = Insecure.MD5.hash(data: body).map { String(format: "%02x", $0) }.joined()
+    let json = #"{"id":"file-\#(UUID().uuidString.prefix(8))","name":"paper.pdf","size":"\#(body.count)","md5Checksum":"\#(md5)","appProperties":{"quillore_sha256":"\#(sha)"}}"#
+    return HTTPResponse(statusCode: 200, body: Data(json.utf8))
+}
+
+private final class ConcurrentDriveFolderTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let sharedStatBarrier: AsyncBarrier?
+    private let leafBarrier: AsyncBarrier?
+    private var searchCounts: [String: Int] = [:]
+    private var createCounts: [String: Int] = [:]
+    private var parents: [String] = []
+    private var currentLeafInFlight = 0
+    private var peakLeafInFlight = 0
+
+    init(sharedStatTarget: Int? = nil, leafConcurrencyTarget: Int? = nil) {
+        self.sharedStatBarrier = sharedStatTarget.map(AsyncBarrier.init(target:))
+        self.leafBarrier = leafConcurrencyTarget.map(AsyncBarrier.init(target:))
+    }
+
+    func folderSearchCount(named name: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return searchCounts[name, default: 0]
+    }
+
+    func folderCreateCount(named name: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return createCounts[name, default: 0]
+    }
+
+    func recordedParents() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return parents
+    }
+
+    func maxLeafInFlight() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakLeafInFlight
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let url = request.url.absoluteString
+        if url.contains("uploadType=resumable") {
+            if let data = request.body,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let parentList = obj["parents"] as? [String],
+               let firstParent = parentList.first {
+                recordParent(firstParent)
+            }
+            return HTTPResponse(statusCode: 200, headers: ["Location": "https://drive.test/upload-session/\(UUID().uuidString)"], body: Data())
+        }
+        if url.contains("/upload-session/") {
+            return makeUploadedFileResponse(body: request.body ?? Data())
+        }
+        if request.method == "POST" {
+            let name = extractCreatedFolderName(request.body) ?? "unknown"
+            recordCreate(name)
+            try await Task.sleep(nanoseconds: 15_000_000)
+            return HTTPResponse(statusCode: 200, body: Data("{\"id\":\"fld-\(name)\",\"name\":\"\(name)\"}".utf8))
+        }
+
+        let q = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        if q.contains("application/vnd.google-apps.folder") {
+            let name = extractDriveFolderName(from: q) ?? "unknown"
+            recordSearch(name)
+            if name == "library" || name == "SHARED_ITEM" {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            } else if name.hasPrefix("ITEM"), let leafBarrier {
+                enterLeaf()
+                defer { exitLeaf() }
+                await leafBarrier.arriveAndWait()
+            }
+            return HTTPResponse(statusCode: 200, body: Data(#"{"files":[]}"#.utf8))
+        }
+
+        if let sharedStatBarrier {
+            await sharedStatBarrier.arriveAndWait()
+        }
+        return HTTPResponse(statusCode: 200, body: Data(#"{"files":[]}"#.utf8))
+    }
+
+    private func extractCreatedFolderName(_ body: Data?) -> String? {
+        guard let body,
+              let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let name = obj["name"] as? String else {
+            return nil
+        }
+        return name
+    }
+
+    private func recordSearch(_ name: String) {
+        lock.lock()
+        searchCounts[name, default: 0] += 1
+        lock.unlock()
+    }
+
+    private func recordCreate(_ name: String) {
+        lock.lock()
+        createCounts[name, default: 0] += 1
+        lock.unlock()
+    }
+
+    private func recordParent(_ parent: String) {
+        lock.lock()
+        parents.append(parent)
+        lock.unlock()
+    }
+
+    private func enterLeaf() {
+        lock.lock()
+        currentLeafInFlight += 1
+        if currentLeafInFlight > peakLeafInFlight {
+            peakLeafInFlight = currentLeafInFlight
+        }
+        lock.unlock()
+    }
+
+    private func exitLeaf() {
+        lock.lock()
+        currentLeafInFlight -= 1
+        lock.unlock()
+    }
+}
+
+private final class FailureAndCancellationDriveTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var searchCounts: [String: Int] = [:]
+    private let sharedStatBarrier = AsyncBarrier(target: 2)
+    private let sharedSearchEnteredGate = AsyncGate()
+    private let releaseSharedSearchGate = AsyncGate()
+    private let soleSearchEnteredGate = AsyncGate()
+
+    func folderSearchCount(named name: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return searchCounts[name, default: 0]
+    }
+
+    func waitForSharedSearchEntered() async {
+        await sharedSearchEnteredGate.wait()
+    }
+
+    func releaseSharedSearch() async {
+        await releaseSharedSearchGate.open()
+    }
+
+    func waitForSoleSearchEntered() async {
+        await soleSearchEnteredGate.wait()
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let url = request.url.absoluteString
+        if url.contains("uploadType=resumable") {
+            return HTTPResponse(statusCode: 200, headers: ["Location": "https://drive.test/upload-session/\(UUID().uuidString)"], body: Data())
+        }
+        if url.contains("/upload-session/") {
+            return makeUploadedFileResponse(body: request.body ?? Data())
+        }
+
+        let q = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        if q.contains("application/vnd.google-apps.folder") {
+            let name = extractDriveFolderName(from: q) ?? "unknown"
+            let attempt = incrementSearch(name)
+            if name == "library" {
+                return HTTPResponse(statusCode: 200, body: Data(#"{"files":[{"id":"fld-library","name":"library"}]}"#.utf8))
+            }
+            if name == "FAIL_ONCE" {
+                if attempt == 1 {
+                    return HTTPResponse(statusCode: 400, body: Data(#"{"error":"transient_test_failure"}"#.utf8))
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"files":[{"id":"fld-fail-recovered","name":"FAIL_ONCE"}]}"#.utf8))
+            }
+            if name == "CANCEL_SHARED" {
+                await sharedSearchEnteredGate.open()
+                await releaseSharedSearchGate.wait()
+                return HTTPResponse(statusCode: 200, body: Data(#"{"files":[{"id":"fld-cancel-shared","name":"CANCEL_SHARED"}]}"#.utf8))
+            }
+            if name == "CANCEL_SOLE" {
+                if attempt == 1 {
+                    await soleSearchEnteredGate.open()
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"files":[{"id":"fld-cancel-sole-recovered","name":"CANCEL_SOLE"}]}"#.utf8))
+            }
+        } else if q.contains("CANCEL_SHARED") {
+            await sharedStatBarrier.arriveAndWait()
+        }
+
+        return HTTPResponse(statusCode: 200, body: Data(#"{"files":[]}"#.utf8))
+    }
+
+    private func incrementSearch(_ name: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let next = searchCounts[name, default: 0] + 1
+        searchCounts[name] = next
+        return next
     }
 }
