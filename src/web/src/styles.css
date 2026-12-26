@@ -389,6 +389,33 @@ button.disclosure:hover { color: var(--text); }
   flex-wrap: wrap;
   gap: 4px;
 }
+@keyframes popoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes popoverOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+.anchored-popover[data-state="open"] {
+  animation: popoverIn var(--dur-fast) var(--ease-enter-snappy) both;
+}
+.anchored-popover[data-state="closing"] {
+  pointer-events: none;
+  animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
 .tag-popover {
   position: fixed;
   z-index: var(--z-popover);
@@ -2452,6 +2479,14 @@ button.tag {
     transform: translateX(0);
   }
 }
+@keyframes sidebarDrawerSlideOut {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
 @keyframes drawerBackdropIn {
   from {
     opacity: 0;
@@ -2479,6 +2514,9 @@ button.tag {
   pointer-events: none;
   animation: drawerBackdropOut var(--dur-basic) var(--ease-exit-snappy) both;
 }
+.drawer-backdrop[data-state="closing"] > * {
+  pointer-events: none;
+}
 .drawer-inline-host {
   display: contents;
 }
@@ -2498,7 +2536,11 @@ button.tag {
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-drawer);
-  animation: sidebarDrawerSlideIn var(--dur-moderate) var(--ease-enter-snappy);
+  animation: sidebarDrawerSlideIn var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+.sidebar-drawer-panel[data-state="closing"] {
+  pointer-events: none;
+  animation: sidebarDrawerSlideOut var(--dur-basic) var(--ease-exit-snappy) both;
 }
 .sidebar-drawer-panel .sidebar {
   flex: 1;
@@ -4074,26 +4116,6 @@ a.wiki-link:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@keyframes popoverIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-@keyframes popoverOut {
-  from {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translateY(4px) scale(0.98);
-  }
-}
 .ingest-drawer {
   width: min(340px, calc(100vw - 24px));
   max-height: 280px;
@@ -4740,6 +4762,10 @@ html[data-titlebar-overlay="true"] {
     border-left: 1px solid CanvasText;
   }
 
+  .sidebar-drawer-panel {
+    border-right: 1px solid CanvasText;
+  }
+
   .studio-topbar,
   .desk-header,
   .desk-insp-topbar,
@@ -4797,6 +4823,8 @@ html[data-titlebar-overlay="true"] {
   .desk-inspector.is-drawer[data-state],
   .companion-pane.is-drawer,
   .companion-pane.is-drawer[data-state],
+  .sidebar-drawer-panel,
+  .sidebar-drawer-panel[data-state],
   .drawer-backdrop,
   .drawer-backdrop[data-state] {
     transition: none;
@@ -4832,6 +4860,7 @@ html[data-titlebar-overlay="true"] {
   .palette-sheet,
   .palette-sheet[data-state],
   .batch-bar[data-state],
+  .anchored-popover[data-state],
   .ingest-drawer[data-state],
   .tag-popover[data-state],
   .sync-dot.syncing,

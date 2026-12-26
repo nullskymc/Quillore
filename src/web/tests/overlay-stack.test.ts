@@ -650,7 +650,7 @@ test("AnchoredPopover inside SlideOverDrawer supports inner Escape, Escape dismi
     const themeRoot = getThemeRoot()
     const appEl = themeRoot.children.find((el) => el.className === "app")!
     const drawerBackdrop = themeRoot.children.find((el) => el.className.includes("drawer-backdrop"))!
-    const popoverEl = themeRoot.children.find((el) => el.className === "edit-pop")!
+    const popoverEl = themeRoot.children.find((el) => el.className.split(/\s+/).includes("edit-pop"))!
     const triggerEl = popoverTriggerRef.current as unknown as FakeElement
     const nextDrawerBtn = nextDrawerBtnRef.current as unknown as FakeElement
     const inputEl = popoverInputRef.current as unknown as FakeElement
@@ -945,7 +945,7 @@ test("EditToast stays non-inert and interactive above open ModalDialog and modal
     const appEl = themeRoot.children.find((el) => el.className === "app")!
     const toastLayer = themeRoot.children.find((el) => el.hasAttribute("data-toast-layer"))!
     const toastEl = toastLayer.querySelector(".edit-toast")!
-    const modalPopover = themeRoot.children.find((el) => el.className === "modal-popover")!
+    const modalPopover = themeRoot.children.find((el) => el.className.split(/\s+/).includes("modal-popover"))!
 
     assert.equal(appEl.inert, true)
     assert.equal(toastLayer.inert, false)
