@@ -50,6 +50,7 @@ const {
   dropItemOnCollection,
   editToast,
   lastEditError,
+  purgeItems,
   renameAttachmentItem,
   renameCollection,
   renameTagGlobal,
@@ -563,5 +564,144 @@ test("createAnnotation inserts temp highlight immediately, preserves it across l
   } finally {
     await loadAnnotations("")
     mock.cleanup()
+  }
+})
+
+test("bulk item helpers deduplicate keys, filter empty/already-trashed entries, forward unknown trash keys, and handle offline and fallback purge paths", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+    itemsSignal.value = [
+      makeItem({ key: "ITEM0001", tags: ["ml"], collectionKeys: ["COL00001"], trashedAt: null }),
+      makeItem({ key: "ITEM0002", tags: ["ml"], collectionKeys: ["COL00002"], trashedAt: 1700000000000 }),
+      makeItem({ key: "ITEM0003", tags: ["systems"], collectionKeys: ["COL00003"], trashedAt: null }),
+    ]
+
+    // Empty / already-trashed inputs return early without confirm dialogs, toasts, or bridge requests
+    await trashItems(["", "ITEM0002", ""])
+    await restoreItems(["", ""])
+    await purgeItems(["", ""])
+    await batchOrganizeItems(["", ""], { addTags: ["noop"] }, "Should not show")
+    assert.equal(confirmDialogState.value, null)
+    assert.equal(editToast.value, null)
+    assert.equal(mock.pending.length, 0)
+
+    // trashItems: deduplicates, skips already-trashed ITEM0002, preserves unknown key ITEM9999 and order
+    const trashPromise = trashItems(["", "ITEM0001", "ITEM0002", "ITEM0001", "ITEM9999", "ITEM9999"])
+    assert.ok(itemsSignal.value.find((i) => i.key === "ITEM0001")?.trashedAt)
+    assert.equal(itemsSignal.value.find((i) => i.key === "ITEM0002")?.trashedAt, 1700000000000)
+    assert.equal(itemsSignal.value.find((i) => i.key === "ITEM0003")?.trashedAt, null)
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "items.trash")
+    assert.deepEqual(mock.pending[0]!.params, { itemKeys: ["ITEM0001", "ITEM9999"] })
+    mock.transport.respond(mock.pending[0]!.id, {})
+    await trashPromise
+
+    // restoreItems: deduplicates and filters empty strings while preserving order
+    const restorePromise = restoreItems(["", "ITEM0002", "ITEM0001", "ITEM0002"])
+    assert.equal(itemsSignal.value.find((i) => i.key === "ITEM0001")?.trashedAt, null)
+    assert.equal(itemsSignal.value.find((i) => i.key === "ITEM0002")?.trashedAt, null)
+    assert.equal(mock.pending.length, 2)
+    assert.equal(mock.pending[1]!.method, "items.restore")
+    assert.deepEqual(mock.pending[1]!.params, { itemKeys: ["ITEM0002", "ITEM0001"] })
+    mock.transport.respond(mock.pending[1]!.id, {})
+    await restorePromise
+
+    // batchOrganizeItems: deduplicates and filters empty strings while preserving order
+    const organizePromise = batchOrganizeItems(
+      ["", "ITEM0003", "ITEM0001", "ITEM0003"],
+      { addTags: ["batch"], addCollections: ["COL00003"] },
+      "Organized",
+    )
+    assert.ok(itemsSignal.value.find((i) => i.key === "ITEM0001")?.tags.includes("batch"))
+    assert.ok(!itemsSignal.value.find((i) => i.key === "ITEM0002")?.tags.includes("batch"))
+    assert.ok(itemsSignal.value.find((i) => i.key === "ITEM0003")?.tags.includes("batch"))
+    assert.equal(mock.pending.length, 3)
+    assert.equal(mock.pending[2]!.method, "items.batchOrganize")
+    assert.deepEqual(mock.pending[2]!.params, {
+      itemKeys: ["ITEM0003", "ITEM0001"],
+      addCollections: ["COL00003"],
+      removeCollections: [],
+      addTags: ["batch"],
+      removeTags: [],
+    })
+    mock.transport.respond(mock.pending[2]!.id, {})
+    await organizePromise
+
+    // purgeItems (online delta-fallback path): waits for confirm, deduplicates payload, removes items when no delta returned
+    const purgeOnlinePromise = purgeItems(["", "ITEM0002", "ITEM0002"])
+    assert.ok(confirmDialogState.value, "Expected confirm dialog before purging")
+    assert.equal(mock.pending.length, 3)
+    resolveConfirm(true)
+    await new Promise((r) => setTimeout(r, 5))
+    assert.equal(mock.pending.length, 4)
+    assert.equal(mock.pending[3]!.method, "items.purge")
+    assert.deepEqual(mock.pending[3]!.params, { itemKeys: ["ITEM0002"] })
+    mock.transport.respond(mock.pending[3]!.id, {})
+    await purgeOnlinePromise
+    assert.deepEqual(
+      itemsSignal.value.map((i) => i.key),
+      ["ITEM0001", "ITEM0003"],
+    )
+
+    // purgeItems (offline path): removes matching keys in place without bridge
+    setBridgeTransport(null)
+    await purgeItems(["", "ITEM0001", "ITEM0001"], true)
+    assert.deepEqual(
+      itemsSignal.value.map((i) => i.key),
+      ["ITEM0003"],
+    )
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("bulk item helpers scale linearly across 10,000 items without O(N*K) main-thread stalls", async () => {
+  const count = 10_000
+  const items: LibraryItem[] = Array.from({ length: count }, (_, idx) =>
+    makeItem({
+      key: `BULK${String(idx).padStart(5, "0")}`,
+      tags: ["ml"],
+      collectionKeys: ["COL00001"],
+      trashedAt: null,
+    }),
+  )
+  const targetKeys = items.map((item) => item.key)
+
+  setBridgeTransport(null)
+  try {
+    resetLibraryState()
+    itemsSignal.value = items
+
+    const trashStart = performance.now()
+    await trashItems(targetKeys)
+    const trashMs = performance.now() - trashStart
+    assert.equal(itemsSignal.value.filter((item) => item.trashedAt != null).length, count)
+    assert.ok(trashMs < 250, `Expected trashItems(10k) to run in linear time (<250ms), took ${trashMs.toFixed(1)}ms`)
+
+    const restoreStart = performance.now()
+    await restoreItems(targetKeys)
+    const restoreMs = performance.now() - restoreStart
+    assert.equal(itemsSignal.value.filter((item) => item.trashedAt == null).length, count)
+    assert.ok(restoreMs < 250, `Expected restoreItems(10k) to run in linear time (<250ms), took ${restoreMs.toFixed(1)}ms`)
+
+    const organizeStart = performance.now()
+    await batchOrganizeItems(targetKeys, { addTags: ["scaled"] })
+    const organizeMs = performance.now() - organizeStart
+    assert.equal(itemsSignal.value.filter((item) => item.tags.includes("scaled")).length, count)
+    assert.ok(
+      organizeMs < 250,
+      `Expected batchOrganizeItems(10k) to run in linear time (<250ms), took ${organizeMs.toFixed(1)}ms`,
+    )
+
+    const halfKeys = targetKeys.slice(0, count / 2)
+    const purgeStart = performance.now()
+    await purgeItems(halfKeys, true)
+    const purgeMs = performance.now() - purgeStart
+    assert.equal(itemsSignal.value.length, count / 2)
+    assert.ok(purgeMs < 250, `Expected purgeItems(5k/10k) to run in linear time (<250ms), took ${purgeMs.toFixed(1)}ms`)
+  } finally {
+    dismissEditToast()
+    setBridgeTransport(null)
   }
 })
