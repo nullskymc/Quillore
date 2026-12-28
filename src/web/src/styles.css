@@ -1295,6 +1295,13 @@ button.tag {
 }
 
 /* Note editor loading skeleton */
+.notion-loading-state {
+  flex: 1;
+  min-width: 0;
+  padding: 20px;
+  background: var(--bg);
+}
+
 .note-skeleton-body {
   display: flex;
   flex-direction: column;
@@ -1418,6 +1425,31 @@ button.tag {
 
 .palette-skeleton-meta {
   height: 10px;
+}
+
+.pdf-stage-skeleton {
+  flex: 1;
+  width: 100%;
+}
+
+.lazy-shell-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.lazy-shell-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.lazy-shell-btn {
+  width: 88px;
+  height: 32px;
 }
 
 /* ---------- PDF reader ---------- */

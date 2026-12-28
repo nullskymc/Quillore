@@ -18,7 +18,7 @@ import { EditToast } from "./components/EditToast"
 import { FolderIcon } from "./components/Icons"
 import { IngestQueuePill } from "./components/IngestQueuePill"
 import { LazyOverlay } from "./components/LazyOverlay"
-import { LibraryBootSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
+import { LibraryBootSkeleton, OnboardingSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
 import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
@@ -46,6 +46,17 @@ import {
 import { t } from "./i18n"
 import { findItem, isVirtualCollection } from "./library"
 import { canToggleCommandPalette, hasBlockingOverlay } from "./lib/blocking-overlay"
+import {
+  loadAddItemModal,
+  loadBatchTagModal,
+  loadCollectionModal,
+  loadCommandPalette,
+  loadConflictsModal,
+  loadEditItemModal,
+  loadOnboarding,
+  loadSettingsPanel,
+  loadTagModal,
+} from "./lib/chunk-prefetch"
 import { scrollDeskToKey } from "./lib/desk-navigation"
 import { getPdfController, invokePdfController } from "./lib/pdfController"
 import { clampSidebarWidth, getMaxSidebarWidth, isDeskDrawerViewport, isNarrowViewportWidth, useNarrowViewport } from "./lib/viewport"
@@ -97,16 +108,6 @@ import {
   visibleSelectedItemKeys,
 } from "./state"
 import type { DeepLinkPayload, IngestJobStatus } from "./types"
-
-const loadSettingsPanel = () => import("./components/Settings").then((m) => m.SettingsPanel)
-const loadAddItemModal = () => import("./components/ItemModals").then((m) => m.AddItemModal)
-const loadEditItemModal = () => import("./components/ItemModals").then((m) => m.EditItemModal)
-const loadCollectionModal = () => import("./components/ItemModals").then((m) => m.CollectionModal)
-const loadTagModal = () => import("./components/ItemModals").then((m) => m.TagModal)
-const loadBatchTagModal = () => import("./components/BatchTagModal").then((m) => m.BatchTagModal)
-const loadConflictsModal = () => import("./components/ConflictsModal").then((m) => m.ConflictsModal)
-const loadCommandPalette = () => import("./components/CommandPalette").then((m) => m.CommandPalette)
-const loadOnboarding = () => import("./components/Onboarding").then((m) => m.Onboarding)
 
 const closeConflictsModal = () => {
   conflictsModalOpen.value = false
@@ -603,11 +604,7 @@ export function App() {
         load={loadOnboarding}
         paneName="Onboarding"
         variant="root"
-        loadingFallback={
-          <div className="library-gate">
-            <p className="reader-empty-title">{t("loadingStatus")}</p>
-          </div>
-        }
+        loadingFallback={<OnboardingSkeleton label={t("loadingStatus")} />}
         componentProps={{ preview, onDone: () => setGate("main") }}
       />
     )

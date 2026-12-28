@@ -175,3 +175,70 @@ export function CommandPaletteSearchSkeleton({ label }: { label: string }) {
     </div>
   )
 }
+
+export function PdfStageSkeleton({ label }: { label: string }) {
+  return (
+    <div className="pdf-stage-skeleton reader-skeleton-stage" role="status" aria-live="polite">
+      <span className="sr-only">{label}</span>
+      <div className="reader-skeleton-page" aria-hidden="true">
+        <span className="skeleton skeleton-line reader-skeleton-page-title sk-w-65" />
+        <span className="skeleton skeleton-line sk-w-45" />
+        <div className="reader-skeleton-paragraph">
+          <span className="skeleton skeleton-line sk-w-100" />
+          <span className="skeleton skeleton-line sk-w-95" />
+          <span className="skeleton skeleton-line sk-w-90" />
+          <span className="skeleton skeleton-line sk-w-80" />
+        </div>
+        <div className="reader-skeleton-paragraph">
+          <span className="skeleton skeleton-line sk-w-100" />
+          <span className="skeleton skeleton-line sk-w-90" />
+          <span className="skeleton skeleton-line sk-w-85" />
+          <span className="skeleton skeleton-line sk-w-60" />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function OnboardingSkeleton({ label }: { label: string }) {
+  return (
+    <div className="ob-shell" role="status" aria-live="polite">
+      <span className="sr-only">{label}</span>
+      <div className="ob-card ob-skeleton-card" aria-hidden="true">
+        <div className="ob-step">
+          <span className="skeleton skeleton-line note-skeleton-title sk-w-45" />
+          <div className="note-skeleton-group">
+            <span className="skeleton skeleton-line sk-w-100" />
+            <span className="skeleton skeleton-line sk-w-85" />
+          </div>
+          <div className="ob-actions">
+            <span className="skeleton skeleton-pill lazy-shell-btn" />
+            <span className="skeleton skeleton-pill lazy-shell-btn" />
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function ModalOverlaySkeleton({ label }: { label: string }) {
+  return (
+    <div className="ob-card lazy-shell-card" role="status" aria-live="polite">
+      <span className="sr-only">{label}</span>
+      <div className="desk-skeleton-card-head" aria-hidden="true">
+        <span className="skeleton skeleton-line boot-skeleton-heading sk-w-45" />
+        <span className="skeleton skeleton-circle boot-skeleton-brand-dot" />
+      </div>
+      <div className="note-skeleton-group" aria-hidden="true">
+        <span className="skeleton skeleton-line sk-w-100" />
+        <span className="skeleton skeleton-line sk-w-85" />
+        <span className="skeleton skeleton-line sk-w-90" />
+        <span className="skeleton skeleton-line sk-w-65" />
+      </div>
+      <div className="ob-actions" aria-hidden="true">
+        <span className="skeleton skeleton-pill lazy-shell-btn" />
+        <span className="skeleton skeleton-pill lazy-shell-btn" />
+      </div>
+    </div>
+  )
+}

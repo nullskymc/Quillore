@@ -301,22 +301,18 @@ test("StatusPill is non-live by default and emits role, aria-live, and aria-atom
   assert.equal(assertivePill.props["aria-atomic"], "true")
 })
 
-test("PdfView inline status containers expose status/polite for loading and alert for errors", () => {
+test("PdfView loading states render PdfStageSkeleton with status/polite semantics and errors render alert", () => {
   const source = readFileSync(new URL("../src/components/PdfView.tsx", import.meta.url), "utf8")
-  const inlineTags = [...source.matchAll(/<div\s+className="pdf-status-inline"[^>]*>[\s\S]*?<\/div>/g)].map((m) => m[0])
-
-  assert.equal(inlineTags.length, 4)
-
-  const loadingTags = inlineTags.filter((tag) => tag.includes('t("openingPdf")'))
-  assert.equal(loadingTags.length, 3)
-  for (const tag of loadingTags) {
-    assert.match(tag, /\brole="status"/)
-    assert.match(tag, /\baria-live="polite"/)
+  const skeletonTags = [...source.matchAll(/<PdfStageSkeleton\b[^>]*\/>/g)].map((m) => m[0])
+  assert.equal(skeletonTags.length, 3)
+  for (const tag of skeletonTags) {
+    assert.ok(tag.includes('t("openingPdf")'))
   }
 
-  const errorTags = inlineTags.filter((tag) => tag.includes("{message}"))
-  assert.equal(errorTags.length, 1)
-  assert.match(errorTags[0], /\brole="alert"/)
+  const inlineTags = [...source.matchAll(/<div\s+className="pdf-status-inline"[^>]*>[\s\S]*?<\/div>/g)].map((m) => m[0])
+  assert.equal(inlineTags.length, 1)
+  assert.ok(inlineTags[0].includes("{message}"))
+  assert.match(inlineTags[0], /\brole="alert"/)
 })
 
 test("AccountSection announces Postgres save/test results via announcePolite without double-live StatusPill", () => {

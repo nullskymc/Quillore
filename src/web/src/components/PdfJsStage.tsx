@@ -9,6 +9,7 @@ import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import type { AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { PdfStageSkeleton } from "./LoadingSkeletons"
 import { PdfOutlinePanel } from "./PdfOutlinePanel"
 import { getPdfAssetBase } from "../lib/assetUrl"
 import { hasBlockingOverlay } from "../lib/blocking-overlay"
@@ -1508,7 +1509,7 @@ export function PdfJsStage({
 
           <div ref={viewportRef} className="pdf-js-viewport">
             {status === "loading" ? (
-              <div className="pdf-status-inline" role="status">{t("openingPdf")}</div>
+              <PdfStageSkeleton label={t("openingPdf")} />
             ) : (
               Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
                 <PdfJsPage

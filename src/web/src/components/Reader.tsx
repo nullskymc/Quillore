@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
+import { prefetchCommandPalette, prefetchNotionNoteEditor } from "../lib/chunk-prefetch"
 import { getPdfController, invokePdfController } from "../lib/pdfController"
 import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
@@ -560,6 +561,9 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             aria-pressed={findOpen}
             label={t("findInPdf")}
             disabled={!pdfReady}
+            onPointerEnter={prefetchCommandPalette}
+            onMouseEnter={prefetchCommandPalette}
+            onFocus={prefetchCommandPalette}
             onClick={() => {
               if (findOpen) {
                 studioFindOpen.value = false
@@ -629,6 +633,9 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             color={companion && isCompanionDrawer ? "indigo" : "gray"}
             expanded={companion}
             label={t("companionToggle")}
+            onPointerEnter={prefetchNotionNoteEditor}
+            onMouseEnter={prefetchNotionNoteEditor}
+            onFocus={prefetchNotionNoteEditor}
             onClick={toggleCompanionPane}
           >
             <PanelRightIcon size={15} />
