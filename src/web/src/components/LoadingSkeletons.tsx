@@ -1,3 +1,5 @@
+import { StatusRegion } from "./a11y/StatusRegion"
+
 export function LibraryBootSkeleton({ label }: { label: string }) {
   return (
     <div className="boot-skeleton-shell" role="status" aria-live="polite">
@@ -202,8 +204,8 @@ export function PdfStageSkeleton({ label }: { label: string }) {
 
 export function OnboardingSkeleton({ label }: { label: string }) {
   return (
-    <div className="ob-shell" role="status" aria-live="polite">
-      <span className="sr-only">{label}</span>
+    <div className="ob-shell">
+      <StatusRegion visuallyHidden>{label}</StatusRegion>
       <div className="ob-card ob-skeleton-card" aria-hidden="true">
         <div className="ob-step">
           <span className="skeleton skeleton-line note-skeleton-title sk-w-45" />

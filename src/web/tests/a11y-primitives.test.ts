@@ -310,12 +310,13 @@ test("NotionNoteEditor renders HighlightColorPicker instead of unstyled .ann-fil
   assert.doesNotMatch(source, /\bHIGHLIGHT_COLORS\b/)
   assert.doesNotMatch(source, /\bann-filter-dots?\b/)
 
-  const pickerMatch = source.match(/<HighlightColorPicker[\s\S]*?\/>/)
-  assert.ok(pickerMatch, "Expected NotionNoteEditor to render <HighlightColorPicker />")
-  assert.match(pickerMatch[0], /\bclassName="pdf-js-swatch-group"/)
-  assert.match(pickerMatch[0], /\blabel=\{t\("filterAnnotationsByColorAria"\)\}/)
-  assert.match(pickerMatch[0], /\bselectedColor=\{annColorFilter\}/)
-  assert.match(pickerMatch[0], /\bgetSwatchLabel=\{\(colorName\)\s*=>\s*t\("filterSwatchAria",\s*colorName\)\}/)
+  const pickers = [...source.matchAll(/<HighlightColorPicker[\s\S]*?\/>/g)].map((m) => m[0])
+  const filterPicker = pickers.find((block) => block.includes('label={t("filterAnnotationsByColorAria")}'))
+  assert.ok(filterPicker, "Expected NotionNoteEditor to render filter <HighlightColorPicker />")
+  assert.match(filterPicker, /\bclassName="pdf-js-swatch-group"/)
+  assert.match(filterPicker, /\blabel=\{t\("filterAnnotationsByColorAria"\)\}/)
+  assert.match(filterPicker, /\bselectedColor=\{annColorFilter\}/)
+  assert.match(filterPicker, /\bgetSwatchLabel=\{\(colorName\)\s*=>\s*t\("filterSwatchAria",\s*colorName\)\}/)
 })
 
 test("SettingRow renders <label htmlFor> when htmlFor is provided and <div> otherwise", () => {

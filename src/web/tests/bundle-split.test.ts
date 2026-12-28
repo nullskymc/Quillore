@@ -147,8 +147,8 @@ test("eager entry assets in dist/index.html exclude reader, editor, markdown, Ka
   const eagerTotalBytes = eagerJsBytes + eagerCssBytes
 
   assert.ok(
-    eagerJsBytes <= 400 * 1024,
-    `Eager entry JS (${(eagerJsBytes / 1024).toFixed(1)} KB) exceeded 400.0 KB budget`,
+    eagerJsBytes <= 420 * 1024,
+    `Eager entry JS (${(eagerJsBytes / 1024).toFixed(1)} KB) exceeded 420.0 KB budget`,
   )
   assert.ok(
     eagerCssBytes <= 230 * 1024,

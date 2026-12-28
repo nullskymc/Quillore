@@ -24,7 +24,6 @@ import { LibraryBootSkeleton, OnboardingSkeleton, StandaloneReaderSkeleton } fro
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
 import { SkipLink } from "./components/a11y/SkipLink"
-import { StatusRegion } from "./components/a11y/StatusRegion"
 import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
 import type { Reader as ReaderComponent } from "./components/Reader"

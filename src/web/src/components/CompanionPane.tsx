@@ -28,6 +28,7 @@ import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { useHoverFocusTooltip } from "./a11y/useHoverFocusTooltip"
 import { isRectVisibleInContainer, type AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import type { WikiHoverTrigger } from "../markdown/live-preview-widgets"
 import type { NotionNoteEditor as NotionNoteEditorComponent, WikiTooltipData } from "./NotionNoteEditor"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 import { usePresenceSnapshot } from "./useAnimatedPresence"
@@ -234,7 +235,7 @@ export const CompanionPane = memo(function CompanionPane({
   }, [isOpen, activeTab, dismissWikiTooltip])
 
   const handleWikiTooltip = useCallback(
-    (next: WikiTooltipData | null, anchorEl: HTMLElement | null, trigger?: "hover" | "focus") => {
+    (next: WikiTooltipData | null, anchorEl: HTMLElement | null, trigger?: WikiHoverTrigger) => {
       if (next) {
         openWikiTooltip(next, anchorEl, { immediate: trigger === "focus" })
       } else {

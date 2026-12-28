@@ -278,6 +278,7 @@ test("LazyOverlay delays its default visually hidden StatusRegion and does not c
           active: true,
           load,
           paneName: "CommandPalette",
+          variant: "pane",
           loadingDelayMs: 35,
         }),
         root as unknown as Element,
@@ -328,6 +329,7 @@ test("LazyOverlay stays silent when chunk resolves before loadingDelayMs", async
         active: true,
         load,
         paneName: "FastModal",
+        variant: "pane",
         loadingDelayMs: 80,
       }),
       root as unknown as Element,
@@ -410,9 +412,15 @@ test("app.tsx onboarding fallback uses StatusRegion, modal LazyOverlays omit loa
   const pdfViewSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfView.tsx"), "utf8")
   const noteEditorSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/NotionNoteEditor.tsx"), "utf8")
 
-  // Onboarding LazyOverlay uses StatusRegion inside loadingFallback
+  // Onboarding LazyOverlay uses OnboardingSkeleton backed by StatusRegion
+  const skeletonsSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/LoadingSkeletons.tsx"), "utf8")
   const onboardingBlock = appSrc.slice(appSrc.indexOf('paneName="Onboarding"'), appSrc.indexOf('else if (gate === "boot")'))
-  assert.ok(onboardingBlock.includes("<StatusRegion"), "Expected onboarding fallback to wrap loadingStatus in StatusRegion")
+  assert.ok(onboardingBlock.includes("<OnboardingSkeleton"), "Expected onboarding fallback to render OnboardingSkeleton")
+  const onboardingSkeletonBlock = skeletonsSrc.slice(
+    skeletonsSrc.indexOf("export function OnboardingSkeleton"),
+    skeletonsSrc.indexOf("export function ModalOverlaySkeleton"),
+  )
+  assert.ok(onboardingSkeletonBlock.includes("<StatusRegion"), "Expected OnboardingSkeleton to wrap loading label in StatusRegion")
 
   // All 10 modal LazyOverlay instances omit loadingFallback so they use the default delayed StatusRegion
   const overlayMatches = [...appSrc.matchAll(/<LazyOverlay[\s\S]*?\/>/g)].map((m) => m[0])

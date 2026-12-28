@@ -323,7 +323,7 @@ function ReaderCenterPdfControls({
           className="studio-page-form"
           onSubmit={(event) => {
             event.preventDefault()
-            commitPageEdit()
+            commitPageEdit({ restoreFocus: true })
           }}
         >
           <TextField.Root
