@@ -171,3 +171,107 @@ test("AttachmentList uses passive capture scroll listener, rAF batching, rounded
   assert.match(source, /Math\.round\(r\.left\)/)
   assert.match(source, /callBridge\("attachments\.setDropTarget",\s*\{\s*itemKey:\s*null,\s*rect:\s*null\s*\}\)/)
 })
+
+function extractCssRuleBlocks(
+  source: string,
+  selectorPredicate: (selector: string) => boolean,
+): Array<{ selector: string; body: string; line: number }> {
+  const results: Array<{ selector: string; body: string; line: number }> = []
+  const stack: Array<{ isAtRule: boolean; startIdx: number; header: string }> = []
+  let tokenStart = 0
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    if (ch === "{") {
+      const header = source.slice(tokenStart, i).trim()
+      const isAtRule = header.startsWith("@")
+      stack.push({ isAtRule, startIdx: i + 1, header })
+      tokenStart = i + 1
+    } else if (ch === "}") {
+      const frame = stack.pop()
+      if (frame && !frame.isAtRule) {
+        const selectors = frame.header
+          .split(",")
+          .map((part) => part.trim())
+          .filter(Boolean)
+        if (selectors.some(selectorPredicate)) {
+          results.push({
+            selector: frame.header,
+            body: source.slice(frame.startIdx, i),
+            line: lineNumberAt(source, frame.startIdx),
+          })
+        }
+      }
+      tokenStart = i + 1
+    } else if (ch === ";") {
+      if (stack.length === 0 || stack[stack.length - 1]?.isAtRule) {
+        tokenStart = i + 1
+      }
+    }
+  }
+
+  return results
+}
+
+test("virtualized row selectors declare no permanent will-change while .skeleton::after retains shimmer promotion", () => {
+  const css = stripCssComments(fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8"))
+  const virtualRowSelectors = [
+    ".virtual-list-row",
+    ".virtual-group-header-row",
+    ".virtual-grid-row",
+  ]
+
+  for (const selector of virtualRowSelectors) {
+    const escaped = selector.replace(".", "\\.")
+    const selectorRe = new RegExp(`(?:^|[\\s>+~])${escaped}(?:$|[\\s.:\\[#>+~])`)
+    const blocks = extractCssRuleBlocks(css, (sel) => selectorRe.test(sel))
+    assert.ok(blocks.length > 0, `Expected styles.css to define ${selector}`)
+    for (const block of blocks) {
+      assert.doesNotMatch(
+        block.body,
+        /\bwill-change\s*:/i,
+        `${selector} (${block.selector} at styles.css:${block.line}) must not declare will-change`,
+      )
+    }
+  }
+
+  const skeletonBlocks = extractCssRuleBlocks(css, (sel) => sel === ".skeleton::after")
+  assert.ok(skeletonBlocks.length > 0, "Expected .skeleton::after rule in styles.css")
+  assert.match(skeletonBlocks[0].body, /\bwill-change\s*:\s*transform\b/)
+})
+
+test(".sidebar, .batch-bar, and .palette-sheet do not use backdrop-filter and render with token-backed backgrounds", () => {
+  const css = stripCssComments(fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8"))
+  const targetSelectors = [".sidebar", ".batch-bar", ".palette-sheet"]
+
+  for (const selector of targetSelectors) {
+    const escaped = selector.replace(".", "\\.")
+    const primaryBlocks = extractCssRuleBlocks(css, (sel) => sel === selector)
+    assert.ok(primaryBlocks.length > 0, `Expected primary ${selector} rule in styles.css`)
+    assert.match(
+      primaryBlocks[0].body,
+      /\bbackground\s*:\s*var\(--[a-zA-Z0-9_-]+\)/,
+      `Primary ${selector} rule must use a semantic token background`,
+    )
+
+    const anyMatchingRe = new RegExp(`(?:^|[\\s>+~])${escaped}(?:$|[\\s.:\\[#>+~])`)
+    const allBlocks = extractCssRuleBlocks(css, (sel) => anyMatchingRe.test(sel))
+    for (const block of allBlocks) {
+      for (const match of block.body.matchAll(/(?:^|[;\s])(?:-webkit-)?backdrop-filter\s*:\s*([^;{}]+)/gi)) {
+        const value = match[1].trim().toLowerCase()
+        assert.equal(
+          value,
+          "none",
+          `${selector} (${block.selector} at styles.css:${block.line}) must not use backdrop-filter: ${value}`,
+        )
+      }
+    }
+
+    assert.doesNotMatch(
+      primaryBlocks[0].body,
+      /(?:-webkit-)?backdrop-filter\s*:/i,
+      `Primary ${selector} rule must not declare backdrop-filter or -webkit-backdrop-filter`,
+    )
+  }
+})
+
