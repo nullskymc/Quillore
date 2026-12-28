@@ -519,9 +519,12 @@ public struct VaultSearch: Sendable {
                 keywords: fallbackKeywords
             )
 
-            return topPapers.map { paper in
+            var preparedHits: [(paper: RankedPaper, passages: [SearchPassage])] = []
+            preparedHits.reserveCapacity(topPapers.count)
+            var itemsNeedingAbstract: [String] = []
+
+            for paper in topPapers {
                 let key = paper.item.key
-                let folder = store.absolutePath(paper.item.folderRelative) ?? store.vaultRoot.storagePath
                 var passages: [SearchPassage] = []
                 let cap = max(0, config.maxPassagesPerPaper)
                 if let candidates = candidatePassagesByItem[key], cap > 0 {
@@ -554,8 +557,24 @@ public struct VaultSearch: Sendable {
                     ))
                 }
 
+                if passages.isEmpty {
+                    itemsNeedingAbstract.append(key)
+                }
+                preparedHits.append((paper: paper, passages: passages))
+            }
+
+            let abstractsByKey: [String: String] = itemsNeedingAbstract.isEmpty
+                ? [:]
+                : try fetchAbstracts(database, itemKeys: itemsNeedingAbstract)
+
+            return preparedHits.map { entry in
+                let paper = entry.paper
+                let passages = entry.passages
+                let folder = store.absolutePath(paper.item.folderRelative) ?? store.vaultRoot.storagePath
                 let topPage = passages.first?.pageNum
-                let topText = passages.first?.text ?? EmbeddingContract.sanitizePassage(metadataText(paper.item))
+                let topText = passages.first?.text ?? EmbeddingContract.sanitizePassage(
+                    metadataText(paper.item, abstractText: abstractsByKey[paper.item.key] ?? "")
+                )
 
                 return SearchHit(
                     itemKey: paper.item.key,
@@ -586,7 +605,6 @@ public struct VaultSearch: Sendable {
         var citeKey: String?
         var arxivID: String
         var folderRelative: String
-        var abstractText: String
     }
 
     private struct DensePassageCandidate {
@@ -634,21 +652,18 @@ public struct VaultSearch: Sendable {
         tag: String?,
         year: YearRange?
     ) throws -> [ItemRow] {
-        var items = try fetchItems(database, year: year)
+        var allowedByCollection: Set<String>?
         if let collection {
             let root = try LibraryStore.resolveCollectionKey(collection, db: database)
             let subtree = try collectionSubtree(root, database: database)
-            let rows = try Row.fetchAll(database, sql: "SELECT collection_key, item_key FROM collection_items")
-            var members = Set<String>()
-            for row in rows {
-                let collectionKey: String = row["collection_key"]
-                if subtree.contains(collectionKey) {
-                    let itemKey: String = row["item_key"]
-                    members.insert(itemKey)
-                }
+            let members = try fetchCollectionItemKeys(database, collectionKeys: subtree)
+            if members.isEmpty {
+                return []
             }
-            items = items.filter { members.contains($0.key) }
+            allowedByCollection = members
         }
+
+        var allowedByTag: Set<String>?
         if let tag {
             let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             let keys = try String.fetchAll(
@@ -656,15 +671,65 @@ public struct VaultSearch: Sendable {
                 sql: "SELECT item_key FROM item_tags WHERE tag_name = ? COLLATE NOCASE",
                 arguments: [trimmed]
             )
-            let allowed = Set(keys)
-            items = items.filter { allowed.contains($0.key) }
+            let members = Set(keys)
+            if members.isEmpty {
+                return []
+            }
+            allowedByTag = members
         }
-        return items
+
+        let allowedItemKeys: Set<String>?
+        if let allowedByCollection, let allowedByTag {
+            let intersection = allowedByCollection.intersection(allowedByTag)
+            if intersection.isEmpty {
+                return []
+            }
+            allowedItemKeys = intersection
+        } else {
+            allowedItemKeys = allowedByCollection ?? allowedByTag
+        }
+
+        return try fetchItems(database, year: year, allowedItemKeys: allowedItemKeys)
     }
 
-    private func fetchItems(_ database: Database, year: YearRange?) throws -> [ItemRow] {
+    private func fetchCollectionItemKeys(
+        _ database: Database,
+        collectionKeys: Set<String>
+    ) throws -> Set<String> {
+        guard !collectionKeys.isEmpty else { return [] }
+        let sorted = collectionKeys.sorted()
+        var members = Set<String>()
+        let batchSize = 500
+        var index = 0
+        while index < sorted.count {
+            let end = min(index + batchSize, sorted.count)
+            let batch = Array(sorted[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let keys = try String.fetchAll(
+                database,
+                sql: """
+                SELECT DISTINCT item_key
+                FROM collection_items
+                WHERE collection_key IN (\(placeholders))
+                """,
+                arguments: StatementArguments(batch)
+            )
+            members.formUnion(keys)
+            index = end
+        }
+        return members
+    }
+
+    private func fetchItems(
+        _ database: Database,
+        year: YearRange?,
+        allowedItemKeys: Set<String>?
+    ) throws -> [ItemRow] {
+        if let allowedItemKeys, allowedItemKeys.isEmpty {
+            return []
+        }
         var sql = """
-        SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, '') AS arxiv_id, folder_rel_path, IFNULL(abstract, '') AS abstract
+        SELECT zotero_key, title, year, cite_key, IFNULL(arxiv_id, '') AS arxiv_id, folder_rel_path
         FROM items
         WHERE trashed_at IS NULL
         """
@@ -674,19 +739,28 @@ public struct VaultSearch: Sendable {
             arguments = [year.range.lowerBound, year.range.upperBound]
         }
         sql += " ORDER BY zotero_key"
-        return try Row.fetchAll(database, sql: sql, arguments: arguments).map { row in
+        let cursor = try Row.fetchCursor(database, sql: sql, arguments: arguments)
+        var items: [ItemRow] = []
+        if let allowedItemKeys {
+            items.reserveCapacity(allowedItemKeys.count)
+        }
+        while let row = try cursor.next() {
+            let key: String = row["zotero_key"]
+            if let allowedItemKeys, !allowedItemKeys.contains(key) {
+                continue
+            }
             let yearValue: Int? = row["year"]
             let cite: String? = row["cite_key"]
-            return ItemRow(
-                key: row["zotero_key"],
+            items.append(ItemRow(
+                key: key,
                 title: row["title"],
                 year: yearValue,
                 citeKey: cite,
                 arxivID: row["arxiv_id"],
-                folderRelative: row["folder_rel_path"],
-                abstractText: row["abstract"]
-            )
+                folderRelative: row["folder_rel_path"]
+            ))
         }
+        return items
     }
 
     private func hasChunks(_ database: Database, itemKeys: Set<String>?) throws -> Bool {
@@ -920,6 +994,39 @@ public struct VaultSearch: Sendable {
         return result
     }
 
+    private func fetchAbstracts(
+        _ database: Database,
+        itemKeys: [String]
+    ) throws -> [String: String] {
+        guard !itemKeys.isEmpty else { return [:] }
+        let distinctKeys = Array(Set(itemKeys)).sorted()
+        var result: [String: String] = [:]
+        result.reserveCapacity(distinctKeys.count)
+        let batchSize = 500
+        var index = 0
+        while index < distinctKeys.count {
+            let end = min(index + batchSize, distinctKeys.count)
+            let batch = Array(distinctKeys[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                database,
+                sql: """
+                SELECT zotero_key, IFNULL(abstract, '') AS abstract
+                FROM items
+                WHERE zotero_key IN (\(placeholders))
+                """,
+                arguments: StatementArguments(batch)
+            )
+            for row in rows {
+                let key: String = row["zotero_key"]
+                let abstractText: String = row["abstract"]
+                result[key] = abstractText
+            }
+            index = end
+        }
+        return result
+    }
+
     private func collectionSubtree(_ root: String, database: Database) throws -> Set<String> {
         let collections = try LibraryStore.fetchCollections(database)
         var children: [String: [String]] = [:]
@@ -1134,8 +1241,8 @@ public struct VaultSearch: Sendable {
         return 0
     }
 
-    private func metadataText(_ item: ItemRow) -> String {
-        let trimmed = item.abstractText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func metadataText(_ item: ItemRow, abstractText: String) -> String {
+        let trimmed = abstractText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         return item.title
     }

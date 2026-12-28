@@ -837,7 +837,285 @@ struct HybridSearchV2Tests {
         #expect(semantic.results.map(\.itemKey) == ["STRONG"])
     }
 
+    // MARK: - SQLite Collection Filtering & Lazy Abstract Fallback
+
+    @Test func collectionSubtreeFilteringUsesSQLiteInClausesAndSkipsEmptySubtree() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        try fixture.store.database.write { db in
+            try insertCollection(db, key: "COLROOT", parentKey: nil, name: "Root")
+            try insertCollection(db, key: "COLCHILD", parentKey: "COLROOT", name: "Child")
+            try insertCollection(db, key: "COLGRAND", parentKey: "COLCHILD", name: "Grandchild")
+            try insertCollection(db, key: "COLOTHER", parentKey: nil, name: "Other")
+            try insertCollection(db, key: "COLEMPTY", parentKey: nil, name: "Empty")
+
+            for key in ["INROOT", "INCHILD", "INGRAND", "INOTHER"] {
+                try insertItem(db, key: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
+                try insertFTSItem(db, itemKey: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
+            }
+
+            try insertCollectionItem(db, collectionKey: "COLROOT", itemKey: "INROOT")
+            try insertCollectionItem(db, collectionKey: "COLCHILD", itemKey: "INCHILD")
+            try insertCollectionItem(db, collectionKey: "COLGRAND", itemKey: "INGRAND")
+            try insertCollectionItem(db, collectionKey: "COLOTHER", itemKey: "INOTHER")
+        }
+
+        // 1. Subtree search returns root + descendants only, using WHERE collection_key IN (...)
+        fixture.recorder.reset()
+        let subtreeResponse = try VaultSearch(store: fixture.store).search(
+            query: "quantum calibration",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "COLROOT",
+            tag: nil,
+            year: nil
+        )
+        #expect(Set(subtreeResponse.results.map(\.itemKey)) == Set(["INROOT", "INCHILD", "INGRAND"]))
+
+        let subtreeSQL = fixture.recorder.snapshot()
+        let filteredCollectionQueries = subtreeSQL.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        let unfilteredCollectionQueries = subtreeSQL.filter {
+            $0.contains("SELECT collection_key, item_key FROM collection_items")
+        }
+        #expect(filteredCollectionQueries.count == 1)
+        #expect(unfilteredCollectionQueries.isEmpty)
+
+        // 2. Empty collection subtree exits early without reading the items table
+        fixture.recorder.reset()
+        let emptyResponse = try VaultSearch(store: fixture.store).search(
+            query: "quantum calibration",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "COLEMPTY",
+            tag: nil,
+            year: nil
+        )
+        #expect(emptyResponse.results.isEmpty)
+
+        let emptySQL = fixture.recorder.snapshot()
+        let emptyCollectionQueries = emptySQL.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        let itemTableQueries = emptySQL.filter { $0.contains("FROM items") }
+        #expect(emptyCollectionQueries.count == 1)
+        #expect(itemTableQueries.isEmpty, "Empty collection filter should skip querying items table")
+    }
+
+    @Test func collectionSubtreeFilteringBatchesOver500KeysInSQLite() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        try fixture.store.database.write { db in
+            try insertCollection(db, key: "ROOT500", parentKey: nil, name: "LargeRoot")
+            try insertCollection(db, key: "UNREL", parentKey: nil, name: "Unrelated")
+            for idx in 0..<520 {
+                let childKey = String(format: "SUB%04d", idx)
+                try insertCollection(db, key: childKey, parentKey: "ROOT500", name: "Child \(idx)")
+            }
+
+            try insertItem(db, key: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
+            try insertItem(db, key: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
+            try insertItem(db, key: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
+
+            // Sorted keys: ROOT500 + SUB0000..SUB0519 => 521 keys (500 in batch 1, 21 in batch 2)
+            try insertCollectionItem(db, collectionKey: "SUB0005", itemKey: "BATCH1")
+            try insertCollectionItem(db, collectionKey: "SUB0515", itemKey: "BATCH2")
+            try insertCollectionItem(db, collectionKey: "UNREL", itemKey: "OUTSIDE")
+        }
+
+        fixture.recorder.reset()
+        let response = try VaultSearch(store: fixture.store).search(
+            query: "batched subtree",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "ROOT500",
+            tag: nil,
+            year: nil
+        )
+        #expect(Set(response.results.map(\.itemKey)) == Set(["BATCH1", "BATCH2"]))
+
+        let sql = fixture.recorder.snapshot()
+        let collectionQueries = sql.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        #expect(collectionQueries.count == 2, "Expected 2 SQLite batches for 521 collection keys, got \(collectionQueries.count)")
+        for query in collectionQueries {
+            let placeholderCount = query.filter { $0 == "?" }.count
+            #expect(placeholderCount > 0 && placeholderCount <= 500)
+        }
+        #expect(sql.filter { $0.contains("SELECT collection_key, item_key FROM collection_items") }.isEmpty)
+    }
+
+    @Test func lazyAbstractFetchSkipsPassageHitsAndFallsBackToAbstractOrTitle() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(
+                db,
+                key: "WITHPDF",
+                title: "Spectral Manifold With PDF",
+                abstract: "Unused abstract because PDF passage exists"
+            )
+            try insertAttachment(db, key: "APDF", item: "WITHPDF")
+            try insertChunk(
+                db,
+                id: "pdf-c1",
+                item: "WITHPDF",
+                attachment: "APDF",
+                page: 2,
+                index: 0,
+                text: "Spectral manifold geometry yields tighter generalization bounds.",
+                vector: queryVec,
+                insertFTS: true
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "WITHPDF",
+                title: "Spectral Manifold With PDF",
+                abstract: "Unused abstract because PDF passage exists"
+            )
+
+            try insertItem(
+                db,
+                key: "NOCHUNK_ABS",
+                title: "Spectral Manifold Abstract Fallback",
+                abstract: "  Lazy abstract <latexit sha1_base64=\"abc\">AAAB7Xic</latexit> for spectral manifold.  "
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "NOCHUNK_ABS",
+                title: "Spectral Manifold Abstract Fallback",
+                abstract: "Lazy abstract for spectral manifold."
+            )
+
+            try insertItem(
+                db,
+                key: "NOCHUNK_BLANK",
+                title: "Spectral Manifold Title Fallback",
+                abstract: "   \n\t  "
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "NOCHUNK_BLANK",
+                title: "Spectral Manifold Title Fallback",
+                abstract: ""
+            )
+
+            try insertItem(
+                db,
+                key: "UNRELATED",
+                title: "Unrelated Baseline Paper",
+                abstract: String(repeating: "large unrelated abstract ", count: 200)
+            )
+            try insertFTSItem(
+                db,
+                itemKey: "UNRELATED",
+                title: "Unrelated Baseline Paper",
+                abstract: "unrelated baseline"
+            )
+        }
+
+        // 1. Semantic search where every final hit has PDF passages reads zero abstracts
+        fixture.recorder.reset()
+        let semantic = try VaultSearch(store: fixture.store).search(
+            query: "spectral manifold",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .semantic,
+            top: 10,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(semantic.results.map(\.itemKey) == ["WITHPDF"])
+        #expect(!semantic.results[0].passages.isEmpty)
+
+        let semanticSQL = fixture.recorder.snapshot()
+        let semanticAbstractQueries = semanticSQL.filter { $0.localizedCaseInsensitiveContains("abstract") }
+        #expect(semanticAbstractQueries.isEmpty, "Expected zero abstract SQL queries when all final hits have passages")
+
+        // 2. Lexical search with mixed passage + fallback hits lazily fetches only the 2 fallback abstracts
+        fixture.recorder.reset()
+        let lexical = try VaultSearch(store: fixture.store).search(
+            query: "spectral manifold",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        #expect(Set(lexical.results.map(\.itemKey)) == Set(["WITHPDF", "NOCHUNK_ABS", "NOCHUNK_BLANK"]))
+
+        let absHit = try #require(lexical.results.first { $0.itemKey == "NOCHUNK_ABS" })
+        #expect(absHit.passages.isEmpty)
+        #expect(absHit.pageNum == nil)
+        #expect(absHit.text.contains("Lazy abstract"))
+        #expect(!absHit.text.contains("<latexit"))
+        #expect(absHit.text == absHit.text.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        let titleHit = try #require(lexical.results.first { $0.itemKey == "NOCHUNK_BLANK" })
+        #expect(titleHit.passages.isEmpty)
+        #expect(titleHit.pageNum == nil)
+        #expect(titleHit.text == "Spectral Manifold Title Fallback")
+
+        let lexicalSQL = fixture.recorder.snapshot()
+        let initialItemScans = lexicalSQL.filter {
+            $0.contains("FROM items") && $0.contains("WHERE trashed_at IS NULL")
+        }
+        #expect(initialItemScans.count == 1)
+        #expect(initialItemScans.allSatisfy { !$0.localizedCaseInsensitiveContains("abstract") })
+
+        let lazyAbstractQueries = lexicalSQL.filter {
+            $0.contains("FROM items")
+                && $0.contains("IFNULL(abstract, '') AS abstract")
+                && $0.contains("WHERE zotero_key IN (")
+        }
+        #expect(lazyAbstractQueries.count == 1)
+        let fetchedAbstractKeyCount = lazyAbstractQueries[0].filter { $0 == "?" }.count
+        #expect(fetchedAbstractKeyCount == 2, "Expected fetchAbstracts to request only the 2 hits lacking passages")
+    }
+
     // MARK: - Test Helpers
+
+    private final class SearchSQLRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var statements: [String] = []
+
+        func record(_ sql: String) {
+            lock.withLock { statements.append(sql) }
+        }
+
+        func reset() {
+            lock.withLock { statements.removeAll() }
+        }
+
+        func snapshot() -> [String] {
+            lock.withLock { statements }
+        }
+    }
+
+    private struct ObservedVaultFixture {
+        var root: URL
+        var databaseURL: URL
+        var store: LibraryStore
+        var recorder: SearchSQLRecorder
+
+        func cleanup() {
+            DatabaseStore.unregisterSQLObserver(for: databaseURL)
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
 
     private struct VaultFixture {
         var root: URL
@@ -846,6 +1124,53 @@ struct HybridSearchV2Tests {
         func cleanup() {
             try? FileManager.default.removeItem(at: root)
         }
+    }
+
+    private func makeVaultWithSQLRecorder(withFTSChunks: Bool) throws -> ObservedVaultFixture {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-v2-sql-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let databaseURL = root.appendingPathComponent(".quillore/library.sqlite")
+        let recorder = SearchSQLRecorder()
+        DatabaseStore.registerSQLObserver(for: databaseURL) { recorder.record($0) }
+        let store: LibraryStore
+        do {
+            store = try LibraryStore(vaultRoot: root)
+        } catch {
+            DatabaseStore.unregisterSQLObserver(for: databaseURL)
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+        if !withFTSChunks {
+            try store.database.write { db in
+                try db.execute(sql: "DROP TRIGGER IF EXISTS trg_chunks_after_delete")
+                try db.execute(sql: "DROP TABLE IF EXISTS fts_chunks")
+            }
+        }
+        return ObservedVaultFixture(root: root, databaseURL: databaseURL, store: store, recorder: recorder)
+    }
+
+    private func insertCollection(
+        _ db: Database,
+        key: String,
+        parentKey: String?,
+        name: String
+    ) throws {
+        try db.execute(
+            sql: "INSERT INTO collections (zotero_key, parent_key, name, updated_at) VALUES (?, ?, ?, 1)",
+            arguments: [key, parentKey, name]
+        )
+    }
+
+    private func insertCollectionItem(
+        _ db: Database,
+        collectionKey: String,
+        itemKey: String
+    ) throws {
+        try db.execute(
+            sql: "INSERT INTO collection_items (collection_key, item_key) VALUES (?, ?)",
+            arguments: [collectionKey, itemKey]
+        )
     }
 
     private func makeVault(withFTSChunks: Bool) throws -> VaultFixture {
