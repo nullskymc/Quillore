@@ -14,6 +14,8 @@ class FakeEvent {
   altKey: boolean
   isComposing: boolean
   bubbles: boolean
+  clientX: number
+  clientY: number
   defaultPrevented = false
   propagationStopped = false
   target: FakeNode | null = null
@@ -29,6 +31,8 @@ class FakeEvent {
       altKey?: boolean
       isComposing?: boolean
       bubbles?: boolean
+      clientX?: number
+      clientY?: number
     } = {},
   ) {
     this.type = type
@@ -39,6 +43,8 @@ class FakeEvent {
     this.altKey = Boolean(init.altKey)
     this.isComposing = Boolean(init.isComposing)
     this.bubbles = init.bubbles ?? true
+    this.clientX = init.clientX ?? 0
+    this.clientY = init.clientY ?? 0
   }
 
   preventDefault(): void {
@@ -150,7 +156,9 @@ class FakeElement extends FakeNode {
   onfocus: Listener | null = null
   onmouseenter: Listener | null = null
   onmouseleave: Listener | null = null
+  onmousemove: Listener | null = null
   oncontextmenu: Listener | null = null
+  rectOverride: DOMRect | null = null
 
   constructor(tagName: string) {
     super(1)
@@ -234,6 +242,7 @@ class FakeElement extends FakeNode {
   }
 
   getBoundingClientRect(): DOMRect {
+    if (this.rectOverride) return this.rectOverride
     return {
       x: 100,
       y: 100,
@@ -354,6 +363,7 @@ Object.defineProperty(globalThis, "__QUILLORE_DEV_PDF__", { configurable: true, 
 
 const { effect } = await import("@preact/signals")
 const {
+  CORRIDOR_FALLBACK_MS,
   GlobalContextMenu,
   activeContextMenuId,
   activeContextMenuTrigger,
@@ -364,8 +374,12 @@ const {
   findNextEnabledIndex,
   getContextMenuItemRole,
   getContextMenuTriggerState,
+  getSafeTriangle,
+  getSubmenuPlacement,
   handleContextMenuKeyDown,
   isContextMenuKeyEvent,
+  isPointInSubmenuCorridor,
+  isPointInTriangle,
   openContextMenuAt,
   openContextMenuForElement,
   toContextMenuId,
@@ -1080,6 +1094,492 @@ test("useContextMenuTriggerState isolates re-renders to the active trigger and b
   } finally {
     stopEffect?.()
     render(null, triggerHost as unknown as Element)
+    cleanup()
+  }
+})
+
+function makeRect(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    x: left,
+    y: top,
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+    toJSON: () => ({}),
+  } as DOMRect
+}
+
+function mouseEnter(target: FakeElement, clientX: number, clientY: number): void {
+  target.dispatchEvent(new FakeEvent("mouseenter", { bubbles: false, clientX, clientY }))
+}
+
+function mouseLeave(target: FakeElement, clientX: number, clientY: number): void {
+  target.dispatchEvent(new FakeEvent("mouseleave", { bubbles: false, clientX, clientY }))
+}
+
+function mouseMove(target: FakeElement, clientX: number, clientY: number): void {
+  target.dispatchEvent(new FakeEvent("mousemove", { bubbles: true, clientX, clientY }))
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+test("safe-triangle geometry helpers verify inclusion and exclusion for right-opening and left-flipped submenus", () => {
+  const rightSub = { left: 276, right: 456, top: 95, bottom: 250 }
+  const rightOrigin = { x: 150, y: 114 }
+  assert.equal(getSubmenuPlacement(rightOrigin, rightSub), "right")
+  assert.deepEqual(getSafeTriangle(rightOrigin, rightSub), [
+    { x: 150, y: 114 },
+    { x: 276, y: 95 },
+    { x: 276, y: 250 },
+  ])
+
+  // Diagonal down-right and up-right points lie inside the right-opening safe triangle
+  assert.equal(isPointInSubmenuCorridor({ x: 190, y: 140 }, rightOrigin, rightSub), true)
+  assert.equal(isPointInSubmenuCorridor({ x: 240, y: 190 }, rightOrigin, rightSub), true)
+  assert.equal(isPointInSubmenuCorridor({ x: 220, y: 108 }, rightOrigin, rightSub), true)
+
+  // Straight vertical movement, leftward movement, same point, and points below/above corridor lie outside
+  assert.equal(isPointInSubmenuCorridor({ x: 150, y: 140 }, rightOrigin, rightSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 150, y: 90 }, rightOrigin, rightSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 130, y: 130 }, rightOrigin, rightSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 150, y: 114 }, rightOrigin, rightSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 180, y: 220 }, rightOrigin, rightSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 200, y: 80 }, rightOrigin, rightSub), false)
+
+  // Left-flipped submenu near the right viewport edge
+  const leftSub = { left: 820, right: 1004, top: 95, bottom: 250 }
+  const leftOrigin = { x: 1080, y: 114 }
+  assert.equal(getSubmenuPlacement(leftOrigin, leftSub), "left")
+  assert.deepEqual(getSafeTriangle(leftOrigin, leftSub), [
+    { x: 1080, y: 114 },
+    { x: 1004, y: 95 },
+    { x: 1004, y: 250 },
+  ])
+
+  // Diagonal down-left and up-left points lie inside the left-flipped safe triangle
+  assert.equal(isPointInSubmenuCorridor({ x: 1050, y: 145 }, leftOrigin, leftSub), true)
+  assert.equal(isPointInSubmenuCorridor({ x: 1020, y: 200 }, leftOrigin, leftSub), true)
+  assert.equal(isPointInSubmenuCorridor({ x: 1030, y: 108 }, leftOrigin, leftSub), true)
+
+  // Straight vertical movement, rightward movement, and points outside the corridor are excluded
+  assert.equal(isPointInSubmenuCorridor({ x: 1080, y: 145 }, leftOrigin, leftSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 1100, y: 135 }, leftOrigin, leftSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 1080, y: 114 }, leftOrigin, leftSub), false)
+  assert.equal(isPointInSubmenuCorridor({ x: 1060, y: 230 }, leftOrigin, leftSub), false)
+
+  // Degenerate zero-area triangle returns false
+  assert.equal(
+    isPointInTriangle({ x: 10, y: 10 }, { x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 20 }),
+    false,
+  )
+})
+
+test("diagonal transit across sibling and disabled rows keeps right-opening submenu open while vertical movement closes immediately", async () => {
+  const { host, cleanup } = mountMenu()
+  try {
+    openContextMenuAt(100, 100, [
+      {
+        type: "item",
+        label: "Add to collection",
+        children: [
+          { type: "item", label: "Inbox", onSelect: () => {} },
+          { type: "item", label: "Reading List", onSelect: () => {} },
+          { type: "item", label: "Archive", onSelect: () => {} },
+        ],
+      },
+      { type: "item", label: "Disabled sibling", disabled: true, onSelect: () => {} },
+      { type: "item", label: "Copy cite key", onSelect: () => {} },
+      { type: "item", label: "Copy BibTeX", onSelect: () => {} },
+    ])
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    const rootItems = getDirectMenuItems(rootMenu)
+    const addTrigger = rootItems[0]!
+    const disabledSibling = rootItems[1]!
+    const copyCiteKey = rootItems[2]!
+    const copyBibtex = rootItems[3]!
+
+    addTrigger.rectOverride = makeRect(100, 100, 180, 28)
+    disabledSibling.rectOverride = makeRect(100, 128, 180, 28)
+    copyCiteKey.rectOverride = makeRect(100, 156, 180, 28)
+    copyBibtex.rectOverride = makeRect(100, 184, 180, 28)
+
+    // Hover submenu trigger to open submenu
+    mouseEnter(addTrigger, 150, 114)
+    mouseMove(addTrigger, 150, 114)
+    await flush()
+
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2)
+    assert.equal(addTrigger.getAttribute("aria-expanded"), "true")
+
+    const submenuEl = host.querySelectorAll('[role="menu"]')[1]!
+    submenuEl.rectOverride = makeRect(276, 95, 180, 160)
+
+    // Move diagonally down-right across disabled sibling and Copy cite key toward the submenu
+    mouseLeave(addTrigger, 185, 136)
+    mouseEnter(disabledSibling, 185, 136)
+    mouseMove(disabledSibling, 210, 148)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2, "submenu stays open across disabled sibling")
+
+    mouseEnter(copyCiteKey, 235, 168)
+    mouseMove(copyCiteKey, 255, 180)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2, "submenu stays open across non-submenu sibling")
+    assert.equal(addTrigger.getAttribute("aria-expanded"), "true")
+
+    // Entering the open submenu clears pending corridor timers so it stays open past CORRIDOR_FALLBACK_MS
+    mouseEnter(submenuEl, 290, 190)
+    await waitMs(CORRIDOR_FALLBACK_MS + 60)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2, "submenu stays open after entering submenu panel")
+
+    // Return to trigger, then move straight down (outside safe triangle) -> closes immediately without waiting
+    mouseLeave(submenuEl, 150, 114)
+    mouseEnter(addTrigger, 150, 114)
+    mouseMove(addTrigger, 150, 114)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2)
+
+    mouseLeave(addTrigger, 150, 165)
+    mouseEnter(copyCiteKey, 150, 165)
+    await flush()
+    assert.equal(
+      host.querySelectorAll('[role="menu"]').length,
+      1,
+      "vertical move outside safe triangle closes submenu immediately",
+    )
+    assert.equal(addTrigger.getAttribute("aria-expanded"), "false")
+    assert.equal(copyCiteKey.tabIndex, 0)
+
+    // Reopen submenu, enter sibling inside triangle, then pull left outside triangle -> closes immediately on mousemove
+    mouseEnter(addTrigger, 150, 114)
+    mouseMove(addTrigger, 150, 114)
+    await flush()
+    const submenuEl2 = host.querySelectorAll('[role="menu"]')[1]!
+    submenuEl2.rectOverride = makeRect(276, 95, 180, 160)
+
+    mouseLeave(addTrigger, 195, 140)
+    mouseEnter(copyCiteKey, 195, 140)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2)
+
+    mouseMove(copyCiteKey, 140, 165)
+    await flush()
+    assert.equal(
+      host.querySelectorAll('[role="menu"]').length,
+      1,
+      "exiting safe triangle via mousemove closes submenu immediately",
+    )
+    assert.equal(copyCiteKey.tabIndex, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test("left-flipped submenu near right viewport edge preserves open submenu on diagonal down-left transit", async () => {
+  const { host, cleanup } = mountMenu()
+  try {
+    openContextMenuAt(1000, 100, [
+      {
+        type: "item",
+        label: "Add to collection",
+        children: [
+          { type: "item", label: "Collection A", onSelect: () => {} },
+          { type: "item", label: "Collection B", onSelect: () => {} },
+        ],
+      },
+      { type: "item", label: "Copy cite key", onSelect: () => {} },
+    ])
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    const rootItems = getDirectMenuItems(rootMenu)
+    const addTrigger = rootItems[0]!
+    const copyCiteKey = rootItems[1]!
+
+    addTrigger.rectOverride = makeRect(1000, 100, 180, 28)
+    copyCiteKey.rectOverride = makeRect(1000, 128, 180, 28)
+
+    mouseEnter(addTrigger, 1120, 114)
+    mouseMove(addTrigger, 1120, 114)
+    await flush()
+
+    const submenuEl = host.querySelectorAll('[role="menu"]')[1]!
+    // Left-flipped submenu sits to the left of root menu (right edge at 1004)
+    submenuEl.rectOverride = makeRect(824, 95, 180, 160)
+
+    // Diagonal down-left transit onto sibling keeps left-flipped submenu open
+    mouseLeave(addTrigger, 1070, 142)
+    mouseEnter(copyCiteKey, 1070, 142)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2, "left-flipped submenu stays open on down-left transit")
+
+    // Entering the left-flipped submenu clears timers
+    mouseEnter(submenuEl, 980, 160)
+    await waitMs(CORRIDOR_FALLBACK_MS + 60)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 2)
+
+    // Return to trigger and move straight down -> closes immediately
+    mouseLeave(submenuEl, 1120, 114)
+    mouseEnter(addTrigger, 1120, 114)
+    mouseMove(addTrigger, 1120, 114)
+    await flush()
+
+    mouseLeave(addTrigger, 1120, 142)
+    mouseEnter(copyCiteKey, 1120, 142)
+    await flush()
+    assert.equal(
+      host.querySelectorAll('[role="menu"]').length,
+      1,
+      "straight vertical move closes left-flipped submenu immediately",
+    )
+  } finally {
+    cleanup()
+  }
+})
+
+test("stalled pointer inside safe triangle closes submenu and activates hovered sibling after fallback timer", async () => {
+  const { host, cleanup } = mountMenu()
+  try {
+    openContextMenuAt(100, 100, [
+      {
+        type: "item",
+        label: "Add to collection",
+        children: [{ type: "item", label: "Inbox", onSelect: () => {} }],
+      },
+      {
+        type: "item",
+        label: "Remove from collection",
+        children: [{ type: "item", label: "Archive", onSelect: () => {} }],
+      },
+      { type: "item", label: "Copy cite key", onSelect: () => {} },
+    ])
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    const rootItems = getDirectMenuItems(rootMenu)
+    const addTrigger = rootItems[0]!
+    const removeTrigger = rootItems[1]!
+    const copyCiteKey = rootItems[2]!
+
+    addTrigger.rectOverride = makeRect(100, 100, 180, 28)
+    removeTrigger.rectOverride = makeRect(100, 128, 180, 28)
+    copyCiteKey.rectOverride = makeRect(100, 156, 180, 28)
+
+    mouseEnter(addTrigger, 150, 114)
+    mouseMove(addTrigger, 150, 114)
+    await flush()
+
+    const addSubEl = host.querySelectorAll('[role="menu"]')[1]!
+    addSubEl.rectOverride = makeRect(276, 95, 180, 160)
+
+    // Move diagonally onto "Remove from collection" and stall inside the safe triangle
+    mouseLeave(addTrigger, 195, 140)
+    mouseEnter(removeTrigger, 195, 140)
+    await flush()
+
+    // Still open on "Add to collection" before fallback timer elapses
+    assert.equal(addTrigger.getAttribute("aria-expanded"), "true")
+    assert.equal(removeTrigger.getAttribute("aria-expanded"), "false")
+
+    await waitMs(CORRIDOR_FALLBACK_MS + 60)
+    await flush()
+
+    // After fallback timer elapses, switches to stalled sibling ("Remove from collection")
+    assert.equal(addTrigger.getAttribute("aria-expanded"), "false")
+    assert.equal(removeTrigger.getAttribute("aria-expanded"), "true")
+    assert.equal(removeTrigger.tabIndex, 0)
+
+    // Repeat stalling on a non-submenu sibling ("Copy cite key")
+    const removeSubEl = host.querySelectorAll('[role="menu"]')[1]!
+    removeSubEl.rectOverride = makeRect(276, 123, 180, 160)
+    mouseMove(removeTrigger, 150, 142)
+    mouseLeave(removeTrigger, 195, 168)
+    mouseEnter(copyCiteKey, 195, 168)
+    await flush()
+    assert.equal(removeTrigger.getAttribute("aria-expanded"), "true")
+
+    await waitMs(CORRIDOR_FALLBACK_MS + 60)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 1)
+    assert.equal(removeTrigger.getAttribute("aria-expanded"), "false")
+    assert.equal(copyCiteKey.tabIndex, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test("nested submenu preserves both parent and grandchild submenus during diagonal transit", async () => {
+  const { host, cleanup } = mountMenu()
+  try {
+    openContextMenuAt(100, 100, [
+      {
+        type: "item",
+        label: "Add to collection",
+        children: [
+          {
+            type: "item",
+            label: "Research",
+            children: [
+              { type: "item", label: "ML", onSelect: () => {} },
+              { type: "item", label: "Systems", onSelect: () => {} },
+            ],
+          },
+          { type: "item", label: "Disabled nested", disabled: true, onSelect: () => {} },
+          { type: "item", label: "General", onSelect: () => {} },
+        ],
+      },
+      { type: "item", label: "Copy cite key", onSelect: () => {} },
+    ])
+    render(h(GlobalContextMenu, null), host as unknown as Element)
+    await flush()
+
+    const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+    const rootItems = getDirectMenuItems(rootMenu)
+    const addTrigger = rootItems[0]!
+    addTrigger.rectOverride = makeRect(100, 100, 180, 28)
+
+    mouseEnter(addTrigger, 150, 114)
+    mouseMove(addTrigger, 150, 114)
+    await flush()
+
+    const level1Menu = host.querySelectorAll('[role="menu"]')[1]!
+    level1Menu.rectOverride = makeRect(276, 95, 180, 160)
+    const level1Items = getDirectMenuItems(level1Menu)
+    const researchTrigger = level1Items[0]!
+    const disabledNested = level1Items[1]!
+    const generalItem = level1Items[2]!
+
+    researchTrigger.rectOverride = makeRect(276, 100, 180, 28)
+    disabledNested.rectOverride = makeRect(276, 128, 180, 28)
+    generalItem.rectOverride = makeRect(276, 156, 180, 28)
+
+    // Open level 2 submenu by hovering "Research"
+    mouseEnter(level1Menu, 310, 114)
+    mouseEnter(researchTrigger, 320, 114)
+    mouseMove(researchTrigger, 320, 114)
+    await flush()
+
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 3)
+    const level2Menu = host.querySelectorAll('[role="menu"]')[2]!
+    level2Menu.rectOverride = makeRect(452, 95, 180, 160)
+
+    // Move diagonally across level 1's disabled and non-submenu siblings toward level 2
+    mouseLeave(researchTrigger, 365, 140)
+    mouseEnter(disabledNested, 365, 140)
+    mouseEnter(generalItem, 405, 168)
+    await flush()
+
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 3, "nested submenu remains open during diagonal transit")
+    assert.equal(researchTrigger.getAttribute("aria-expanded"), "true")
+
+    // Entering level 2 clears pending corridor timer
+    mouseEnter(level2Menu, 470, 180)
+    await waitMs(CORRIDOR_FALLBACK_MS + 60)
+    await flush()
+    assert.equal(host.querySelectorAll('[role="menu"]').length, 3, "both submenus stay open after entering level 2")
+  } finally {
+    cleanup()
+  }
+})
+
+test("keyboard navigation (ArrowDown, ArrowUp, ArrowLeft, Escape) cancels pending corridor timer immediately", async () => {
+  const { host, trigger, cleanup } = mountMenu()
+  try {
+    const openMenu = async () => {
+      openContextMenuAt(100, 100, [
+        {
+          type: "item",
+          label: "Add to collection",
+          children: [{ type: "item", label: "Inbox", onSelect: () => {} }],
+        },
+        { type: "item", label: "Copy cite key", onSelect: () => {} },
+        { type: "item", label: "Copy BibTeX", onSelect: () => {} },
+      ])
+      render(h(GlobalContextMenu, null), host as unknown as Element)
+      await flush()
+
+      const rootMenu = host.querySelectorAll('[role="menu"]')[0]!
+      const rootItems = getDirectMenuItems(rootMenu)
+      rootItems[0]!.rectOverride = makeRect(100, 100, 180, 28)
+      rootItems[1]!.rectOverride = makeRect(100, 128, 180, 28)
+      rootItems[2]!.rectOverride = makeRect(100, 156, 180, 28)
+
+      // Open submenu via pointer and arm corridor timer on sibling row 1
+      mouseEnter(rootItems[0]!, 150, 114)
+      mouseMove(rootItems[0]!, 150, 114)
+      await flush()
+      const subEl = host.querySelectorAll('[role="menu"]')[1]!
+      subEl.rectOverride = makeRect(276, 95, 180, 160)
+
+      mouseLeave(rootItems[0]!, 195, 140)
+      mouseEnter(rootItems[1]!, 195, 140)
+      await flush()
+      assert.equal(host.querySelectorAll('[role="menu"]').length, 2)
+      return { rootMenu, rootItems }
+    }
+
+    // 1. ArrowDown cancels corridor timer, closes submenu, and focuses next item immediately
+    {
+      const { rootItems } = await openMenu()
+      pressKey(rootItems[0]!, "ArrowDown")
+      await flush()
+      assert.equal(host.querySelectorAll('[role="menu"]').length, 1)
+      assertActiveElement(rootItems[1]!, "Copy cite key")
+      // Verify canceled timer does not overwrite state later
+      pressKey(rootItems[1]!, "ArrowDown")
+      await waitMs(CORRIDOR_FALLBACK_MS + 60)
+      await flush()
+      assertActiveElement(rootItems[2]!, "Copy BibTeX")
+    }
+
+    // 2. ArrowUp cancels corridor timer, closes submenu, and wraps to last item immediately
+    {
+      const { rootItems } = await openMenu()
+      pressKey(rootItems[0]!, "ArrowUp")
+      await flush()
+      assert.equal(host.querySelectorAll('[role="menu"]').length, 1)
+      assertActiveElement(rootItems[2]!, "Copy BibTeX")
+      await waitMs(CORRIDOR_FALLBACK_MS + 60)
+      await flush()
+      assertActiveElement(rootItems[2]!, "Copy BibTeX")
+    }
+
+    // 3. ArrowLeft cancels corridor timer and closes open submenu immediately
+    {
+      const { rootItems } = await openMenu()
+      pressKey(rootItems[0]!, "ArrowLeft")
+      await flush()
+      assert.equal(host.querySelectorAll('[role="menu"]').length, 1)
+      assert.equal(rootItems[0]!.getAttribute("aria-expanded"), "false")
+      await waitMs(CORRIDOR_FALLBACK_MS + 60)
+      await flush()
+      assert.equal(rootItems[0]!.tabIndex, 0, "canceled corridor timer should not switch activeIndex to sibling")
+    }
+
+    // 4. Escape cancels corridor timer and dismisses menu restoring focus to trigger immediately
+    {
+      const { rootItems } = await openMenu()
+      pressKey(rootItems[0]!, "Escape")
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+      assertActiveElement(trigger, "trigger")
+      await waitMs(CORRIDOR_FALLBACK_MS + 60)
+      await flush()
+      assert.equal(contextMenuOpen.value, false)
+    }
+  } finally {
     cleanup()
   }
 })
