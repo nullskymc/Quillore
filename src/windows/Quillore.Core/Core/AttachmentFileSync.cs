@@ -488,13 +488,14 @@ public static class AttachmentFileSync
         };
     }
 
-    private static bool EvictIfNeeded(
+    internal static bool EvictIfNeeded(
         VaultDatabase db,
         string activeBackend,
         double maxCacheGb,
         bool dryRun,
         long nowMs,
-        AttachmentFileSyncReport report)
+        AttachmentFileSyncReport report,
+        Action<string>? deleteFile = null)
     {
         var limit = Math.Max(0L, (long)Math.Round(maxCacheGb * 1_000_000_000.0));
         var rows = db.FetchAttachmentsForSync();
@@ -502,6 +503,7 @@ public static class AttachmentFileSync
         if (total <= limit)
             return false;
 
+        var delete = deleteFile ?? File.Delete;
         var ordered = rows
             .OrderBy(r => r.LastAccessedAt.HasValue ? 1 : 0)
             .ThenBy(r => r.LastAccessedAt ?? long.MinValue)
@@ -515,24 +517,31 @@ public static class AttachmentFileSync
             if (!IsEvictionCandidate(victim, db, activeBackend))
                 continue;
 
-            var localPath = db.ResolveSafePath(victim.RelPath);
-            long size = File.Exists(localPath)
-                ? new FileInfo(localPath).Length
-                : (victim.SizeBytes ?? 0);
-
-            if (dryRun)
+            try
             {
+                var localPath = db.ResolveSafePath(victim.RelPath);
+                long size = File.Exists(localPath)
+                    ? new FileInfo(localPath).Length
+                    : (victim.SizeBytes ?? 0);
+
+                if (dryRun)
+                {
+                    report.Evicted++;
+                    total -= size;
+                    continue;
+                }
+
+                if (File.Exists(localPath))
+                    delete(localPath);
+                db.MarkAttachmentMissing(victim.Key, nowMs);
                 report.Evicted++;
                 total -= size;
-                continue;
+                mutated = true;
             }
-
-            if (File.Exists(localPath))
-                File.Delete(localPath);
-            db.MarkAttachmentMissing(victim.Key, nowMs);
-            report.Evicted++;
-            total -= size;
-            mutated = true;
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                report.Failed.Add(new AttachmentFileFailure(victim.Key, "evict", PublicMessage(ex)));
+            }
         }
         return mutated;
     }

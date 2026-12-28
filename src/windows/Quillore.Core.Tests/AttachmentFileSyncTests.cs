@@ -522,6 +522,184 @@ INSERT INTO attachments (
     }
 
     [Fact]
+    public void EvictIfNeeded_LockedOldestCandidate_RecordsPerKeyFailureAndEvictsNextUnlockedCandidate()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var payload = new byte[600];
+        Array.Fill(payload, (byte)'E');
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+        string WriteLocal(string name)
+        {
+            var rel = $"library/{itemKey}/{name}";
+            var full = db.ResolveSafePath(rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllBytes(full, payload);
+            return rel;
+        }
+
+        var relLocked = WriteLocal("locked.pdf");
+        var relUnlocked = WriteLocal("unlocked.pdf");
+        var relNewest = WriteLocal("newest.pdf");
+
+        InsertAttachmentRow(db, "ATTEVLK1", itemKey, "locked.pdf", relLocked, "present",
+            remoteBackend: "s3", remoteObjectKey: relLocked, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 100);
+        InsertAttachmentRow(db, "ATTEVLK2", itemKey, "unlocked.pdf", relUnlocked, "present",
+            remoteBackend: "s3", remoteObjectKey: relUnlocked, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 200);
+        InsertAttachmentRow(db, "ATTEVLK3", itemKey, "newest.pdf", relNewest, "present",
+            remoteBackend: "s3", remoteObjectKey: relNewest, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 300);
+
+        var fullLocked = Path.GetFullPath(db.ResolveSafePath(relLocked));
+        var fullUnlocked = Path.GetFullPath(db.ResolveSafePath(relUnlocked));
+        var fullNewest = Path.GetFullPath(db.ResolveSafePath(relNewest));
+
+        var report = new AttachmentFileSyncReport();
+        // Total = 1800 bytes, limit = 1300 bytes -> 1 file (600 bytes) must be evicted to reach 1200 <= 1300.
+        var mutated = AttachmentFileSync.EvictIfNeeded(
+            db,
+            activeBackend: "s3",
+            maxCacheGb: 0.0000013,
+            dryRun: false,
+            nowMs: VaultDatabase.NowMs(),
+            report,
+            deleteFile: path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), fullLocked, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("The process cannot access the file because it is being used by another process.");
+                File.Delete(path);
+            });
+
+        Assert.True(mutated);
+        Assert.Equal(1, report.Evicted);
+        var failure = Assert.Single(report.Failed);
+        Assert.Equal("ATTEVLK1", failure.AttachmentKey);
+        Assert.Equal("evict", failure.Operation);
+        Assert.Contains("being used by another process", failure.Message);
+
+        Assert.True(File.Exists(fullLocked));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVLK1"));
+        Assert.False(File.Exists(fullUnlocked));
+        Assert.Equal("missing", db.GetAttachmentLocalState("ATTEVLK2"));
+        Assert.True(File.Exists(fullNewest));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVLK3"));
+    }
+
+    [Fact]
+    public void EvictIfNeeded_AllCandidatesLocked_RecordsFailurePerKeyAndLeavesAllPresent()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var payload = new byte[600];
+        Array.Fill(payload, (byte)'L');
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+        string WriteLocal(string name)
+        {
+            var rel = $"library/{itemKey}/{name}";
+            var full = db.ResolveSafePath(rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllBytes(full, payload);
+            return rel;
+        }
+
+        var relFirst = WriteLocal("locked-1.pdf");
+        var relSecond = WriteLocal("locked-2.pdf");
+
+        InsertAttachmentRow(db, "ATTEVAL1", itemKey, "locked-1.pdf", relFirst, "present",
+            remoteBackend: "s3", remoteObjectKey: relFirst, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 100);
+        InsertAttachmentRow(db, "ATTEVAL2", itemKey, "locked-2.pdf", relSecond, "present",
+            remoteBackend: "s3", remoteObjectKey: relSecond, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 200);
+
+        var report = new AttachmentFileSyncReport();
+        // Total = 1200 bytes, limit = 500 bytes -> both candidates attempted and both fail.
+        var mutated = AttachmentFileSync.EvictIfNeeded(
+            db,
+            activeBackend: "s3",
+            maxCacheGb: 0.0000005,
+            dryRun: false,
+            nowMs: VaultDatabase.NowMs(),
+            report,
+            deleteFile: _ => throw new IOException("File is locked."));
+
+        Assert.False(mutated);
+        Assert.Equal(0, report.Evicted);
+        Assert.Equal(2, report.Failed.Count);
+        Assert.Equal("ATTEVAL1", report.Failed[0].AttachmentKey);
+        Assert.Equal("evict", report.Failed[0].Operation);
+        Assert.Equal("File is locked.", report.Failed[0].Message);
+        Assert.Equal("ATTEVAL2", report.Failed[1].AttachmentKey);
+        Assert.Equal("evict", report.Failed[1].Operation);
+        Assert.Equal("File is locked.", report.Failed[1].Message);
+
+        Assert.True(File.Exists(db.ResolveSafePath(relFirst)));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVAL1"));
+        Assert.True(File.Exists(db.ResolveSafePath(relSecond)));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVAL2"));
+    }
+
+    [Fact]
+    public void EvictIfNeeded_UnauthorizedAccessException_IsIsolatedPerKeyAndContinuesEviction()
+    {
+        using var db = new VaultDatabase(_vaultDir);
+        var itemKey = CreateItem(db);
+
+        var payload = new byte[600];
+        Array.Fill(payload, (byte)'U');
+        var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+        string WriteLocal(string name)
+        {
+            var rel = $"library/{itemKey}/{name}";
+            var full = db.ResolveSafePath(rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllBytes(full, payload);
+            return rel;
+        }
+
+        var relDenied = WriteLocal("denied.pdf");
+        var relAllowed = WriteLocal("allowed.pdf");
+
+        InsertAttachmentRow(db, "ATTEVUA1", itemKey, "denied.pdf", relDenied, "present",
+            remoteBackend: "s3", remoteObjectKey: relDenied, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 100);
+        InsertAttachmentRow(db, "ATTEVUA2", itemKey, "allowed.pdf", relAllowed, "present",
+            remoteBackend: "s3", remoteObjectKey: relAllowed, sha256: sha, sizeBytes: payload.LongLength, lastAccessedAt: 200);
+
+        var fullDenied = Path.GetFullPath(db.ResolveSafePath(relDenied));
+        var fullAllowed = Path.GetFullPath(db.ResolveSafePath(relAllowed));
+
+        var report = new AttachmentFileSyncReport();
+        // Total = 1200 bytes, limit = 700 bytes -> evicting 1 file (600 bytes) brings total to 600 <= 700.
+        var mutated = AttachmentFileSync.EvictIfNeeded(
+            db,
+            activeBackend: "s3",
+            maxCacheGb: 0.0000007,
+            dryRun: false,
+            nowMs: VaultDatabase.NowMs(),
+            report,
+            deleteFile: path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), fullDenied, StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException("Access to the path is denied.");
+                File.Delete(path);
+            });
+
+        Assert.True(mutated);
+        Assert.Equal(1, report.Evicted);
+        var failure = Assert.Single(report.Failed);
+        Assert.Equal("ATTEVUA1", failure.AttachmentKey);
+        Assert.Equal("evict", failure.Operation);
+        Assert.Equal("Access to the path is denied.", failure.Message);
+
+        Assert.True(File.Exists(fullDenied));
+        Assert.Equal("present", db.GetAttachmentLocalState("ATTEVUA1"));
+        Assert.False(File.Exists(fullAllowed));
+        Assert.Equal("missing", db.GetAttachmentLocalState("ATTEVUA2"));
+    }
+
+    [Fact]
     public async Task ProcessPendingDeletesAsync_DeletesOrphanedRemoteBlob_AndSkipsReferencedKey()
     {
         using var db = new VaultDatabase(_vaultDir);
