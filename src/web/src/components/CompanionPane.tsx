@@ -5,6 +5,7 @@ import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
 import { t } from "../i18n"
+import { loadNotionNoteEditor, prefetchNotionNoteEditor } from "../lib/chunk-prefetch"
 import { authorFull, primaryExternalEntry } from "../library"
 import { applyLibraryDelta } from "../load-library"
 import { COMPANION_WIDTH_DEFAULT, companionOpen, companionTab, focusedChildKey, standaloneMode } from "../state"
@@ -21,6 +22,7 @@ import {
   StarIcon,
 } from "./Icons"
 import { CollectionEditor, TagEditor } from "./MetaEditors"
+import { NoteEditorSkeleton } from "./LoadingSkeletons"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { useHoverFocusTooltip } from "./a11y/useHoverFocusTooltip"
@@ -168,11 +170,11 @@ export function CompanionPane({
   useEffect(() => {
     if (!isOpen || activeTab !== "notes" || NoteEditorMod || noteEditorLoadError) return
     let cancelled = false
-    void import("./NotionNoteEditor")
-      .then((m) => {
+    void loadNotionNoteEditor()
+      .then((Editor) => {
         if (!cancelled) {
           setNoteEditorLoadError(null)
-          setNoteEditorMod(() => m.NotionNoteEditor)
+          setNoteEditorMod(() => Editor)
         }
       })
       .catch((error: unknown) => {
@@ -271,7 +273,12 @@ export function CompanionPane({
           value={activeTab}
           onValueChange={(value) => (companionTab.value = value as "notes" | "overview")}
         >
-          <SegmentedControl.Item value="notes">
+          <SegmentedControl.Item
+            value="notes"
+            onPointerEnter={prefetchNotionNoteEditor}
+            onMouseEnter={prefetchNotionNoteEditor}
+            onFocus={prefetchNotionNoteEditor}
+          >
             <span className="companion-seg-label">
               <NoteIcon size={13} />
               <span>{t("notes")}</span>
@@ -329,9 +336,7 @@ export function CompanionPane({
               }}
             />
           ) : (
-            <div className="reader-loading">
-              <p className="reader-empty-title">{t("loadingStatus")}</p>
-            </div>
+            <NoteEditorSkeleton label={t("loadingStatus")} description={t("noteLoadingDesc")} />
           )}
         </PaneErrorBoundary>
       ) : (

@@ -8,6 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { prefetchAddItemModal, prefetchCommandPalette } from "../lib/chunk-prefetch"
 import { formatShortcut } from "../lib/platform"
 import { collectionName, getCollator, includeSubcollections, isVirtualCollection, itemsFor, matchesDeskFilter, sortLibraryItems } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
@@ -628,7 +629,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             </div>
 
             <div className="desk-controls">
-              <label className="desk-search">
+              <label className="desk-search" onPointerEnter={prefetchCommandPalette}>
                 <span className="sr-only">{t("deskSearchLabel")}</span>
                 <SearchIcon size={13} />
                 <input
@@ -639,6 +640,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   placeholder={searchPlaceholder}
                   value={rawSearchText}
                   spellcheck={false}
+                  onFocus={prefetchCommandPalette}
                   onInput={(event) => {
                     deskFilterText.value = event.currentTarget.value
                   }}
@@ -681,6 +683,9 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                 size="1"
                 variant="solid"
                 label={t("addItemShortcut")}
+                onPointerEnter={prefetchAddItemModal}
+                onMouseEnter={prefetchAddItemModal}
+                onFocus={prefetchAddItemModal}
                 onClick={() => openAddItemModal(isVirtualCollection(collectionKey) ? null : collectionKey)}
               >
                 <PlusIcon size={14} />

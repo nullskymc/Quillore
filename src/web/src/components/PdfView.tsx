@@ -1,6 +1,7 @@
 import { TextField } from "@radix-ui/themes"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { PdfStageSkeleton } from "./LoadingSkeletons"
 import { hasClosingOccludingOverlay, useAnimatedPresence } from "./useAnimatedPresence"
 import {
   highlightColor,
@@ -741,7 +742,7 @@ export function PdfView({
         ) : null}
         {usePdfJs ? (
           phase !== "ready" ? (
-            <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
+            <PdfStageSkeleton label={t("openingPdf")} />
           ) : pdfJsLoadError ? (
             <PaneErrorFallback
               paneName="PdfJsStage"
@@ -775,10 +776,10 @@ export function PdfView({
               />
             </PaneErrorBoundary>
           ) : (
-            <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
+            <PdfStageSkeleton label={t("openingPdf")} />
           )
         ) : phase === "loading" ? (
-          <div className="pdf-status-inline" role="status" aria-live="polite">{t("openingPdf")}</div>
+          <PdfStageSkeleton label={t("openingPdf")} />
         ) : phase === "error" ? (
           <div className="pdf-status-inline" role="alert">{message}</div>
         ) : (

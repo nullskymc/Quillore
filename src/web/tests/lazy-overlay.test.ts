@@ -18,7 +18,10 @@ if (typeof g.requestAnimationFrame === "undefined") {
 }
 
 const { setBridgeTransport } = await import("../src/bridge.ts")
-const { LazyOverlay } = await import("../src/components/LazyOverlay.tsx")
+const { DEFAULT_LOADING_SHELL_DELAY_MS, LazyOverlay } = await import("../src/components/LazyOverlay.tsx")
+const { createPrefetchableLoader } = await import("../src/lib/chunk-prefetch.ts")
+const { hasBlockingOverlay } = await import("../src/lib/blocking-overlay.ts")
+const { commandPaletteOpen } = await import("../src/state.ts")
 const { collectionsSignal, itemsSignal, libraryPhase, loadSampleFixtures } = await import("../src/library-data.ts")
 
 class MiniNode {
@@ -137,6 +140,13 @@ class MiniElement extends MiniNode {
   click(): void {
     const event = { type: "click", target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }
     for (const listener of this.listeners.get("click") ?? []) {
+      listener.call(this, event)
+    }
+  }
+
+  mouseDown(): void {
+    const event = { type: "mousedown", target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }
+    for (const listener of this.listeners.get("mousedown") ?? []) {
       listener.call(this, event)
     }
   }
@@ -406,4 +416,244 @@ test("loadSampleFixtures populates sample data only in sample phase and never ov
     itemsSignal.value = prevItems
     libraryPhase.value = prevPhase
   }
+})
+
+test("LazyOverlay waits for shimmer delay before showing default modal skeleton and avoids flash on fast loads", async () => {
+  assert.equal(DEFAULT_LOADING_SHELL_DELAY_MS, 120)
+
+  await withDom(async (root) => {
+    let resolveSlow!: (Component: ComponentType<Record<string, never>>) => void
+    const slowLoad = () =>
+      new Promise<ComponentType<Record<string, never>>>((resolve) => {
+        resolveSlow = resolve
+      })
+
+    function SlowModal() {
+      return h("div", { className: "slow-modal" }, "Slow Modal Ready")
+    }
+
+    render(
+      h(LazyOverlay, {
+        active: true,
+        load: slowLoad,
+        paneName: "SlowModal",
+        loadingDelayMs: 60,
+        loadingLabel: "Loading modal…",
+      }),
+      root as unknown as Element,
+    )
+
+    // Immediately after activation (before shimmer delay): waiting backdrop only, no skeleton card
+    const waitingBackdrop = root.findAll((el) => el.getAttribute("data-lazy-overlay") === "SlowModal")[0]
+    assert.ok(waitingBackdrop, "Expected pending backdrop wrapper during modal chunk load")
+    assert.equal(waitingBackdrop.getAttribute("data-pending-state"), "waiting")
+    assert.equal(root.findAll((el) => el.getAttribute("role") === "status").length, 0)
+
+    // After shimmer delay elapses: visible modal skeleton with status semantics
+    await new Promise((resolve) => setTimeout(resolve, 90))
+    const visibleBackdrop = root.findAll((el) => el.getAttribute("data-lazy-overlay") === "SlowModal")[0]
+    assert.ok(visibleBackdrop)
+    assert.equal(visibleBackdrop.getAttribute("data-pending-state"), "visible")
+    const statusEl = root.findAll((el) => el.getAttribute("role") === "status")[0]
+    assert.ok(statusEl, "Expected role=status modal skeleton after shimmer delay")
+    assert.equal(statusEl.getAttribute("aria-live"), "polite")
+    assert.ok(statusEl.textContent.includes("Loading modal…"))
+    assert.ok(root.findAll((el) => el.className.split(/\s+/).includes("skeleton")).length >= 4)
+
+    // Resolving replaces the loading shell with the real modal
+    resolveSlow(SlowModal as ComponentType<Record<string, never>>)
+    await flush()
+    assert.equal(root.textContent, "Slow Modal Ready")
+    assert.equal(root.findAll((el) => el.getAttribute("data-lazy-overlay") === "SlowModal").length, 0)
+  })
+
+  // Fast / prefetched chunk resolving within shimmer delay never flashes skeleton
+  await withDom(async (root) => {
+    function FastModal() {
+      return h("div", { className: "fast-modal" }, "Fast Modal Ready")
+    }
+
+    render(
+      h(LazyOverlay, {
+        active: true,
+        load: () => Promise.resolve(FastModal as ComponentType<Record<string, never>>),
+        paneName: "FastModal",
+        loadingDelayMs: 120,
+      }),
+      root as unknown as Element,
+    )
+
+    assert.equal(root.findAll((el) => el.getAttribute("role") === "status").length, 0)
+    await flush()
+    assert.equal(root.textContent, "Fast Modal Ready")
+    assert.equal(root.findAll((el) => el.getAttribute("role") === "status").length, 0)
+  })
+})
+
+test("LazyOverlay Escape dismissal during pending load clears hasBlockingOverlay and cancels late mount", async () => {
+  const prevWindow = g.window
+  const prevPaletteOpen = commandPaletteOpen.value
+  const keydownListeners = new Set<(event: KeyboardEvent) => void>()
+
+  g.window = {
+    ...(typeof prevWindow === "object" && prevWindow !== null ? prevWindow : {}),
+    addEventListener(type: string, listener: (event: KeyboardEvent) => void) {
+      if (type === "keydown") keydownListeners.add(listener)
+    },
+    removeEventListener(type: string, listener: (event: KeyboardEvent) => void) {
+      if (type === "keydown") keydownListeners.delete(listener)
+    },
+  }
+
+  try {
+    await withDom(async (root) => {
+      let resolveModal!: (Component: ComponentType<Record<string, never>>) => void
+      let mountCount = 0
+
+      function CancelledModal() {
+        mountCount += 1
+        return h("div", { className: "cancelled-modal" }, "Should Not Pop Open")
+      }
+
+      const load = () =>
+        new Promise<ComponentType<Record<string, never>>>((resolve) => {
+          resolveModal = resolve
+        })
+
+      commandPaletteOpen.value = true
+      assert.equal(hasBlockingOverlay(), true)
+
+      let dismissCount = 0
+      const onDismiss = () => {
+        dismissCount += 1
+        commandPaletteOpen.value = false
+      }
+
+      render(
+        h(LazyOverlay, {
+          active: commandPaletteOpen.value,
+          load,
+          paneName: "CommandPalette",
+          onDismiss,
+          loadingDelayMs: 0,
+        }),
+        root as unknown as Element,
+      )
+      await flush()
+
+      let prevented = false
+      let stopped = false
+      const escEvent = {
+        key: "Escape",
+        defaultPrevented: false,
+        isComposing: false,
+        preventDefault() {
+          prevented = true
+          this.defaultPrevented = true
+        },
+        stopPropagation() {
+          stopped = true
+        },
+      } as unknown as KeyboardEvent
+
+      for (const listener of keydownListeners) {
+        listener(escEvent)
+      }
+
+      assert.equal(prevented, true)
+      assert.equal(stopped, true)
+      assert.equal(dismissCount, 1)
+      assert.equal(commandPaletteOpen.value, false)
+      assert.equal(hasBlockingOverlay(), false)
+
+      // Re-render with active=false as app.tsx does when signal flips
+      render(
+        h(LazyOverlay, {
+          active: commandPaletteOpen.value,
+          load,
+          paneName: "CommandPalette",
+          onDismiss,
+          loadingDelayMs: 0,
+        }),
+        root as unknown as Element,
+      )
+      await flush()
+
+      // Even if the in-flight chunk resolves later, it must NOT pop open
+      resolveModal(CancelledModal as ComponentType<Record<string, never>>)
+      await flush()
+      assert.equal(mountCount, 0)
+      assert.equal(root.textContent, "")
+    })
+  } finally {
+    commandPaletteOpen.value = prevPaletteOpen
+    g.window = prevWindow
+  }
+})
+
+test("LazyOverlay backdrop click dismisses pending modal shell", async () => {
+  await withDom(async (root) => {
+    let dismissCount = 0
+    const neverLoad = () => new Promise<ComponentType<Record<string, never>>>(() => {})
+
+    render(
+      h(LazyOverlay, {
+        active: true,
+        load: neverLoad,
+        paneName: "SettingsPanel",
+        onDismiss: () => {
+          dismissCount += 1
+        },
+        loadingDelayMs: 0,
+      }),
+      root as unknown as Element,
+    )
+    await flush()
+
+    const backdrop = root.findAll((el) => el.getAttribute("data-lazy-overlay") === "SettingsPanel")[0]
+    assert.ok(backdrop, "Expected pending modal backdrop")
+
+    backdrop.mouseDown()
+    backdrop.click()
+    assert.equal(dismissCount, 1, "Backdrop mousedown+click should dismiss exactly once")
+  })
+})
+
+test("createPrefetchableLoader deduplicates repeated prefetch/load calls and resets on failure", async () => {
+  let importCalls = 0
+  let shouldFail = true
+  let resolveImport!: (value: string) => void
+
+  const loader = createPrefetchableLoader<string>(() => {
+    importCalls += 1
+    if (shouldFail) {
+      return Promise.reject(new Error("transient offline error"))
+    }
+    return new Promise<string>((resolve) => {
+      resolveImport = resolve
+    })
+  })
+
+  // Prefetch failure does not throw unhandled rejection and clears cached slot
+  const failedPrefetch = await loader.prefetch()
+  assert.equal(failedPrefetch, undefined)
+  assert.equal(importCalls, 1)
+
+  // Subsequent concurrent prefetch + load calls share a single import promise
+  shouldFail = false
+  const p1 = loader.prefetch()
+  const p2 = loader.prefetch()
+  const p3 = loader.load()
+  assert.equal(importCalls, 2)
+
+  resolveImport("ResolvedModule")
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+  assert.equal(r1, "ResolvedModule")
+  assert.equal(r2, "ResolvedModule")
+  assert.equal(r3, "ResolvedModule")
+
+  // Further prefetch/load calls reuse the resolved promise without re-importing
+  assert.equal(await loader.load(), "ResolvedModule")
+  assert.equal(await loader.prefetch(), "ResolvedModule")
+  assert.equal(importCalls, 2)
 })

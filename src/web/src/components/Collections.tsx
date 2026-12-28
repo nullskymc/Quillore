@@ -23,6 +23,7 @@ import {
   showEditToast,
 } from "../edit-state"
 import { clearSelectedTagsAriaLabel, formatItemCount, t, type MessageKey } from "../i18n"
+import { prefetchSettingsPanel } from "../lib/chunk-prefetch"
 import {
   childCollections,
   collectionCount,
@@ -887,6 +888,8 @@ export function Collections({
       <button
         type="button"
         className={accountSignedIn ? "sidebar-account signed-in" : "sidebar-account"}
+        onPointerEnter={prefetchSettingsPanel}
+        onFocus={prefetchSettingsPanel}
         onClick={() => openSettings("account")}
         title={accountSignedIn ? (account?.email || accountLabel) : t("sidebarSignInTitle")}
       >
@@ -902,7 +905,15 @@ export function Collections({
       </button>
       <footer className="sidebar-foot">
         <SyncStatusBlock phase={phase} count={count} version={version} />
-        <button type="button" className="icon-btn settings-launch" title={t("settingsTitleShortcut")} aria-label={t("settings")} onClick={() => openSettings()}>
+        <button
+          type="button"
+          className="icon-btn settings-launch"
+          title={t("settingsTitleShortcut")}
+          aria-label={t("settings")}
+          onPointerEnter={prefetchSettingsPanel}
+          onFocus={prefetchSettingsPanel}
+          onClick={() => openSettings()}
+        >
           <GearIcon size={15} />
         </button>
       </footer>

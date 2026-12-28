@@ -15,7 +15,10 @@ import {
 import {
   CommandPaletteSearchSkeleton,
   LibraryBootSkeleton,
+  ModalOverlaySkeleton,
   NoteEditorSkeleton,
+  OnboardingSkeleton,
+  PdfStageSkeleton,
   StandaloneReaderSkeleton,
   TopicDeskSearchSkeleton,
 } from "../src/components/LoadingSkeletons.tsx"
@@ -153,6 +156,9 @@ test("all LoadingSkeletons preserve role=status, aria-live=polite, sr-only text,
     { name: "TopicDeskSearchSkeleton (list)", vnode: h(TopicDeskSearchSkeleton, { view: "list", label: "Searching..." }), expectedText: "Searching..." },
     { name: "TopicDeskSearchSkeleton (cards)", vnode: h(TopicDeskSearchSkeleton, { view: "cards", label: "Searching..." }), expectedText: "Searching..." },
     { name: "CommandPaletteSearchSkeleton", vnode: h(CommandPaletteSearchSkeleton, { label: "Searching..." }), expectedText: "Searching..." },
+    { name: "PdfStageSkeleton", vnode: h(PdfStageSkeleton, { label: "Opening PDF..." }), expectedText: "Opening PDF..." },
+    { name: "OnboardingSkeleton", vnode: h(OnboardingSkeleton, { label: "Loading..." }), expectedText: "Loading..." },
+    { name: "ModalOverlaySkeleton", vnode: h(ModalOverlaySkeleton, { label: "Loading..." }), expectedText: "Loading..." },
   ]
 
   for (const entry of cases) {
@@ -202,7 +208,19 @@ test("NotionNoteEditor keeps toolbar mounted when not viewing annotations and pr
   const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "app.tsx"), "utf8")
   assert.match(appSrc, /<LibraryBootSkeleton/)
   assert.match(appSrc, /<StandaloneReaderSkeleton/)
+  assert.match(appSrc, /<OnboardingSkeleton/)
   assert.match(appSrc, /readerLoadError\s*\?\s*\(\s*<PaneErrorFallback/)
+
+  const companionSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/CompanionPane.tsx"), "utf8")
+  assert.match(companionSrc, /<NoteEditorSkeleton/)
+  assert.match(companionSrc, /noteEditorLoadError\s*\?\s*\(\s*<PaneErrorFallback/)
+
+  const pdfViewSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfView.tsx"), "utf8")
+  assert.match(pdfViewSrc, /<PdfStageSkeleton/)
+  assert.match(pdfViewSrc, /pdfJsLoadError\s*\?\s*\(\s*<PaneErrorFallback/)
+
+  const pdfJsStageSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfJsStage.tsx"), "utf8")
+  assert.match(pdfJsStageSrc, /<PdfStageSkeleton/)
 
   const deskSrc = fs.readFileSync(path.join(WEB_SRC_DIR, "components/TopicDesk.tsx"), "utf8")
   assert.match(deskSrc, /phase === "error" && totalItemsCount === 0[\s\S]*?desk-empty-error/)
