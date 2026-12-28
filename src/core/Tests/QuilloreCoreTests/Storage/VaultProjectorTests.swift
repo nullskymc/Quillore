@@ -560,6 +560,371 @@ final class VaultProjectorTests: XCTestCase {
         )
     }
 
+    func testProjectionBatchesSnapshotQueriesFor100Items() throws {
+        let recorder = ProjectorSQLRecorder()
+        let (root, store) = try makeVault(sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        let itemCount = 100
+        let collectionCount = 10
+
+        try store.database.write { db in
+            for c in 0..<collectionCount {
+                let colKey = String(format: "COL%05d", c)
+                let parentKey: String? = c >= 5 ? String(format: "COL%05d", c - 5) : nil
+                try db.execute(
+                    sql: "INSERT INTO collections (zotero_key, parent_key, name, updated_at) VALUES (?, ?, ?, 1)",
+                    arguments: [colKey, parentKey, "Collection \(c)"]
+                )
+            }
+            try db.execute(sql: "INSERT INTO tags (name) VALUES ('ml'), ('systems')")
+            for i in 0..<itemCount {
+                let itemKey = String(format: "BT%06d", i)
+                let attKey = String(format: "BA%06d", i)
+                let noteKey = String(format: "BN%06d", i)
+                let annKey = String(format: "AN%06d", i)
+                let title = "Batch Paper \(i)"
+                let folder = VaultPath.libraryFolderRelativePath(
+                    year: 2024,
+                    firstAuthorLastName: "Author\(i)",
+                    title: title,
+                    zoteroKey: itemKey
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, creators_json, year, cite_key,
+                        folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES (?, 'conferencePaper', ?, ?, 2024, ?, ?, '{}', 1, 1)
+                    """,
+                    arguments: [
+                        itemKey,
+                        title,
+                        "[{\"creatorType\":\"author\",\"lastName\":\"Author\(i)\"}]",
+                        "author\(i)2024",
+                        folder,
+                    ]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (
+                        zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at
+                    ) VALUES (?, ?, 'paper.pdf', 'application/pdf', ?, 'present', 1)
+                    """,
+                    arguments: [attKey, itemKey, folder + "/paper.pdf"]
+                )
+                let colA = String(format: "COL%05d", i % collectionCount)
+                let colB = String(format: "COL%05d", (i + 1) % collectionCount)
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES (?, ?), (?, ?)",
+                    arguments: [colA, itemKey, colB, itemKey]
+                )
+                try db.execute(
+                    sql: "INSERT INTO item_tags (item_key, tag_name) VALUES (?, 'ml'), (?, 'systems')",
+                    arguments: [itemKey, itemKey]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO notes (zotero_key, parent_item_key, markdown, updated_at)
+                    VALUES (?, ?, ?, 1)
+                    """,
+                    arguments: [noteKey, itemKey, "Note body \(i)"]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO annotations (
+                        zotero_key, attachment_key, parent_item_key, annotation_type, color, page_index,
+                        text, comment, position_json, sort_index, updated_at
+                    ) VALUES (?, ?, ?, 'highlight', '#ffd400', 0, 'quote', NULL, '{}', '00000|000000|00000', 1)
+                    """,
+                    arguments: [annKey, attKey, itemKey]
+                )
+            }
+        }
+
+        let readCounter = ProjectorReadCounter()
+        let targetDBPath = store.database.path.standardizedFileURL
+        DatabaseStore.setReadObserver { url in
+            if url.standardizedFileURL == targetDBPath {
+                readCounter.increment()
+            }
+        }
+        defer { DatabaseStore.setReadObserver(nil) }
+
+        recorder.reset()
+        let projector = VaultProjector(vaultRoot: root)
+        let fullReport = try projector.project(store: store, reconcileSymlinks: true)
+        XCTAssertEqual(fullReport.filesWritten.count, itemCount * 3)
+        XCTAssertEqual(fullReport.symlinksAdded, itemCount * 2)
+
+        let fullSelects = recorder.snapshot().filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("SELECT ")
+        }
+        let fullCollectionsSelects = fullSelects.filter {
+            $0.localizedCaseInsensitiveContains("FROM collections")
+        }
+        let fullPerItemSelects = fullSelects.filter {
+            $0.localizedCaseInsensitiveContains("WHERE zotero_key =")
+                || $0.localizedCaseInsensitiveContains("WHERE item_key =")
+                || $0.localizedCaseInsensitiveContains("WHERE parent_item_key =")
+        }
+
+        XCTAssertEqual(readCounter.value, 2, "Expected 1 batched snapshot read + 1 symlink reconciliation read")
+        XCTAssertLessThanOrEqual(fullCollectionsSelects.count, 1, "Expected at most 1 collections SELECT, got: \(fullCollectionsSelects)")
+        XCTAssertEqual(fullSelects.count, 10, "Expected 7 bulk snapshot SELECTs + 3 symlink SELECTs, got: \(fullSelects)")
+        XCTAssertTrue(fullPerItemSelects.isEmpty, "Expected zero per-item SELECT queries, got: \(fullPerItemSelects)")
+
+        // Verify scoped projection with explicit itemKeys also runs in 1 read transaction with constant queries.
+        let subsetKeys = Set((0..<50).map { String(format: "BT%06d", $0) })
+        recorder.reset()
+        readCounter.reset()
+        let scopedReport = try projector.project(store: store, itemKeys: subsetKeys, reconcileSymlinks: false)
+        XCTAssertTrue(scopedReport.isEmpty, "Expected idempotent scoped projection, got: \(scopedReport)")
+
+        let scopedSelects = recorder.snapshot().filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("SELECT ")
+        }
+        let scopedCollectionsSelects = scopedSelects.filter {
+            $0.localizedCaseInsensitiveContains("FROM collections")
+        }
+        let scopedPerItemSelects = scopedSelects.filter {
+            $0.localizedCaseInsensitiveContains("WHERE zotero_key =")
+                || $0.localizedCaseInsensitiveContains("WHERE item_key =")
+                || $0.localizedCaseInsensitiveContains("WHERE parent_item_key =")
+        }
+        XCTAssertEqual(readCounter.value, 1, "Expected 1 batched read transaction for scoped projection")
+        XCTAssertEqual(scopedCollectionsSelects.count, 1, "Expected 1 collections SELECT for scoped projection")
+        XCTAssertEqual(scopedSelects.count, 7, "Expected 7 bulk SELECT queries for 50 scoped items, got: \(scopedSelects)")
+        XCTAssertTrue(scopedPerItemSelects.isEmpty, "Expected zero per-item SELECT queries, got: \(scopedPerItemSelects)")
+    }
+
+    func testBatchFolderRenamesUseSingleWriteTransactionAndZeroMetaRereads() throws {
+        let recorder = ProjectorSQLRecorder()
+        let (root, store) = try makeVault(sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        let layout = VaultLayout(root: root)
+
+        var oldFolders: [String: String] = [:]
+        try store.database.write { db in
+            try db.execute(sql: "INSERT INTO collections (zotero_key, parent_key, name, updated_at) VALUES ('COL00001', NULL, 'Research', 1)")
+            try db.execute(sql: "INSERT INTO collections (zotero_key, parent_key, name, updated_at) VALUES ('COL00002', 'COL00001', 'ML', 1)")
+            try db.execute(sql: "INSERT INTO tags (name) VALUES ('verified')")
+
+            for i in 0..<5 {
+                let itemKey = String(format: "RN%06d", i)
+                let attKey = String(format: "RA%06d", i)
+                let folder = VaultPath.libraryFolderRelativePath(
+                    year: 2023,
+                    firstAuthorLastName: "Author\(i)",
+                    title: "Original Title \(i)",
+                    zoteroKey: itemKey
+                )
+                oldFolders[itemKey] = folder
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, creators_json, year, cite_key,
+                        folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES (?, 'journalArticle', ?, ?, 2023, ?, ?, '{"title":"Original"}', 1, 1)
+                    """,
+                    arguments: [
+                        itemKey,
+                        "Original Title \(i)",
+                        "[{\"creatorType\":\"author\",\"lastName\":\"Author\(i)\"}]",
+                        "author\(i)2023",
+                        folder,
+                    ]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (
+                        zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, updated_at
+                    ) VALUES (?, ?, 'paper.pdf', 'application/pdf', ?, 'abc123', 1024, 'present', 1)
+                    """,
+                    arguments: [attKey, itemKey, folder + "/paper.pdf"]
+                )
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL00002', ?)",
+                    arguments: [itemKey]
+                )
+                try db.execute(
+                    sql: "INSERT INTO item_tags (item_key, tag_name) VALUES (?, 'verified')",
+                    arguments: [itemKey]
+                )
+            }
+        }
+
+        let projector = VaultProjector(vaultRoot: root)
+        let initial = try projector.project(store: store)
+        XCTAssertEqual(initial.symlinksAdded, 5)
+
+        // Update titles and years for 3 items to trigger 3 folder renames.
+        let renamedIndices = [0, 2, 4]
+        var expectedNewFolders: [String: String] = [:]
+        try store.database.write { db in
+            for i in renamedIndices {
+                let itemKey = String(format: "RN%06d", i)
+                let newTitle = "Renamed Title \(i)"
+                try db.execute(
+                    sql: "UPDATE items SET title = ?, year = 2025 WHERE zotero_key = ?",
+                    arguments: [newTitle, itemKey]
+                )
+                expectedNewFolders[itemKey] = VaultPath.libraryFolderRelativePath(
+                    year: 2025,
+                    firstAuthorLastName: "Author\(i)",
+                    title: newTitle,
+                    zoteroKey: itemKey
+                )
+            }
+        }
+
+        let readCounter = ProjectorReadCounter()
+        let targetDBPath = store.database.path.standardizedFileURL
+        DatabaseStore.setReadObserver { url in
+            if url.standardizedFileURL == targetDBPath {
+                readCounter.increment()
+            }
+        }
+        defer { DatabaseStore.setReadObserver(nil) }
+
+        recorder.reset()
+        let writeGenBefore = store.database.writeGeneration
+        let renameReport = try projector.project(store: store)
+
+        XCTAssertEqual(renameReport.renamed.count, 3)
+        XCTAssertEqual(
+            store.database.writeGeneration,
+            writeGenBefore + 1,
+            "Expected all 3 folder path updates to commit in a single write transaction"
+        )
+        XCTAssertEqual(
+            readCounter.value,
+            2,
+            "Expected only 1 snapshot read + 1 symlink read (zero follow-up metaObject read transactions)"
+        )
+
+        let statements = recorder.snapshot()
+        let metaRereads = statements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT cite_key, raw_zotero_json FROM items WHERE zotero_key =")
+        }
+        let attachmentRereads = statements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT zotero_key, rel_path FROM attachments WHERE parent_item_key =")
+        }
+        XCTAssertTrue(metaRereads.isEmpty, "Expected zero metaObject re-reads, got: \(metaRereads)")
+        XCTAssertTrue(attachmentRereads.isEmpty, "Expected zero per-item attachment re-reads during rename, got: \(attachmentRereads)")
+
+        // Verify disk folders, meta.json, SQLite paths, and symlinks are all consistent.
+        for i in renamedIndices {
+            let itemKey = String(format: "RN%06d", i)
+            let oldFolder = try XCTUnwrap(oldFolders[itemKey])
+            let newFolder = try XCTUnwrap(expectedNewFolders[itemKey])
+            let oldURL = try layout.url(relativePath: oldFolder)
+            let newURL = try layout.url(relativePath: newFolder)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldURL.storagePath))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: newURL.storagePath))
+
+            let metaData = try Data(contentsOf: newURL.appendingPathComponent("meta.json"))
+            let metaJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: metaData) as? [String: Any])
+            let metaAttachments = try XCTUnwrap(metaJSON["attachments"] as? [[String: Any]])
+            XCTAssertEqual(metaAttachments.count, 1)
+            XCTAssertEqual(metaAttachments[0]["rel_path"] as? String, newFolder + "/paper.pdf")
+            XCTAssertEqual(metaJSON["collections"] as? [String], ["Research/ML"])
+            XCTAssertEqual(metaJSON["tags"] as? [String], ["verified"])
+            XCTAssertEqual(metaJSON["cite_key"] as? String, "author\(i)2023")
+
+            try store.database.read { db in
+                let dbFolder = try String.fetchOne(db, sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?", arguments: [itemKey])
+                let dbAttPath = try String.fetchOne(db, sql: "SELECT rel_path FROM attachments WHERE parent_item_key = ?", arguments: [itemKey])
+                XCTAssertEqual(dbFolder, newFolder)
+                XCTAssertEqual(dbAttPath, newFolder + "/paper.pdf")
+            }
+        }
+
+        let expectedLinks = try store.database.read { db in
+            try projector.collectionLinks(db)
+        }
+        let actualLinks = try collectSymlinksOnDisk(under: layout.collectionsDirectoryURL)
+        XCTAssertEqual(actualLinks, expectedLinks)
+        for i in renamedIndices {
+            let itemKey = String(format: "RN%06d", i)
+            let newFolder = try XCTUnwrap(expectedNewFolders[itemKey])
+            XCTAssertTrue(
+                actualLinks.values.contains { $0.hasSuffix(newFolder + "/paper.pdf") },
+                "Expected symlink target ending with \(newFolder)/paper.pdf"
+            )
+        }
+
+        let rerunReport = try projector.project(store: store)
+        XCTAssertTrue(rerunReport.isEmpty, "Expected empty report on idempotent re-run after renames, got: \(rerunReport)")
+    }
+
+    func testChunkedScopedProjectionHandlesOver500ItemKeys() throws {
+        let recorder = ProjectorSQLRecorder()
+        let (root, store) = try makeVault(sqlObserver: { sql in
+            recorder.record(sql)
+        })
+        let itemCount = 520
+        var keys = Set<String>()
+
+        try store.database.write { db in
+            try db.execute(sql: "INSERT INTO collections (zotero_key, parent_key, name, updated_at) VALUES ('COL00001', NULL, 'Bulk', 1)")
+            for i in 0..<itemCount {
+                let itemKey = String(format: "CK%06d", i)
+                keys.insert(itemKey)
+                let folder = VaultPath.libraryFolderRelativePath(
+                    year: 2024,
+                    firstAuthorLastName: "Author\(i)",
+                    title: "Chunk Paper \(i)",
+                    zoteroKey: itemKey
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, creators_json, year,
+                        folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES (?, 'preprint', ?, ?, 2024, ?, '{}', 1, 1)
+                    """,
+                    arguments: [
+                        itemKey,
+                        "Chunk Paper \(i)",
+                        "[{\"creatorType\":\"author\",\"lastName\":\"Author\(i)\"}]",
+                        folder,
+                    ]
+                )
+                try db.execute(
+                    sql: "INSERT INTO collection_items (collection_key, item_key) VALUES ('COL00001', ?)",
+                    arguments: [itemKey]
+                )
+            }
+        }
+
+        let readCounter = ProjectorReadCounter()
+        let targetDBPath = store.database.path.standardizedFileURL
+        DatabaseStore.setReadObserver { url in
+            if url.standardizedFileURL == targetDBPath {
+                readCounter.increment()
+            }
+        }
+        defer { DatabaseStore.setReadObserver(nil) }
+
+        recorder.reset()
+        let projector = VaultProjector(vaultRoot: root)
+        let report = try projector.project(store: store, itemKeys: keys, reconcileSymlinks: false)
+        XCTAssertEqual(report.filesWritten.count, itemCount * 3)
+        XCTAssertEqual(readCounter.value, 1, "Expected 1 read transaction even when chunking >500 keys")
+
+        let selects = recorder.snapshot().filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("SELECT ")
+        }
+        let collectionsSelects = selects.filter {
+            $0.localizedCaseInsensitiveContains("FROM collections")
+        }
+        XCTAssertEqual(collectionsSelects.count, 1, "Expected 1 collections SELECT across all key chunks")
+        // 2 chunks (500 + 20) x 6 per-item-keyed tables + 1 collections SELECT = 13 SELECTs.
+        XCTAssertEqual(selects.count, 13, "Expected 2 chunked passes + 1 collections SELECT, got: \(selects.count)")
+    }
+
     private func collectSymlinksOnDisk(under root: URL) throws -> [String: String] {
         var result: [String: String] = [:]
         func walk(_ directory: URL, relative: String) throws {
@@ -588,12 +953,56 @@ final class VaultProjectorTests: XCTestCase {
         return info.st_ino
     }
 
-    private func makeVault() throws -> (root: URL, store: LibraryStore) {
+    private func makeVault(sqlObserver: (@Sendable (String) -> Void)? = nil) throws -> (root: URL, store: LibraryStore) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuilloreProjector-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         roots.append(root)
-        let store = try LibraryStore(vaultRoot: root)
+        let store = try LibraryStore(vaultRoot: root, sqlObserver: sqlObserver)
         return (root, store)
+    }
+}
+
+private final class ProjectorSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.withLock {
+            statements.append(sql)
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            statements.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func snapshot() -> [String] {
+        lock.withLock {
+            statements
+        }
+    }
+}
+
+private final class ProjectorReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock {
+            count += 1
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            count = 0
+        }
     }
 }
