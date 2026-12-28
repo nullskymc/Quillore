@@ -105,7 +105,7 @@
 
 .meta-anchor { position: relative; }
 .edit-pop {
-  position: fixed;
+  position: relative;
   z-index: var(--z-popover);
   width: min(280px, calc(100vw - 16px));
   padding: 8px;

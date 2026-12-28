@@ -321,23 +321,92 @@ test("CheckboxWidget derives task aria-label, supports Space/Enter/change/moused
   })
 })
 
-test("LinkWidget triggers wiki hover callback on focus/blur as well as mouseenter/mouseleave", () => {
+test("LinkWidget triggers wiki hover callback on focus/blur as well as mouseenter/mouseleave with trigger source", () => {
   withMockDocument(() => {
-    const events: Array<string | null> = []
+    const events: Array<{ key: string | null; trigger?: string }> = []
     const widget = new LinkWidget(
       "Vaswani2017",
       "quillore://cite/Vaswani2017",
       "Vaswani2017",
       () => () => {},
-      () => (key) => events.push(key),
+      () => (key, _el, trigger) => events.push({ key, trigger }),
     )
     const a = widget.toDOM() as unknown as MockElement
     a.dispatch("focus")
     a.dispatch("blur")
     a.dispatch("mouseenter")
     a.dispatch("mouseleave")
-    assert.deepEqual(events, ["Vaswani2017", null, "Vaswani2017", null])
+    assert.deepEqual(events, [
+      { key: "Vaswani2017", trigger: "focus" },
+      { key: null, trigger: "focus" },
+      { key: "Vaswani2017", trigger: "pointer" },
+      { key: null, trigger: "pointer" },
+    ])
   })
+})
+
+test("createHoverFocusTooltipController enforces openDelayMs for pointer hover, cancels on leave/scroll, and opens immediately on focus", () => {
+  const anchor1 = new MockElement("a")
+  const anchor2 = new MockElement("a")
+
+  let latest: { title: string } | null = null
+  const pendingTimers = new Map<number, { fn: () => void; ms: number }>()
+  let nextTimerId = 1
+
+  const ctrl = createHoverFocusTooltipController<{ title: string }>({
+    id: "wiki-hover-tooltip",
+    openDelayMs: 220,
+    closeDelayMs: 160,
+    onChange: (next) => {
+      latest = next
+    },
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++
+      pendingTimers.set(id, { fn, ms })
+      return id as unknown as ReturnType<typeof setTimeout>
+    },
+    clearTimer: (handle) => {
+      pendingTimers.delete(handle as unknown as number)
+    },
+  })
+
+  // Quick pointer sweep: scheduleClose before openDelayMs cancels open and never mounts tooltip
+  ctrl.open({ title: "Attention Is All You Need" }, anchor1)
+  assert.equal(latest, null)
+  assert.equal(anchor1.getAttribute("aria-describedby"), null)
+  assert.equal(pendingTimers.size, 1)
+  assert.equal([...pendingTimers.values()][0]!.ms, 220)
+
+  ctrl.scheduleClose(anchor1)
+  assert.equal(pendingTimers.size, 0)
+  assert.equal(latest, null)
+
+  // Scroll cancellation cancels pending open timer
+  ctrl.open({ title: "Attention Is All You Need" }, anchor1)
+  assert.equal(pendingTimers.size, 1)
+  ctrl.cancelPendingOpen()
+  assert.equal(pendingTimers.size, 0)
+  assert.equal(latest, null)
+
+  // Deliberate pointer hover opens after openDelayMs
+  ctrl.open({ title: "Attention Is All You Need" }, anchor1)
+  const [openTimerId, openTimer] = [...pendingTimers.entries()][0]!
+  pendingTimers.delete(openTimerId)
+  openTimer.fn()
+  assert.deepEqual(latest, { title: "Attention Is All You Need" })
+  assert.equal(anchor1.getAttribute("aria-describedby"), "wiki-hover-tooltip")
+
+  // cancelPendingOpen while already open does not dismiss the open tooltip
+  ctrl.cancelPendingOpen()
+  assert.deepEqual(latest, { title: "Attention Is All You Need" })
+
+  // Keyboard focus opens immediately without waiting for openDelayMs
+  ctrl.dismiss()
+  assert.equal(latest, null)
+  ctrl.open({ title: "BERT" }, anchor2, { immediate: true })
+  assert.equal(pendingTimers.size, 0)
+  assert.deepEqual(latest, { title: "BERT" })
+  assert.equal(anchor2.getAttribute("aria-describedby"), "wiki-hover-tooltip")
 })
 
 test("createHoverFocusTooltipController manages aria-describedby, hover-bridge delay, and Escape dismissal", () => {

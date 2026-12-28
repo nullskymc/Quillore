@@ -180,7 +180,21 @@ export function useAnchoredPosition({
     }
     if (typeof window === "undefined") return
 
+    let rafId: number | null = null
+    let cancelled = false
+
+    const cancelScheduled = () => {
+      if (rafId === null) return
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId)
+      } else if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
+      }
+      rafId = null
+    }
+
     const update = () => {
+      if (cancelled) return
       const popoverEl = popoverRef.current
       if (!popoverEl) return
 
@@ -231,10 +245,33 @@ export function useAnchoredPosition({
       })
     }
 
+    const scheduleUpdate = () => {
+      if (cancelled || rafId !== null) return
+      const raf =
+        typeof window.requestAnimationFrame === "function"
+          ? window.requestAnimationFrame.bind(window)
+          : typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame
+            : null
+      if (!raf) {
+        update()
+        return
+      }
+      let ranSynchronously = false
+      const id = raf(() => {
+        ranSynchronously = true
+        rafId = null
+        update()
+      })
+      if (!ranSynchronously) {
+        rafId = id
+      }
+    }
+
     updateRef.current = update
     update()
-    window.addEventListener("resize", update)
-    window.addEventListener("scroll", update, true)
+    window.addEventListener("resize", scheduleUpdate, { passive: true })
+    window.addEventListener("scroll", scheduleUpdate, { capture: true, passive: true })
 
     let resizeObserver: ResizeObserver | null = null
     if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
@@ -243,9 +280,11 @@ export function useAnchoredPosition({
     }
 
     return () => {
+      cancelled = true
+      cancelScheduled()
       updateRef.current = null
-      window.removeEventListener("resize", update)
-      window.removeEventListener("scroll", update, true)
+      window.removeEventListener("resize", scheduleUpdate)
+      window.removeEventListener("scroll", scheduleUpdate, { capture: true })
       resizeObserver?.disconnect()
     }
   }, [open, anchorRef, popoverRef, side, align, offset, padding])

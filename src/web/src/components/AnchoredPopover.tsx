@@ -48,6 +48,12 @@ export interface AnchoredPopoverProps {
   autoFocusOnOpen?: boolean
   /** Restore focus to trigger on Escape or internal close actions. Defaults to true. */
   restoreFocusOnClose?: boolean
+  /** Register with modalStack and attach outside-click/Escape/Tab listeners. Defaults to true. */
+  registerInModalStack?: boolean
+  /** Exempt portal root from sibling inerting when a drawer or modal is open. */
+  inertExempt?: boolean
+  onMouseEnter?: () => void
+  onMouseLeave?: () => void
   children: ComponentChildren
 }
 
@@ -144,6 +150,10 @@ export function AnchoredPopover({
   initialFocusRef,
   autoFocusOnOpen = true,
   restoreFocusOnClose = true,
+  registerInModalStack = true,
+  inertExempt = false,
+  onMouseEnter,
+  onMouseLeave,
   children,
 }: AnchoredPopoverProps): JSX.Element | null {
   const popoverRef = useRef<HTMLDivElement>(null)
@@ -173,7 +183,7 @@ export function AnchoredPopover({
     padding,
     repositionKey,
   })
-  const closingPosition = usePresenceSnapshot(position, mounted)
+  const closingPosition = usePresenceSnapshot(position, !open && mounted)
   const activePosition = open ? position : closingPosition
 
   useLayoutEffect(() => {
@@ -225,7 +235,7 @@ export function AnchoredPopover({
   }, [open, position, autoFocusOnOpen, initialFocusRef])
 
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || !registerInModalStack) return
     const popoverEl = popoverRef.current
     if (!popoverEl) return
 
@@ -250,10 +260,10 @@ export function AnchoredPopover({
         overlayHandleRef.current = null
       }
     }
-  }, [open])
+  }, [open, registerInModalStack])
 
   useEffect(() => {
-    if (!open || typeof document === "undefined") return
+    if (!open || !registerInModalStack || typeof document === "undefined") return
 
     const isTopmostOverlay = () => {
       const handle = overlayHandleRef.current
@@ -341,7 +351,7 @@ export function AnchoredPopover({
       document.removeEventListener("pointerdown", handlePointerDown, true)
       document.removeEventListener("keydown", handleKeyDown, false)
     }
-  }, [open, anchorRef, triggerRef])
+  }, [open, registerInModalStack, anchorRef, triggerRef])
 
   if (!mounted) return null
 
@@ -351,8 +361,9 @@ export function AnchoredPopover({
     ? {
         position: "fixed",
         zIndex,
-        left: `${activePosition.left}px`,
-        top: `${activePosition.top}px`,
+        left: "0px",
+        top: "0px",
+        transform: `translate3d(${activePosition.left}px, ${activePosition.top}px, 0)`,
         ...(state === "closing" ? { pointerEvents: "none" } : null),
       }
     : {
@@ -360,28 +371,39 @@ export function AnchoredPopover({
         zIndex,
         left: "0px",
         top: "0px",
+        transform: "translate3d(0px, 0px, 0)",
         visibility: "hidden",
         pointerEvents: "none",
       }
 
-  const rootClassName = className ? `anchored-popover ${className}` : "anchored-popover"
+  const surfaceClassName = className ? `anchored-popover-surface ${className}` : "anchored-popover-surface"
+  const activeSide = activePosition?.side ?? side
 
   const content = (
     <div
       ref={popoverRef}
       id={id}
-      className={rootClassName}
+      className="anchored-popover"
       role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
       aria-hidden={state === "closing" ? "true" : undefined}
       tabIndex={-1}
-      data-side={activePosition?.side ?? side}
+      data-side={activeSide}
       data-state={state}
+      data-inert-exempt={inertExempt ? "" : undefined}
       style={style}
-      onAnimationEnd={onAnimationEnd}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
     >
-      {children}
+      <div
+        className={surfaceClassName}
+        data-side={activeSide}
+        data-state={state}
+        onAnimationEnd={onAnimationEnd}
+      >
+        {children}
+      </div>
     </div>
   )
 
