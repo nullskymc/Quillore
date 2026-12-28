@@ -1034,3 +1034,76 @@ export function resolveSelectionAnchorRect(options: {
   return candidate
 }
 
+export const HIGHLIGHT_CLICK_DRAG_THRESHOLD_PX = 4
+
+export function shouldOpenHighlightOnClick(options: {
+  button: number
+  detail: number
+  dragDistancePx: number
+  selectionCollapsed: boolean
+  selectionText: string
+}): boolean {
+  if (options.button !== 0) return false
+  if (options.detail > 1) return false
+  if (!Number.isFinite(options.dragDistancePx) || options.dragDistancePx > HIGHLIGHT_CLICK_DRAG_THRESHOLD_PX) {
+    return false
+  }
+  if (!options.selectionCollapsed && options.selectionText.trim().length > 0) {
+    return false
+  }
+  return true
+}
+
+export function computeAnnotationAnchorBox(
+  rects: readonly (readonly number[])[],
+  viewport: PdfJsViewportLike,
+  pageWidth: number,
+  pageHeight: number,
+): SelectionAnchorBox | null {
+  if (pageWidth <= 0 || pageHeight <= 0 || rects.length === 0) return null
+  const projected: Array<{ left: number; top: number; width: number; height: number }> = []
+  for (const rect of rects) {
+    const box = projectPdfRectToViewportBox(rect, viewport)
+    if (box) projected.push(box)
+  }
+  return computeSelectionAnchorBox(projected, pageWidth, pageHeight)
+}
+
+export function findHitAnnotationAtPoint<T extends { rects: readonly (readonly number[])[] }>(
+  point: { x: number; y: number },
+  pageAnnotations: readonly T[],
+  viewport: PdfJsViewportLike | null,
+  pageWidth: number,
+  pageHeight: number,
+): { annotation: T; anchorBox: SelectionAnchorBox | null } | null {
+  if (!viewport || pageAnnotations.length === 0) return null
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null
+
+  let best: T | null = null
+  let bestArea = Number.POSITIVE_INFINITY
+
+  for (const ann of pageAnnotations) {
+    for (const rect of ann.rects) {
+      const box = projectPdfRectToViewportBox(rect, viewport)
+      if (!box) continue
+      const hit =
+        point.x >= box.left &&
+        point.x <= box.left + box.width &&
+        point.y >= box.top &&
+        point.y <= box.top + box.height
+      if (!hit) continue
+      const area = box.width * box.height
+      if (area <= bestArea) {
+        bestArea = area
+        best = ann
+      }
+    }
+  }
+
+  if (!best) return null
+  return {
+    annotation: best,
+    anchorBox: computeAnnotationAnchorBox(best.rects, viewport, pageWidth, pageHeight),
+  }
+}
+

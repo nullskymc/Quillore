@@ -742,6 +742,15 @@ final class QuilloreBridge: NSObject {
         case "annotations.list":
             let listKey = params["attachmentKey"] as? String ?? ""
             finish(id) { AnnotationBridge.list(attachmentKey: listKey) }
+        case "annotations.create":
+            let request = AnnotationCreateRequest(params)
+            mutate(id, triggersAutoExport: false) { AnnotationBridge.create(request) }
+        case "annotations.update":
+            let request = AnnotationUpdateRequest(params)
+            mutate(id, triggersAutoExport: false) { AnnotationBridge.update(request) }
+        case "annotations.delete":
+            let deleteKey = (params["key"] as? String) ?? (params["annotationKey"] as? String) ?? ""
+            mutate(id, triggersAutoExport: false) { AnnotationBridge.delete(key: deleteKey) }
         case "onboarding.inspect":
             finish(id) { OnboardingBridge.inspect() }
         case "onboarding.chooseLocation":

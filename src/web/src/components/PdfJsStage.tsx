@@ -2,13 +2,23 @@ import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { DEFAULT_HIGHLIGHT_COLOR, ZOTERO_COLORS } from "../annotation-geometry"
-import { createAnnotation, type PdfAnnotation } from "../annotations-state"
-import { showEditToast } from "../edit-state"
+import {
+  createAnnotation,
+  deleteAnnotation,
+  deleteAnnotationWithUndo,
+  resolveAnnotationKey,
+  updateAnnotation,
+  type PdfAnnotation,
+} from "../annotations-state"
+import { appendExcerptToNote, showEditToast } from "../edit-state"
 import { locale, t } from "../i18n"
+import { itemsSignal } from "../library-data"
 import { ANNOUNCE_DEBOUNCE_MS, announcePolite } from "../live-announcer"
+import { MarkdownNoteDocument } from "../markdown/note-document"
 import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import type { AnchorRectLike } from "./anchored-position"
 import { AnchoredPopover } from "./AnchoredPopover"
+import { TrashIcon } from "./Icons"
 import { PdfStageSkeleton } from "./LoadingSkeletons"
 import { PdfOutlinePanel } from "./PdfOutlinePanel"
 import { getPdfAssetBase } from "../lib/assetUrl"
@@ -34,6 +44,7 @@ import {
   clampScale,
   clientRectsToPdfPointRectsWithViewport,
   computeAnchoredScrollOffset,
+  computeAnnotationAnchorBox,
   computeDisplayDimensions,
   computeEffectiveRotation,
   computeFitPageScale,
@@ -43,6 +54,7 @@ import {
   computeWheelZoomScale,
   createNavigationHistory,
   extractPdfPageTexts,
+  findHitAnnotationAtPoint,
   findMatchesAcrossPages,
   FIT_RESIZE_DEBOUNCE_MS,
   formatZoomPercent,
@@ -56,6 +68,7 @@ import {
   recordHistoryJump,
   resolveSelectionAnchorRect,
   shouldCommitFitScale,
+  shouldOpenHighlightOnClick,
   stepHistoryBack,
   stepHistoryForward,
   stepMatchIndex,
@@ -68,6 +81,7 @@ import {
   type SelectionAnchorBox,
 } from "../lib/pdfJsHelpers"
 import type { PaperTone, PdfDisplayMode, PdfFindResult, PdfStateEvent, PdfZoomMode } from "../types"
+import "./pdf-highlight-popover.css"
 
 type PdfJsStageProps = {
   attachmentKey: string
@@ -141,6 +155,9 @@ export async function executeCreateHighlight(options: {
       if (!notified) notify(t("operationFailed"))
       return null
     }
+    showEditToast(t("highlightAdded"), () => {
+      void deleteAnnotation(created.key)
+    })
     return created
   } catch (error) {
     if (!notified) {
@@ -206,6 +223,7 @@ export type PdfJsPageProps = {
   defaultDims: PageDimensions
   annotations: readonly PdfAnnotation[]
   focusedAnnotationKey: string | null
+  editingAnnotationKey?: string | null
   findQuery: string
   activeMatchIndexInPage: number | null
   isArriving?: boolean
@@ -214,6 +232,12 @@ export type PdfJsPageProps = {
   onMeasured: (pageNum: number, dims: PageDimensions) => void
   onAnnotationsRendered?: (pageNum: number) => void
   onSelectionCaptured: (sel: PendingSelection | null) => void
+  onSelectAnnotation?: (selection: {
+    annotation: PdfAnnotation
+    pageNum: number
+    anchorBox: SelectionAnchorBox | null
+    triggerEl?: HTMLElement | null
+  }) => void
   onFocusHighlightBar?: () => boolean
   onDismissSelection?: () => void
   registerSlot: (pageNum: number, el: HTMLDivElement | null) => void
@@ -237,6 +261,7 @@ export const PdfJsPage = memo(function PdfJsPage({
   defaultDims,
   annotations,
   focusedAnnotationKey,
+  editingAnnotationKey = null,
   findQuery,
   activeMatchIndexInPage,
   isArriving = false,
@@ -245,6 +270,7 @@ export const PdfJsPage = memo(function PdfJsPage({
   onMeasured,
   onAnnotationsRendered,
   onSelectionCaptured,
+  onSelectAnnotation,
   onFocusHighlightBar,
   onDismissSelection,
   registerSlot,
@@ -252,6 +278,7 @@ export const PdfJsPage = memo(function PdfJsPage({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textLayerRef = useRef<HTMLDivElement | null>(null)
+  const pointerDownRef = useRef<{ x: number; y: number; button: number } | null>(null)
   const renderedDocRef = useRef<any>(null)
   const hasFrameRef = useRef(false)
   const swapRafRef = useRef<number | null>(null)
@@ -533,8 +560,53 @@ export const PdfJsPage = memo(function PdfJsPage({
     }
   }, [shouldRender, hasPendingSelection, captureSelection])
 
+  const handleMouseDown = (event: MouseEvent) => {
+    pointerDownRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      button: event.button,
+    }
+  }
+
   const handleMouseUp = () => {
     captureSelection("pointer")
+  }
+
+  const handleClick = (event: MouseEvent) => {
+    const down = pointerDownRef.current
+    pointerDownRef.current = null
+    const dragDistancePx = down ? Math.hypot(event.clientX - down.x, event.clientY - down.y) : 0
+    const sel = window.getSelection?.()
+    const selectionCollapsed = !sel || sel.isCollapsed
+    const selectionText = sel ? sel.toString() : ""
+    if (
+      !shouldOpenHighlightOnClick({
+        button: event.button,
+        detail: event.detail,
+        dragDistancePx,
+        selectionCollapsed,
+        selectionText,
+      })
+    ) {
+      return
+    }
+    const host = wrapRef.current
+    if (!host || !activeViewport || !onSelectAnnotation || annotations.length === 0) return
+    const hostRect = host.getBoundingClientRect()
+    const point = {
+      x: event.clientX - hostRect.left,
+      y: event.clientY - hostRect.top,
+    }
+    const pageW = hostRect.width || viewportWidth
+    const pageH = hostRect.height || viewportHeight
+    const hit = findHitAnnotationAtPoint(point, annotations, activeViewport, pageW, pageH)
+    if (!hit) return
+    onSelectAnnotation({
+      annotation: hit.annotation,
+      pageNum,
+      anchorBox: hit.anchorBox,
+      triggerEl: textLayerRef.current,
+    })
   }
 
   const handleKeyUp = (event: KeyboardEvent) => {
@@ -574,7 +646,9 @@ export const PdfJsPage = memo(function PdfJsPage({
           ref={wrapRef}
           className="pdf-js-page-wrap"
           style={{ width: viewportWidth + "px", height: viewportHeight + "px" }}
+          onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
+          onClick={handleClick}
           onKeyUp={handleKeyUp}
           onKeyDown={handleKeyDown}
         >
@@ -588,19 +662,57 @@ export const PdfJsPage = memo(function PdfJsPage({
           />
           <div className="pdf-js-annotation-layer">
             {activeViewport
-              ? annotations.flatMap((ann) =>
-                  ann.rects.flatMap((rect, idx) => {
+              ? annotations.flatMap((ann) => {
+                  const isFocused = focusedAnnotationKey === ann.key
+                  const isEditing = editingAnnotationKey === ann.key
+                  const snippet = (ann.text || (ann.type === "note" ? t("stickyNote") : t("highlight"))).slice(0, 60)
+                  let renderedFirst = false
+                  return ann.rects.flatMap((rect, idx) => {
                     const box = projectPdfRectToViewportBox(rect, activeViewport)
                     if (!box) return []
+                    const isPrimaryTarget = !renderedFirst
+                    renderedFirst = true
                     return [
                       <div
                         key={ann.key + "-" + idx}
                         data-annotation-key={ann.key}
                         className={
                           "pdf-js-highlight" +
-                          (focusedAnnotationKey === ann.key ? " is-focused" : "")
+                          (isFocused ? " is-focused" : "") +
+                          (isEditing ? " is-editing" : "")
                         }
                         title={ann.text || undefined}
+                        role={isPrimaryTarget ? "button" : undefined}
+                        tabIndex={isPrimaryTarget ? 0 : undefined}
+                        aria-label={
+                          isPrimaryTarget
+                            ? t("pdfHighlightTargetAria", ann.pageLabel || String(pageNum), snippet)
+                            : undefined
+                        }
+                        aria-haspopup={isPrimaryTarget ? "dialog" : undefined}
+                        aria-expanded={isPrimaryTarget ? isEditing : undefined}
+                        onKeyDown={
+                          isPrimaryTarget
+                            ? (event) => {
+                                if (event.key === "Enter" || event.key === " ") {
+                                  event.preventDefault()
+                                  event.stopPropagation()
+                                  const anchorBox = computeAnnotationAnchorBox(
+                                    ann.rects,
+                                    activeViewport,
+                                    viewportWidth,
+                                    viewportHeight,
+                                  )
+                                  onSelectAnnotation?.({
+                                    annotation: ann,
+                                    pageNum,
+                                    anchorBox,
+                                    triggerEl: event.currentTarget as HTMLElement,
+                                  })
+                                }
+                              }
+                            : undefined
+                        }
                         style={{
                           position: "absolute",
                           left: box.left + "px",
@@ -611,8 +723,8 @@ export const PdfJsPage = memo(function PdfJsPage({
                         }}
                       />,
                     ]
-                  }),
-                )
+                  })
+                })
               : null}
           </div>
           <div
@@ -682,6 +794,105 @@ export function PdfHighlightBar({
       >
         {savingHighlight ? t("saving") : t("pdfHighlightAction")}
       </button>
+    </div>
+  )
+}
+
+export type PdfHighlightEditPopoverProps = {
+  annotation: PdfAnnotation
+  onChangeColor: (color: string) => void
+  onSaveComment: (comment: string) => void
+  onQuote?: () => void
+  onDelete: () => void
+  onClose: () => void
+}
+
+export function PdfHighlightEditPopover({
+  annotation,
+  onChangeColor,
+  onSaveComment,
+  onQuote,
+  onDelete,
+  onClose,
+}: PdfHighlightEditPopoverProps) {
+  const [commentDraft, setCommentDraft] = useState(annotation.comment)
+  const syncedRef = useRef({ key: annotation.key, comment: annotation.comment })
+
+  useEffect(() => {
+    if (syncedRef.current.key !== annotation.key || syncedRef.current.comment !== annotation.comment) {
+      syncedRef.current = { key: annotation.key, comment: annotation.comment }
+      setCommentDraft(annotation.comment)
+    }
+  }, [annotation.key, annotation.comment])
+
+  const trimmedDraft = commentDraft.trim()
+  const isDirty = trimmedDraft !== annotation.comment.trim()
+
+  const handleSubmit = (event: Event) => {
+    event.preventDefault()
+    if (isDirty) {
+      onSaveComment(trimmedDraft)
+    }
+    onClose()
+  }
+
+  return (
+    <div
+      className="pdf-js-highlight-popover"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault()
+          event.stopPropagation()
+          onClose()
+        }
+      }}
+    >
+      <div className="pdf-js-highlight-popover-row">
+        <HighlightColorPicker
+          className="pdf-js-swatch-group"
+          label={t("highlightColorPickerAria")}
+          selectedColor={annotation.color}
+          onSelect={onChangeColor}
+        />
+        <div className="pdf-js-highlight-popover-actions">
+          {onQuote ? (
+            <button
+              type="button"
+              className="pdf-js-btn"
+              onClick={onQuote}
+              title={t("noteQuoteToNote")}
+            >
+              {t("noteQuoteToNote")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="pdf-js-btn pdf-js-btn-danger"
+            aria-label={t("deleteHighlightAria")}
+            title={t("delete")}
+            onClick={onDelete}
+          >
+            <TrashIcon size={13} />
+          </button>
+        </div>
+      </div>
+      <form className="pdf-js-highlight-popover-comment" onSubmit={handleSubmit}>
+        <input
+          type="text"
+          className="pdf-js-comment-input"
+          aria-label={t("annotationCommentAria")}
+          placeholder={t("annotationCommentPlaceholder")}
+          value={commentDraft}
+          onInput={(event) => setCommentDraft((event.currentTarget as HTMLInputElement).value)}
+        />
+        <button
+          type="submit"
+          className="pdf-js-btn is-active"
+          disabled={!isDirty}
+        >
+          {t("save")}
+        </button>
+      </form>
     </div>
   )
 }
@@ -773,6 +984,12 @@ export function PdfJsStage({
 
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null)
   const [selectedColor, setSelectedColor] = useState<string>(initialHighlightColor || ZOTERO_COLORS[0])
+  const [editingTarget, setEditingTarget] = useState<{
+    key: string
+    pageNum: number
+    anchorBox: SelectionAnchorBox | null
+  } | null>(null)
+  const editingTriggerRef = useRef<HTMLElement | null>(null)
 
   const stateRef = useRef({
     status,
@@ -868,6 +1085,45 @@ export function PdfJsStage({
   useEffect(() => {
     if (initialHighlightColor) setSelectedColor(initialHighlightColor)
   }, [initialHighlightColor])
+
+  useEffect(() => {
+    setEditingTarget(null)
+  }, [attachmentKey])
+
+  const editingAnnotation = useMemo(() => {
+    if (!editingTarget) return null
+    const resolvedKey = resolveAnnotationKey(editingTarget.key)
+    return annotations.find((a) => a.key === resolvedKey || a.key === editingTarget.key) ?? null
+  }, [editingTarget, annotations])
+
+  const handleSelectionCaptured = useCallback((sel: PendingSelection | null) => {
+    if (sel) {
+      setEditingTarget(null)
+    }
+    setPendingSelection(sel)
+  }, [])
+
+  const handleSelectAnnotation = useCallback(
+    (selection: {
+      annotation: PdfAnnotation
+      pageNum: number
+      anchorBox: SelectionAnchorBox | null
+      triggerEl?: HTMLElement | null
+    }) => {
+      setPendingSelection(null)
+      editingTriggerRef.current = selection.triggerEl ?? null
+      setEditingTarget({
+        key: selection.annotation.key,
+        pageNum: selection.pageNum,
+        anchorBox: selection.anchorBox,
+      })
+    },
+    [],
+  )
+
+  const closeEditingAnnotation = useCallback(() => {
+    setEditingTarget(null)
+  }, [])
 
   const computeEffectiveDims = useCallback((pageNum: number, rot: 0 | 90 | 180 | 270): PageDimensions => {
     const raw = pageDimsRef.current.get(pageNum) ?? stateRef.current.defaultDims
@@ -1671,6 +1927,94 @@ export function PdfJsStage({
     })
   }, [pendingSelection, scale, rotation])
 
+  const getEditingAnchorRect = useCallback((): AnchorRectLike | null => {
+    if (!editingTarget || !editingAnnotation) return null
+    const slotEl = slotElementsRef.current.get(editingTarget.pageNum)
+    if (!slotEl) return null
+    const slotDomRect = slotEl.getBoundingClientRect()
+    const slotRect: AnchorRectLike = {
+      left: slotDomRect.left,
+      top: slotDomRect.top,
+      right: slotDomRect.right,
+      bottom: slotDomRect.bottom,
+      width: slotDomRect.width,
+      height: slotDomRect.height,
+    }
+    const viewportEl = viewportRef.current
+    const viewportRect: AnchorRectLike | null = viewportEl
+      ? (() => {
+          const r = viewportEl.getBoundingClientRect()
+          return {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          }
+        })()
+      : null
+
+    let liveDomRect: AnchorRectLike | null = null
+    const highlightNodes = Array.from(slotEl.querySelectorAll<HTMLElement>("[data-annotation-key]")).filter(
+      (node) => node.getAttribute("data-annotation-key") === editingAnnotation.key,
+    )
+    if (highlightNodes.length > 0) {
+      let minLeft = Number.POSITIVE_INFINITY
+      let minTop = Number.POSITIVE_INFINITY
+      let maxRight = Number.NEGATIVE_INFINITY
+      let maxBottom = Number.NEGATIVE_INFINITY
+      for (const node of highlightNodes) {
+        const r = node.getBoundingClientRect()
+        if (r.width <= 0 && r.height <= 0) continue
+        if (r.left < minLeft) minLeft = r.left
+        if (r.top < minTop) minTop = r.top
+        if (r.right > maxRight) maxRight = r.right
+        if (r.bottom > maxBottom) maxBottom = r.bottom
+      }
+      if (Number.isFinite(minLeft) && Number.isFinite(minTop)) {
+        liveDomRect = {
+          left: minLeft,
+          top: minTop,
+          right: maxRight,
+          bottom: maxBottom,
+          width: Math.max(0, maxRight - minLeft),
+          height: Math.max(0, maxBottom - minTop),
+        }
+      }
+    }
+
+    return resolveSelectionAnchorRect({
+      slotRect,
+      viewportRect,
+      anchorBox: editingTarget.anchorBox,
+      liveRangeRect: liveDomRect,
+    })
+  }, [editingTarget, editingAnnotation, scale, rotation])
+
+  const handleQuoteEditingAnnotation = useCallback(() => {
+    if (!editingAnnotation || !parentItemKey) return
+    const snippet = MarkdownNoteDocument.formatAnnotation(editingAnnotation, parentItemKey)
+    const targetItem = itemsSignal.value.find((entry) => entry.key === parentItemKey)
+    const targetNoteKey = targetItem?.notes[0]?.key ?? null
+    void appendExcerptToNote(parentItemKey, targetNoteKey, snippet).then((saved) => {
+      if (saved) showEditToast(t("noteQuotedToast"))
+    })
+    closeEditingAnnotation()
+  }, [editingAnnotation, parentItemKey, closeEditingAnnotation])
+
+  const handleDeleteEditingAnnotation = useCallback(() => {
+    if (!editingAnnotation) return
+    const pageNum = editingTarget?.pageNum ?? editingAnnotation.pageIndex + 1
+    const pageHeight = pageDimsRef.current.get(pageNum)?.pdfHeight ?? defaultDims.pdfHeight
+    closeEditingAnnotation()
+    void deleteAnnotationWithUndo(editingAnnotation, {
+      attachmentKey,
+      parentItemKey,
+      pageHeight,
+    })
+  }, [editingAnnotation, editingTarget, defaultDims.pdfHeight, closeEditingAnnotation, attachmentKey, parentItemKey])
+
   const activeMatch = activeMatchIdx >= 0 && activeMatchIdx < matches.length ? matches[activeMatchIdx] : null
 
   return (
@@ -1702,6 +2046,38 @@ export function PdfJsStage({
           onCreateHighlight={() => handleCreateHighlight()}
           onDismiss={dismissPendingSelection}
         />
+      </AnchoredPopover>
+
+      <AnchoredPopover
+        open={Boolean(editingAnnotation)}
+        onClose={closeEditingAnnotation}
+        getAnchorRect={getEditingAnchorRect}
+        triggerRef={editingTriggerRef}
+        side="top"
+        align="center"
+        offset={8}
+        padding={8}
+        className="pdf-js-highlight-edit-portal"
+        role="dialog"
+        ariaLabel={t("pdfEditHighlightAria")}
+        autoFocusOnOpen={true}
+        restoreFocusOnClose={true}
+      >
+        {editingAnnotation ? (
+          <PdfHighlightEditPopover
+            annotation={editingAnnotation}
+            onChangeColor={(color) => {
+              setSelectedColor(color)
+              void updateAnnotation(editingAnnotation.key, { color })
+            }}
+            onSaveComment={(comment) => {
+              void updateAnnotation(editingAnnotation.key, { comment })
+            }}
+            onQuote={parentItemKey ? handleQuoteEditingAnnotation : undefined}
+            onDelete={handleDeleteEditingAnnotation}
+            onClose={closeEditingAnnotation}
+          />
+        ) : null}
       </AnchoredPopover>
 
       {status === "error" ? (
@@ -1738,6 +2114,7 @@ export function PdfJsStage({
                   defaultDims={pageDimsRef.current.get(p) ?? defaultDims}
                   annotations={annotationsByPage.get(p) ?? EMPTY_ANNOTATIONS}
                   focusedAnnotationKey={focusedAnnotationKey}
+                  editingAnnotationKey={editingAnnotation?.key ?? null}
                   findQuery={findQuery}
                   activeMatchIndexInPage={activeMatch?.page === p ? activeMatch.indexInPage : null}
                   isArriving={arrivingPage === p}
@@ -1745,7 +2122,8 @@ export function PdfJsStage({
                   highlightBarRef={highlightBarRef}
                   onMeasured={handleMeasured}
                   onAnnotationsRendered={handleAnnotationsRendered}
-                  onSelectionCaptured={setPendingSelection}
+                  onSelectionCaptured={handleSelectionCaptured}
+                  onSelectAnnotation={handleSelectAnnotation}
                   onFocusHighlightBar={focusHighlightBar}
                   onDismissSelection={dismissPendingSelection}
                   registerSlot={registerSlot}
