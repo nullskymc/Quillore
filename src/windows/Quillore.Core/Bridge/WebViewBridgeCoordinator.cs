@@ -17,7 +17,7 @@ public interface IWebViewMessageTarget
 /// Coordinates WebView2 readiness gating, UI-thread dispatch, trusted-origin checks,
 /// startup fallback handling, and exception containment for the Windows host window.
 /// </summary>
-public sealed class WebViewBridgeCoordinator
+public sealed class WebViewBridgeCoordinator : IDisposable
 {
     private readonly Func<Action, bool> _enqueueOnUiThread;
     private readonly Func<IWebViewMessageTarget?> _getMessageTarget;
@@ -28,6 +28,7 @@ public sealed class WebViewBridgeCoordinator
     private volatile bool _isReady;
     private volatile bool _isClosing;
     private int _isInitializing;
+    private int _disposed;
 
     public WebViewBridgeCoordinator(
         Func<Action, bool> enqueueOnUiThread,
@@ -43,7 +44,26 @@ public sealed class WebViewBridgeCoordinator
 
     public bool IsReady => _isReady;
     public bool IsClosing => _isClosing;
-    public CancellationToken ClosingToken => _closingCts.Token;
+
+    public CancellationToken ClosingToken
+    {
+        get
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new CancellationToken(canceled: true);
+            }
+
+            try
+            {
+                return _closingCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return new CancellationToken(canceled: true);
+            }
+        }
+    }
 
     public void MarkReady()
     {
@@ -57,7 +77,21 @@ public sealed class WebViewBridgeCoordinator
     {
         _isClosing = true;
         _isReady = false;
-        try { _closingCts.Cancel(); } catch (ObjectDisposedException) { }
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            try { _closingCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    public void Dispose()
+    {
+        MarkClosing();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _closingCts.Dispose();
     }
 
     /// <summary>

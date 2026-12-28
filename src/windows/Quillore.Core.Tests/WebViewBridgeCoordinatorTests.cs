@@ -456,4 +456,78 @@ public class WebViewBridgeCoordinatorTests
         await handleTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Empty(errors);
     }
+
+    [Fact]
+    public async Task Dispose_CancelsInFlightWorkAndIsIdempotent()
+    {
+        var errors = new List<(string Op, Exception Ex)>();
+        var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var coordinator = new WebViewBridgeCoordinator(
+            enqueueOnUiThread: action =>
+            {
+                action();
+                return true;
+            },
+            getMessageTarget: () => new FakeWebViewTarget(),
+            onError: (op, ex) => errors.Add((op, ex)));
+
+        coordinator.MarkReady();
+
+        var handleTask = coordinator.HandleWebMessageAsync(
+            source: "https://quillore.local/index.html",
+            getMessageJson: () => """{"id":"1","method":"items.ingest"}""",
+            handleMessageAsync: async _ =>
+            {
+                handlerStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), coordinator.ClosingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    observedCancel.TrySetResult();
+                    throw;
+                }
+                return new RpcReplyEnvelope("reply", new RpcResponsePayload("1", true, null, null));
+            });
+
+        await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.Dispose();
+        coordinator.Dispose();
+        coordinator.MarkClosing();
+
+        Assert.True(coordinator.IsClosing);
+        Assert.False(coordinator.IsReady);
+        Assert.True(coordinator.ClosingToken.IsCancellationRequested);
+        await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await handleTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void ClosingToken_AfterDispose_ReturnsCanceledTokenWithoutThrowing()
+    {
+        var coordinator = new WebViewBridgeCoordinator(
+            enqueueOnUiThread: action =>
+            {
+                action();
+                return true;
+            },
+            getMessageTarget: () => new FakeWebViewTarget());
+
+        var tokenBeforeDispose = coordinator.ClosingToken;
+        Assert.False(tokenBeforeDispose.IsCancellationRequested);
+
+        coordinator.Dispose();
+
+        Assert.True(tokenBeforeDispose.IsCancellationRequested);
+
+        var tokenAfterDispose = coordinator.ClosingToken;
+        Assert.True(tokenAfterDispose.IsCancellationRequested);
+
+        coordinator.Dispose();
+        Assert.True(coordinator.ClosingToken.IsCancellationRequested);
+    }
 }
