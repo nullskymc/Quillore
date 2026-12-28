@@ -71,6 +71,30 @@ BEGIN
     END;
     ASSERT v_err, 'v1 unknown entity must raise 22023';
 
+    v_err := FALSE;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_OVER_' || g, 'baseSeq', 0, 'updatedAt', 100 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 2001) g;
+        PERFORM api.sync_push('dev1', v_muts);
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        v_err := TRUE;
+    END;
+    ASSERT v_err, 'v1 >2000 mutations must raise 22023';
+
+    v_err := FALSE;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_WAVE_OVER', 'baseSeq', 0, 'updatedAt', 100 + g,
+            'payload', jsonb_build_object('name', 'W' || g)
+        )) INTO v_muts FROM generate_series(1, 33) g;
+        PERFORM api.sync_push('dev1', v_muts);
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        v_err := TRUE;
+    END;
+    ASSERT v_err, 'v1 >32 duplicate-key waves must raise 22023';
+
     -- 1.2 Empty batch
     v_res := api.sync_push('dev1', '[]'::jsonb);
     ASSERT (v_res->>'schemaVersion')::int = 1, 'v1 schemaVersion must be 1';
@@ -303,6 +327,60 @@ BEGIN
             format('v1 set-based scan count must be O(1) bounded (100-item=%s, 200-item=%s)', v_scans_100, v_scans_200);
     END;
 
+    -- 1.11 Staging index, exact 32-wave boundary with linear scan counts, and missing/non-object payload edge cases
+    DECLARE
+        v_stage_oid REGCLASS := to_regclass('pg_temp._quillore_sync_push_stage');
+        v_idx_oid REGCLASS := to_regclass('pg_temp._quillore_sync_push_stage_wave_entity_ord_idx');
+        v_scans_before BIGINT;
+        v_scans_w8 BIGINT;
+        v_scans_w16 BIGINT;
+        v_scans_w32 BIGINT;
+    BEGIN
+        ASSERT v_idx_oid IS NOT NULL, 'v1 staging table composite index (wave, entity, ord) must exist';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_W8', 'baseSeq', 0, 'updatedAt', 13000 + g,
+            'payload', jsonb_build_object('name', 'W8_' || g)
+        )) INTO v_muts FROM generate_series(1, 8) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w8 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 8, 'v1 8-wave duplicate chain applied len';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_W16', 'baseSeq', 0, 'updatedAt', 13100 + g,
+            'payload', jsonb_build_object('name', 'W16_' || g)
+        )) INTO v_muts FROM generate_series(1, 16) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w16 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 16, 'v1 16-wave duplicate chain applied len';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V1_W32', 'baseSeq', 0, 'updatedAt', 13200 + g,
+            'payload', jsonb_build_object('name', 'W32_' || g)
+        )) INTO v_muts FROM generate_series(1, 32) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w32 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 32, 'v1 32-wave boundary must succeed';
+        ASSERT (SELECT name FROM quillore.collections WHERE zotero_key = 'V1_W32') = 'W32_32', 'v1 32-wave final value';
+        ASSERT v_scans_w16 <= v_scans_w8 * 2 + 4 AND v_scans_w32 <= v_scans_w16 * 2 + 4,
+            format('v1 multi-wave staging scans must scale linearly (w8=%s, w16=%s, w32=%s)', v_scans_w8, v_scans_w16, v_scans_w32);
+
+        -- Missing, null, and non-object payloads preserve fallback columns on update
+        v_muts := jsonb_build_array(
+            jsonb_build_object('entity', 'collections', 'key', 'V1_NOPAY', 'baseSeq', 0, 'updatedAt', 14000, 'payload', jsonb_build_object('name', 'KeepMe')),
+            jsonb_build_object('entity', 'collections', 'key', 'V1_NOPAY', 'baseSeq', 0, 'updatedAt', 14001),
+            jsonb_build_object('entity', 'collections', 'key', 'V1_NOPAY', 'baseSeq', 0, 'updatedAt', 14002, 'payload', NULL),
+            jsonb_build_object('entity', 'collections', 'key', 'V1_NOPAY', 'baseSeq', 0, 'updatedAt', 14003, 'payload', '["not-an-object"]'::jsonb)
+        );
+        v_res := api.sync_push('dev1', v_muts);
+        ASSERT jsonb_array_length(v_res->'applied') = 4, 'v1 missing/non-object payload updates applied';
+        ASSERT (SELECT name FROM quillore.collections WHERE zotero_key = 'V1_NOPAY') = 'KeepMe',
+            'v1 missing/non-object payload must preserve fallback name';
+    END;
+
     RAISE NOTICE 'PASS: v1 api.sync_push regression tests (bench: 200_ins=% ms, 2000_ins=% ms, 2000_upd=% ms)',
         v_ms_200_ins, v_ms_2000_ins, v_ms_2000_upd;
 END
@@ -355,6 +433,30 @@ BEGIN
         v_err := TRUE;
     END;
     ASSERT v_err, 'v2 unknown entity must raise 22023';
+
+    v_err := FALSE;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_OVER_' || g, 'baseSeq', 0, 'updatedAt', 100 + g,
+            'payload', jsonb_build_object('name', 'C' || g)
+        )) INTO v_muts FROM generate_series(1, 2001) g;
+        PERFORM api.sync_push('dev1', v_muts);
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        v_err := TRUE;
+    END;
+    ASSERT v_err, 'v2 >2000 mutations must raise 22023';
+
+    v_err := FALSE;
+    BEGIN
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_WAVE_OVER', 'baseSeq', 0, 'updatedAt', 100 + g,
+            'payload', jsonb_build_object('name', 'W' || g)
+        )) INTO v_muts FROM generate_series(1, 33) g;
+        PERFORM api.sync_push('dev1', v_muts);
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        v_err := TRUE;
+    END;
+    ASSERT v_err, 'v2 >32 duplicate-key waves must raise 22023';
 
     -- 2.2 Empty batch
     v_res := api.sync_push('dev1', '[]'::jsonb);
@@ -570,6 +672,60 @@ BEGIN
         ASSERT v_res->'applied' = '[]'::jsonb
            AND jsonb_array_length(v_res->'conflicts') = 1
            AND (v_res->>'serverSeq')::bigint = v_expected_seq, 'v2 all-conflict batch serverSeq accurate';
+    END;
+
+    -- 2.11 Staging index, exact 32-wave boundary with linear scan counts, and missing/non-object payload edge cases
+    DECLARE
+        v_stage_oid REGCLASS := to_regclass('pg_temp._quillore_sync_push_stage');
+        v_idx_oid REGCLASS := to_regclass('pg_temp._quillore_sync_push_stage_wave_entity_ord_idx');
+        v_scans_before BIGINT;
+        v_scans_w8 BIGINT;
+        v_scans_w16 BIGINT;
+        v_scans_w32 BIGINT;
+    BEGIN
+        ASSERT v_idx_oid IS NOT NULL, 'v2 staging table composite index (wave, entity, ord) must exist';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_W8', 'baseSeq', 0, 'updatedAt', 13000 + g,
+            'payload', jsonb_build_object('name', 'W8_' || g)
+        )) INTO v_muts FROM generate_series(1, 8) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w8 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 8, 'v2 8-wave duplicate chain applied len';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_W16', 'baseSeq', 0, 'updatedAt', 13100 + g,
+            'payload', jsonb_build_object('name', 'W16_' || g)
+        )) INTO v_muts FROM generate_series(1, 16) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w16 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 16, 'v2 16-wave duplicate chain applied len';
+
+        SELECT jsonb_agg(jsonb_build_object(
+            'entity', 'collections', 'key', 'V2_W32', 'baseSeq', 0, 'updatedAt', 13200 + g,
+            'payload', jsonb_build_object('name', 'W32_' || g)
+        )) INTO v_muts FROM generate_series(1, 32) g;
+        v_scans_before := pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid);
+        v_res := api.sync_push('dev1', v_muts);
+        v_scans_w32 := (pg_stat_get_xact_numscans(v_stage_oid) + pg_stat_get_xact_numscans(v_idx_oid)) - v_scans_before;
+        ASSERT jsonb_array_length(v_res->'applied') = 32, 'v2 32-wave boundary must succeed';
+        ASSERT (SELECT name FROM quillore.collections WHERE user_id = 'user-1' AND zotero_key = 'V2_W32') = 'W32_32', 'v2 32-wave final value';
+        ASSERT v_scans_w16 <= v_scans_w8 * 2 + 4 AND v_scans_w32 <= v_scans_w16 * 2 + 4,
+            format('v2 multi-wave staging scans must scale linearly (w8=%s, w16=%s, w32=%s)', v_scans_w8, v_scans_w16, v_scans_w32);
+
+        -- Missing, null, and non-object payloads preserve fallback columns on update
+        v_muts := jsonb_build_array(
+            jsonb_build_object('entity', 'collections', 'key', 'V2_NOPAY', 'baseSeq', 0, 'updatedAt', 14000, 'payload', jsonb_build_object('name', 'KeepMe')),
+            jsonb_build_object('entity', 'collections', 'key', 'V2_NOPAY', 'baseSeq', 0, 'updatedAt', 14001),
+            jsonb_build_object('entity', 'collections', 'key', 'V2_NOPAY', 'baseSeq', 0, 'updatedAt', 14002, 'payload', NULL),
+            jsonb_build_object('entity', 'collections', 'key', 'V2_NOPAY', 'baseSeq', 0, 'updatedAt', 14003, 'payload', '["not-an-object"]'::jsonb)
+        );
+        v_res := api.sync_push('dev1', v_muts);
+        ASSERT jsonb_array_length(v_res->'applied') = 4, 'v2 missing/non-object payload updates applied';
+        ASSERT (SELECT name FROM quillore.collections WHERE user_id = 'user-1' AND zotero_key = 'V2_NOPAY') = 'KeepMe',
+            'v2 missing/non-object payload must preserve fallback name';
     END;
 
     RAISE NOTICE 'PASS: v2 api.sync_push regression tests (bench: 200_ins=% ms, 2000_ins=% ms, 2000_upd=% ms)',
