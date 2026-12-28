@@ -610,4 +610,234 @@ public sealed class S3BlobClientTests : IDisposable
         Assert.Equal(fileSize, capturedContentLength);
         Assert.Equal(1, hashCalls);
     }
+
+    private static bool PathEquals(string a, string b) =>
+        string.Equals(
+            Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    [Fact]
+    public async Task LocalBlobBackend_RejectsInteriorSymlinkDirectory_AcrossAllOperations()
+    {
+        var blobRoot = Path.Combine(_tempDir, "blobs-dir-symlink");
+        var libraryDir = Path.Combine(blobRoot, "library");
+        var realItemDir = Path.Combine(libraryDir, "REAL");
+        Directory.CreateDirectory(realItemDir);
+
+        var outsideDir = Path.Combine(_tempDir, "outside-dir-target");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "secret.pdf");
+        await File.WriteAllTextAsync(outsideFile, "outside-secret");
+
+        var realBlobFile = Path.Combine(realItemDir, "real.pdf");
+        await File.WriteAllTextAsync(realBlobFile, "real-blob");
+
+        var linkedSubdir = Path.Combine(libraryDir, "LINKED");
+        Directory.CreateSymbolicLink(linkedSubdir, outsideDir);
+
+        var srcFile = Path.Combine(_tempDir, "upload-src.pdf");
+        var srcBytes = Encoding.UTF8.GetBytes("upload-payload");
+        await File.WriteAllBytesAsync(srcFile, srcBytes);
+        var srcSha = BlobFileHelper.ComputeBytesSha256Hex(srcBytes);
+        var destFile = Path.Combine(_tempDir, "download-dest.pdf");
+
+        var client = new S3BlobClient();
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalAsync(blobRoot, "library/LINKED/secret.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.StatLocalAsync(blobRoot, "library/LINKED/secret.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.PutToLocalAsync(blobRoot, "library/LINKED/new.pdf", srcFile, srcSha));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalToFileAsync(blobRoot, "library/LINKED/secret.pdf", destFile));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/LINKED/secret.pdf", "library/REAL/moved.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/REAL/real.pdf", "library/LINKED/moved.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.DeleteFromLocalAsync(blobRoot, "library/LINKED/secret.pdf"));
+
+        // Outside files must remain untouched
+        Assert.Equal("outside-secret", await File.ReadAllTextAsync(outsideFile));
+        Assert.False(File.Exists(Path.Combine(outsideDir, "new.pdf")));
+        Assert.False(File.Exists(Path.Combine(outsideDir, "moved.pdf")));
+        Assert.False(File.Exists(destFile));
+        Assert.True(File.Exists(realBlobFile));
+    }
+
+    [Fact]
+    public async Task LocalBlobBackend_RejectsSymlinkLeafFile_AcrossAllOperations()
+    {
+        var blobRoot = Path.Combine(_tempDir, "blobs-file-symlink");
+        var itemDir = Path.Combine(blobRoot, "library", "ITEM1");
+        Directory.CreateDirectory(itemDir);
+
+        var outsideDir = Path.Combine(_tempDir, "outside-file-target");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "secret.pdf");
+        await File.WriteAllTextAsync(outsideFile, "outside-leaf-secret");
+
+        var realBlobFile = Path.Combine(itemDir, "real.pdf");
+        await File.WriteAllTextAsync(realBlobFile, "real-leaf");
+
+        var linkedLeaf = Path.Combine(itemDir, "linked.pdf");
+        File.CreateSymbolicLink(linkedLeaf, outsideFile);
+
+        var srcFile = Path.Combine(_tempDir, "upload-leaf-src.pdf");
+        var srcBytes = Encoding.UTF8.GetBytes("overwrite-attempt");
+        await File.WriteAllBytesAsync(srcFile, srcBytes);
+        var srcSha = BlobFileHelper.ComputeBytesSha256Hex(srcBytes);
+        var destFile = Path.Combine(_tempDir, "download-leaf-dest.pdf");
+
+        var client = new S3BlobClient();
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalAsync(blobRoot, "library/ITEM1/linked.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.StatLocalAsync(blobRoot, "library/ITEM1/linked.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.PutToLocalAsync(blobRoot, "library/ITEM1/linked.pdf", srcFile, srcSha));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalToFileAsync(blobRoot, "library/ITEM1/linked.pdf", destFile));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/ITEM1/linked.pdf", "library/ITEM1/moved.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/ITEM1/real.pdf", "library/ITEM1/linked.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.DeleteFromLocalAsync(blobRoot, "library/ITEM1/linked.pdf"));
+
+        Assert.Equal("outside-leaf-secret", await File.ReadAllTextAsync(outsideFile));
+        Assert.False(File.Exists(destFile));
+        Assert.True(File.Exists(realBlobFile));
+    }
+
+    [Fact]
+    public async Task LocalBlobBackend_RejectsSimulatedNtfsMountPoint_ViaTestProbe()
+    {
+        var blobRoot = Path.Combine(_tempDir, "blobs-junction");
+        var junctionDir = Path.Combine(blobRoot, "library", "JUNCTION");
+        var realDir = Path.Combine(blobRoot, "library", "REAL");
+        Directory.CreateDirectory(junctionDir);
+        Directory.CreateDirectory(realDir);
+
+        var junctionFile = Path.Combine(junctionDir, "paper.pdf");
+        await File.WriteAllTextAsync(junctionFile, "junction-content");
+        var realFile = Path.Combine(realDir, "real.pdf");
+        await File.WriteAllTextAsync(realFile, "real-content");
+
+        var srcFile = Path.Combine(_tempDir, "junction-upload.pdf");
+        var srcBytes = Encoding.UTF8.GetBytes("junction-upload");
+        await File.WriteAllBytesAsync(srcFile, srcBytes);
+        var srcSha = BlobFileHelper.ComputeBytesSha256Hex(srcBytes);
+        var destFile = Path.Combine(_tempDir, "junction-download.pdf");
+
+        using var _ = FileSystemSafety.UseTestProbe(
+            getAttributes: p => PathEquals(p, junctionDir)
+                ? FileAttributes.Directory | FileAttributes.ReparsePoint
+                : null,
+            readReparseTag: p => PathEquals(p, junctionDir)
+                ? FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagMountPoint)
+                : null);
+
+        var client = new S3BlobClient();
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalAsync(blobRoot, "library/JUNCTION/paper.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.StatLocalAsync(blobRoot, "library/JUNCTION/paper.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.PutToLocalAsync(blobRoot, "library/JUNCTION/new.pdf", srcFile, srcSha));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.GetFromLocalToFileAsync(blobRoot, "library/JUNCTION/paper.pdf", destFile));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/JUNCTION/paper.pdf", "library/REAL/moved.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.MoveLocalAsync(blobRoot, "library/REAL/real.pdf", "library/JUNCTION/moved.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.DeleteFromLocalAsync(blobRoot, "library/JUNCTION/paper.pdf"));
+    }
+
+    [Fact]
+    public async Task LocalBlobBackend_AllowsCloudFilterPlaceholders_ForRootAndInteriorSegments()
+    {
+        var oneDriveAncestor = Path.Combine(_tempDir, "OneDrive");
+        var blobRoot = Path.Combine(oneDriveAncestor, "Quillore", "blobs");
+        var libraryDir = Path.Combine(blobRoot, "library");
+        var itemDir = Path.Combine(libraryDir, "ITEM1");
+        Directory.CreateDirectory(itemDir);
+
+        var srcFile = Path.Combine(_tempDir, "cloud-src.pdf");
+        var payload = Encoding.UTF8.GetBytes("cloud-placeholder-payload");
+        await File.WriteAllBytesAsync(srcFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+
+        var blobPath = Path.Combine(itemDir, "paper.pdf");
+        var renamedPath = Path.Combine(itemDir, "renamed.pdf");
+        var cloudPaths = new[] { oneDriveAncestor, blobRoot, libraryDir, itemDir, blobPath, renamedPath };
+
+        using var _ = FileSystemSafety.UseTestProbe(
+            getAttributes: p => cloudPaths.Any(c => PathEquals(p, c))
+                ? (Directory.Exists(p) ? FileAttributes.Directory : FileAttributes.Normal) | FileAttributes.ReparsePoint
+                : null,
+            readReparseTag: p => cloudPaths.Any(c => PathEquals(p, c))
+                ? FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagCloud)
+                : null);
+
+        var client = new S3BlobClient();
+
+        var putDesc = await client.PutToLocalAsync(blobRoot, "library/ITEM1/paper.pdf", srcFile, sha);
+        Assert.Equal(sha, putDesc.Sha256);
+
+        var statDesc = await client.StatLocalAsync(blobRoot, "library/ITEM1/paper.pdf");
+        Assert.NotNull(statDesc);
+        Assert.Equal(payload.Length, statDesc!.SizeBytes);
+
+        var readBytes = await client.GetFromLocalAsync(blobRoot, "library/ITEM1/paper.pdf");
+        Assert.Equal(payload, readBytes);
+
+        var movedDesc = await client.MoveLocalAsync(blobRoot, "library/ITEM1/paper.pdf", "library/ITEM1/renamed.pdf");
+        Assert.Equal("library/ITEM1/renamed.pdf", movedDesc.ObjectKey);
+
+        var downloadedPath = Path.Combine(_tempDir, "cloud-dl.pdf");
+        await client.GetFromLocalToFileAsync(blobRoot, "library/ITEM1/renamed.pdf", downloadedPath, expectedSha256: sha);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(downloadedPath));
+
+        await client.DeleteFromLocalAsync(blobRoot, "library/ITEM1/renamed.pdf");
+        Assert.Null(await client.StatLocalAsync(blobRoot, "library/ITEM1/renamed.pdf"));
+    }
+
+    [Theory]
+    [InlineData(@"\/attacker.example/share")]
+    [InlineData(@"/\attacker.example\share")]
+    [InlineData(@"\/?\C:\Windows\System32")]
+    [InlineData(@"/\.\pipe\quillore")]
+    [InlineData(@"  \/attacker.example/share  ")]
+    [InlineData(@"  /\attacker.example\share  ")]
+    public void ValidateLocalRoot_RejectsMixedSlashUncAndDevicePrefixes(string badRoot)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(badRoot));
+        Assert.Equal("localRoot", ex.ParamName);
+    }
+
+    [Fact]
+    public async Task ValidateLocalRoot_FailsClosedOnUnauthorizedAccessExceptionDuringAncestorInspection()
+    {
+        var restrictedParent = Path.Combine(_tempDir, "restricted-parent");
+        var blobRoot = Path.Combine(restrictedParent, "blobs");
+        Directory.CreateDirectory(blobRoot);
+
+        using var _ = FileSystemSafety.UseTestProbe(
+            getAttributes: p => PathEquals(p, restrictedParent)
+                ? throw new UnauthorizedAccessException("Simulated ancestor access denied")
+                : null);
+
+        var ex = Assert.Throws<ArgumentException>(() => S3BlobClient.ValidateLocalRoot(blobRoot));
+        Assert.Equal("localRoot", ex.ParamName);
+        Assert.IsType<UnauthorizedAccessException>(ex.InnerException);
+
+        var client = new S3BlobClient();
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetFromLocalAsync(blobRoot, "library/ITEM1/paper.pdf"));
+    }
 }
