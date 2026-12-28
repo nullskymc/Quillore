@@ -296,11 +296,51 @@
 }
 
 .pdf-js-body {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.pdf-js-zoom-hud {
+  position: absolute;
+  bottom: var(--space-4);
+  left: 50%;
+  z-index: var(--z-overlay);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0;
+  transform: translate(-50%, 6px) scale(0.96);
+  transition:
+    opacity var(--dur-fast) var(--ease-exit-snappy),
+    transform var(--dur-fast) var(--ease-exit-snappy);
+}
+
+.pdf-js-zoom-hud.is-visible {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+  transition:
+    opacity var(--dur-fast) var(--ease-enter-snappy),
+    transform var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.pdf-js-zoom-hud-mode {
+  color: var(--text-2);
+  font-weight: 400;
 }
 
 .pdf-js-viewport {
@@ -438,6 +478,7 @@
 .pdf-js-text-layer .pdf-js-find-match-active {
   background: var(--pdf-find-match-active);
   outline: 1.5px solid var(--pdf-find-match-active-outline);
+  animation: pdf-arrival-find-pulse var(--dur-moderate) var(--ease-enter-snappy) 1;
 }
 
 .pdf-js-stage[data-display-mode="twoUp"] .pdf-js-viewport {
@@ -464,6 +505,81 @@
   opacity: 0.6;
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+  animation: pdf-arrival-highlight-pulse var(--dur-moderate) var(--ease-enter-snappy) 1;
+}
+
+.pdf-js-page-slot.is-arriving::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: var(--z-base);
+  transform-origin: center top;
+  animation: pdf-arrival-page-cue calc(var(--dur-moderate) * 2.5) var(--ease-exit-snappy) 1 forwards;
+}
+
+@keyframes pdf-arrival-highlight-pulse {
+  0% {
+    opacity: 0.92;
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 0.6;
+    transform: scale(1);
+  }
+}
+
+@keyframes pdf-arrival-find-pulse {
+  0% {
+    opacity: 0.45;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(1.06);
+  }
+  55% {
+    opacity: 1;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(1);
+  }
+}
+
+@keyframes pdf-arrival-page-cue {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.35);
+  }
+  25% {
+    opacity: 0.9;
+    transform: scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-js-zoom-hud,
+  .pdf-js-zoom-hud.is-visible {
+    transform: translate(-50%, 0);
+    transition: none;
+  }
+
+  .pdf-js-highlight.is-focused,
+  .pdf-js-text-layer .pdf-js-find-match-active,
+  .pdf-js-page-slot.is-arriving::after {
+    animation: none;
+  }
+
+  .pdf-js-page-slot.is-arriving::after {
+    opacity: 0.75;
+    transform: none;
+  }
 }
 
 @media (forced-colors: active) {

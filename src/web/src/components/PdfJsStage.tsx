@@ -1,5 +1,5 @@
 import { memo } from "preact/compat"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.mjs?url"
 import { DEFAULT_HIGHLIGHT_COLOR, ZOTERO_COLORS } from "../annotation-geometry"
 import { createAnnotation, type PdfAnnotation } from "../annotations-state"
@@ -33,18 +33,23 @@ import {
   arePageSetsEqual,
   clampScale,
   clientRectsToPdfPointRectsWithViewport,
+  computeAnchoredScrollOffset,
   computeDisplayDimensions,
   computeEffectiveRotation,
   computeFitPageScale,
   computeFitWidthScale,
   computeRenderWindow,
   computeSelectionAnchorBox,
+  computeWheelZoomScale,
   createNavigationHistory,
   extractPdfPageTexts,
   findMatchesAcrossPages,
   FIT_RESIZE_DEBOUNCE_MS,
+  formatZoomPercent,
+  isZoomWheelEvent,
   normalizePdfOutline,
   normalizeRotation,
+  normalizeWheelDeltaY,
   pickActivePage,
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
@@ -148,6 +153,18 @@ export async function executeCreateHighlight(options: {
 export { computeSelectionAnchorBox, resolveSelectionAnchorRect, type SelectionAnchorBox }
 
 export const SELECTION_CHANGE_DEBOUNCE_MS = 80
+export const ZOOM_HUD_HIDE_DELAY_MS = 1200
+export const PAGE_ARRIVAL_DURATION_MS = 700
+
+const MANUAL_SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+])
 
 export type PendingSelection = {
   pageNum: number
@@ -191,9 +208,11 @@ export type PdfJsPageProps = {
   focusedAnnotationKey: string | null
   findQuery: string
   activeMatchIndexInPage: number | null
+  isArriving?: boolean
   hasPendingSelection?: boolean
   highlightBarRef?: { current: HTMLDivElement | null }
   onMeasured: (pageNum: number, dims: PageDimensions) => void
+  onAnnotationsRendered?: (pageNum: number) => void
   onSelectionCaptured: (sel: PendingSelection | null) => void
   onFocusHighlightBar?: () => boolean
   onDismissSelection?: () => void
@@ -220,9 +239,11 @@ export const PdfJsPage = memo(function PdfJsPage({
   focusedAnnotationKey,
   findQuery,
   activeMatchIndexInPage,
+  isArriving = false,
   hasPendingSelection = false,
   highlightBarRef,
   onMeasured,
+  onAnnotationsRendered,
   onSelectionCaptured,
   onFocusHighlightBar,
   onDismissSelection,
@@ -407,6 +428,11 @@ export const PdfJsPage = memo(function PdfJsPage({
     highlightTextLayerMatches(textEl, findQuery, activeMatchIndexInPage)
   }, [findQuery, activeMatchIndexInPage, textLayerReady])
 
+  useEffect(() => {
+    if (!shouldRender || !activeViewport) return
+    onAnnotationsRendered?.(pageNum)
+  }, [shouldRender, activeViewport, annotations, pageNum, onAnnotationsRendered])
+
   const captureSelection = useCallback(
     (source: "pointer" | "keyboard" | "selectionchange") => {
       const host = wrapRef.current
@@ -539,7 +565,7 @@ export const PdfJsPage = memo(function PdfJsPage({
   return (
     <div
       ref={slotRef}
-      className="pdf-js-page-slot"
+      className={"pdf-js-page-slot" + (isArriving ? " is-arriving" : "")}
       data-page={pageNum}
       style={{ width: viewportWidth + "px", height: viewportHeight + "px" }}
     >
@@ -691,7 +717,21 @@ export function PdfJsStage({
   const pdfjsRef = useRef<any>(null)
   const pendingPageRef = useRef<number | null>(null)
   const pendingAnnotationKeyRef = useRef<string | null>(null)
+  const pendingHighlightCenterRef = useRef<{ key: string; pageNum: number } | null>(null)
   const focusTimerRef = useRef<number | null>(null)
+  const zoomHudTimerRef = useRef<number | null>(null)
+  const arrivingTimerRef = useRef<number | null>(null)
+  const pendingWheelDeltaRef = useRef(0)
+  const pendingWheelAnchorRef = useRef<{ x: number; y: number } | null>(null)
+  const wheelRafRef = useRef<number | null>(null)
+  const pendingScrollAnchorRef = useRef<{
+    scrollLeft: number
+    scrollTop: number
+    pointerX: number
+    pointerY: number
+    prevScale: number
+    nextScale: number
+  } | null>(null)
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading")
   const [errorMsg, setErrorMsg] = useState("")
@@ -704,6 +744,8 @@ export function PdfJsStage({
   })
   const [zoomMode, setZoomMode] = useState<PdfZoomMode>("fit-width")
   const [scale, setScale] = useState(() => clampScale(initialScaleProp || 1))
+  const [zoomHudVisible, setZoomHudVisible] = useState(false)
+  const [arrivingPage, setArrivingPage] = useState<number | null>(null)
   const [displayMode, setDisplayMode] = useState<PdfDisplayMode>("single")
   const [paperTone, setPaperTone] = useState<PaperTone>("warmMatte")
   const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(0)
@@ -736,6 +778,8 @@ export function PdfJsStage({
     status,
     pageCount,
     currentPage,
+    scale,
+    zoomMode,
     defaultDims,
     rotation,
     displayMode,
@@ -746,12 +790,80 @@ export function PdfJsStage({
     status,
     pageCount,
     currentPage,
+    scale,
+    zoomMode,
     defaultDims,
     rotation,
     displayMode,
     annotations,
     navHistory,
   }
+
+  const showZoomHud = useCallback(() => {
+    setZoomHudVisible(true)
+    if (zoomHudTimerRef.current !== null) {
+      window.clearTimeout(zoomHudTimerRef.current)
+    }
+    zoomHudTimerRef.current = window.setTimeout(() => {
+      setZoomHudVisible(false)
+      zoomHudTimerRef.current = null
+    }, ZOOM_HUD_HIDE_DELAY_MS)
+  }, [])
+
+  const triggerPageArrival = useCallback((targetPage: number) => {
+    const total = stateRef.current.pageCount
+    const clamped = total > 0 ? Math.min(total, Math.max(1, Math.floor(targetPage))) : Math.max(1, Math.floor(targetPage))
+    setArrivingPage(clamped)
+    if (arrivingTimerRef.current !== null) {
+      window.clearTimeout(arrivingTimerRef.current)
+    }
+    arrivingTimerRef.current = window.setTimeout(() => {
+      setArrivingPage(null)
+      arrivingTimerRef.current = null
+    }, PAGE_ARRIVAL_DURATION_MS)
+  }, [])
+
+  const cancelPendingHighlightCenter = useCallback(() => {
+    pendingHighlightCenterRef.current = null
+  }, [])
+
+  const tryCenterPendingHighlight = useCallback((): boolean => {
+    const pending = pendingHighlightCenterRef.current
+    if (!pending) return false
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(pending.key) : pending.key
+    const el = viewportRef.current?.querySelector<HTMLElement>(`[data-annotation-key="${escaped}"]`)
+    if (!el) return false
+    pendingHighlightCenterRef.current = null
+    el.scrollIntoView({ behavior: getScrollBehavior("smooth"), block: "center", inline: "nearest" })
+    return true
+  }, [])
+
+  const handleAnnotationsRendered = useCallback(
+    (pageNum: number) => {
+      const pending = pendingHighlightCenterRef.current
+      if (!pending || pending.pageNum !== pageNum) return
+      tryCenterPendingHighlight()
+    },
+    [tryCenterPendingHighlight],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (zoomHudTimerRef.current !== null) {
+        window.clearTimeout(zoomHudTimerRef.current)
+        zoomHudTimerRef.current = null
+      }
+      if (arrivingTimerRef.current !== null) {
+        window.clearTimeout(arrivingTimerRef.current)
+        arrivingTimerRef.current = null
+      }
+      if (wheelRafRef.current !== null) {
+        window.cancelAnimationFrame?.(wheelRafRef.current)
+        wheelRafRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (initialHighlightColor) setSelectedColor(initialHighlightColor)
@@ -775,6 +887,7 @@ export function PdfJsStage({
       opts?: { recordHistory?: boolean },
     ) => {
       const { pageCount: total, currentPage: fromPage } = stateRef.current
+      cancelPendingHighlightCenter()
       if (total <= 0) {
         pendingPageRef.current = targetPage
         return
@@ -795,7 +908,7 @@ export function PdfJsStage({
         el.scrollIntoView({ behavior: getScrollBehavior(behavior), block: "start" })
       }
     },
-    [],
+    [cancelPendingHighlightCenter],
   )
 
   const focusAnnotationByKey = useCallback(
@@ -815,6 +928,7 @@ export function PdfJsStage({
       }
       const targetPage = match.pageIndex + 1
       scrollToPage(targetPage, getScrollBehavior("smooth"), { recordHistory: true })
+      pendingHighlightCenterRef.current = { key, pageNum: targetPage }
       setFocusedAnnotationKey(key)
       if (focusTimerRef.current !== null) {
         window.clearTimeout(focusTimerRef.current)
@@ -824,12 +938,10 @@ export function PdfJsStage({
         focusTimerRef.current = null
       }, 2400)
       requestAnimationFrame(() => {
-        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key
-        const el = viewportRef.current?.querySelector<HTMLElement>(`[data-annotation-key="${escaped}"]`)
-        el?.scrollIntoView({ behavior: getScrollBehavior("smooth"), block: "center" })
+        tryCenterPendingHighlight()
       })
     },
-    [scrollToPage],
+    [scrollToPage, tryCenterPendingHighlight],
   )
 
   // Replay pending annotation focus once the document is ready and annotations contain the key
@@ -853,11 +965,13 @@ export function PdfJsStage({
         if ("action" in command) {
           setZoomMode("manual")
           setScale((s) => stepScale(s, command.action))
+          showZoomHud()
           return
         }
         if (command.mode === "actual") {
           setZoomMode("manual")
           setScale(1)
+          showZoomHud()
           return
         }
         setZoomMode(command.mode)
@@ -872,6 +986,7 @@ export function PdfJsStage({
             setScale(computeFitPageScale(availW, el.clientHeight, dims.pdfWidth, dims.pdfHeight))
           }
         }
+        showZoomHud()
       },
       setViewOptions: (options: PdfViewOptionsPatch) => {
         if (options.displayMode === "single" || options.displayMode === "twoUp") {
@@ -914,7 +1029,7 @@ export function PdfJsStage({
         focusTimerRef.current = null
       }
     }
-  }, [computeEffectiveDims, focusAnnotationByKey, scrollToPage])
+  }, [computeEffectiveDims, focusAnnotationByKey, scrollToPage, showZoomHud])
 
   // Load PDF document, default page 1 dimensions, and outline
   useEffect(() => {
@@ -933,8 +1048,12 @@ export function PdfJsStage({
     setPendingSelection(null)
     setNavHistory(createNavigationHistory())
     setFocusedAnnotationKey(null)
+    setZoomHudVisible(false)
+    setArrivingPage(null)
     pendingPageRef.current = null
     pendingAnnotationKeyRef.current = null
+    pendingHighlightCenterRef.current = null
+    pendingScrollAnchorRef.current = null
     pageTextsRef.current = null
     partialPageTextsRef.current = []
     pageTextListenersRef.current.clear()
@@ -1043,6 +1162,8 @@ export function PdfJsStage({
       }
       pendingPageRef.current = null
       pendingAnnotationKeyRef.current = null
+      pendingHighlightCenterRef.current = null
+      pendingScrollAnchorRef.current = null
       pageTextsRef.current = null
       pageTextListenersRef.current.clear()
       partialPageTextsRef.current = []
@@ -1156,6 +1277,97 @@ export function PdfJsStage({
 
     return () => observer.disconnect()
   }, [status, pageCount])
+
+  // Adjust viewport scroll offsets proportionally after wheel/pinch scale updates
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current
+    if (!anchor) return
+    pendingScrollAnchorRef.current = null
+    const el = viewportRef.current
+    if (!el) return
+    const nextOffset = computeAnchoredScrollOffset(anchor)
+    el.scrollLeft = nextOffset.scrollLeft
+    el.scrollTop = nextOffset.scrollTop
+  }, [scale])
+
+  // Non-passive wheel listener for Ctrl/Cmd+wheel & trackpad pinch zoom, plus manual-scroll highlight cancellation
+  useEffect(() => {
+    if (status === "error") return
+    const viewport = viewportRef.current
+    if (!viewport) return
+
+    const flushWheelZoom = () => {
+      wheelRafRef.current = null
+      const deltaY = pendingWheelDeltaRef.current
+      const anchor = pendingWheelAnchorRef.current
+      pendingWheelDeltaRef.current = 0
+      pendingWheelAnchorRef.current = null
+      if (deltaY === 0 || stateRef.current.status !== "ready") return
+
+      const prevScale = stateRef.current.scale
+      const nextScale = computeWheelZoomScale(prevScale, deltaY, 0)
+      setZoomMode("manual")
+      showZoomHud()
+      if (nextScale !== prevScale) {
+        pendingScrollAnchorRef.current = {
+          scrollLeft: viewport.scrollLeft,
+          scrollTop: viewport.scrollTop,
+          pointerX: anchor ? anchor.x : viewport.clientWidth / 2,
+          pointerY: anchor ? anchor.y : viewport.clientHeight / 2,
+          prevScale,
+          nextScale,
+        }
+        setScale(nextScale)
+      }
+    }
+
+    const onWheel = (event: WheelEvent) => {
+      if (!isZoomWheelEvent(event)) {
+        cancelPendingHighlightCenter()
+        return
+      }
+      if (hasBlockingOverlay()) return
+      event.preventDefault()
+      cancelPendingHighlightCenter()
+      const rect = viewport.getBoundingClientRect()
+      pendingWheelDeltaRef.current += normalizeWheelDeltaY(event.deltaY, event.deltaMode)
+      pendingWheelAnchorRef.current = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      }
+      if (wheelRafRef.current === null) {
+        wheelRafRef.current = window.requestAnimationFrame(flushWheelZoom)
+      }
+    }
+
+    const onManualInteraction = () => {
+      cancelPendingHighlightCenter()
+    }
+
+    const onViewportKeyDown = (event: KeyboardEvent) => {
+      if (MANUAL_SCROLL_KEYS.has(event.key)) {
+        cancelPendingHighlightCenter()
+      }
+    }
+
+    viewport.addEventListener("wheel", onWheel, { passive: false })
+    viewport.addEventListener("touchstart", onManualInteraction, { passive: true })
+    viewport.addEventListener("pointerdown", onManualInteraction, { passive: true })
+    viewport.addEventListener("keydown", onViewportKeyDown)
+
+    return () => {
+      viewport.removeEventListener("wheel", onWheel)
+      viewport.removeEventListener("touchstart", onManualInteraction)
+      viewport.removeEventListener("pointerdown", onManualInteraction)
+      viewport.removeEventListener("keydown", onViewportKeyDown)
+      if (wheelRafRef.current !== null) {
+        window.cancelAnimationFrame?.(wheelRafRef.current)
+        wheelRafRef.current = null
+      }
+      pendingWheelDeltaRef.current = 0
+      pendingWheelAnchorRef.current = null
+    }
+  }, [status, cancelPendingHighlightCenter, showZoomHud])
 
   // Ctrl+F / Cmd+F keyboard shortcut opens PdfView's unified find bar when not already handled
   useEffect(() => {
@@ -1504,7 +1716,10 @@ export function PdfJsStage({
             items={outline}
             loading={outlineLoading}
             currentPage={currentPage}
-            onGoToPage={(p) => scrollToPage(p)}
+            onGoToPage={(p) => {
+              scrollToPage(p)
+              triggerPageArrival(p)
+            }}
           />
 
           <div ref={viewportRef} className="pdf-js-viewport">
@@ -1525,9 +1740,11 @@ export function PdfJsStage({
                   focusedAnnotationKey={focusedAnnotationKey}
                   findQuery={findQuery}
                   activeMatchIndexInPage={activeMatch?.page === p ? activeMatch.indexInPage : null}
+                  isArriving={arrivingPage === p}
                   hasPendingSelection={pendingSelection?.pageNum === p}
                   highlightBarRef={highlightBarRef}
                   onMeasured={handleMeasured}
+                  onAnnotationsRendered={handleAnnotationsRendered}
                   onSelectionCaptured={setPendingSelection}
                   onFocusHighlightBar={focusHighlightBar}
                   onDismissSelection={dismissPendingSelection}
@@ -1535,6 +1752,19 @@ export function PdfJsStage({
                 />
               ))
             )}
+          </div>
+
+          <div
+            className={"pdf-js-zoom-hud" + (zoomHudVisible ? " is-visible" : "")}
+            aria-hidden="true"
+            data-zoom-mode={zoomMode}
+          >
+            <span className="pdf-js-zoom-hud-value">{formatZoomPercent(scale)}</span>
+            {zoomMode === "fit-width" ? (
+              <span className="pdf-js-zoom-hud-mode">{t("fitWidth")}</span>
+            ) : zoomMode === "fit-page" ? (
+              <span className="pdf-js-zoom-hud-mode">{t("fitPage")}</span>
+            ) : null}
           </div>
         </div>
       )}

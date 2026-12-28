@@ -1,4 +1,5 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
+import { memo } from "preact/compat"
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -138,7 +139,7 @@ export function WikiHoverCard({
   )
 }
 
-export function CompanionPane({
+export const CompanionPane = memo(function CompanionPane({
   item,
   attachmentKey,
   currentPage = null,
@@ -231,6 +232,17 @@ export function CompanionPane({
       dismissWikiTooltip()
     }
   }, [isOpen, activeTab, dismissWikiTooltip])
+
+  const handleWikiTooltip = useCallback(
+    (next: WikiTooltipData | null, anchorEl: HTMLElement | null, trigger?: "hover" | "focus") => {
+      if (next) {
+        openWikiTooltip(next, anchorEl, { immediate: trigger === "focus" })
+      } else {
+        scheduleWikiTooltipClose(anchorEl)
+      }
+    },
+    [openWikiTooltip, scheduleWikiTooltipClose],
+  )
 
   if (!isOpen && (!keepMounted || !hasOpenedRef.current)) return null
 
@@ -354,13 +366,7 @@ export function CompanionPane({
               focusedNoteKey={focusedNoteKey}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
-              onWikiTooltip={(next, anchorEl, trigger) => {
-                if (next) {
-                  openWikiTooltip(next, anchorEl, { immediate: trigger === "focus" })
-                } else {
-                  scheduleWikiTooltipClose(anchorEl)
-                }
-              }}
+              onWikiTooltip={handleWikiTooltip}
             />
           ) : (
             <NoteEditorSkeleton label={t("loadingStatus")} description={t("noteLoadingDesc")} />
@@ -484,4 +490,4 @@ export function CompanionPane({
   )
 
   return content
-}
+})

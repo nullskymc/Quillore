@@ -1,5 +1,6 @@
 import { Button } from "@radix-ui/themes"
 import type { JSX } from "preact"
+import { memo } from "preact/compat"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -14,6 +15,7 @@ import { MarkdownNoteDocument, type OutlineHeading } from "../markdown/note-docu
 import type { WikiHoverTrigger } from "../markdown/live-preview-widgets"
 import {
   enterStudio,
+  studioPdfState,
 } from "../state"
 import type { LibraryItem } from "../types"
 import { isRectVisibleInContainer, type AnchorRectLike } from "./anchored-position"
@@ -61,10 +63,46 @@ export interface WikiTooltipData {
   anchorRect?: AnchorRectLike | null
 }
 
-export function NotionNoteEditor({
+function resolvePdfPage(
+  state: { phase: string; currentPage: number },
+  attachmentKey: string | null,
+  fallbackPage?: number | null,
+): number | null {
+  if (attachmentKey && state.phase === "ready" && state.currentPage > 0) {
+    return state.currentPage
+  }
+  return fallbackPage ?? null
+}
+
+function NoteToolbarPageLinkButton({
+  attachmentKey,
+  fallbackPage,
+  disabled,
+  onInsertPageRef,
+}: {
+  attachmentKey: string | null
+  fallbackPage?: number | null
+  disabled: boolean
+  onInsertPageRef: () => void
+}) {
+  const page = resolvePdfPage(studioPdfState.value, attachmentKey, fallbackPage)
+  if (!page) return null
+  return (
+    <ToolbarActionButton
+      className="nt-btn nt-page-btn"
+      label={t("fmtInsertPageLink", page)}
+      disabled={disabled}
+      onClick={onInsertPageRef}
+    >
+      ↗ p.{page}
+    </ToolbarActionButton>
+  )
+}
+
+export const NotionNoteEditor = memo(function NotionNoteEditor({
   item,
   attachmentKey,
-  currentPage,
+  currentPage = null,
   paneWidth: _paneWidth,
   focusedNoteKey,
   onJumpPage,
@@ -73,7 +111,7 @@ export function NotionNoteEditor({
 }: {
   item: LibraryItem
   attachmentKey: string | null
-  currentPage: number | null
+  currentPage?: number | null
   paneWidth: number
   focusedNoteKey?: string | null
   onJumpPage: (page: number) => void
@@ -192,8 +230,9 @@ export function NotionNoteEditor({
   }
 
   function insertPageRef() {
-    if (!currentPage) return
-    const link = `[p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}) `
+    const page = resolvePdfPage(studioPdfState.peek(), attachmentKey, currentPage)
+    if (!page) return
+    const link = `[p.${page}](quillore://open?item=${item.key}&page=${page}) `
     if (!liveEditorRef.current) {
       const nextBody = docBody ? `${docBody}\n${link}` : link
       scheduleSave(MarkdownNoteDocument.combine(docTitle, nextBody, hasFrontMatter))
@@ -331,32 +370,35 @@ export function NotionNoteEditor({
         cursorOffset: 2,
       },
     ]
-    if (currentPage) {
-      const pageSnippet = `[p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}) `
-      base.unshift({
-        id: "page",
-        badge: `p.${currentPage}`,
-        title: t("noteSlashPageTitle", currentPage),
-        desc: t("noteSlashPageDesc"),
-        keywords: "page pdf link 页码 当前页",
-        snippet: pageSnippet,
-        cursorOffset: pageSnippet.length,
-      })
-    }
     return base
-  }, [currentPage, item.key, isZh])
+  }, [isZh])
 
   const filteredSlash = useMemo(() => {
     if (trigger?.kind !== "slash") return []
+    const page = resolvePdfPage(studioPdfState.peek(), attachmentKey, currentPage)
+    const commands: SlashCommand[] = page
+      ? [
+          {
+            id: "page",
+            badge: `p.${page}`,
+            title: t("noteSlashPageTitle", page),
+            desc: t("noteSlashPageDesc"),
+            keywords: "page pdf link 页码 当前页",
+            snippet: `[p.${page}](quillore://open?item=${item.key}&page=${page}) `,
+            cursorOffset: `[p.${page}](quillore://open?item=${item.key}&page=${page}) `.length,
+          },
+          ...slashCommands,
+        ]
+      : slashCommands
     const q = trigger.query.trim().toLowerCase()
-    if (!q) return slashCommands
-    return slashCommands.filter(
+    if (!q) return commands
+    return commands.filter(
       (cmd) =>
         cmd.title.toLowerCase().includes(q) ||
         cmd.keywords.toLowerCase().includes(q) ||
         cmd.id.includes(q),
     )
-  }, [trigger, slashCommands])
+  }, [trigger, slashCommands, attachmentKey, currentPage, item.key, isZh])
 
   const filteredWikiItems = useMemo(() => {
     if (trigger?.kind !== "wiki") return []
@@ -497,8 +539,9 @@ export function NotionNoteEditor({
   function insertReadingTemplate() {
     if (noteLoadState !== "ready") return
     const shortName = splitPaperTitle(item.title).shortName || item.title
-    const pageRef = currentPage
-      ? ` ([p.${currentPage}](quillore://open?item=${item.key}&page=${currentPage}))`
+    const page = resolvePdfPage(studioPdfState.peek(), attachmentKey, currentPage)
+    const pageRef = page
+      ? ` ([p.${page}](quillore://open?item=${item.key}&page=${page}))`
       : ""
     const template = t("noteReadingTemplate", shortName, pageRef)
     scheduleSave(template)
@@ -1192,16 +1235,12 @@ export function NotionNoteEditor({
           >
             {"[[]]"}
           </ToolbarActionButton>
-          {currentPage ? (
-            <ToolbarActionButton
-              className="nt-btn nt-page-btn"
-              label={t("fmtInsertPageLink", currentPage)}
-              disabled={noteLoadState !== "ready"}
-              onClick={insertPageRef}
-            >
-              ↗ p.{currentPage}
-            </ToolbarActionButton>
-          ) : null}
+          <NoteToolbarPageLinkButton
+            attachmentKey={attachmentKey}
+            fallbackPage={currentPage}
+            disabled={noteLoadState !== "ready"}
+            onInsertPageRef={insertPageRef}
+          />
         </div>
       ) : null}
 
@@ -1299,4 +1338,4 @@ export function NotionNoteEditor({
       </footer>
     </div>
   )
-}
+})

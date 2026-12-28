@@ -7,11 +7,13 @@ import {
   clampScale,
   clientRectsToPdfPointRects,
   clientRectsToPdfPointRectsWithViewport,
+  computeAnchoredScrollOffset,
   computeDisplayDimensions,
   computeEffectiveRotation,
   computeFitWidthScale,
   computeRenderWindow,
   computeSelectionAnchorBox,
+  computeWheelZoomScale,
   createBoundedPool,
   DEFAULT_PDF_WORKER_CONCURRENCY,
   extractPdfPageTexts,
@@ -20,10 +22,12 @@ import {
   FIT_RESIZE_DEBOUNCE_MS,
   FIT_SCALE_EPSILON,
   formatZoomPercent,
+  isZoomWheelEvent,
   joinPageTextItems,
   MAX_PDF_SCALE,
   MIN_PDF_SCALE,
   normalizePdfOutline,
+  normalizeWheelDeltaY,
   pickActivePage,
   projectPdfRectToViewportBox,
   reconcileActiveMatchIndex,
@@ -1798,4 +1802,118 @@ test("computeSelectionAnchorBox and resolveSelectionAnchorRect anchor highlight 
     null,
   )
 })
+
+test("wheel zoom helpers detect Ctrl/Cmd+wheel, normalize deltaMode, clamp scale, and preserve pointer scroll anchor", () => {
+  assert.equal(isZoomWheelEvent({ ctrlKey: true, metaKey: false }), true)
+  assert.equal(isZoomWheelEvent({ ctrlKey: false, metaKey: true }), true)
+  assert.equal(isZoomWheelEvent({ ctrlKey: false, metaKey: false }), false)
+
+  assert.equal(normalizeWheelDeltaY(-20, 0), -20)
+  assert.equal(normalizeWheelDeltaY(-2, 1), -32)
+  assert.equal(normalizeWheelDeltaY(1, 2), 240)
+  assert.equal(normalizeWheelDeltaY(Number.NaN, 0), 0)
+
+  // Negative deltaY zooms in, positive deltaY zooms out, clamped to [MIN_PDF_SCALE, MAX_PDF_SCALE]
+  const zoomedIn = computeWheelZoomScale(1.0, -80, 0)
+  assert.ok(zoomedIn > 1.0 && zoomedIn < MAX_PDF_SCALE, `Expected zoomedIn > 1.0, got ${zoomedIn}`)
+  const zoomedOut = computeWheelZoomScale(1.0, 80, 0)
+  assert.ok(zoomedOut < 1.0 && zoomedOut > MIN_PDF_SCALE, `Expected zoomedOut < 1.0, got ${zoomedOut}`)
+  assert.equal(computeWheelZoomScale(MAX_PDF_SCALE, -240, 0), MAX_PDF_SCALE)
+  assert.equal(computeWheelZoomScale(MIN_PDF_SCALE, 240, 0), MIN_PDF_SCALE)
+
+  // Pointer-anchored scroll offset keeps content point (scroll + pointer) fixed under pointer after scale change
+  const anchored = computeAnchoredScrollOffset({
+    scrollLeft: 100,
+    scrollTop: 400,
+    pointerX: 200,
+    pointerY: 150,
+    prevScale: 1.0,
+    nextScale: 1.5,
+  })
+  // contentX = 300 -> 300 * 1.5 - 200 = 250; contentY = 550 -> 550 * 1.5 - 150 = 675
+  assert.equal(anchored.scrollLeft, 250)
+  assert.equal(anchored.scrollTop, 675)
+
+  // Clamps to >= 0 when zooming out near origin
+  const clampedAnchor = computeAnchoredScrollOffset({
+    scrollLeft: 0,
+    scrollTop: 10,
+    pointerX: 100,
+    pointerY: 100,
+    prevScale: 2.0,
+    nextScale: 1.0,
+  })
+  assert.equal(clampedAnchor.scrollLeft, 0)
+  assert.equal(clampedAnchor.scrollTop, 0)
+})
+
+test("applyTextLayerFindHighlights centers active match smoothly and respects prefers-reduced-motion", () => {
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  const scrollCalls: Array<ScrollIntoViewOptions | undefined> = []
+
+  const makeSpan = (text: string): TextLayerSpanLike => {
+    const classes = new Set<string>()
+    return {
+      textContent: text,
+      classList: {
+        contains: (token: string) => classes.has(token),
+        add: (...tokens: string[]) => tokens.forEach((t) => classes.add(t)),
+        remove: (...tokens: string[]) => tokens.forEach((t) => classes.delete(t)),
+      },
+      querySelector: () => null,
+      scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+        scrollCalls.push(opts)
+      },
+    }
+  }
+
+  try {
+    ;(globalThis as Record<string, unknown>).window = {
+      matchMedia: () => ({ matches: false }),
+    }
+    applyTextLayerFindHighlights({ querySelectorAll: () => [makeSpan("Attention mechanism")] }, "attention", 0)
+    assert.deepEqual(scrollCalls[0], { block: "center", inline: "nearest", behavior: "smooth" })
+
+    ;(globalThis as Record<string, unknown>).window = {
+      matchMedia: (q: string) => ({ matches: q === "(prefers-reduced-motion: reduce)" }),
+    }
+    applyTextLayerFindHighlights({ querySelectorAll: () => [makeSpan("Attention mechanism")] }, "attention", 0)
+    assert.deepEqual(scrollCalls[1], { block: "center", inline: "nearest", behavior: "auto" })
+  } finally {
+    ;(globalThis as Record<string, unknown>).window = prevWindow
+  }
+})
+
+test("annotations.css defines compositor-only zoom HUD and arrival cues with prefers-reduced-motion overrides", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const { fileURLToPath } = await import("node:url")
+  const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/components/annotations.css")
+  const css = fs.readFileSync(cssPath, "utf8")
+
+  // Zoom HUD must be non-interactive and transition only opacity/transform with design tokens
+  assert.match(css, /\.pdf-js-zoom-hud\s*\{[\s\S]*?pointer-events:\s*none;/)
+  assert.match(css, /\.pdf-js-zoom-hud\s*\{[\s\S]*?var\(--dur-fast\)/)
+  assert.match(css, /\.pdf-js-zoom-hud\.is-visible\s*\{[\s\S]*?opacity:\s*1;/)
+
+  // Arrival keyframes must animate only transform and opacity (no outline/box-shadow/width/height/background-color)
+  for (const name of ["pdf-arrival-highlight-pulse", "pdf-arrival-find-pulse", "pdf-arrival-page-cue"]) {
+    const match = css.match(new RegExp(`@keyframes\\s+${name}\\s*\\{([\\s\\S]*?)\\n\\}`))
+    assert.ok(match, `Expected @keyframes ${name} in annotations.css`)
+    const body = match[1]!
+    assert.doesNotMatch(body, /\b(outline|box-shadow|width|height|background-color|background)\s*:/)
+    assert.match(body, /\b(opacity|transform)\s*:/)
+  }
+
+  // Reduced motion block must disable arrival animations and zoom HUD transform/transition
+  const reducedIdx = css.lastIndexOf("@media (prefers-reduced-motion: reduce)")
+  assert.notEqual(reducedIdx, -1)
+  const reducedBlock = css.slice(reducedIdx)
+  assert.ok(reducedBlock.includes(".pdf-js-zoom-hud"))
+  assert.ok(reducedBlock.includes(".pdf-js-highlight.is-focused"))
+  assert.ok(reducedBlock.includes(".pdf-js-find-match-active"))
+  assert.ok(reducedBlock.includes(".pdf-js-page-slot.is-arriving::after"))
+  assert.match(reducedBlock, /animation:\s*none;/)
+})
+
 
