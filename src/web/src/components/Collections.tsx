@@ -312,7 +312,9 @@ export function SyncStatusBlock({
       />
       <span className="sync-copy">
         <span className="sync-title">{title}</span>
-        <span className="sync-sub" title={librarySub}>{librarySub}</span>
+        {phase !== "ready" ? (
+          <span className="sync-sub" title={librarySub}>{librarySub}</span>
+        ) : null}
         {phase === "error" || libraryError.value ? (
           <button
             type="button"
@@ -364,7 +366,6 @@ function NavRow({
   id,
   name,
   icon,
-  depth,
   parent,
   collection,
 }: {
@@ -439,13 +440,13 @@ function NavRow({
     <div
       className={[
         "nav-line",
+        collection ? "is-collection" : "is-library",
         targeted ? "drop-target" : "",
         targeted && drop?.move ? "drop-move" : "",
         hasMenu ? "has-menu" : "",
       ]
         .filter(Boolean)
         .join(" ")}
-      style={{ paddingLeft: `${collection ? 6 + depth * 14 : 0}px` }}
       onContextMenu={
         hasMenu
           ? (event) => {
@@ -502,7 +503,7 @@ function NavRow({
           <ChevronIcon open={open} size={12} />
         </DisclosureButton>
       ) : collection ? (
-        <span className="disclosure" aria-hidden="true" />
+        <span className="nav-disclosure-spacer" aria-hidden="true" />
       ) : null}
       <button
         type="button"
@@ -512,7 +513,7 @@ function NavRow({
         title={name}
         onClick={() => selectCollection(id)}
       >
-        <span className="nav-icon">{icon}</span>
+        <span className="nav-icon" data-nav-kind={collection ? "collection" : id}>{icon}</span>
         <span className="nav-name">{name}</span>
         {bibRule ? <span className="bib-bound-dot" role="img" title={bibRule.outputPath} aria-label={bibRule.outputPath} /> : null}
         {targeted ? <span className="drop-hint">{drop?.move ? t("dropMove") : t("dropAdd")}</span> : null}
@@ -557,7 +558,7 @@ function CollectionTree({ parentKey, depth }: { parentKey: string | null; depth:
           <Fragment key={collection.key}>
             <NavRow id={collection.key} name={collection.name} icon={<FolderIcon />} depth={depth} parent={isParent} collection={collection} />
             {isParent && open ? (
-              <div id={`collection-children-${collection.key}`}>
+              <div id={`collection-children-${collection.key}`} className="nav-tree-children">
                 <CollectionTree parentKey={collection.key} depth={depth + 1} />
               </div>
             ) : null}
@@ -828,6 +829,7 @@ export function Collections({
     >
       <div className="sidebar-inner">
         <header className="pane-bar sidebar-bar">
+        <span className="sidebar-brand" aria-hidden="true">quillore</span>
         <AccessibleIconButton
           size="1"
           variant="ghost"

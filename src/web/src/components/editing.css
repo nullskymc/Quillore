@@ -56,6 +56,13 @@
 .nav-line.drop-move .drop-hint { color: var(--warn); }
 
 .chip-edit, .tag-edit { gap: 4px; padding-right: 4px; }
+.chip-edit { max-width: calc(100% - 30px); }
+.chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .chip-x, .tag-x, .chip-add {
   display: inline-flex;
   align-items: center;
@@ -78,6 +85,9 @@
   margin-left: 0;
   padding: 0;
   color: var(--text-2);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
+  border-radius: var(--radius-pill);
 }
 .tag-add.chip-add { min-height: var(--target-min, 24px); height: 24px; }
 

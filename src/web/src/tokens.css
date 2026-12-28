@@ -2,9 +2,9 @@
   color-scheme: light dark;
 
   /* Surfaces */
-  --window: #ececef;
-  --sidebar: #e8e8ed;
-  --list: #f7f7f9;
+  --window: #f2f2f5;
+  --sidebar: #f4f4f6;
+  --list: #f9f9fb;
   --reader: #ffffff;
   --bg: var(--reader);
   --chrome: color-mix(in srgb, var(--reader) 88%, transparent);
@@ -37,8 +37,13 @@
   --accent-ring: rgba(47, 85, 196, 0.80);
   --focus-ring: #2f55c4;
   --on-accent: #ffffff;
-  --selected-row: rgba(59, 99, 214, 0.1);
+  --selected-row: rgba(0, 0, 0, 0.048);
   --selected-nav: rgba(0, 0, 0, 0.075);
+
+  /* Primary monochrome CTA */
+  --cta-bg: #18181b;
+  --cta-bg-hover: #27272a;
+  --cta-fg: #ffffff;
 
   /* Semantic status */
   --ok: #1e7a49;
@@ -55,10 +60,18 @@
   --danger-border: color-mix(in srgb, var(--danger) 32%, transparent);
   --on-danger: #ffffff;
 
+  /* Semantic sidebar nav icons */
+  --nav-icon-muted: #6e6e73;
+  --nav-icon-active: #1d1d1f;
+  --nav-icon-recent: #2f55c4;
+  --nav-icon-starred: #a16b08;
+  --nav-icon-unfiled: #4f6d5c;
+  --nav-icon-trash: #7c7c82;
+
   /* Tags */
-  --tag-l: 29%;
-  --tag-bg-l: 95%;
-  --tag-s: 52%;
+  --tag-l: 30%;
+  --tag-bg-l: 96%;
+  --tag-s: 26%;
 
   /* Scrims */
   --scrim-subtle: rgba(0, 0, 0, 0.16);
@@ -79,8 +92,8 @@
   /* Elevation */
   --shadow-raised: 0 0 0 0.5px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-drawer: -8px 0 28px rgba(0, 0, 0, 0.14), -1px 0 0 rgba(0, 0, 0, 0.06);
-  --shadow-card: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-card-hover: 0 0 0 0.5px var(--hairline-strong), 0 4px 12px rgba(0, 0, 0, 0.07);
+  --shadow-card: 0 0 0 1px var(--hairline), 0 1px 2px rgba(0, 0, 0, 0.025);
+  --shadow-card-hover: 0 0 0 1px var(--hairline-strong), 0 2px 6px rgba(0, 0, 0, 0.045);
   --shadow-inset-card: inset 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-control: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.08);
   --shadow-popover: 0 0 0 0.5px var(--hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
@@ -144,12 +157,12 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --window: #101012;
-    --sidebar: #101012;
-    --list: #151517;
-    --reader: #1b1b1e;
-    --raised: #242428;
-    --raised-strong: #323238;
+    --window: #0e0e10;
+    --sidebar: #111114;
+    --list: #141417;
+    --reader: #19191d;
+    --raised: #222227;
+    --raised-strong: #2c2c33;
     --floating-surface: rgba(50, 50, 56, 0.96);
     --well: rgba(255, 255, 255, 0.05);
     --skeleton-base: rgba(255, 255, 255, 0.075);
@@ -159,8 +172,8 @@
     --text: #ededf0;
     --text-2: rgba(237, 237, 240, 0.74);
     --text-3: rgba(237, 237, 240, 0.65);
-    --hairline: rgba(255, 255, 255, 0.08);
-    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --hairline: rgba(255, 255, 255, 0.068);
+    --hairline-strong: rgba(255, 255, 255, 0.12);
     --control-border: #8c8c96;
     --hover: rgba(255, 255, 255, 0.06);
 
@@ -171,8 +184,13 @@
     --accent-ring: rgba(125, 155, 255, 0.72);
     --focus-ring: #7d9bff;
     --on-accent: #0e1320;
-    --selected-row: rgba(125, 155, 255, 0.15);
+    --selected-row: rgba(255, 255, 255, 0.075);
     --selected-nav: rgba(255, 255, 255, 0.10);
+
+    /* Primary monochrome CTA */
+    --cta-bg: #ededf0;
+    --cta-bg-hover: #ffffff;
+    --cta-fg: #141417;
 
     --ok: #5cc28a;
     --status-bound: #22c55e;
@@ -187,9 +205,17 @@
     --danger-surface: color-mix(in srgb, var(--danger) 14%, var(--raised));
     --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);
 
-    --tag-l: 78%;
-    --tag-bg-l: 22%;
-    --tag-s: 40%;
+    /* Semantic sidebar nav icons */
+    --nav-icon-muted: #9898a0;
+    --nav-icon-active: #ededf0;
+    --nav-icon-recent: #8da8ff;
+    --nav-icon-starred: #e5a928;
+    --nav-icon-unfiled: #7ab896;
+    --nav-icon-trash: #8e8e96;
+
+    --tag-l: 80%;
+    --tag-bg-l: 21%;
+    --tag-s: 24%;
 
     --scrim-subtle: rgba(0, 0, 0, 0.44);
     --scrim-modal: rgba(0, 0, 0, 0.54);
@@ -207,8 +233,8 @@
 
     --shadow-raised: 0 0 0 0.5px rgba(255, 255, 255, 0.10), 0 1px 2px rgba(0, 0, 0, 0.35);
     --shadow-drawer: -10px 0 32px rgba(0, 0, 0, 0.52), -1px 0 0 rgba(255, 255, 255, 0.08);
-    --shadow-card: 0 0 0 0.5px var(--hairline-strong), 0 1px 3px rgba(0, 0, 0, 0.28);
-    --shadow-card-hover: 0 0 0 0.5px var(--hairline-strong), 0 6px 16px rgba(0, 0, 0, 0.36);
+    --shadow-card: 0 0 0 1px var(--hairline), 0 1px 2px rgba(0, 0, 0, 0.22);
+    --shadow-card-hover: 0 0 0 1px var(--hairline-strong), 0 3px 10px rgba(0, 0, 0, 0.32);
     --shadow-inset-card: inset 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-control: 0 0 0 0.5px var(--hairline-strong), 0 1px 2px rgba(0, 0, 0, 0.24);
     --shadow-popover: 0 0 0 0.5px var(--hairline-strong), 0 14px 38px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24);

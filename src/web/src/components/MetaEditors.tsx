@@ -80,8 +80,8 @@ export function CollectionEditor({ item }: { item: LibraryItem }) {
       <dd className="chips meta-anchor">
         {item.collectionKeys.length === 0 ? <span className="muted">{t("unfiled")}</span> : null}
         {item.collectionKeys.map((key) => (
-          <span key={key} className="chip chip-edit">
-            {collectionPath(key)}
+          <span key={key} className="chip chip-edit" title={collectionPath(key)}>
+            <span className="chip-label">{collectionPath(key)}</span>
             <button type="button" className="chip-x" aria-label={t("removeFromCollectionAria", collectionPath(key))} onClick={() => removeItemCollection(item.key, key)}>
               <CloseIcon size={10} />
             </button>

@@ -11,7 +11,7 @@ import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
 import { prefetchAddItemModal, prefetchCommandPalette } from "../lib/chunk-prefetch"
 import { scrollDeskToKey } from "../lib/desk-navigation"
 import { formatShortcut } from "../lib/platform"
-import { collectionName, getCollator, includeSubcollections, isVirtualCollection, itemsFor, matchesDeskFilter, sortLibraryItems } from "../library"
+import { collectionName, getCollator, includeSubcollections, isVirtualCollection, itemsFor, matchesDeskFilter, primaryPdf, sortLibraryItems } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
 import { collectionsSignal, itemsSignal, libraryError, libraryPhase } from "../library-data"
 import { refreshLibrary } from "../load-library"
@@ -80,6 +80,7 @@ import {
 
 const deskFilterInput = { current: null as HTMLInputElement | null }
 const DESK_FILTER_MENU_ID = "desk-filter-menu"
+const DOT_METER_COUNT = 12
 
 const DESK_SEARCH_MODES: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "hybrid", labelKey: "modeHybrid" },
@@ -374,6 +375,14 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
 
   const groups = useMemo(() => groupDeskItems(filteredItems, currentGroupBy), [filteredItems, currentGroupBy])
   const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((i) => i.key)), [groups])
+  const inProgressCount = useMemo(
+    () => filteredItems.reduce((acc, item) => acc + ((primaryPdf(item)?.lastReadPage ?? 0) > 0 ? 1 : 0), 0),
+    [filteredItems],
+  )
+  const filledDots =
+    filteredItems.length > 0
+      ? Math.min(DOT_METER_COUNT, Math.round((inProgressCount / filteredItems.length) * DOT_METER_COUNT))
+      : 0
   const itemByKey = useMemo(() => {
     const map = new Map<string, LibraryItem>()
     for (const item of filteredItems) {
@@ -666,11 +675,6 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   <SidebarIcon size={15} />
                 </AccessibleIconButton>
               ) : null}
-              <h1 className="desk-title">{collectionName(collectionKey)}</h1>
-              <span className="desk-count">{formatItemCount(filteredItems.length)}</span>
-            </div>
-
-            <div className="desk-controls">
               <label className="desk-search" onPointerEnter={prefetchCommandPalette}>
                 <span className="sr-only">{t("deskSearchLabel")}</span>
                 <SearchIcon size={13} />
@@ -694,7 +698,9 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
                   }}
                 />
               </label>
+            </div>
 
+            <div className="desk-controls">
               <MenuTriggerIconButton
                 size="1"
                 variant={hasActiveDeskFilter ? "soft" : "ghost"}
@@ -723,7 +729,8 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
 
               <AccessibleIconButton
                 size="1"
-                variant="solid"
+                variant="soft"
+                color="gray"
                 label={t("addItemShortcut")}
                 onPointerEnter={prefetchAddItemModal}
                 onMouseEnter={prefetchAddItemModal}
@@ -916,6 +923,22 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
             }}
           >
             <div className="desk-body-inner">
+              <div className="desk-masthead">
+                <h1 className="desk-title">{collectionName(collectionKey)}</h1>
+                <div className="desk-masthead-meta">
+                  <span className="desk-count">{formatItemCount(filteredItems.length)}</span>
+                  {!isTrash && filteredItems.length > 0 ? (
+                    <span className="desk-dot-meter" aria-hidden="true">
+                      {Array.from({ length: DOT_METER_COUNT }, (_, idx) => (
+                        <span
+                          key={idx}
+                          className={idx < filledDots ? "desk-dot filled" : "desk-dot"}
+                        />
+                      ))}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
               {phase === "error" && totalItemsCount === 0 ? (
                 <div className="desk-empty desk-empty-error" role="alert">
                   <p className="desk-empty-title">{t("libraryLoadFailed")}</p>
