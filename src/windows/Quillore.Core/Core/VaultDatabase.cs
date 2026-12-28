@@ -2575,8 +2575,34 @@ VALUES ($k, $it, $ti, $cr, $yr, $dr, $ve, $doi, $ax, $ur, $ab, $fp, $rz, 0, 'dir
         return cmd.ExecuteScalar() as string;
     }
 
-    public string ImportLocalPdf(string itemKey, string sourceFilePath) =>
-        ImportLocalFile(itemKey, sourceFilePath, "application/pdf", null);
+    public static bool HasPdfMagicHeader(string filePath)
+    {
+        using var fs = File.OpenRead(filePath);
+        Span<byte> header = stackalloc byte[5];
+        int totalRead = 0;
+        while (totalRead < header.Length)
+        {
+            int read = fs.Read(header[totalRead..]);
+            if (read == 0) return false;
+            totalRead += read;
+        }
+        return header[0] == (byte)'%'
+            && header[1] == (byte)'P'
+            && header[2] == (byte)'D'
+            && header[3] == (byte)'F'
+            && header[4] == (byte)'-';
+    }
+
+    public string ImportLocalPdf(string itemKey, string sourceFilePath)
+    {
+        if (!File.Exists(sourceFilePath))
+            throw new RpcException($"Source file not found: {sourceFilePath}", "notFound");
+
+        if (!HasPdfMagicHeader(sourceFilePath))
+            throw new RpcException($"Not a valid PDF file (missing %PDF- header): {sourceFilePath}", "invalidFormat");
+
+        return ImportLocalFile(itemKey, sourceFilePath, "application/pdf", null);
+    }
 
     public string ImportLocalFile(string itemKey, string sourceFilePath, string? contentType = null, string? title = null)
     {

@@ -36,7 +36,10 @@ internal static class Program
         IBlobStore? blobStoreOverride = null,
         IPdfPageRasterizer? pdfRasterizer = null,
         CancellationToken serveCancellationToken = default,
-        Action<int>? onServeStarted = null)
+        Action<int>? onServeStarted = null,
+        HttpClient? httpClientOverride = null,
+        Func<VaultDatabase, OnnxSearchService, CancellationToken, Task<IndexSummary>>? indexRunner = null,
+        IngestPublicHostValidator? hostValidator = null)
     {
         var args = CliArgs.Parse(rawArgs);
         bool json = args.HasFlag("json");
@@ -328,22 +331,17 @@ internal static class Program
                 }
 
                 case "ingest":
-                {
-                    if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore ingest <doi|arxiv|url|pdf>");
-                    var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
-                    using var db = OpenVault(vaultRoot);
-                    var res = await LibraryCliService.IngestAsync(
-                        db,
-                        args.Positionals[1],
-                        args.GetOptions("col"),
-                        args.GetOptions("tag"),
-                        args.HasFlag("offline"),
-                        args.HasFlag("dry-run"),
-                        http,
-                        CancellationToken.None);
-                    Emit(json, quiet, res, JsonSerializer.Serialize(res, JsonOptions));
-                    return 0;
-                }
+                    return await HandleIngestAsync(
+                        args,
+                        searchService,
+                        json,
+                        quiet,
+                        credentialStore,
+                        pgClientFactory,
+                        blobStoreOverride,
+                        httpClientOverride,
+                        indexRunner,
+                        hostValidator);
 
                 case "index":
                 {
@@ -1366,6 +1364,177 @@ internal static class Program
         return 0;
     }
 
+    private static async Task<int> HandleIngestAsync(
+        CliArgs args,
+        OnnxSearchService searchService,
+        bool json,
+        bool quiet,
+        ICredentialStore? credentialStore,
+        Func<VaultDatabase, PostgresSyncClient>? pgClientFactory,
+        IBlobStore? blobStoreOverride,
+        HttpClient? httpClientOverride,
+        Func<VaultDatabase, OnnxSearchService, CancellationToken, Task<IndexSummary>>? indexRunner,
+        IngestPublicHostValidator? hostValidator)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliErrorException(2, "Usage: quillore ingest <doi|arxiv|url|pdf>");
+        }
+        if (args.Positionals.Count > 2)
+        {
+            throw new CliErrorException(2, $"Unexpected argument for ingest: {args.Positionals[2]}");
+        }
+
+        args.ValidateAllowedArgs(
+            allowedFlags: new[] { "json", "quiet", "dry-run", "offline", "no-sync", "no-index" },
+            allowedOptions: new[] { "vault", "col", "tag" });
+
+        bool offline = args.HasFlag("offline");
+        bool dryRun = args.HasFlag("dry-run");
+        bool noSync = args.HasFlag("no-sync");
+        bool noIndex = args.HasFlag("no-index");
+
+        var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
+        using var db = OpenVault(vaultRoot);
+
+        HttpClient? ownedHttp = null;
+        try
+        {
+            HttpClient ingestHttp;
+            if (httpClientOverride is not null)
+            {
+                ingestHttp = httpClientOverride;
+            }
+            else
+            {
+                ownedHttp = ProxySettings.CreateHttpClient(TimeSpan.FromMinutes(2), allowAutoRedirect: false);
+                ownedHttp.DefaultRequestHeaders.UserAgent.ParseAdd($"Quillore-CLI/{AppVersion}");
+                ingestHttp = ownedHttp;
+            }
+
+            var res = await LibraryCliService.IngestAsync(
+                db,
+                args.Positionals[1],
+                args.GetOptions("col"),
+                args.GetOptions("tag"),
+                offline,
+                dryRun,
+                ingestHttp,
+                hostValidator,
+                ct: CancellationToken.None);
+
+            if (dryRun || res is not IngestResultDto ingestResult)
+            {
+                Emit(json, quiet, res, JsonSerializer.Serialize(res, JsonOptions));
+                return 0;
+            }
+
+            int indexedChunks = 0;
+            if (!noIndex && !string.IsNullOrWhiteSpace(ingestResult.attachment_key))
+            {
+                int beforeChunks = searchService.GetIndexStatus(db).totalChunks;
+                try
+                {
+                    var summary = indexRunner is not null
+                        ? await indexRunner(db, searchService, CancellationToken.None)
+                        : await searchService.IndexLibraryAsync(db, rebuild: false, onProgress: null, CancellationToken.None);
+                    indexedChunks = Math.Max(0, summary.stats.totalChunks - beforeChunks);
+                    if (summary.failed > 0)
+                    {
+                        ingestResult.warnings.Add($"Indexing completed with {summary.failed} failed attachment(s).");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    indexedChunks = 0;
+                    ingestResult.warnings.Add($"Skipped indexing: {ex.Message}");
+                }
+            }
+            ingestResult.indexed_chunks = indexedChunks;
+
+            if (!noSync && !offline)
+            {
+                var creds = credentialStore ?? new DpapiCredentialStore();
+                using var google = new GoogleDriveClient(creds);
+                using var blobs = new S3BlobClient();
+
+                var endpoint = VaultSyncService.ResolveEndpoint(creds, db, explicitEndpoint: null);
+                bool hasAuth = !string.IsNullOrWhiteSpace(endpoint)
+                    && (google.HasRefreshToken
+                        || !string.IsNullOrWhiteSpace(PostgresSyncSettings.GetStaticToken(creds, endpoint)));
+
+                if (string.IsNullOrWhiteSpace(endpoint) || !hasAuth)
+                {
+                    const string outboxMessage = "Queued in outbox; configure cloud sync and run 'quillore sync'.";
+                    ingestResult.sync = new IngestSyncResultDto
+                    {
+                        Ran = false,
+                        Message = outboxMessage,
+                    };
+                    ingestResult.warnings.Add($"Skipped sync: {outboxMessage}");
+                }
+                else
+                {
+                    using var pg = pgClientFactory is not null ? pgClientFactory(db) : new PostgresSyncClient(db);
+                    try
+                    {
+                        var syncOptions = new VaultSyncOptions(RunIndexing: false);
+                        var syncResult = await VaultSyncService.RunAsync(
+                            db,
+                            pg,
+                            creds,
+                            google,
+                            blobs,
+                            syncOptions,
+                            searchService: searchService,
+                            blobStoreOverride: blobStoreOverride,
+                            onProgress: null,
+                            ct: CancellationToken.None);
+
+                        ingestResult.sync = new IngestSyncResultDto
+                        {
+                            Ran = true,
+                            Pushed = syncResult.Pushed,
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        ingestResult.sync = new IngestSyncResultDto
+                        {
+                            Ran = false,
+                            Message = ex.Message,
+                            Warnings = new List<string> { ex.Message },
+                        };
+                        ingestResult.warnings.Add($"Sync failed: {ex.Message}");
+                        Emit(json, quiet, ingestResult, JsonSerializer.Serialize(ingestResult, JsonOptions));
+                        if (!json && !quiet)
+                        {
+                            foreach (var w in ingestResult.warnings)
+                            {
+                                Console.Error.WriteLine(w);
+                            }
+                        }
+                        return 5;
+                    }
+                }
+            }
+
+            Emit(json, quiet, ingestResult, JsonSerializer.Serialize(ingestResult, JsonOptions));
+            if (!json && !quiet)
+            {
+                foreach (var w in ingestResult.warnings)
+                {
+                    Console.Error.WriteLine(w);
+                }
+            }
+            return 0;
+        }
+        finally
+        {
+            ownedHttp?.Dispose();
+        }
+    }
+
     private static VaultDatabase OpenVault(string vaultRoot)
     {
         var dbPath = Path.Combine(vaultRoot, ".quillore", "library.sqlite");
@@ -1445,7 +1614,7 @@ Commands:
   collection         create | rename | delete
   organize <id>      --add-col, --rm-col, --add-tag, --rm-tag
   bib                Export BibTeX (--col, --keys, -o, --stdout)
-  ingest <source>    Add arXiv ID, DOI, or local .pdf (--col, --tag, --dry-run, --offline)
+  ingest <source>    Add arXiv ID, DOI, URL, or local .pdf (--col, --tag, --dry-run, --no-sync, --no-index, --offline)
   index              Build/update local ONNX vector index (--rebuild)
   model              status | install | uninstall
   sync               run | local | pg-config | pg-status | pg-migrate (--meta-only, --files, --reindex, --dry-run)

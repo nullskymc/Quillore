@@ -94,8 +94,6 @@ public sealed class CliArgsTests
 
     [Theory]
     [InlineData("fix")]
-    [InlineData("no-sync")]
-    [InlineData("no-index")]
     [InlineData("local-only")]
     public void Parse_RemovedNoOpFlags_AreNotTreatedAsKnownFlags(string flag)
     {
@@ -104,6 +102,32 @@ public sealed class CliArgsTests
         Assert.False(args.HasFlag(flag));
         Assert.Equal("value", args.GetOption(flag));
         Assert.Equal(new[] { "list" }, args.Positionals);
+    }
+
+    [Theory]
+    [InlineData("no-sync")]
+    [InlineData("no-index")]
+    public void Parse_IngestFlagsBeforePositionalSource_ParseAsFlagsAndKeepSource(string flag)
+    {
+        var args = CliArgs.Parse(new[] { "ingest", $"--{flag}", "2401.12345", "--json" });
+
+        Assert.True(args.HasFlag(flag));
+        Assert.Null(args.GetOption(flag));
+        Assert.Equal(new[] { "ingest", "2401.12345" }, args.Positionals);
+        Assert.True(args.HasFlag("json"));
+    }
+
+    [Fact]
+    public void Parse_IngestWithBothNoSyncAndNoIndexBeforeSource_KeepsSourceInPositionals()
+    {
+        var args = CliArgs.Parse(new[] { "ingest", "--no-sync", "--no-index", "2401.12345", "--json" });
+
+        Assert.True(args.HasFlag("no-sync"));
+        Assert.True(args.HasFlag("no-index"));
+        Assert.True(args.HasFlag("json"));
+        Assert.Null(args.GetOption("no-sync"));
+        Assert.Null(args.GetOption("no-index"));
+        Assert.Equal(new[] { "ingest", "2401.12345" }, args.Positionals);
     }
 
     [Theory]

@@ -149,7 +149,7 @@ public sealed class LibraryIndexerTests : IDisposable
         var itemObj = db.CreateItem(doc.RootElement);
         var corruptItemKey = itemObj.GetType().GetProperty("key")!.GetValue(itemObj)!.ToString()!;
         var corruptPath = Path.Combine(db.VaultRoot, "corrupt.pdf");
-        File.WriteAllText(corruptPath, "not a valid pdf file");
+        File.WriteAllText(corruptPath, "%PDF-1.4\nnot a valid pdf body");
         db.ImportLocalPdf(corruptItemKey, corruptPath);
         File.Delete(corruptPath);
 

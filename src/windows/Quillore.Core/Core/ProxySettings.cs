@@ -103,20 +103,27 @@ public static class ProxySettings
         return trimmed;
     }
 
-    public static HttpClient CreateHttpClient(TimeSpan timeout)
+    public static HttpClient CreateHttpClient(TimeSpan timeout, bool allowAutoRedirect = true)
     {
-        return new HttpClient(new DynamicProxyHandler(), disposeHandler: true)
+        Func<string, HttpMessageHandler> factory = allowAutoRedirect
+            ? CreateHandler
+            : proxy => CreateHandler(proxy, allowAutoRedirect: false);
+        return new HttpClient(new DynamicProxyHandler(factory), disposeHandler: true)
         {
             Timeout = timeout,
         };
     }
 
-    public static SocketsHttpHandler CreateHandler(string normalizedProxy)
+    public static SocketsHttpHandler CreateHandler(string normalizedProxy) =>
+        CreateHandler(normalizedProxy, allowAutoRedirect: true);
+
+    public static SocketsHttpHandler CreateHandler(string normalizedProxy, bool allowAutoRedirect)
     {
         var handler = new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+            AllowAutoRedirect = allowAutoRedirect,
         };
 
         if (string.Equals(normalizedProxy, "direct", StringComparison.OrdinalIgnoreCase))

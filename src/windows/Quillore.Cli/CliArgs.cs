@@ -9,7 +9,7 @@ public sealed class CliArgs
     private static readonly HashSet<string> KnownFlags = new(StringComparer.OrdinalIgnoreCase)
     {
         "json", "quiet", "tree", "unfiled", "stdin", "to-note", "stdout",
-        "dry-run", "offline", "rebuild", "skip-verify", "outline",
+        "dry-run", "offline", "no-sync", "no-index", "rebuild", "skip-verify", "outline",
         "notes", "annotations", "new-window", "help", "version",
         "meta-only", "files", "reindex", "clear", "clear-token",
     };
