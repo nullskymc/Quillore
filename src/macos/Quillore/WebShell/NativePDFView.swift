@@ -106,52 +106,24 @@ private struct PDFHistoryEntry: Equatable, Sendable {
 
 enum PDFFigureRenderer {
     static func cacheURL(vaultRoot: URL, annotationKey: String) -> URL {
-        vaultRoot
-            .appendingPathComponent(".quillore", isDirectory: true)
-            .appendingPathComponent("cache", isDirectory: true)
-            .appendingPathComponent("figures", isDirectory: true)
-            .appendingPathComponent("\(annotationKey).png")
+        PDFFigureRasterizer.cacheURL(vaultRoot: vaultRoot, annotationKey: annotationKey)
     }
 
     static func saveCache(data: Data, vaultRoot: URL, annotationKey: String) throws {
-        let url = cacheURL(vaultRoot: vaultRoot, annotationKey: annotationKey)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        try PDFFigureRasterizer.saveCache(data: data, vaultRoot: vaultRoot, annotationKey: annotationKey)
     }
 
-    static func renderPNG(page: PDFPage, pdfRect: CGRect, scale: CGFloat = 2.5) -> Data? {
-        let media = page.bounds(for: .mediaBox)
-        let clipped = pdfRect.intersection(media)
-        guard !clipped.isNull, clipped.width >= 2, clipped.height >= 2 else { return nil }
+    static func renderPNG(page: PDFPage, pdfRect: CGRect, scale: CGFloat = PDFFigureRasterizer.defaultScale) -> Data? {
+        PDFFigureRasterizer.renderPNG(page: page, pdfRect: pdfRect, scale: scale)
+    }
 
-        let pixelWidth = max(4, min(4096, Int((clipped.width * scale).rounded(.up))))
-        let pixelHeight = max(4, min(4096, Int((clipped.height * scale).rounded(.up))))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelWidth,
-            pixelsHigh: pixelHeight,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            return nil
-        }
-
-        guard let nsContext = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsContext
-        let cg = nsContext.cgContext
-        cg.setFillColor(NSColor.white.cgColor)
-        cg.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        cg.scaleBy(x: CGFloat(pixelWidth) / clipped.width, y: CGFloat(pixelHeight) / clipped.height)
-        cg.translateBy(x: -clipped.minX, y: -clipped.minY)
-        page.draw(with: .mediaBox, to: cg)
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .png, properties: [:])
+    static func renderPNG(
+        fileURL: URL,
+        pageIndex: Int,
+        pdfRect: CGRect,
+        scale: CGFloat = PDFFigureRasterizer.defaultScale
+    ) -> Data? {
+        PDFFigureRasterizer.renderPNG(fileURL: fileURL, pageIndex: pageIndex, pdfRect: pdfRect, scale: scale)
     }
 
     @MainActor
@@ -159,124 +131,6 @@ enum PDFFigureRenderer {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setData(data, forType: .png)
-    }
-}
-
-private enum PDFAutoCropDetector {
-    static func detectContentBounds(in document: PDFDocument, pageCountLimit: Int = 5) -> CGRect? {
-        let limit = min(document.pageCount, pageCountLimit)
-        guard limit > 0 else { return nil }
-
-        var unionNorm: CGRect?
-        for pageIndex in 0..<limit {
-            guard let page = document.page(at: pageIndex) else { continue }
-            let media = page.bounds(for: .mediaBox)
-            guard media.width > 10, media.height > 10 else { continue }
-            let norm = sampleTextLayerBounds(page: page, media: media)
-                ?? sampleNormalizedContentBounds(page: page, media: media)
-            if let norm {
-                unionNorm = unionNorm?.union(norm) ?? norm
-            }
-        }
-        return unionNorm
-    }
-
-    private static func sampleTextLayerBounds(page: PDFPage, media: CGRect) -> CGRect? {
-        guard let selection = page.selection(for: media) else { return nil }
-        let lineRects = selection.selectionsByLine().compactMap { line -> CGRect? in
-            let rect = line.bounds(for: page).intersection(media)
-            guard !rect.isNull, rect.width > 0.5, rect.height > 0.5 else { return nil }
-            let relMinX = (rect.minX - media.minX) / media.width
-            let relMaxX = (rect.maxX - media.minX) / media.width
-            let relMinY = (rect.minY - media.minY) / media.height
-            let relMaxY = (rect.maxY - media.minY) / media.height
-            let nearSideEdge = relMaxX <= 0.12 || relMinX >= 0.88
-            let aspectRatio = rect.height / max(0.5, rect.width)
-            if nearSideEdge && aspectRatio > 4.0 {
-                return nil
-            }
-            let nearTopOrBottom = relMaxY <= 0.05 || relMinY >= 0.95
-            let narrowWidth = rect.width < media.width * 0.25
-            if nearTopOrBottom && narrowWidth {
-                return nil
-            }
-            return rect
-        }
-        guard let first = lineRects.first else { return nil }
-        let content = lineRects.dropFirst().reduce(first) { $0.union($1) }
-        return CGRect(
-            x: max(0, (content.minX - media.minX) / media.width),
-            y: max(0, (content.minY - media.minY) / media.height),
-            width: min(1, content.width / media.width),
-            height: min(1, content.height / media.height)
-        )
-    }
-
-    private static func sampleNormalizedContentBounds(page: PDFPage, media: CGRect) -> CGRect? {
-        let scale: CGFloat = 0.5
-        let width = max(16, min(600, Int((media.width * scale).rounded())))
-        let height = max(16, min(800, Int((media.height * scale).rounded())))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: width,
-            pixelsHigh: height,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let nsContext = NSGraphicsContext(bitmapImageRep: rep),
-              let data = rep.bitmapData else {
-            return nil
-        }
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsContext
-        let cg = nsContext.cgContext
-        cg.setFillColor(NSColor.white.cgColor)
-        cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        cg.scaleBy(x: CGFloat(width) / media.width, y: CGFloat(height) / media.height)
-        cg.translateBy(x: -media.minX, y: -media.minY)
-        page.draw(with: .mediaBox, to: cg)
-        NSGraphicsContext.restoreGraphicsState()
-
-        let bytesPerRow = rep.bytesPerRow
-        let threshold: UInt8 = 242
-        var minX = width
-        var maxX = -1
-        var minTopY = height
-        var maxTopY = -1
-
-        for row in 0..<height {
-            let rowPtr = data.advanced(by: row * bytesPerRow)
-            for col in 0..<width {
-                let px = col * 4
-                let r = rowPtr[px]
-                let g = rowPtr[px + 1]
-                let b = rowPtr[px + 2]
-                if r < threshold || g < threshold || b < threshold {
-                    if col < minX { minX = col }
-                    if col > maxX { maxX = col }
-                    if row < minTopY { minTopY = row }
-                    if row > maxTopY { maxTopY = row }
-                }
-            }
-        }
-
-        guard maxX >= minX, maxTopY >= minTopY else { return nil }
-        let normMinX = CGFloat(minX) / CGFloat(width)
-        let normMaxX = CGFloat(maxX + 1) / CGFloat(width)
-        // Bitmap row 0 is top of image; PDF y increases upward.
-        let normMinY = CGFloat(height - 1 - maxTopY) / CGFloat(height)
-        let normMaxY = CGFloat(height - minTopY) / CGFloat(height)
-        return CGRect(
-            x: max(0, normMinX),
-            y: max(0, normMinY),
-            width: min(1, normMaxX - normMinX),
-            height: min(1, normMaxY - normMinY)
-        )
     }
 }
 
@@ -351,6 +205,12 @@ private struct PDFFileFingerprint: Equatable, Sendable {
 
     var isValidForCaching: Bool {
         modificationDate != nil || fileSize != nil
+    }
+
+    var cacheKey: String {
+        let mtime = modificationDate.map { String($0.timeIntervalSince1970) } ?? "nil"
+        let size = fileSize.map(String.init) ?? "nil"
+        return "\(path)|\(mtime)|\(size)"
     }
 }
 
@@ -883,10 +743,19 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     private let paperToneOverlay = PaperToneOverlayView(frame: .zero)
     private let areaSelectionOverlay = AreaSelectionOverlayView(frame: .zero)
 
-    private var openGeneration = 0
+    private var generations = PDFWorkflowGenerations()
+    private var openGeneration: Int { generations.openGeneration }
+    private var findGeneration: Int { generations.findGeneration }
+    private var cropGeneration: Int { generations.cropGeneration }
     private var currentAttachmentKey: String?
     private var currentVaultRoot: URL?
+    private var currentFileURL: URL?
+    private var currentFingerprint: PDFFileFingerprint?
     private var currentDocument: PDFDocument?
+    private let searchWorker = PDFBackgroundSearchWorker()
+    private var findTask: Task<[PDFSearchMatchDescriptor]?, Never>?
+    private var autoCropTask: Task<Void, Never>?
+    private var copyScreenshotTask: Task<Void, Never>?
     private var findMatches: [PDFSelection] = []
     private var findIndex: Int = -1
     private var findQuery: String = ""
@@ -1019,8 +888,8 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         highlightEnabled: Bool,
         highlightColor: String
     ) async -> SettingsReply {
-        openGeneration += 1
-        let generation = openGeneration
+        let generation = generations.beginOpen()
+        cancelBackgroundWorkflows()
 
         flushReadingProgressOnLeave()
         saveCurrentReadingState()
@@ -1030,15 +899,13 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         }
         dismissPopover()
 
-        let result = await Task.detached {
+        let result = await Task.detached(priority: .userInitiated) {
             PDFDocumentLoader.load(attachmentKey: attachmentKey)
         }.value
 
-        guard generation == openGeneration else {
+        guard generations.isOpenValid(generation) else {
             return .success(PDFOpenResultDTO(status: "cancelled"))
         }
-
-        saveCurrentReadingState()
 
         switch result {
         case .status(let dto):
@@ -1049,14 +916,21 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
             let document: PDFDocument
             if let cached = cachedDocument(for: attachmentKey, fingerprint: bundle.fingerprint) {
                 document = cached
-            } else if let loaded = PDFDocument(url: bundle.fileURL) {
+            } else {
+                let box = await SendablePDFDocumentBox.load(url: bundle.fileURL)
+                guard generations.isOpenValid(generation) else {
+                    return .success(PDFOpenResultDTO(status: "cancelled"))
+                }
+                guard let loaded = box.document else {
+                    invalidateCachedDocument(for: attachmentKey)
+                    clearDocument()
+                    return .success(PDFOpenResultDTO(status: "error", message: L10n.tr("cannotOpenPdf")))
+                }
                 cacheDocument(loaded, for: attachmentKey, fingerprint: bundle.fingerprint)
                 document = loaded
-            } else {
-                invalidateCachedDocument(for: attachmentKey)
-                clearDocument()
-                return .success(PDFOpenResultDTO(status: "error", message: L10n.tr("cannotOpenPdf")))
             }
+
+            saveCurrentReadingState()
 
             let savedState = savedStatesByAttachmentKey[attachmentKey]
             let persisted = bundle.readingProgress
@@ -1086,14 +960,20 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
                 resolvedZoomMode = .fitWidth
             }
 
+            if let previousDocument = currentDocument, previousDocument !== document, !originalCropBoxes.isEmpty {
+                restoreOriginalCropBoxes(in: previousDocument)
+            }
+            originalCropBoxes.removeAll()
+            clearFind()
+
             currentAttachmentKey = attachmentKey
             currentVaultRoot = bundle.vaultRoot
+            currentFileURL = bundle.fileURL
+            currentFingerprint = bundle.fingerprint
             currentDocument = document
             pendingNavigation = targetNavigation
             zoomMode = resolvedZoomMode
             autoCrop = persisted?.autoCrop ?? false
-            originalCropBoxes.removeAll()
-            captureOriginalCropBoxes(in: document)
             backStack.removeAll()
             forwardStack.removeAll()
             areaSelectionOverlay.selectionRect = nil
@@ -1107,7 +987,6 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
             }
             pdfView.displayBox = .cropBox
             pdfView.autoScales = false
-            applyAutoCropState(to: document)
             if zoomMode == .manual {
                 let targetScale = savedState?.scaleFactor ?? persisted?.scale.map { CGFloat($0) } ?? 1.0
                 setScaleFactor(targetScale)
@@ -1121,6 +1000,15 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
             }
             lastObservedHistoryEntry = captureCurrentHistoryEntry()
             suppressStateEmission = false
+
+            if autoCrop {
+                scheduleAutoCrop(
+                    for: document,
+                    attachmentKey: attachmentKey,
+                    fileURL: bundle.fileURL,
+                    openToken: generation
+                )
+            }
 
             let vaultRoot = bundle.vaultRoot
             Task.detached(priority: .utility) {
@@ -1143,7 +1031,7 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
                 areaSelectMode: areaSelectMode
             )
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.openGeneration == generation else { return }
+                guard let self, self.generations.isOpenValid(generation) else { return }
                 self.emitState()
             }
             return .success(dto)
@@ -1184,7 +1072,8 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     }
 
     func close() {
-        openGeneration += 1
+        generations.invalidateAll()
+        cancelBackgroundWorkflows()
         dismissPopover()
         flushReadingProgressOnLeave()
         saveCurrentReadingState()
@@ -1290,15 +1179,27 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         }
         if let autoCrop, autoCrop != self.autoCrop {
             self.autoCrop = autoCrop
+            autoCropTask?.cancel()
+            autoCropTask = nil
+            generations.invalidateCrop()
             if let document = currentDocument {
-                let previousAnchor = captureCurrentHistoryEntry()
-                applyAutoCropState(to: document)
-                applyZoomModeIfNeeded(force: zoomMode != .manual)
-                if let previousAnchor,
-                   let page = document.page(at: min(max(0, previousAnchor.pageIndex), max(0, document.pageCount - 1))) {
-                    isNavigatingHistory = true
-                    navigate(to: page, destinationPoint: previousAnchor.destinationPoint)
-                    isNavigatingHistory = false
+                if autoCrop, let attachmentKey = currentAttachmentKey, let fileURL = currentFileURL {
+                    scheduleAutoCrop(
+                        for: document,
+                        attachmentKey: attachmentKey,
+                        fileURL: fileURL,
+                        openToken: openGeneration
+                    )
+                } else {
+                    let previousAnchor = captureCurrentHistoryEntry()
+                    restoreOriginalCropBoxes(in: document)
+                    applyZoomModeIfNeeded(force: zoomMode != .manual)
+                    if let previousAnchor,
+                       let page = document.page(at: min(max(0, previousAnchor.pageIndex), max(0, document.pageCount - 1))) {
+                        isNavigatingHistory = true
+                        navigate(to: page, destinationPoint: previousAnchor.destinationPoint)
+                        isNavigatingHistory = false
+                    }
                 }
             }
             persistReadingProgress(markDirty: true)
@@ -1376,19 +1277,46 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     }
 
     func clearFind() {
+        generations.invalidateFind()
+        findTask?.cancel()
+        findTask = nil
         findMatches = []
         findIndex = -1
         findQuery = ""
         pdfView.highlightedSelections = nil
     }
 
-    func find(query: String, preferredPage: Int? = nil) -> SettingsReply {
+    func find(query: String, preferredPage: Int? = nil) async -> SettingsReply {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let document = pdfView.document ?? currentDocument else {
+        guard !trimmed.isEmpty,
+              let document = pdfView.document ?? currentDocument,
+              let attachmentKey = currentAttachmentKey,
+              let fileURL = currentFileURL else {
             clearFind()
             return .success(PDFFindResultDTO(query: trimmed, total: 0, current: 0, page: nil))
         }
-        let matches = document.findString(trimmed, withOptions: [.caseInsensitive, .diacriticInsensitive])
+
+        findTask?.cancel()
+        let openToken = openGeneration
+        let findToken = generations.beginFind()
+        let fingerprintKey = currentFingerprint?.cacheKey ?? fileURL.standardizedFileURL.path
+        let worker = searchWorker
+
+        let task = Task<[PDFSearchMatchDescriptor]?, Never> {
+            await worker.search(fileURL: fileURL, fingerprint: fingerprintKey, query: trimmed)
+        }
+        findTask = task
+        let descriptors = await task.value
+
+        guard generations.isFindValid(findToken, openToken: openToken),
+              currentAttachmentKey == attachmentKey,
+              (pdfView.document ?? currentDocument) === document,
+              let descriptors else {
+            return .success(PDFFindResultDTO(query: trimmed, total: 0, current: 0, page: nil))
+        }
+
+        findTask = nil
+        let matches = descriptors.compactMap { $0.materialize(in: document) }
         findQuery = trimmed
         findMatches = matches
         if matches.isEmpty {
@@ -1916,38 +1844,67 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         return ((page.rotation % 360) + 360) % 360
     }
 
-    private func captureOriginalCropBoxes(in document: PDFDocument) {
-        for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else { continue }
-            originalCropBoxes[index] = page.bounds(for: .cropBox)
-        }
+    private func cancelBackgroundWorkflows() {
+        findTask?.cancel()
+        findTask = nil
+        autoCropTask?.cancel()
+        autoCropTask = nil
+        copyScreenshotTask?.cancel()
+        copyScreenshotTask = nil
     }
 
     private func restoreOriginalCropBoxes(in document: PDFDocument) {
+        guard !originalCropBoxes.isEmpty else { return }
         for (index, box) in originalCropBoxes {
             guard index >= 0, index < document.pageCount, let page = document.page(at: index) else { continue }
             page.setBounds(box, for: .cropBox)
         }
     }
 
-    private func applyAutoCropState(to document: PDFDocument) {
-        restoreOriginalCropBoxes(in: document)
-        guard autoCrop, let norm = PDFAutoCropDetector.detectContentBounds(in: document) else {
-            return
-        }
-        let padding: CGFloat = 18
-        for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else { continue }
-            let media = page.bounds(for: .mediaBox)
-            let base = originalCropBoxes[index] ?? page.bounds(for: .cropBox)
-            let rawX = media.minX + norm.minX * media.width - padding
-            let rawY = media.minY + norm.minY * media.height - padding
-            let rawW = norm.width * media.width + padding * 2
-            let rawH = norm.height * media.height + padding * 2
-            let cropped = CGRect(x: rawX, y: rawY, width: rawW, height: rawH).intersection(base)
-            if !cropped.isNull, cropped.width >= 80, cropped.height >= 80 {
-                page.setBounds(cropped, for: .cropBox)
+    private func scheduleAutoCrop(
+        for document: PDFDocument,
+        attachmentKey: String,
+        fileURL: URL,
+        openToken: Int
+    ) {
+        autoCropTask?.cancel()
+        let cropToken = generations.beginCrop()
+        autoCropTask = Task { @MainActor [weak self] in
+            let plan = await PDFAutoCropEngine.computeAutoCropPlanAsync(fileURL: fileURL)
+            guard !Task.isCancelled,
+                  let self,
+                  self.generations.isCropValid(cropToken, openToken: openToken),
+                  self.currentAttachmentKey == attachmentKey,
+                  self.currentDocument === document,
+                  self.autoCrop else {
+                return
             }
+            self.autoCropTask = nil
+            let previousAnchor = self.captureCurrentHistoryEntry()
+            self.applyAutoCropPlan(plan, to: document)
+            self.applyZoomModeIfNeeded(force: self.zoomMode != .manual)
+            if let previousAnchor,
+               let page = document.page(at: min(max(0, previousAnchor.pageIndex), max(0, document.pageCount - 1))) {
+                self.isNavigatingHistory = true
+                self.navigate(to: page, destinationPoint: previousAnchor.destinationPoint)
+                self.isNavigatingHistory = false
+            }
+            self.emitState()
+        }
+    }
+
+    private func applyAutoCropPlan(_ plan: PDFAutoCropPlan?, to document: PDFDocument) {
+        restoreOriginalCropBoxes(in: document)
+        guard autoCrop, let plan else { return }
+        for (index, origBox) in plan.originalCropBoxes where originalCropBoxes[index] == nil {
+            originalCropBoxes[index] = origBox
+        }
+        for (index, croppedBox) in plan.pageCropBoxes {
+            guard index >= 0, index < document.pageCount, let page = document.page(at: index) else { continue }
+            if originalCropBoxes[index] == nil {
+                originalCropBoxes[index] = page.bounds(for: .cropBox)
+            }
+            page.setBounds(croppedBox, for: .cropBox)
         }
     }
 
@@ -2038,6 +1995,8 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
     }
 
     private func clearDocument() {
+        cancelBackgroundWorkflows()
+        generations.invalidateCrop()
         dwellSyncTask?.cancel()
         dwellSyncTask = nil
         if let doc = currentDocument {
@@ -2045,6 +2004,10 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         }
         originalCropBoxes.removeAll()
         clearFind()
+        let worker = searchWorker
+        Task {
+            await worker.invalidate()
+        }
         pendingNavigation = nil
         backStack.removeAll()
         forwardStack.removeAll()
@@ -2059,6 +2022,8 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         annotationsByKey.removeAll()
         currentAttachmentKey = nil
         currentVaultRoot = nil
+        currentFileURL = nil
+        currentFingerprint = nil
         currentDocument = nil
         suppressStateEmission = true
         pdfView.document = nil
@@ -2228,16 +2193,32 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
 
         let view = PDFAreaMenuView(
             onCopyScreenshot: { [weak self] in
-                guard let self,
-                      let page = self.currentDocument?.page(at: draft.pageIndex),
-                      let png = PDFFigureRenderer.renderPNG(page: page, pdfRect: draft.pdfRect, scale: 2.5) else {
-                    self?.areaSelectionOverlay.selectionRect = nil
-                    self?.dismissPopover()
-                    return
-                }
-                PDFFigureRenderer.copyPNGToPasteboard(data: png)
+                guard let self else { return }
                 self.areaSelectionOverlay.selectionRect = nil
                 self.dismissPopover()
+                guard let fileURL = self.currentFileURL,
+                      let attachmentKey = self.currentAttachmentKey else {
+                    return
+                }
+                let generation = self.openGeneration
+                self.copyScreenshotTask?.cancel()
+                self.copyScreenshotTask = Task { @MainActor [weak self] in
+                    let png = await PDFFigureRasterizer.renderPNGAsync(
+                        fileURL: fileURL,
+                        pageIndex: draft.pageIndex,
+                        pdfRect: draft.pdfRect,
+                        scale: PDFFigureRasterizer.defaultScale
+                    )
+                    guard !Task.isCancelled,
+                          let self,
+                          self.generations.isOpenValid(generation),
+                          self.currentAttachmentKey == attachmentKey,
+                          let png else {
+                        return
+                    }
+                    self.copyScreenshotTask = nil
+                    PDFFigureRenderer.copyPNGToPasteboard(data: png)
+                }
             },
             onHighlightArea: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -2379,14 +2360,11 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         pinAsCover: Bool
     ) async {
         guard let attachmentKey = currentAttachmentKey else { return }
+        let generation = openGeneration
+        let fileURL = currentFileURL
+        let vaultRoot = currentVaultRoot
         dismissPopover()
         areaSelectionOverlay.selectionRect = nil
-        let pngData: Data?
-        if let page = currentDocument?.page(at: draft.pageIndex) {
-            pngData = PDFFigureRenderer.renderPNG(page: page, pdfRect: draft.pdfRect, scale: 2.5)
-        } else {
-            pngData = nil
-        }
 
         let params: [String: Any] = [
             "attachmentKey": attachmentKey,
@@ -2402,13 +2380,25 @@ final class NativePDFContainerView: NSView, QuillorePDFInteractionDelegate, NSPo
         ]
         let request = AnnotationCreateRequest(params)
         do {
-            let created = try await Task.detached {
-                try AnnotationBridge.createRecord(request)
+            let created = try await Task.detached(priority: .userInitiated) {
+                let record = try AnnotationBridge.createRecord(request)
+                if let fileURL,
+                   let vaultRoot,
+                   let pngData = PDFFigureRasterizer.renderPNG(
+                       fileURL: fileURL,
+                       pageIndex: draft.pageIndex,
+                       pdfRect: draft.pdfRect,
+                       scale: PDFFigureRasterizer.defaultScale
+                   ) {
+                    try? PDFFigureRasterizer.saveCache(
+                        data: pngData,
+                        vaultRoot: vaultRoot,
+                        annotationKey: record.key
+                    )
+                }
+                return record
             }.value
-            if let pngData, let vaultRoot = currentVaultRoot {
-                try? PDFFigureRenderer.saveCache(data: pngData, vaultRoot: vaultRoot, annotationKey: created.key)
-            }
-            guard currentAttachmentKey == attachmentKey else { return }
+            guard generations.isOpenValid(generation), currentAttachmentKey == attachmentKey else { return }
             replacePDFAnnotation(for: created)
             notifyAnnotationsChanged(attachmentKey: attachmentKey)
             if excerptToNote {
