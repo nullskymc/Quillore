@@ -905,10 +905,11 @@ export async function trashItems(itemKeys: string[]): Promise<void> {
     return item === undefined || item.trashedAt == null
   })
   if (keys.length === 0) return
+  const keySet = new Set(keys)
   const now = Date.now()
   await runOptimisticMutation<{ delta?: unknown }>({
     applyOptimistic: () => {
-      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: now } : item))
+      itemsSignal.value = itemsSignal.value.map((item) => (keySet.has(item.key) ? { ...item, trashedAt: now } : item))
       clearDeskSelection()
       showEditToast(t("movedToTrashCount", keys.length), () => {
         void restoreItems(keys)
@@ -925,11 +926,12 @@ export async function trashItems(itemKeys: string[]): Promise<void> {
 }
 
 export async function restoreItems(itemKeys: string[]): Promise<void> {
-  const keys = [...new Set(itemKeys.filter(Boolean))]
-  if (keys.length === 0) return
+  const keySet = new Set(itemKeys.filter(Boolean))
+  if (keySet.size === 0) return
+  const keys = [...keySet]
   await runOptimisticMutation<{ delta?: unknown }>({
     applyOptimistic: () => {
-      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? { ...item, trashedAt: null } : item))
+      itemsSignal.value = itemsSignal.value.map((item) => (keySet.has(item.key) ? { ...item, trashedAt: null } : item))
       clearDeskSelection()
       showEditToast(t("restoredCount", keys.length))
     },
@@ -944,8 +946,9 @@ export async function restoreItems(itemKeys: string[]): Promise<void> {
 }
 
 export async function purgeItems(itemKeys: string[], skipConfirm = false): Promise<void> {
-  const keys = [...new Set(itemKeys.filter(Boolean))]
-  if (keys.length === 0) return
+  const keySet = new Set(itemKeys.filter(Boolean))
+  if (keySet.size === 0) return
+  const keys = [...keySet]
   if (
     !skipConfirm &&
     !(await requestConfirm({
@@ -958,7 +961,7 @@ export async function purgeItems(itemKeys: string[], skipConfirm = false): Promi
     return
   }
   if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.filter((entry) => !keys.includes(entry.key))
+    itemsSignal.value = itemsSignal.value.filter((entry) => !keySet.has(entry.key))
     clearDeskSelection()
     showEditToast(t("purgedCount", keys.length))
     return
@@ -967,7 +970,7 @@ export async function purgeItems(itemKeys: string[], skipConfirm = false): Promi
     const result = (await callBridge("items.purge", { itemKeys: keys }, 30000)) as { delta?: unknown }
     clearDeskSelection()
     if (!applyLibraryDelta(result?.delta)) {
-      itemsSignal.value = itemsSignal.value.filter((entry) => !keys.includes(entry.key))
+      itemsSignal.value = itemsSignal.value.filter((entry) => !keySet.has(entry.key))
     }
     showEditToast(t("purgedCount", keys.length))
   } catch (error) {
@@ -980,11 +983,12 @@ export async function batchOrganizeItems(
   patch: OrganizePatch,
   successMessage?: string,
 ): Promise<void> {
-  const keys = [...new Set(itemKeys.filter(Boolean))]
-  if (keys.length === 0) return
+  const keySet = new Set(itemKeys.filter(Boolean))
+  if (keySet.size === 0) return
+  const keys = [...keySet]
   await runOptimisticMutation<{ delta?: unknown }>({
     applyOptimistic: () => {
-      itemsSignal.value = itemsSignal.value.map((item) => (keys.includes(item.key) ? applyMembership(item, patch) : item))
+      itemsSignal.value = itemsSignal.value.map((item) => (keySet.has(item.key) ? applyMembership(item, patch) : item))
       if (successMessage) showEditToast(successMessage)
     },
     runBridge: async () =>
