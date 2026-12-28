@@ -61,6 +61,33 @@ public final class LibraryStore: Sendable {
         try VaultLayout(root: vaultRoot).reprojectCollections(links)
     }
 
+    public func projectionLinks(forItemKeys itemKeys: Set<String>) throws -> [CollectionProjectionLink] {
+        guard !itemKeys.isEmpty else { return [] }
+        return try database.read { db in
+            try Self.projectionLinks(db, forItemKeys: itemKeys)
+        }
+    }
+
+    func reconcileIncrementalProjection(
+        before: [CollectionProjectionLink],
+        after: [CollectionProjectionLink]
+    ) throws {
+        guard !before.isEmpty || !after.isEmpty else { return }
+        let layout = VaultLayout(root: vaultRoot)
+        let beforeMap = try layout.plannedSymlinkMap(before)
+        let afterMap = try layout.plannedSymlinkMap(after)
+        guard beforeMap != afterMap else { return }
+        _ = try layout.reconcileIncrementalSymlinks(removing: beforeMap, ensuring: afterMap)
+    }
+
+    public func reconcileIncrementalProjection(
+        before: [CollectionProjectionLink],
+        forItemKeys itemKeys: Set<String>
+    ) throws {
+        let after = itemKeys.isEmpty ? [] : try projectionLinks(forItemKeys: itemKeys)
+        try reconcileIncrementalProjection(before: before, after: after)
+    }
+
     func projectionLinks() throws -> [CollectionProjectionLink] {
         try database.read { db in
             try Self.projectionLinks(db)
@@ -306,6 +333,203 @@ public final class LibraryStore: Sendable {
             }
         }
         return links
+    }
+
+    static func projectionLinks(_ db: Database, forItemKeys itemKeys: Set<String>) throws -> [CollectionProjectionLink] {
+        guard !itemKeys.isEmpty else { return [] }
+
+        let sortedKeys = itemKeys.sorted()
+        let itemColumns = Set(try db.columns(in: "items").map(\.name))
+        let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "primary_attachment_key" : "NULL"
+
+        struct ScopedItem {
+            var key: String
+            var folderRelPath: String
+            var primaryAttachmentKey: String?
+        }
+
+        var items: [ScopedItem] = []
+        var offset = 0
+        while offset < sortedKeys.count {
+            let end = min(offset + sqliteInChunkSize, sortedKeys.count)
+            let chunk = Array(sortedKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT zotero_key, folder_rel_path, \(primaryAttSQL) AS primary_attachment_key
+                FROM items
+                WHERE trashed_at IS NULL AND zotero_key IN (\(placeholders))
+                ORDER BY zotero_key
+                """,
+                arguments: StatementArguments(chunk)
+            )
+            for row in rows {
+                items.append(ScopedItem(
+                    key: row["zotero_key"],
+                    folderRelPath: row["folder_rel_path"],
+                    primaryAttachmentKey: row["primary_attachment_key"]
+                ))
+            }
+            offset = end
+        }
+        guard !items.isEmpty else { return [] }
+
+        let activeKeys = items.map(\.key)
+        var pdfsByItem: [String: [PDFAttachment]] = [:]
+        offset = 0
+        while offset < activeKeys.count {
+            let end = min(offset + sqliteInChunkSize, activeKeys.count)
+            let chunk = Array(activeKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let attachmentRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT parent_item_key, zotero_key, filename, rel_path, content_type
+                FROM attachments
+                WHERE parent_item_key IN (\(placeholders))
+                  AND rel_path != ''
+                  AND local_state IN ('present', 'dirty')
+                ORDER BY parent_item_key, zotero_key
+                """,
+                arguments: StatementArguments(chunk)
+            )
+            for row in attachmentRows {
+                let filename: String = row["filename"]
+                let contentType: String = row["content_type"]
+                let relPath: String = row["rel_path"]
+                guard isPDF(contentType: contentType, filename: filename), !relPath.isEmpty else { continue }
+                let parent: String = row["parent_item_key"]
+                let key: String = row["zotero_key"]
+                pdfsByItem[parent, default: []].append(PDFAttachment(key: key, filename: filename, relPath: relPath))
+            }
+            offset = end
+        }
+
+        let itemsWithPDFs = items.filter { !(pdfsByItem[$0.key] ?? []).isEmpty }
+        guard !itemsWithPDFs.isEmpty else { return [] }
+
+        let pdfItemKeys = itemsWithPDFs.map(\.key)
+        var membershipsByItem: [String: [String]] = [:]
+        var referencedCollectionKeys: Set<String> = []
+        offset = 0
+        while offset < pdfItemKeys.count {
+            let end = min(offset + sqliteInChunkSize, pdfItemKeys.count)
+            let chunk = Array(pdfItemKeys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let membershipRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT item_key, collection_key
+                FROM collection_items
+                WHERE item_key IN (\(placeholders))
+                ORDER BY item_key, collection_key
+                """,
+                arguments: StatementArguments(chunk)
+            )
+            for row in membershipRows {
+                let itemKey: String = row["item_key"]
+                let collectionKey: String = row["collection_key"]
+                membershipsByItem[itemKey, default: []].append(collectionKey)
+                referencedCollectionKeys.insert(collectionKey)
+            }
+            offset = end
+        }
+
+        let byKey = try fetchCollectionAncestors(db, startingKeys: referencedCollectionKeys)
+
+        var links: [CollectionProjectionLink] = []
+        for item in itemsWithPDFs {
+            var pdfs = pdfsByItem[item.key] ?? []
+            pdfs.sort { lhs, rhs in
+                let leftExplicit = item.primaryAttachmentKey != nil && lhs.key == item.primaryAttachmentKey
+                let rightExplicit = item.primaryAttachmentKey != nil && rhs.key == item.primaryAttachmentKey
+                if leftExplicit != rightExplicit { return leftExplicit }
+                let leftPrimary = lhs.filename == "paper.pdf"
+                let rightPrimary = rhs.filename == "paper.pdf"
+                if leftPrimary != rightPrimary { return leftPrimary }
+                return lhs.key < rhs.key
+            }
+            guard let pdf = pdfs.first else { continue }
+            let folderName = (item.folderRelPath as NSString).lastPathComponent
+            let linkName = VaultPath.collectionLinkFileName(
+                itemFolderName: folderName,
+                attachmentFileName: pdf.filename,
+                role: .primary
+            )
+            let memberships = membershipsByItem[item.key] ?? []
+            if memberships.isEmpty {
+                links.append(CollectionProjectionLink(
+                    collectionNames: [],
+                    linkFileName: linkName,
+                    targetRelativePath: pdf.relPath
+                ))
+                continue
+            }
+            for collectionKey in memberships {
+                links.append(CollectionProjectionLink(
+                    collectionNames: ancestorNames(of: collectionKey, in: byKey),
+                    linkFileName: linkName,
+                    targetRelativePath: pdf.relPath
+                ))
+            }
+        }
+        return links
+    }
+
+    static func fetchCollectionAncestors(
+        _ db: Database,
+        startingKeys: Set<String>
+    ) throws -> [String: StoredCollection] {
+        var result: [String: StoredCollection] = [:]
+        var frontier = startingKeys
+        while !frontier.isEmpty {
+            let sorted = frontier.sorted()
+            var nextFrontier: Set<String> = []
+            var offset = 0
+            while offset < sorted.count {
+                let end = min(offset + sqliteInChunkSize, sorted.count)
+                let chunk = Array(sorted[offset..<end])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT zotero_key, parent_key, name FROM collections WHERE zotero_key IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in rows {
+                    let key: String = row["zotero_key"]
+                    let parentKey: String? = row["parent_key"]
+                    let name: String = row["name"]
+                    result[key] = StoredCollection(key: key, parentKey: parentKey, name: name)
+                    if let parentKey, result[parentKey] == nil {
+                        nextFrontier.insert(parentKey)
+                    }
+                }
+                offset = end
+            }
+            frontier = nextFrontier.subtracting(result.keys)
+        }
+        return result
+    }
+
+    static func itemKeys(inCollectionKeys collectionKeys: Set<String>, db: Database) throws -> Set<String> {
+        guard !collectionKeys.isEmpty else { return [] }
+        let sorted = collectionKeys.sorted()
+        var result: Set<String> = []
+        var offset = 0
+        while offset < sorted.count {
+            let end = min(offset + sqliteInChunkSize, sorted.count)
+            let chunk = Array(sorted[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let keys = try String.fetchAll(
+                db,
+                sql: "SELECT DISTINCT item_key FROM collection_items WHERE collection_key IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            result.formUnion(keys)
+            offset = end
+        }
+        return result
     }
 
     static func fetchCollections(_ db: Database) throws -> [StoredCollection] {

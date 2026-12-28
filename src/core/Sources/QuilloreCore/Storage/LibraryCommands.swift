@@ -216,9 +216,15 @@ extension LibraryStore {
         if addCollections.isEmpty && removeCollections.isEmpty && addTags.isEmpty && removeTags.isEmpty {
             throw LibraryError.invalidArgument("organize requires --add-col, --rm-col, --add-tag, or --rm-tag")
         }
-        let result = try database.write { db -> (OrganizeResult, String, Bool) in
+        let result = try database.write { db -> (OrganizeResult, String, Bool, [CollectionProjectionLink], [CollectionProjectionLink]) in
             guard let itemKey = try Self.resolveItemKey(id, db: db) else {
                 throw LibraryError.itemNotFound(id)
+            }
+            let beforeLinks: [CollectionProjectionLink]
+            if !addCollections.isEmpty || !removeCollections.isEmpty {
+                beforeLinks = try Self.projectionLinks(db, forItemKeys: [itemKey])
+            } else {
+                beforeLinks = []
             }
             var changed = false
             var collectionsChanged = false
@@ -296,16 +302,19 @@ extension LibraryStore {
                 ) ?? "{}"
                 try Self.markDirty(db, entityType: "item", entityKey: itemKey, table: "items", payload: payload, now: Self.now())
             }
+            let afterLinks: [CollectionProjectionLink] = collectionsChanged
+                ? try Self.projectionLinks(db, forItemKeys: [itemKey])
+                : []
             let organized = OrganizeResult(
                 collections: try Self.collectionPaths(db, itemKey: itemKey),
                 tags: try Self.tagNames(db, itemKey: itemKey),
                 changed: changed
             )
-            return (organized, itemKey, collectionsChanged)
+            return (organized, itemKey, collectionsChanged, beforeLinks, afterLinks)
         }
         try writeMeta(itemKey: result.1)
         if result.2 {
-            try reproject()
+            try reconcileIncrementalProjection(before: result.3, after: result.4)
         }
         return result.0
     }

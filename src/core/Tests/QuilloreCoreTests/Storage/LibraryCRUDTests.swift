@@ -682,8 +682,12 @@ struct LibraryCRUDTests {
         #expect(store.database.writeGeneration == writeGenBeforePurge + 1)
         let purgeStatements = recorder.snapshot()
         let beginWrites = purgeStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }
-        let reprojects = purgeStatements.filter {
+        let fullCollectionScans = purgeStatements.filter {
             $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
+        }
+        let scopedCollectionReads = purgeStatements.filter {
+            $0.localizedCaseInsensitiveContains("FROM collection_items")
+                && $0.localizedCaseInsensitiveContains("WHERE item_key IN (")
         }
         let orphanTagCleanups = purgeStatements.filter {
             $0.localizedCaseInsensitiveContains("DELETE FROM tags WHERE NOT EXISTS")
@@ -695,7 +699,9 @@ struct LibraryCRUDTests {
             $0.localizedCaseInsensitiveContains("DELETE FROM sync_outbox WHERE entity_type = 'attachment' AND entity_key IN (")
         }
         #expect(beginWrites.count == 1)
-        #expect(reprojects.count == 1)
+        #expect(fullCollectionScans.isEmpty)
+        #expect(scopedCollectionReads.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("collections/BulkPurge").path))
         // SQLite's trace callback reports the outer DELETE statement once plus once per deleted tag row
         // due to the ON DELETE CASCADE foreign key check on item_tags(tag_name).
         #expect(orphanTagCleanups.count == 11 || orphanTagCleanups.count == 1, "orphanTagCleanups=\(orphanTagCleanups.count)")

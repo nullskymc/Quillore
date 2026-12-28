@@ -73,8 +73,15 @@ public struct VaultProjector: Sendable {
         }
         var report = VaultProjectionReport()
         try ensureDirectory(layout.libraryDirectoryURL)
-        if reconcileSymlinks {
+        if reconcileSymlinks && itemKeys == nil {
             try ensureDirectory(layout.collectionsDirectoryURL)
+        }
+        let beforeLinks: [CollectionProjectionLink]
+        if reconcileSymlinks, let scopedKeys = itemKeys {
+            let keysForBefore = scopedKeys.union(trash.map(\.itemKey))
+            beforeLinks = keysForBefore.isEmpty ? [] : try store.projectionLinks(forItemKeys: keysForBefore)
+        } else {
+            beforeLinks = []
         }
         for request in trash {
             if let moved = try moveToTrash(request) {
@@ -93,7 +100,15 @@ public struct VaultProjector: Sendable {
             )
         }
         if reconcileSymlinks {
-            let links = try reconcileCollectionSymlinks(store)
+            let links: VaultLayout.SymlinkDiffResult
+            if let scopedKeys = itemKeys {
+                let afterLinks = scopedKeys.isEmpty ? [] : try store.projectionLinks(forItemKeys: scopedKeys)
+                let beforeMap = try layout.plannedSymlinkMap(beforeLinks)
+                let afterMap = try layout.plannedSymlinkMap(afterLinks)
+                links = try layout.reconcileIncrementalSymlinks(removing: beforeMap, ensuring: afterMap)
+            } else {
+                links = try reconcileCollectionSymlinks(store)
+            }
             report.symlinksAdded = links.added
             report.symlinksRemoved = links.removed
         }
