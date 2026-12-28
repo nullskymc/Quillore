@@ -206,6 +206,106 @@ public sealed class OnnxEmbedderFallbackTests : IDisposable
     }
 
     [Fact]
+    public void EmbedBatch_RuntimeDirectMlFailure_TripsCircuitBreakerFallsBackToCpuRetriesAndSwitchesBatchSize()
+    {
+        OnnxModelInstaller.DirectMlProbeOverride = () => true;
+        const string expectedModelPath = "/fake/models/qwen3_onnx/model.onnx";
+
+        var failedDmlRunner = new BatchStubInferenceRunner(
+            onRunBatch: (_, _) => throw new InvalidOperationException("DirectML DXGI_ERROR_DEVICE_REMOVED"));
+        var observedCpuBatchSizes = new List<int>();
+        var cpuRunner = new BatchStubInferenceRunner(
+            onRunBatch: (inputs, lastTokenIndices) =>
+            {
+                observedCpuBatchSizes.Add(lastTokenIndices.Count);
+                var results = new float[lastTokenIndices.Count][];
+                for (int i = 0; i < lastTokenIndices.Count; i++)
+                {
+                    results[i] = new[] { 3f, 4f, 0f, 0f };
+                }
+                return results;
+            });
+
+        int cpuFactoryCalls = 0;
+        using var embedder = new OnnxEmbedder(
+            session: failedDmlRunner,
+            modelPath: expectedModelPath,
+            tokenizer: _tokenizer,
+            executionProvider: "DirectML",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            cpuSessionFactory: _ =>
+            {
+                cpuFactoryCalls++;
+                return cpuRunner;
+            },
+            supportsDynamicBatch: true,
+            directMlBatchSize: 4,
+            cpuBatchSize: 2);
+
+        // 7 items: first DirectML mini-batch has size 4 (fails on DML, retried on CPU),
+        // then remaining 3 items run on CPU with cpuBatchSize=2 -> batches of 2 and 1.
+        var texts = Enumerable.Range(0, 7).Select(i => i % 2 == 0 ? "hello" : "hello world").ToArray();
+        var vectors = embedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+
+        Assert.Equal("CPU", embedder.ExecutionProvider);
+        Assert.True(failedDmlRunner.IsDisposed);
+        Assert.Equal(1, failedDmlRunner.BatchRunCount);
+        Assert.Equal(1, cpuFactoryCalls);
+        Assert.True(OnnxModelInstaller.IsDirectMlCircuitBroken);
+        Assert.Equal(new[] { 4, 2, 1 }, observedCpuBatchSizes);
+        Assert.Equal(7, vectors.Length);
+        foreach (var v in vectors)
+        {
+            Assert.Equal(0.6f, v[0], precision: 4);
+            Assert.Equal(0.8f, v[1], precision: 4);
+        }
+    }
+
+    [Fact]
+    public void EmbedBatch_DirectMlFallbackCpuRetryThrows_MarksPoisonedDisposesCpuSessionAndThrowsEmbedderFaultException()
+    {
+        OnnxModelInstaller.DirectMlProbeOverride = () => true;
+        var failedDmlRunner = new BatchStubInferenceRunner(
+            onRunBatch: (_, _) => throw new InvalidOperationException("DirectML TDR"));
+        var failedCpuRunner = new BatchStubInferenceRunner(
+            onRunBatch: (_, _) => throw new InvalidOperationException("CPU batch retry fault"));
+
+        using var embedder = new OnnxEmbedder(
+            session: failedDmlRunner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: _tokenizer,
+            executionProvider: "DirectML",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            cpuSessionFactory: _ => failedCpuRunner,
+            supportsDynamicBatch: true);
+
+        var ex = Assert.Throws<EmbedderFaultException>(() =>
+            embedder.EmbedBatch(new[] { "hello", "world", "hello world" }, EmbeddingPurpose.Passage));
+
+        Assert.Contains("CPU batch retry fault", ex.Message, StringComparison.Ordinal);
+        Assert.True(embedder.IsPoisoned);
+        Assert.True(failedDmlRunner.IsDisposed);
+        Assert.True(failedCpuRunner.IsDisposed);
+        Assert.True(OnnxModelInstaller.IsDirectMlCircuitBroken);
+        Assert.Equal(1, failedDmlRunner.BatchRunCount);
+        Assert.Equal(1, failedCpuRunner.BatchRunCount);
+
+        // Subsequent batch calls immediately throw EmbedderFaultException.
+        Assert.Throws<EmbedderFaultException>(() =>
+            embedder.EmbedBatch(new[] { "hello", "world" }, EmbeddingPurpose.Passage));
+    }
+
+    [Fact]
     public async Task DirectMlCircuitBreaker_TripsOnRuntimeFailure_StaysOnCpuAfterIdleUnloadAndReload()
     {
         OnnxModelInstaller.DirectMlProbeOverride = () => true;
@@ -359,5 +459,35 @@ VALUES (last_insert_rowid(), 'c1', $ik, $txt)";
             IsDisposed = true;
             onDispose?.Invoke();
         }
+    }
+
+    private sealed class BatchStubInferenceRunner(
+        Func<IReadOnlyCollection<NamedOnnxValue>, IReadOnlyList<int>, float[][]> onRunBatch) : IOnnxInferenceRunner
+    {
+        public int SingleRunCount { get; private set; }
+        public int BatchRunCount { get; private set; }
+        public bool IsDisposed { get; private set; }
+
+        public float[] RunAndExtract(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            int lastTokenIndex)
+        {
+            SingleRunCount++;
+            return onRunBatch(inputs, new[] { lastTokenIndex })[0];
+        }
+
+        public float[][] RunAndExtractBatch(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            IReadOnlyList<int> lastTokenIndices)
+        {
+            BatchRunCount++;
+            return onRunBatch(inputs, lastTokenIndices);
+        }
+
+        public void Dispose() => IsDisposed = true;
     }
 }

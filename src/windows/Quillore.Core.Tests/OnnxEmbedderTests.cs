@@ -103,6 +103,247 @@ public sealed class OnnxEmbedderTests : IDisposable
     }
 
     [Fact]
+    public void PoolTensorBatch_Float32_ExtractsPerRowLastTokenRank2AndRejectsInvalidShape()
+    {
+        // Rank-3 tensor: [batch=2, seq=3, hidden=2]
+        var data = new float[]
+        {
+            // row 0
+            1f, 2f,
+            3f, 4f,
+            5f, 6f,
+            // row 1
+            10f, 20f,
+            30f, 40f,
+            50f, 60f,
+        };
+        var rank3 = new DenseTensor<float>(data, new[] { 2, 3, 2 });
+        var pooled3 = OnnxEmbedder.PoolTensorBatch(rank3, new[] { 1, 2 });
+        Assert.Equal(2, pooled3.Length);
+        Assert.Equal(new[] { 3f, 4f }, pooled3[0]);
+        Assert.Equal(new[] { 50f, 60f }, pooled3[1]);
+
+        // Clamping out-of-range indices
+        var clamped = OnnxEmbedder.PoolTensorBatch(rank3, new[] { -3, 99 });
+        Assert.Equal(new[] { 1f, 2f }, clamped[0]);
+        Assert.Equal(new[] { 50f, 60f }, clamped[1]);
+
+        // Undersized batch dimension throws
+        Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.PoolTensorBatch(rank3, new[] { 0, 1, 2 }));
+
+        // Rank-2 tensor: [batch=2, hidden=3]
+        var rank2 = new DenseTensor<float>(new[] { 1f, 2f, 3f, 4f, 5f, 6f }, new[] { 2, 3 });
+        var pooled2 = OnnxEmbedder.PoolTensorBatch(rank2, new[] { 0, 0 });
+        Assert.Equal(new[] { 1f, 2f, 3f }, pooled2[0]);
+        Assert.Equal(new[] { 4f, 5f, 6f }, pooled2[1]);
+
+        // Rank-1 tensor is unsupported
+        var rank1 = new DenseTensor<float>(new[] { 1f, 2f }, new[] { 2 });
+        Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.PoolTensorBatch(rank1, new[] { 0 }));
+    }
+
+    [Fact]
+    public void PoolTensorBatch_Float16_ExtractsPerRowLastTokenRank2AndRejectsInvalidShape()
+    {
+        // Rank-3 tensor: [batch=2, seq=2, hidden=2]
+        var data = new Float16[]
+        {
+            (Float16)1.0f, (Float16)2.0f,
+            (Float16)3.0f, (Float16)4.0f,
+            (Float16)5.0f, (Float16)6.0f,
+            (Float16)7.0f, (Float16)8.0f,
+        };
+        var rank3 = new DenseTensor<Float16>(data, new[] { 2, 2, 2 });
+        var pooled3 = OnnxEmbedder.PoolTensorBatch(rank3, new[] { 0, 1 });
+        Assert.Equal(2, pooled3.Length);
+        Assert.Equal(1.0f, pooled3[0][0], precision: 2);
+        Assert.Equal(2.0f, pooled3[0][1], precision: 2);
+        Assert.Equal(7.0f, pooled3[1][0], precision: 2);
+        Assert.Equal(8.0f, pooled3[1][1], precision: 2);
+
+        // Undersized batch dimension throws
+        Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.PoolTensorBatch(rank3, new[] { 0, 1, 0 }));
+
+        // Rank-2 tensor: [batch=2, hidden=2]
+        var rank2 = new DenseTensor<Float16>(
+            new[] { (Float16)1.5f, (Float16)(-2.5f), (Float16)3.5f, (Float16)4.5f },
+            new[] { 2, 2 });
+        var pooled2 = OnnxEmbedder.PoolTensorBatch(rank2, new[] { 0, 0 });
+        Assert.Equal(1.5f, pooled2[0][0], precision: 2);
+        Assert.Equal(-2.5f, pooled2[0][1], precision: 2);
+        Assert.Equal(3.5f, pooled2[1][0], precision: 2);
+        Assert.Equal(4.5f, pooled2[1][1], precision: 2);
+
+        var rank1 = new DenseTensor<Float16>(new[] { (Float16)1.0f }, new[] { 1 });
+        Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.PoolTensorBatch(rank1, new[] { 0 }));
+    }
+
+    [Fact]
+    public void EmbedBatch_LengthBucketsLeftPadsCachesPastKvAndMatchesBatch1Vectors()
+    {
+        var tokPath = Path.Combine(_tempDir, OnnxEmbeddingContract.TokenizerFileName);
+        WriteMinimalTokenizer(tokPath);
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        var pastKvSpecs = new[]
+        {
+            new PastKvInputSpec("past_key_values.0.key", NumKvHeads: 4, HeadDim: 16, IsFloat16: true),
+            new PastKvInputSpec("past_key_values.0.value", NumKvHeads: 4, HeadDim: 16, IsFloat16: false),
+        };
+
+        var runner = new DeterministicTensorRunner(dimension: 4, isInt32: false);
+        using var embedder = new OnnxEmbedder(
+            session: runner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: tokenizer,
+            executionProvider: "CPU",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: true,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            supportsDynamicBatch: true,
+            pastKvSpecs: pastKvSpecs,
+            directMlBatchSize: 16,
+            cpuBatchSize: 3);
+
+        // Deliberately unsorted lengths: long, short, medium, very long, tiny
+        var texts = new[]
+        {
+            "transformers attention mechanism",
+            "hi",
+            "neural search",
+            "length bucketed mini batch onnx embedding inference test",
+            "a",
+        };
+
+        var singleVectors = texts.Select(t => embedder.Embed(t, EmbeddingPurpose.Passage)).ToArray();
+        int singleCallsAfterBaseline = runner.SingleCallCount;
+        Assert.Equal(texts.Length, singleCallsAfterBaseline);
+
+        var batchVectors = embedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+
+        // 5 items with CPU batch size 3 -> 2 batch calls (sizes 3 and 2), 0 extra single calls
+        Assert.Equal(singleCallsAfterBaseline, runner.SingleCallCount);
+        Assert.Equal(2, runner.BatchCallCount);
+        Assert.Equal(new[] { 3, 2 }, runner.ObservedBatchSizes);
+
+        // First bucket should have smaller max sequence length than second bucket due to length sorting
+        Assert.True(runner.ObservedMaxSeqLens[0] < runner.ObservedMaxSeqLens[1]);
+
+        // Verify left-padding, attention mask, position_ids, and batch-sized past_key_values.* tensors
+        Assert.True(runner.SawLeftPaddingWithPadTokenId);
+        Assert.Equal(new[] { 3, 2 }, runner.ObservedPastKvBatchSizes);
+
+        // Verify exact order restoration and cosine similarity == 1.0 against batch-1 Embed
+        Assert.Equal(texts.Length, batchVectors.Length);
+        for (int i = 0; i < texts.Length; i++)
+        {
+            float cosine = VectorMath.DotProductSimd(singleVectors[i], batchVectors[i]);
+            Assert.InRange(cosine, 0.99999f, 1.00001f);
+        }
+    }
+
+    [Fact]
+    public void EmbedBatch_Int32Inputs_LeftPadsAndMatchesBatch1Vectors()
+    {
+        var tokPath = Path.Combine(_tempDir, OnnxEmbeddingContract.TokenizerFileName);
+        WriteMinimalTokenizer(tokPath);
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        var runner = new DeterministicTensorRunner(dimension: 4, isInt32: true);
+        using var embedder = new OnnxEmbedder(
+            session: runner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: tokenizer,
+            executionProvider: "DirectML",
+            dimension: 4,
+            inputsAreInt32: true,
+            fixedSequenceLength: null,
+            hasPositionIds: true,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            supportsDynamicBatch: true);
+
+        var texts = new[] { "short", "a somewhat longer passage", "mid" };
+        var singleVectors = texts.Select(t => embedder.Embed(t, EmbeddingPurpose.Passage)).ToArray();
+        var batchVectors = embedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+
+        Assert.Equal(1, runner.BatchCallCount);
+        Assert.True(runner.SawLeftPaddingWithPadTokenId);
+        for (int i = 0; i < texts.Length; i++)
+        {
+            Assert.InRange(VectorMath.DotProductSimd(singleVectors[i], batchVectors[i]), 0.99999f, 1.00001f);
+        }
+    }
+
+    [Fact]
+    public void EmbedBatch_FixedBatchOneModel_FallsBackToSingleSequenceCalls()
+    {
+        var tokPath = Path.Combine(_tempDir, OnnxEmbeddingContract.TokenizerFileName);
+        WriteMinimalTokenizer(tokPath);
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        var runner = new DeterministicTensorRunner(dimension: 4, isInt32: false);
+        using var embedder = new OnnxEmbedder(
+            session: runner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: tokenizer,
+            executionProvider: "DirectML",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: 8,
+            hasPositionIds: false,
+            outputName: "embedding",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            supportsDynamicBatch: false);
+
+        var texts = new[] { "one", "two", "three", "four" };
+        var batchVectors = embedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+
+        Assert.False(embedder.SupportsDynamicBatch);
+        Assert.Equal(0, runner.BatchCallCount);
+        Assert.Equal(4, runner.SingleCallCount);
+        Assert.Equal(4, batchVectors.Length);
+    }
+
+    [Fact]
+    public void EmbedBatch_ChecksCancellationBetweenMiniBatches()
+    {
+        var tokPath = Path.Combine(_tempDir, OnnxEmbeddingContract.TokenizerFileName);
+        WriteMinimalTokenizer(tokPath);
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        using var cts = new CancellationTokenSource();
+        var runner = new DeterministicTensorRunner(
+            dimension: 4,
+            isInt32: false,
+            onBatchRun: () => cts.Cancel());
+
+        using var embedder = new OnnxEmbedder(
+            session: runner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: tokenizer,
+            executionProvider: "CPU",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>(),
+            supportsDynamicBatch: true,
+            cpuBatchSize: 2);
+
+        var texts = new[] { "chunk one", "chunk two", "chunk three", "chunk four", "chunk five" };
+        Assert.Throws<OperationCanceledException>(() =>
+            embedder.EmbedBatch(texts, EmbeddingPurpose.Passage, cts.Token));
+
+        // Only the first mini-batch ran before cancellation stopped the loop.
+        Assert.Equal(1, runner.BatchCallCount);
+    }
+
+    [Fact]
     public void LoadAndEmbed_WithOfflineSyntheticOnnxModel_ProducesNormalizedVectorAndRespectsDispose()
     {
         // Microsoft.ML.OnnxRuntime.DirectML ships Windows-only native binaries (onnxruntime.dll).
@@ -127,6 +368,52 @@ public sealed class OnnxEmbedderTests : IDisposable
 
         embedder.Dispose();
         Assert.Throws<ObjectDisposedException>(() => embedder.Embed("hello", EmbeddingPurpose.Query));
+    }
+
+    [Fact]
+    public void LoadAndEmbedBatch_DynamicVsFixedSyntheticOnnxModels_DetectsDynamicBatchAndMatchesBatch1()
+    {
+        // Microsoft.ML.OnnxRuntime.DirectML ships Windows-only native binaries (onnxruntime.dll).
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Fixed batch-1 model ([1, 4]): SupportsDynamicBatch must be false, EmbedBatch still matches Embed.
+        var fixedDir = Path.Combine(_tempDir, "fixed");
+        Directory.CreateDirectory(fixedDir);
+        WriteMinimalTokenizer(Path.Combine(fixedDir, OnnxEmbeddingContract.TokenizerFileName));
+        File.WriteAllBytes(Path.Combine(fixedDir, OnnxEmbeddingContract.ModelFileName), BuildMinimalIdentityOnnxModel());
+
+        using (var fixedEmbedder = OnnxEmbedder.Load(fixedDir))
+        {
+            Assert.False(fixedEmbedder.SupportsDynamicBatch);
+            var texts = new[] { "hi", "hello" };
+            var single = texts.Select(t => fixedEmbedder.Embed(t, EmbeddingPurpose.Passage)).ToArray();
+            var batched = fixedEmbedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+            for (int i = 0; i < texts.Length; i++)
+            {
+                Assert.InRange(VectorMath.DotProductSimd(single[i], batched[i]), 0.99999f, 1.00001f);
+            }
+        }
+
+        // Dynamic batch model (["batch", 4]): SupportsDynamicBatch must be true, EmbedBatch matches Embed.
+        var dynDir = Path.Combine(_tempDir, "dynamic");
+        Directory.CreateDirectory(dynDir);
+        WriteMinimalTokenizer(Path.Combine(dynDir, OnnxEmbeddingContract.TokenizerFileName));
+        File.WriteAllBytes(Path.Combine(dynDir, OnnxEmbeddingContract.ModelFileName), BuildMinimalDynamicBatchOnnxModel());
+
+        using (var dynEmbedder = OnnxEmbedder.Load(dynDir))
+        {
+            Assert.True(dynEmbedder.SupportsDynamicBatch);
+            var texts = new[] { "hi", "hello", "test" };
+            var single = texts.Select(t => dynEmbedder.Embed(t, EmbeddingPurpose.Passage)).ToArray();
+            var batched = dynEmbedder.EmbedBatch(texts, EmbeddingPurpose.Passage);
+            for (int i = 0; i < texts.Length; i++)
+            {
+                Assert.InRange(VectorMath.DotProductSimd(single[i], batched[i]), 0.99999f, 1.00001f);
+            }
+        }
     }
 
     private static void WriteMinimalTokenizer(string path)
@@ -254,5 +541,145 @@ public sealed class OnnxEmbedderTests : IDisposable
             value >>= 7;
         }
         ms.WriteByte((byte)value);
+    }
+
+    private static byte[] BuildMinimalDynamicBatchOnnxModel()
+    {
+        var inputIds = MakeDynamicBatchValueInfo("input_ids", elemType: 7, batchDimParam: "batch", seqLen: 4L);
+        var attnMask = MakeDynamicBatchValueInfo("attention_mask", elemType: 7, batchDimParam: "batch", seqLen: 4L);
+        var outputEmb = MakeDynamicBatchValueInfo("embedding", elemType: 1, batchDimParam: "batch", seqLen: 4L);
+
+        var addNode = MakeNode("Add", new[] { "input_ids", "attention_mask" }, new[] { "sum_i64" });
+        var castAttr = MakeIntAttribute("to", 1); // FLOAT
+        var castNode = MakeNode("Cast", new[] { "sum_i64" }, new[] { "embedding" }, new[] { castAttr });
+
+        var graph = new MemoryStream();
+        WriteFieldBytes(graph, 1, addNode);
+        WriteFieldBytes(graph, 1, castNode);
+        WriteFieldString(graph, 2, "tiny_dynamic_embedder");
+        WriteFieldBytes(graph, 11, inputIds);
+        WriteFieldBytes(graph, 11, attnMask);
+        WriteFieldBytes(graph, 12, outputEmb);
+
+        var opset = new MemoryStream();
+        WriteFieldVarint(opset, 2, 11);
+
+        var model = new MemoryStream();
+        WriteFieldVarint(model, 1, 7);
+        WriteFieldBytes(model, 7, graph.ToArray());
+        WriteFieldBytes(model, 8, opset.ToArray());
+        return model.ToArray();
+    }
+
+    private static byte[] MakeDynamicBatchValueInfo(string name, int elemType, string batchDimParam, long seqLen)
+    {
+        var shape = new MemoryStream();
+        var batchDim = new MemoryStream();
+        WriteFieldString(batchDim, 2, batchDimParam); // Dimension.dim_param
+        WriteFieldBytes(shape, 1, batchDim.ToArray());
+
+        var seqDim = new MemoryStream();
+        WriteFieldVarint(seqDim, 1, seqLen); // Dimension.dim_value
+        WriteFieldBytes(shape, 1, seqDim.ToArray());
+
+        var tensorType = new MemoryStream();
+        WriteFieldVarint(tensorType, 1, elemType);
+        WriteFieldBytes(tensorType, 2, shape.ToArray());
+
+        var typeProto = new MemoryStream();
+        WriteFieldBytes(typeProto, 1, tensorType.ToArray());
+
+        var valueInfo = new MemoryStream();
+        WriteFieldString(valueInfo, 1, name);
+        WriteFieldBytes(valueInfo, 2, typeProto.ToArray());
+        return valueInfo.ToArray();
+    }
+
+    private sealed class DeterministicTensorRunner(int dimension, bool isInt32, Action? onBatchRun = null) : IOnnxInferenceRunner
+    {
+        public int SingleCallCount { get; private set; }
+        public int BatchCallCount { get; private set; }
+        public List<int> ObservedBatchSizes { get; } = new();
+        public List<int> ObservedMaxSeqLens { get; } = new();
+        public List<int> ObservedPastKvBatchSizes { get; } = new();
+        public bool SawLeftPaddingWithPadTokenId { get; private set; }
+
+        public float[] RunAndExtract(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            int lastTokenIndex)
+        {
+            SingleCallCount++;
+            return ComputeRow(inputs, row: 0, lastTokenIndex);
+        }
+
+        public float[][] RunAndExtractBatch(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            IReadOnlyList<int> lastTokenIndices)
+        {
+            BatchCallCount++;
+            onBatchRun?.Invoke();
+
+            var idsInput = inputs.First(i => i.Name == "input_ids");
+            var dims = isInt32 ? idsInput.AsTensor<int>().Dimensions : idsInput.AsTensor<long>().Dimensions;
+            ObservedBatchSizes.Add(dims[0]);
+            ObservedMaxSeqLens.Add(dims[1]);
+
+            var kvInput = inputs.FirstOrDefault(i => i.Name.StartsWith("past_key_values.", StringComparison.Ordinal));
+            if (kvInput is not null)
+            {
+                int kvBatch = kvInput.Value is Tensor<Float16> fp16
+                    ? fp16.Dimensions[0]
+                    : kvInput.AsTensor<float>().Dimensions[0];
+                ObservedPastKvBatchSizes.Add(kvBatch);
+            }
+
+            var results = new float[lastTokenIndices.Count][];
+            for (int row = 0; row < lastTokenIndices.Count; row++)
+            {
+                results[row] = ComputeRow(inputs, row, lastTokenIndices[row]);
+            }
+            return results;
+        }
+
+        private float[] ComputeRow(IReadOnlyCollection<NamedOnnxValue> inputs, int row, int lastTokenIndex)
+        {
+            var idsVal = inputs.First(i => i.Name == "input_ids");
+            var maskVal = inputs.First(i => i.Name == "attention_mask");
+            var posVal = inputs.FirstOrDefault(i => i.Name == "position_ids");
+
+            int seqLen = isInt32 ? idsVal.AsTensor<int>().Dimensions[1] : idsVal.AsTensor<long>().Dimensions[1];
+            Assert.Equal(seqLen - 1, lastTokenIndex);
+
+            var vec = new float[dimension];
+            int contentPos = 0;
+            for (int j = 0; j < seqLen; j++)
+            {
+                long tok = isInt32 ? idsVal.AsTensor<int>()[row, j] : idsVal.AsTensor<long>()[row, j];
+                long m = isInt32 ? maskVal.AsTensor<int>()[row, j] : maskVal.AsTensor<long>()[row, j];
+                long? p = posVal is null
+                    ? null
+                    : (isInt32 ? posVal.AsTensor<int>()[row, j] : posVal.AsTensor<long>()[row, j]);
+
+                if (m == 0)
+                {
+                    Assert.Equal(OnnxEmbeddingContract.PadTokenId, tok);
+                    if (p.HasValue) Assert.Equal(0L, p.Value);
+                    SawLeftPaddingWithPadTokenId = true;
+                    continue;
+                }
+
+                if (p.HasValue) Assert.Equal(contentPos, p.Value);
+                vec[contentPos % dimension] += (tok % 512) * 0.01f + (contentPos + 1) * 0.003f;
+                contentPos++;
+            }
+
+            return vec;
+        }
+
+        public void Dispose() { }
     }
 }
