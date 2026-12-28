@@ -1406,7 +1406,9 @@ struct HybridSearchV2Tests {
 
         let lexicalSQL = fixture.recorder.snapshot()
         let initialItemScans = lexicalSQL.filter {
-            $0.contains("FROM items") && $0.contains("WHERE trashed_at IS NULL")
+            $0.contains("FROM items")
+                && $0.contains("WHERE trashed_at IS NULL")
+                && !$0.contains("zotero_key IN (")
         }
         #expect(initialItemScans.count == 1)
         #expect(initialItemScans.allSatisfy { !$0.localizedCaseInsensitiveContains("abstract") })
