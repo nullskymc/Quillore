@@ -82,10 +82,15 @@ public enum PostgresMetadataSync {
         }
 
         if !dryRun && didMutate {
+            let needsFullSymlinkReproject = pulled.collections > 0 || pulled.deleted > 0
             _ = try VaultProjector(vaultRoot: vaultRoot).project(
                 store: store,
-                itemKeys: affectedItemKeys
+                itemKeys: affectedItemKeys,
+                reconcileSymlinks: !needsFullSymlinkReproject
             )
+            if needsFullSymlinkReproject {
+                try store.reproject()
+            }
         }
 
         return BlobMetadataSyncReport(
@@ -832,10 +837,15 @@ public enum PostgresMetadataSync {
             counts.annotations += resolved.counts.annotations
             counts.deleted += resolved.counts.deleted
             if resolved.didMutate {
+                let needsFullSymlinkReproject = resolved.counts.collections > 0 || resolved.counts.deleted > 0
                 _ = try VaultProjector(vaultRoot: vaultRoot).project(
                     store: store,
-                    itemKeys: resolved.affectedItemKeys
+                    itemKeys: resolved.affectedItemKeys,
+                    reconcileSymlinks: !needsFullSymlinkReproject
                 )
+                if needsFullSymlinkReproject {
+                    try store.reproject()
+                }
             }
         }
     }

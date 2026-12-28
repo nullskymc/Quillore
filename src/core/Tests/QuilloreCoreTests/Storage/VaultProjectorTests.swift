@@ -423,7 +423,8 @@ final class VaultProjectorTests: XCTestCase {
         XCTAssertEqual(tagResult.tags, ["important"])
         XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: sentinelLink.storagePath))
 
-        // Collection organize must run reproject(), creating the Reading symlink and pruning the sentinel.
+        // Collection organize must incrementally move the item's symlink from _Unfiled to Reading
+        // without touching unrelated directories like _Sentinel.
         let colResult = try store.organize(
             id: itemKey,
             addCollections: [col.key],
@@ -433,9 +434,10 @@ final class VaultProjectorTests: XCTestCase {
         )
         XCTAssertTrue(colResult.changed)
         XCTAssertEqual(colResult.collections, ["Reading"])
-        XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: sentinelLink.storagePath))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: sentinelLink.storagePath))
         let links = try collectSymlinksOnDisk(under: layout.collectionsDirectoryURL)
         XCTAssertTrue(links.keys.contains { $0.hasPrefix("collections/Reading/") && $0.contains(itemKey) })
+        XCTAssertFalse(links.keys.contains { $0.hasPrefix("collections/_Unfiled/") && $0.contains(itemKey) })
     }
 
     func testSingleItemProjectionBenchmarkOn1000ItemVault() throws {

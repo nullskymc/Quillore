@@ -628,10 +628,15 @@ public enum BlobMetadataSync {
 
         // Write sidecar meta.json & annotations.json for affected items and reproject collections.
         if outcome.counts.total > 0 {
+            let needsFullSymlinkReproject = outcome.counts.collections > 0 || outcome.counts.deleted > 0
             _ = try VaultProjector(vaultRoot: vaultRoot).project(
                 store: library,
-                itemKeys: outcome.affectedItemKeys
+                itemKeys: outcome.affectedItemKeys,
+                reconcileSymlinks: !needsFullSymlinkReproject
             )
+            if needsFullSymlinkReproject {
+                try library.reproject()
+            }
         }
 
         return report

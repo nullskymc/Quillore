@@ -251,7 +251,6 @@ extension LibraryStore {
         try writeMeta(itemKey: created.key)
         try writeNotesFile(itemKey: created.key)
         try writeAnnotationsFile(itemKey: created.key, replacingExisting: false)
-        try reproject()
         VaultChangeNotifier.shared.vaultDidChange()
         return created.key
     }
@@ -643,8 +642,8 @@ extension LibraryStore {
         let cleanedKeys = CRUDHelpers.uniqueTrimmedStrings(keys)
         guard !cleanedKeys.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970)
-        let changed = try database.write { db -> Bool in
-            var anyChanged = false
+        let (changed, beforeLinks) = try database.write { db -> (Bool, [CollectionProjectionLink]) in
+            var toTrash: [(itemKey: String, rawJSON: String)] = []
             for key in cleanedKeys {
                 guard let itemKey = try Self.resolveItemKey(key, db: db) else {
                     throw LibraryError.itemNotFound(key)
@@ -656,25 +655,28 @@ extension LibraryStore {
                 ) else { continue }
                 let existingTrashed: Int64? = row["trashed_at"]
                 if existingTrashed != nil { continue }
-                let rawJSON: String = row["raw_zotero_json"]
+                toTrash.append((itemKey: itemKey, rawJSON: row["raw_zotero_json"]))
+            }
+            guard !toTrash.isEmpty else { return (false, []) }
+            let before = try Self.projectionLinks(db, forItemKeys: Set(toTrash.map(\.itemKey)))
+            for target in toTrash {
                 try db.execute(
                     sql: "UPDATE items SET trashed_at = ? WHERE zotero_key = ?",
-                    arguments: [now, itemKey]
+                    arguments: [now, target.itemKey]
                 )
                 try Self.markDirty(
                     db,
                     entityType: OutboxEntityType.item.rawValue,
-                    entityKey: itemKey,
+                    entityKey: target.itemKey,
                     table: "items",
-                    payload: rawJSON,
+                    payload: target.rawJSON,
                     now: now
                 )
-                anyChanged = true
             }
-            return anyChanged
+            return (true, before)
         }
         if changed {
-            try reproject()
+            try reconcileIncrementalProjection(before: beforeLinks, after: [])
             VaultChangeNotifier.shared.vaultDidChange()
         }
     }
@@ -689,8 +691,8 @@ extension LibraryStore {
         let cleanedKeys = CRUDHelpers.uniqueTrimmedStrings(keys)
         guard !cleanedKeys.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970)
-        let changed = try database.write { db -> Bool in
-            var anyChanged = false
+        let (changed, afterLinks) = try database.write { db -> (Bool, [CollectionProjectionLink]) in
+            var restoredKeys: Set<String> = []
             for key in cleanedKeys {
                 guard let itemKey = try Self.resolveItemKey(key, db: db) else {
                     throw LibraryError.itemNotFound(key)
@@ -715,12 +717,14 @@ extension LibraryStore {
                     payload: rawJSON,
                     now: now
                 )
-                anyChanged = true
+                restoredKeys.insert(itemKey)
             }
-            return anyChanged
+            guard !restoredKeys.isEmpty else { return (false, []) }
+            let after = try Self.projectionLinks(db, forItemKeys: restoredKeys)
+            return (true, after)
         }
         if changed {
-            try reproject()
+            try reconcileIncrementalProjection(before: [], after: afterLinks)
             VaultChangeNotifier.shared.vaultDidChange()
         }
     }
@@ -739,7 +743,7 @@ extension LibraryStore {
             let folderRelPath: String
         }
 
-        let folderRelPaths = try database.write { db -> [String] in
+        let (folderRelPaths, beforeLinks) = try database.write { db -> ([String], [CollectionProjectionLink]) in
             var exactByKey: [String: PurgeTarget] = [:]
             try CRUDHelpers.forEachChunk(cleanedKeys, size: Self.sqliteInChunkSize) { chunk in
                 let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
@@ -791,8 +795,9 @@ extension LibraryStore {
                 }
             }
 
-            guard !targets.isEmpty else { return [] }
+            guard !targets.isEmpty else { return ([], []) }
             let resolvedItemKeys = targets.map(\.itemKey)
+            let before = try Self.projectionLinks(db, forItemKeys: Set(resolvedItemKeys))
 
             var attachmentKeys: [String] = []
             var noteKeys: [String] = []
@@ -900,13 +905,13 @@ extension LibraryStore {
                 )
             }
 
-            return targets.map(\.folderRelPath)
+            return (targets.map(\.folderRelPath), before)
         }
 
         for folderRelPath in folderRelPaths {
             try CRUDHelpers.trashItemFolderIfInsideLibrary(vaultRoot: vaultRoot, folderRelPath: folderRelPath)
         }
-        try reproject()
+        try reconcileIncrementalProjection(before: beforeLinks, after: [])
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
@@ -946,11 +951,18 @@ extension LibraryStore {
         guard !addCols.isEmpty || !rmCols.isEmpty || !addTagNames.isEmpty || !rmTagNames.isEmpty else { return }
 
         let now = Int64(Date().timeIntervalSince1970)
-        let affected = try database.write { db -> [(itemKey: String, folderRelPath: String)] in
+        let outcome = try database.write { db -> (
+            affected: [(itemKey: String, folderRelPath: String)],
+            collectionsChanged: Bool,
+            beforeLinks: [CollectionProjectionLink],
+            afterLinks: [CollectionProjectionLink]
+        ) in
             let resolvedAddCols = try addCols.map { try Self.resolveCollectionKey($0, db: db) }
             let resolvedRmCols = try rmCols.map { try Self.resolveCollectionKey($0, db: db) }
-            var changedItems: [(String, String)] = []
+            let hasCollectionMutations = !resolvedAddCols.isEmpty || !resolvedRmCols.isEmpty
 
+            var resolvedItems: [(itemKey: String, folderRelPath: String)] = []
+            resolvedItems.reserveCapacity(targetKeys.count)
             for rawKey in targetKeys {
                 guard let itemKey = try Self.resolveItemKey(rawKey, db: db) else {
                     throw LibraryError.itemNotFound(rawKey)
@@ -960,6 +972,18 @@ extension LibraryStore {
                     sql: "SELECT folder_rel_path FROM items WHERE zotero_key = ?",
                     arguments: [itemKey]
                 ) else { continue }
+                resolvedItems.append((itemKey, folderRelPath))
+            }
+
+            let allResolvedKeys = Set(resolvedItems.map(\.itemKey))
+            let beforeLinks: [CollectionProjectionLink] = hasCollectionMutations
+                ? try Self.projectionLinks(db, forItemKeys: allResolvedKeys)
+                : []
+
+            var changedItems: [(String, String)] = []
+            var collectionsChanged = false
+
+            for (itemKey, folderRelPath) in resolvedItems {
                 var changed = false
 
                 for colKey in resolvedAddCols {
@@ -974,6 +998,7 @@ extension LibraryStore {
                             arguments: [colKey, itemKey]
                         )
                         changed = true
+                        collectionsChanged = true
                     }
                 }
                 for colKey in resolvedRmCols {
@@ -981,7 +1006,10 @@ extension LibraryStore {
                         sql: "DELETE FROM collection_items WHERE collection_key = ? AND item_key = ?",
                         arguments: [colKey, itemKey]
                     )
-                    if db.changesCount > 0 { changed = true }
+                    if db.changesCount > 0 {
+                        changed = true
+                        collectionsChanged = true
+                    }
                 }
                 for tag in addTagNames {
                     try db.execute(sql: "INSERT OR IGNORE INTO tags (name) VALUES (?)", arguments: [tag])
@@ -1027,17 +1055,22 @@ extension LibraryStore {
             if !rmTagNames.isEmpty {
                 try db.execute(sql: "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_name = tags.name)")
             }
-            return changedItems
+            let afterLinks: [CollectionProjectionLink] = collectionsChanged
+                ? try Self.projectionLinks(db, forItemKeys: allResolvedKeys)
+                : []
+            return (changedItems, collectionsChanged, beforeLinks, afterLinks)
         }
 
-        if !affected.isEmpty {
-            for (itemKey, folderRelPath) in affected {
+        if !outcome.affected.isEmpty {
+            for (itemKey, folderRelPath) in outcome.affected {
                 if let folderURL = try? VaultLayout(root: vaultRoot).url(relativePath: folderRelPath),
                    FileManager.default.fileExists(atPath: folderURL.storagePath) {
                     try? writeMeta(itemKey: itemKey)
                 }
             }
-            try reproject()
+            if outcome.collectionsChanged {
+                try reconcileIncrementalProjection(before: outcome.beforeLinks, after: outcome.afterLinks)
+            }
             VaultChangeNotifier.shared.vaultDidChange()
         }
     }
@@ -1192,7 +1225,12 @@ extension LibraryStore {
 
     /// Copies any local file (PDF, slides, images, archives, etc.) into the item's folder,
     /// records its attachment row, and queues an attachment upsert for cloud sync.
-    public func attachLocalFile(itemKey: String, sourceURL: URL, title: String? = nil) throws -> String {
+    public func attachLocalFile(
+        itemKey: String,
+        sourceURL: URL,
+        title: String? = nil,
+        projectSymlinks: Bool = true
+    ) throws -> String {
         try guardProductionVault()
         guard sourceURL.isFileURL else {
             throw LibraryError.invalidArgument("无效的本地文件路径")
@@ -1293,8 +1331,13 @@ extension LibraryStore {
         ]
         let payload = try StableJSON.string(from: payloadObject, pretty: false)
 
+        let shouldProject = isPDFFile && projectSymlinks
+        let projectionDiff: (before: [CollectionProjectionLink], after: [CollectionProjectionLink])
         do {
-            try database.write { db in
+            projectionDiff = try database.write { db in
+                let before = shouldProject
+                    ? try Self.projectionLinks(db, forItemKeys: [context.itemKey])
+                    : []
                 try db.execute(
                     sql: """
                     INSERT INTO attachments (
@@ -1323,6 +1366,10 @@ extension LibraryStore {
                     payload: payload,
                     now: now
                 )
+                let after = shouldProject
+                    ? try Self.projectionLinks(db, forItemKeys: [context.itemKey])
+                    : []
+                return (before, after)
             }
         } catch {
             if sourceURL.standardizedFileURL.storagePath != destinationURL.standardizedFileURL.storagePath {
@@ -1332,8 +1379,8 @@ extension LibraryStore {
         }
 
         try writeMeta(itemKey: context.itemKey)
-        if isPDFFile {
-            try reproject()
+        if shouldProject {
+            try reconcileIncrementalProjection(before: projectionDiff.before, after: projectionDiff.after)
         }
         VaultChangeNotifier.shared.vaultDidChange()
         return context.attachmentKey
@@ -1476,7 +1523,11 @@ extension LibraryStore {
         }
         let now = Int64(Date().timeIntervalSince1970)
 
-        let resolvedItemKey = try database.write { db -> String in
+        let primaryResult = try database.write { db -> (
+            itemKey: String,
+            beforeLinks: [CollectionProjectionLink],
+            afterLinks: [CollectionProjectionLink]
+        ) in
             guard let itemKeyResolved = try Self.resolveItemKey(itemKey, db: db) else {
                 throw LibraryError.itemNotFound(itemKey)
             }
@@ -1503,6 +1554,7 @@ extension LibraryStore {
             ) else {
                 throw LibraryError.itemNotFound(itemKeyResolved)
             }
+            let before = try Self.projectionLinks(db, forItemKeys: [itemKeyResolved])
             try db.execute(
                 sql: "UPDATE items SET primary_attachment_key = ?, updated_at = ? WHERE zotero_key = ?",
                 arguments: [trimmedAtt, now, itemKeyResolved]
@@ -1515,11 +1567,12 @@ extension LibraryStore {
                 payload: rawJSON,
                 now: now
             )
-            return itemKeyResolved
+            let after = try Self.projectionLinks(db, forItemKeys: [itemKeyResolved])
+            return (itemKeyResolved, before, after)
         }
 
-        try writeMeta(itemKey: resolvedItemKey)
-        try reproject()
+        try writeMeta(itemKey: primaryResult.itemKey)
+        try reconcileIncrementalProjection(before: primaryResult.beforeLinks, after: primaryResult.afterLinks)
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
@@ -1532,10 +1585,16 @@ extension LibraryStore {
         }
         let now = Int64(Date().timeIntervalSince1970)
 
-        let deleted = try database.write { db -> (parentItemKey: String, relPath: String) in
+        let deleted = try database.write { db -> (
+            parentItemKey: String,
+            relPath: String,
+            isPDF: Bool,
+            beforeLinks: [CollectionProjectionLink],
+            afterLinks: [CollectionProjectionLink]
+        ) in
             guard let row = try Row.fetchOne(
                 db,
-                sql: "SELECT parent_item_key, rel_path, version FROM attachments WHERE zotero_key = ?",
+                sql: "SELECT parent_item_key, rel_path, version, filename, content_type FROM attachments WHERE zotero_key = ?",
                 arguments: [trimmed]
             ) else {
                 throw LibraryError.invalidArgument("找不到这个附件")
@@ -1543,6 +1602,10 @@ extension LibraryStore {
             let parentItemKey: String = row["parent_item_key"]
             let relPath: String = row["rel_path"]
             let version: Int = row["version"]
+            let filename: String = row["filename"]
+            let contentType: String = row["content_type"]
+            let isPDF = !relPath.isEmpty && Self.isPDF(contentType: contentType, filename: filename)
+            let beforeLinks = isPDF ? try Self.projectionLinks(db, forItemKeys: [parentItemKey]) : []
 
             let annotationKeys = try String.fetchAll(
                 db,
@@ -1606,7 +1669,8 @@ extension LibraryStore {
                 )
             }
 
-            return (parentItemKey, relPath)
+            let afterLinks = isPDF ? try Self.projectionLinks(db, forItemKeys: [parentItemKey]) : []
+            return (parentItemKey, relPath, isPDF, beforeLinks, afterLinks)
         }
 
         if !deleted.relPath.isEmpty,
@@ -1621,7 +1685,9 @@ extension LibraryStore {
            FileManager.default.fileExists(atPath: folderURL.storagePath) {
             try writeMeta(itemKey: deleted.parentItemKey)
         }
-        try reproject()
+        if deleted.isPDF {
+            try reconcileIncrementalProjection(before: deleted.beforeLinks, after: deleted.afterLinks)
+        }
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
@@ -1666,7 +1732,7 @@ extension LibraryStore {
         return url
     }
 
-    /// Creates a new collection (optionally under `parentKey`), reprojects symlinks, and queues a Zotero upsert.
+    /// Creates a new collection (optionally under `parentKey`) and queues a Zotero upsert.
     public func createCollection(name: String, parentKey: String?) throws -> CreatedCollectionInfo {
         try guardProductionVault()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1721,12 +1787,11 @@ extension LibraryStore {
             return CreatedCollectionInfo(key: key, name: trimmedName, parentKey: resolvedParentKey)
         }
 
-        try reproject()
         VaultChangeNotifier.shared.vaultDidChange()
         return info
     }
 
-    /// Renames an existing collection, reprojects symlinks, and queues a Zotero upsert preserving version and parentCollection.
+    /// Renames an existing collection, updates affected symlinks, and queues a Zotero upsert preserving version and parentCollection.
     public func renameCollection(key: String, name: String) throws {
         try guardProductionVault()
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1739,7 +1804,7 @@ extension LibraryStore {
         }
         let now = Int64(Date().timeIntervalSince1970)
 
-        try database.write { db in
+        let (beforeLinks, afterLinks) = try database.write { db -> ([CollectionProjectionLink], [CollectionProjectionLink]) in
             guard let row = try Row.fetchOne(
                 db,
                 sql: "SELECT zotero_key, parent_key, version FROM collections WHERE zotero_key = ? COLLATE NOCASE",
@@ -1750,6 +1815,23 @@ extension LibraryStore {
             let resolvedKey: String = row["zotero_key"]
             let parentKey: String? = row["parent_key"]
             let version: Int = row["version"]
+
+            let allCollections = try Self.fetchCollections(db)
+            var childrenByParent: [String: [String]] = [:]
+            for col in allCollections {
+                if let p = col.parentKey {
+                    childrenByParent[p, default: []].append(col.key)
+                }
+            }
+            var subtreeKeys = Set<String>()
+            var stack = [resolvedKey]
+            while let current = stack.popLast() {
+                guard subtreeKeys.insert(current).inserted else { continue }
+                stack.append(contentsOf: childrenByParent[current] ?? [])
+            }
+
+            let affectedItemKeys = try Self.itemKeys(inCollectionKeys: subtreeKeys, db: db)
+            let before = try Self.projectionLinks(db, forItemKeys: affectedItemKeys)
 
             let parentValue: Any = parentKey ?? false
             let payloadObject: [String: Any] = [
@@ -1773,13 +1855,16 @@ extension LibraryStore {
                 payload: payload,
                 now: now
             )
+
+            let after = try Self.projectionLinks(db, forItemKeys: affectedItemKeys)
+            return (before, after)
         }
 
-        try reproject()
+        try reconcileIncrementalProjection(before: beforeLinks, after: afterLinks)
         VaultChangeNotifier.shared.vaultDidChange()
     }
 
-    /// Deletes a collection and all its descendants (items remain in library), reprojects symlinks, and updates sync_outbox.
+    /// Deletes a collection and all its descendants (items remain in library), updates affected symlinks, and updates sync_outbox.
     public func deleteCollection(key: String) throws {
         try guardProductionVault()
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1788,7 +1873,7 @@ extension LibraryStore {
         }
         let now = Int64(Date().timeIntervalSince1970)
 
-        try database.write { db in
+        let (beforeLinks, afterLinks) = try database.write { db -> ([CollectionProjectionLink], [CollectionProjectionLink]) in
             guard let rootKey = try String.fetchOne(
                 db,
                 sql: "SELECT zotero_key FROM collections WHERE zotero_key = ? COLLATE NOCASE",
@@ -1818,6 +1903,9 @@ extension LibraryStore {
                 toDelete.append(current)
                 stack.append(contentsOf: childrenByParent[current] ?? [])
             }
+
+            let affectedItemKeys = try Self.itemKeys(inCollectionKeys: Set(toDelete), db: db)
+            let before = try Self.projectionLinks(db, forItemKeys: affectedItemKeys)
 
             // Delete leaves first so parent_key references unwind cleanly.
             for colKey in toDelete.reversed() {
@@ -1851,9 +1939,12 @@ extension LibraryStore {
                     )
                 }
             }
+
+            let after = try Self.projectionLinks(db, forItemKeys: affectedItemKeys)
+            return (before, after)
         }
 
-        try reproject()
+        try reconcileIncrementalProjection(before: beforeLinks, after: afterLinks)
         VaultChangeNotifier.shared.vaultDidChange()
     }
 

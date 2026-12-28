@@ -92,10 +92,22 @@ public struct VaultLayout: Sendable {
     }
 
     public func url(relativePath: String) throws -> URL {
-        try VaultPath.validateVaultRelativePath(relativePath)
-        let components = relativePath.split(separator: "/").map(String.init)
         let canonicalRoot = canonicalRootURL
         let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+        return try url(
+            relativePath: relativePath,
+            canonicalRoot: canonicalRoot,
+            canonicalRootPrefix: canonicalRootPrefix
+        )
+    }
+
+    private func url(
+        relativePath: String,
+        canonicalRoot: URL,
+        canonicalRootPrefix: String
+    ) throws -> URL {
+        try VaultPath.validateVaultRelativePath(relativePath)
+        let components = relativePath.split(separator: "/").map(String.init)
         let forbidAnySymlink = components.first?.lowercased() == "library"
         var hopsRemaining = Self.maxSymlinkHops
         _ = try resolveContainedPath(
@@ -115,14 +127,26 @@ public struct VaultLayout: Sendable {
     /// and canonical containment of its parent directories without resolving or rejecting
     /// the leaf symlink entry itself.
     func collectionLinkURL(relativePath: String) throws -> URL {
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+        return try collectionLinkURL(
+            relativePath: relativePath,
+            canonicalRoot: canonicalRoot,
+            canonicalRootPrefix: canonicalRootPrefix
+        )
+    }
+
+    private func collectionLinkURL(
+        relativePath: String,
+        canonicalRoot: URL,
+        canonicalRootPrefix: String
+    ) throws -> URL {
         try VaultPath.validateVaultRelativePath(relativePath)
         let components = relativePath.split(separator: "/").map(String.init)
         guard components.count >= 2, components.first == "collections" else {
             throw VaultLayoutError.pathEscapesVault(relativePath)
         }
         let parentComponents = Array(components.dropLast())
-        let canonicalRoot = canonicalRootURL
-        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
         var hopsRemaining = Self.maxSymlinkHops
         _ = try resolveContainedPath(
             components: parentComponents,
@@ -142,12 +166,9 @@ public struct VaultLayout: Sendable {
         var removed: Int
     }
 
-    /// Reconciles `collections/` in place as relative symlinks only.
-    ///
-    /// All links are validated before mutating disk so invalid inputs leave the
-    /// existing projection untouched. Unchanged symlinks remain intact on disk.
-    /// Symlinks are not copies of attachment bytes.
-    public func reprojectCollections(_ links: [CollectionProjectionLink]) throws {
+    /// Computes the vault-relative link path → relative symlink target map using the exact
+    /// naming, sanitization, deduplication, and disambiguation rules of `reprojectCollections`.
+    func plannedSymlinkMap(_ links: [CollectionProjectionLink]) throws -> [String: String] {
         let planned = try planProjection(links)
         var desired: [String: String] = [:]
         desired.reserveCapacity(planned.count)
@@ -155,6 +176,16 @@ public struct VaultLayout: Sendable {
             let path = (["collections"] + link.components + [link.fileName]).joined(separator: "/")
             desired[path] = link.symlinkTarget
         }
+        return desired
+    }
+
+    /// Reconciles `collections/` in place as relative symlinks only.
+    ///
+    /// All links are validated before mutating disk so invalid inputs leave the
+    /// existing projection untouched. Unchanged symlinks remain intact on disk.
+    /// Symlinks are not copies of attachment bytes.
+    public func reprojectCollections(_ links: [CollectionProjectionLink]) throws {
+        let desired = try plannedSymlinkMap(links)
         _ = try reconcileCollectionSymlinks(desired: desired)
     }
 
@@ -165,24 +196,53 @@ public struct VaultLayout: Sendable {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: collectionsDirectoryURL, withIntermediateDirectories: true)
 
-        var validatedDesired: [(path: String, linkURL: URL, target: String)] = []
-        validatedDesired.reserveCapacity(desired.count)
-        for (path, target) in desired {
-            let linkURL = try collectionLinkURL(relativePath: path)
-            try validateCollectionSymlinkTarget(target, forLinkRelativePath: path)
-            validatedDesired.append((path: path, linkURL: linkURL, target: target))
-        }
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
 
         var existing: [String: String] = [:]
-        try collectSymlinks(at: collectionsDirectoryURL, relative: "collections", into: &existing)
+        var candidateEmptyDirs: Set<URL> = []
+        try collectSymlinks(
+            at: collectionsDirectoryURL,
+            relative: "collections",
+            into: &existing,
+            emptyCandidates: &candidateEmptyDirs
+        )
+
+        // Validate only added/changed desired links and links to be removed, all before mutating disk.
+        var toCreate: [(path: String, linkURL: URL, target: String)] = []
+        for (path, target) in desired where existing[path] != target {
+            let linkURL = try collectionLinkURL(
+                relativePath: path,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            try validateCollectionSymlinkTarget(
+                target,
+                forLinkRelativePath: path,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            toCreate.append((path: path, linkURL: linkURL, target: target))
+        }
+
+        var toRemove: [URL] = []
+        for (path, target) in existing where desired[path] != target {
+            let linkURL = try collectionLinkURL(
+                relativePath: path,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            toRemove.append(linkURL)
+        }
+
         var added = 0
         var removed = 0
-        for (path, target) in existing where desired[path] != target {
-            let linkURL = try collectionLinkURL(relativePath: path)
+        for linkURL in toRemove {
             try fileManager.removeItem(at: linkURL)
+            candidateEmptyDirs.insert(linkURL.deletingLastPathComponent())
             removed += 1
         }
-        for entry in validatedDesired where existing[entry.path] != entry.target {
+        for entry in toCreate {
             try fileManager.createDirectory(at: entry.linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if (try? fileManager.destinationOfSymbolicLink(atPath: entry.linkURL.storagePath)) != nil {
                 try fileManager.removeItem(at: entry.linkURL)
@@ -190,51 +250,266 @@ public struct VaultLayout: Sendable {
             try fileManager.createSymbolicLink(atPath: entry.linkURL.storagePath, withDestinationPath: entry.target)
             added += 1
         }
-        try removeEmptyCollectionDirectories()
+        try pruneEmptyCollectionDirectories(startingFrom: candidateEmptyDirs)
         return SymlinkDiffResult(added: added, removed: removed)
     }
 
-    private func collectSymlinks(at directory: URL, relative: String, into result: inout [String: String]) throws {
+    /// Incrementally updates only the symlinks in `removing` (before-state) and `ensuring` (after-state)
+    /// without scanning unrelated directories under `collections/`.
+    @discardableResult
+    func reconcileIncrementalSymlinks(
+        removing: [String: String],
+        ensuring: [String: String]
+    ) throws -> SymlinkDiffResult {
+        guard !removing.isEmpty || !ensuring.isEmpty else {
+            return SymlinkDiffResult(added: 0, removed: 0)
+        }
+
+        let fileManager = FileManager.default
+        let canonicalRoot = canonicalRootURL
+        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
+
+        // 1. Identify stale links to remove (validate before mutating disk).
+        var toRemove: [(path: String, linkURL: URL)] = []
+        var scheduledRemovalPaths: Set<String> = []
+        for (path, oldTarget) in removing where ensuring[path] != oldTarget {
+            let baseURL = try collectionLinkURL(
+                relativePath: path,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            if let existingTarget = try? fileManager.destinationOfSymbolicLink(atPath: baseURL.storagePath) {
+                if existingTarget == oldTarget {
+                    toRemove.append((path: path, linkURL: baseURL))
+                    scheduledRemovalPaths.insert(path)
+                } else if let sibling = try findDisambiguatedLink(
+                    baseRelativePath: path,
+                    matchingTarget: oldTarget,
+                    canonicalRoot: canonicalRoot,
+                    canonicalRootPrefix: canonicalRootPrefix
+                ) {
+                    toRemove.append(sibling)
+                    scheduledRemovalPaths.insert(sibling.path)
+                }
+            }
+        }
+
+        // 2. Identify missing or changed links to create (validate before mutating disk).
+        var toCreate: [(linkURL: URL, target: String)] = []
+        var plannedCreationPaths: Set<String> = []
+        for (path, target) in ensuring {
+            try VaultPath.validateVaultRelativePath(path)
+            let components = path.split(separator: "/").map(String.init)
+            guard components.count >= 2, components.first == "collections" else {
+                throw VaultLayoutError.pathEscapesVault(path)
+            }
+
+            let rawURL = components.reduce(root) { partial, component in
+                partial.appendingPathComponent(component, isDirectory: false)
+            }
+            if !scheduledRemovalPaths.contains(path),
+               !plannedCreationPaths.contains(path),
+               (try? fileManager.destinationOfSymbolicLink(atPath: rawURL.storagePath)) == target {
+                // Already exists on disk with exact desired target: leave untouched.
+                continue
+            }
+
+            var resolvedPath = path
+            if !scheduledRemovalPaths.contains(resolvedPath),
+               !plannedCreationPaths.contains(resolvedPath),
+               let existingTarget = try? fileManager.destinationOfSymbolicLink(atPath: rawURL.storagePath),
+               existingTarget != target {
+                // Another item owns this base filename: disambiguate (-2, -3, ...).
+                let resolved = resolveIncrementalDisambiguatedPath(
+                    baseRelativePath: path,
+                    desiredTarget: target,
+                    scheduledRemovalPaths: scheduledRemovalPaths,
+                    plannedCreationPaths: plannedCreationPaths
+                )
+                if resolved.alreadyMatchesOnDisk {
+                    continue
+                }
+                resolvedPath = resolved.path
+            }
+
+            let linkURL = try collectionLinkURL(
+                relativePath: resolvedPath,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            try validateCollectionSymlinkTarget(
+                target,
+                forLinkRelativePath: resolvedPath,
+                canonicalRoot: canonicalRoot,
+                canonicalRootPrefix: canonicalRootPrefix
+            )
+            toCreate.append((linkURL: linkURL, target: target))
+            plannedCreationPaths.insert(resolvedPath)
+        }
+
+        guard !toRemove.isEmpty || !toCreate.isEmpty else {
+            return SymlinkDiffResult(added: 0, removed: 0)
+        }
+
+        if !toCreate.isEmpty {
+            try fileManager.createDirectory(at: collectionsDirectoryURL, withIntermediateDirectories: true)
+        }
+
+        // 3. Apply removals and creations.
+        var removedParentDirs: Set<URL> = []
+        var removed = 0
+        for entry in toRemove {
+            try fileManager.removeItem(at: entry.linkURL)
+            removedParentDirs.insert(entry.linkURL.deletingLastPathComponent())
+            removed += 1
+        }
+
+        var added = 0
+        for entry in toCreate {
+            try fileManager.createDirectory(at: entry.linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (try? fileManager.destinationOfSymbolicLink(atPath: entry.linkURL.storagePath)) != nil {
+                try fileManager.removeItem(at: entry.linkURL)
+            }
+            try fileManager.createSymbolicLink(atPath: entry.linkURL.storagePath, withDestinationPath: entry.target)
+            added += 1
+        }
+
+        // 4. Prune only newly empty ancestor directories of removed symlinks.
+        if !removedParentDirs.isEmpty {
+            try pruneEmptyCollectionDirectories(startingFrom: removedParentDirs)
+        }
+
+        return SymlinkDiffResult(added: added, removed: removed)
+    }
+
+    private func findDisambiguatedLink(
+        baseRelativePath: String,
+        matchingTarget: String,
+        canonicalRoot: URL,
+        canonicalRootPrefix: String
+    ) throws -> (path: String, linkURL: URL)? {
+        let fileManager = FileManager.default
+        let nsPath = baseRelativePath as NSString
+        let directory = nsPath.deletingLastPathComponent
+        let fileName = nsPath.lastPathComponent
+        let ext = (fileName as NSString).pathExtension
+        let stem = (fileName as NSString).deletingPathExtension
+        var n = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)"
+            let candidatePath = directory + "/" + candidateName
+            let candidateURL = candidatePath.split(separator: "/").map(String.init).reduce(root) { partial, component in
+                partial.appendingPathComponent(component, isDirectory: false)
+            }
+            guard let target = try? fileManager.destinationOfSymbolicLink(atPath: candidateURL.storagePath) else {
+                return nil
+            }
+            if target == matchingTarget {
+                let validatedURL = try collectionLinkURL(
+                    relativePath: candidatePath,
+                    canonicalRoot: canonicalRoot,
+                    canonicalRootPrefix: canonicalRootPrefix
+                )
+                return (path: candidatePath, linkURL: validatedURL)
+            }
+            n += 1
+        }
+    }
+
+    private func resolveIncrementalDisambiguatedPath(
+        baseRelativePath: String,
+        desiredTarget: String,
+        scheduledRemovalPaths: Set<String>,
+        plannedCreationPaths: Set<String>
+    ) -> (path: String, alreadyMatchesOnDisk: Bool) {
+        let fileManager = FileManager.default
+        let nsPath = baseRelativePath as NSString
+        let directory = nsPath.deletingLastPathComponent
+        let fileName = nsPath.lastPathComponent
+        let ext = (fileName as NSString).pathExtension
+        let stem = (fileName as NSString).deletingPathExtension
+        var n = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)"
+            let candidatePath = directory + "/" + candidateName
+            if plannedCreationPaths.contains(candidatePath) {
+                n += 1
+                continue
+            }
+            if scheduledRemovalPaths.contains(candidatePath) {
+                return (candidatePath, false)
+            }
+            let candidateURL = candidatePath.split(separator: "/").map(String.init).reduce(root) { partial, component in
+                partial.appendingPathComponent(component, isDirectory: false)
+            }
+            guard let existingTarget = try? fileManager.destinationOfSymbolicLink(atPath: candidateURL.storagePath) else {
+                return (candidatePath, false)
+            }
+            if existingTarget == desiredTarget {
+                return (candidatePath, true)
+            }
+            n += 1
+        }
+    }
+
+    private func collectSymlinks(
+        at directory: URL,
+        relative: String,
+        into result: inout [String: String],
+        emptyCandidates: inout Set<URL>
+    ) throws {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: directory.storagePath) else { return }
         let children = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        if children.isEmpty {
+            emptyCandidates.insert(directory)
+            return
+        }
+        var hasSubdirectory = false
+        var hasSymlink = false
         for child in children {
             let rel = relative.isEmpty ? child.lastPathComponent : relative + "/" + child.lastPathComponent
             if let target = try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath) {
                 result[rel] = target
+                hasSymlink = true
                 continue
             }
             var isDirectory: ObjCBool = false
             if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
-                try collectSymlinks(at: child, relative: rel, into: &result)
+                hasSubdirectory = true
+                try collectSymlinks(at: child, relative: rel, into: &result, emptyCandidates: &emptyCandidates)
             }
+        }
+        if !hasSymlink && !hasSubdirectory {
+            emptyCandidates.insert(directory)
         }
     }
 
-    private func removeEmptyCollectionDirectories() throws {
-        let root = collectionsDirectoryURL
-        guard FileManager.default.fileExists(atPath: root.storagePath) else { return }
-        try removeEmpty(root, preserving: root)
-    }
-
-    private func removeEmpty(_ directory: URL, preserving root: URL) throws {
+    /// Prunes empty directories bottom-up starting only from `startingFrom`, stopping before `collections/`.
+    private func pruneEmptyCollectionDirectories(startingFrom directories: Set<URL>) throws {
         let fileManager = FileManager.default
-        let children = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        for child in children {
-            if (try? fileManager.destinationOfSymbolicLink(atPath: child.storagePath)) != nil {
-                continue
+        let collectionsRootPath = collectionsDirectoryURL.standardizedFileURL.storagePath
+        let collectionsPrefix = collectionsRootPath.hasSuffix("/") ? collectionsRootPath : collectionsRootPath + "/"
+
+        let sortedDirs = directories
+            .map { $0.standardizedFileURL }
+            .sorted { $0.storagePath.count > $1.storagePath.count }
+
+        for startDir in sortedDirs {
+            var current = startDir
+            while current.storagePath != collectionsRootPath && current.storagePath.hasPrefix(collectionsPrefix) {
+                var info = stat()
+                guard lstat(current.storagePath, &info) == 0,
+                      (info.st_mode & S_IFMT) == S_IFDIR else {
+                    break
+                }
+                let remaining = try fileManager.contentsOfDirectory(atPath: current.storagePath)
+                guard remaining.isEmpty else {
+                    break
+                }
+                try fileManager.removeItem(at: current)
+                current = current.deletingLastPathComponent().standardizedFileURL
             }
-            var isDirectory: ObjCBool = false
-            if fileManager.fileExists(atPath: child.storagePath, isDirectory: &isDirectory), isDirectory.boolValue {
-                try removeEmpty(child, preserving: root)
-            }
-        }
-        if directory.standardizedFileURL.storagePath == root.standardizedFileURL.storagePath {
-            return
-        }
-        let remaining = try fileManager.contentsOfDirectory(atPath: directory.storagePath)
-        if remaining.isEmpty {
-            try fileManager.removeItem(at: directory)
         }
     }
 
@@ -390,7 +665,9 @@ public struct VaultLayout: Sendable {
 
     private func validateCollectionSymlinkTarget(
         _ target: String,
-        forLinkRelativePath linkRelativePath: String
+        forLinkRelativePath linkRelativePath: String,
+        canonicalRoot: URL,
+        canonicalRootPrefix: String
     ) throws {
         if target.isEmpty {
             throw VaultLayoutError.pathEscapesVault(target)
@@ -407,8 +684,6 @@ public struct VaultLayout: Sendable {
             throw VaultLayoutError.pathEscapesVault(linkRelativePath)
         }
 
-        let canonicalRoot = canonicalRootURL
-        let canonicalRootPrefix = Self.directoryPrefix(for: canonicalRoot)
         let parentCanonical = linkComponents.dropLast().reduce(canonicalRoot) { partial, component in
             partial.appendingPathComponent(component, isDirectory: true)
         }
@@ -423,7 +698,11 @@ public struct VaultLayout: Sendable {
         guard !targetRelativePath.isEmpty else {
             throw VaultLayoutError.pathEscapesVault(target)
         }
-        _ = try url(relativePath: targetRelativePath)
+        _ = try url(
+            relativePath: targetRelativePath,
+            canonicalRoot: canonicalRoot,
+            canonicalRootPrefix: canonicalRootPrefix
+        )
     }
 
     private func disambiguatedLinkName(_ name: String, used: Set<String>) -> String {

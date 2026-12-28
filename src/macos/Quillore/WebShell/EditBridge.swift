@@ -365,17 +365,26 @@ enum EditBridge {
         case .reply(let reply):
             return reply
         case .store(let store):
+            let beforeLinks = (try? store.projectionLinks(forItemKeys: [itemKey])) ?? []
             var keys: [String] = []
             var firstError: Error?
             for url in sourceURLs {
                 do {
-                    keys.append(try store.attachLocalFile(itemKey: itemKey, sourceURL: url, title: nil))
+                    keys.append(try store.attachLocalFile(
+                        itemKey: itemKey,
+                        sourceURL: url,
+                        title: nil,
+                        projectSymlinks: false
+                    ))
                 } catch {
                     if firstError == nil { firstError = error }
                 }
             }
             if keys.isEmpty, let firstError {
                 return reply(for: firstError)
+            }
+            if !keys.isEmpty {
+                try? store.reconcileIncrementalProjection(before: beforeLinks, forItemKeys: [itemKey])
             }
             let updated = try? store.appItem(key: itemKey)
             return .success(AttachedFilesResult(
