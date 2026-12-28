@@ -227,350 +227,411 @@ public struct VaultSearch: Sendable {
 
         let ftsMatch = SearchTextTokenizer.ftsMatchQuery(from: cleaned)
         let fallbackKeywords = SearchTextTokenizer.queryKeywords(from: cleaned)
+        let passagePoolLimit = max(config.maxPassagesPerPaper * 4, 12)
 
-        let hits: [SearchHit] = try store.database.read { database in
+        // Short read #1: filtered items, dense candidate existence (cold-cache only), and FTS5 BM25 legs.
+        let initialSnapshot: InitialSearchSnapshot = try store.database.read { database in
             let items = try fetchFilteredItems(database, collection: collection, tag: tag, year: year)
-            guard !items.isEmpty else { return [] }
-
-            let itemByKey = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0) })
-            let allowedItemKeys = Set(itemByKey.keys)
-            let filterKeys: Set<String>? = isFiltered ? allowedItemKeys : nil
-
-            // 1. Dense leg (hybrid / semantic)
-            let passagePoolLimit = max(config.maxPassagesPerPaper * 4, 12)
-            var densePaperRank: [String: Int] = [:]
-            var bestDenseScore: [String: Float] = [:]
-            var densePassagesByItem: [String: [DensePassageCandidate]] = [:]
-
-            if mode != .lexical {
-                let hasDenseCandidates: Bool
-                if let matrix {
-                    hasDenseCandidates = matrix.containsAnyChunk(in: filterKeys)
-                } else {
-                    hasDenseCandidates = try hasChunks(database, itemKeys: filterKeys)
-                }
-
-                if hasDenseCandidates {
-                    let rawQuery = try embedder.embed(text: cleaned, purpose: .query)
-                    let queryVector = Self.normalizedIfNeeded(rawQuery)
-                    let activeMatrix: VectorMatrix
-                    if let matrix {
-                        activeMatrix = matrix
-                    } else {
-                        activeMatrix = try VectorMatrix.load(
-                            from: database,
-                            itemKeys: filterKeys,
-                            dimension: queryVector.count
-                        )
-                    }
-                    let topDensePapers = try activeMatrix.topPapers(
-                        query: queryVector,
-                        allowedItemKeys: filterKeys,
-                        paperLimit: config.denseCandidateLimit,
-                        maxPassagesPerPaper: passagePoolLimit
-                    )
-                    var allPassages: [ScoredChunkID] = []
-                    for paper in topDensePapers {
-                        allPassages.append(contentsOf: paper.passages)
-                    }
-                    allPassages.sort { lhs, rhs in
-                        if lhs.score != rhs.score { return lhs.score > rhs.score }
-                        return lhs.chunkID < rhs.chunkID
-                    }
-                    var globalRankByChunkID: [String: Int] = [:]
-                    globalRankByChunkID.reserveCapacity(allPassages.count)
-                    for (idx, chunk) in allPassages.enumerated() {
-                        globalRankByChunkID[chunk.chunkID] = idx + 1
-                    }
-
-                    var denseRankOrder: [String] = []
-                    denseRankOrder.reserveCapacity(topDensePapers.count)
-                    for paper in topDensePapers {
-                        guard itemByKey[paper.itemKey] != nil else { continue }
-                        bestDenseScore[paper.itemKey] = paper.bestScore
-                        denseRankOrder.append(paper.itemKey)
-                        densePassagesByItem[paper.itemKey] = paper.passages.map { chunk in
-                            DensePassageCandidate(
-                                chunkID: chunk.chunkID,
-                                denseScore: chunk.score,
-                                rank: globalRankByChunkID[chunk.chunkID] ?? 1
-                            )
-                        }
-                    }
-                    // Break exact score ties by itemKey deterministically when assigning paper ranks.
-                    denseRankOrder.sort { lhs, rhs in
-                        let lScore = bestDenseScore[lhs] ?? -Float.infinity
-                        let rScore = bestDenseScore[rhs] ?? -Float.infinity
-                        if lScore != rScore {
-                            return lScore > rScore
-                        }
-                        return lhs < rhs
-                    }
-                    var currentDenseRank = 1
-                    for (index, itemKey) in denseRankOrder.enumerated() {
-                        if index > 0, bestDenseScore[denseRankOrder[index - 1]] != bestDenseScore[itemKey] {
-                            currentDenseRank = index + 1
-                        }
-                        densePaperRank[itemKey] = currentDenseRank
-                    }
-                }
+            guard !items.isEmpty else {
+                return InitialSearchSnapshot(items: [], hasDenseChunksInDB: false, bodyChunks: [], metaHits: [])
             }
 
-            // 2. Body BM25 leg (hybrid / lexical)
-            var bodyPaperRank: [String: Int] = [:]
-            var bodyPassagesByItem: [String: [BodyPassageCandidate]] = [:]
+            let allowedItemKeys = Set(items.map(\.key))
+            let filterKeys: Set<String>? = isFiltered ? allowedItemKeys : nil
 
+            let hasDenseChunksInDB: Bool
+            if mode != .lexical && matrix == nil {
+                hasDenseChunksInDB = try hasChunks(database, itemKeys: filterKeys)
+            } else {
+                hasDenseChunksInDB = false
+            }
+
+            let bodyChunks: [BodyChunkMatch]
             if mode != .semantic, let ftsMatch, try tableExists(database, name: "fts_chunks") {
-                let bodyChunks = try fetchBodyBM25Chunks(
+                bodyChunks = try fetchBodyBM25Chunks(
                     database,
                     match: ftsMatch,
                     allowedItemKeys: filterKeys,
                     paperLimit: config.bodyCandidateLimit,
                     maxPassagesPerPaper: passagePoolLimit
                 )
-                var bestBodyBM25: [String: Double] = [:]
-                var bodyRankOrder: [String] = []
-                for (idx, candidate) in bodyChunks.enumerated() {
-                    guard itemByKey[candidate.itemKey] != nil else { continue }
-                    let chunkRank = idx + 1
-                    if bestBodyBM25[candidate.itemKey] == nil {
-                        bestBodyBM25[candidate.itemKey] = candidate.bm25
-                        bodyRankOrder.append(candidate.itemKey)
-                    }
-                    var existing = bodyPassagesByItem[candidate.itemKey] ?? []
-                    if existing.count < passagePoolLimit,
-                       !existing.contains(where: { $0.chunkID == candidate.chunkID }) {
-                        existing.append(BodyPassageCandidate(
-                            chunkID: candidate.chunkID,
-                            bm25: candidate.bm25,
-                            rank: chunkRank
-                        ))
-                        bodyPassagesByItem[candidate.itemKey] = existing
+            } else {
+                bodyChunks = []
+            }
+
+            let metaHits: [MetaItemMatch]
+            if mode != .semantic, let ftsMatch {
+                metaHits = try fetchMetaBM25Items(
+                    database,
+                    match: ftsMatch,
+                    allowedItemKeys: allowedItemKeys,
+                    limit: config.metaCandidateLimit
+                )
+            } else {
+                metaHits = []
+            }
+
+            return InitialSearchSnapshot(
+                items: items,
+                hasDenseChunksInDB: hasDenseChunksInDB,
+                bodyChunks: bodyChunks,
+                metaHits: metaHits
+            )
+        }
+
+        let items = initialSnapshot.items
+        guard !items.isEmpty else {
+            let took = Int(Date().timeIntervalSince(started) * 1000)
+            return SearchResponse(query: cleaned, mode: mode.rawValue, tookMs: max(took, 0), results: [])
+        }
+
+        let itemByKey = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0) })
+        let allowedItemKeys = Set(itemByKey.keys)
+        let filterKeys: Set<String>? = isFiltered ? allowedItemKeys : nil
+
+        // 1. Dense leg (hybrid / semantic) — CoreML inference and SIMD scoring run outside SQLite.
+        var densePaperRank: [String: Int] = [:]
+        var bestDenseScore: [String: Float] = [:]
+        var densePassagesByItem: [String: [DensePassageCandidate]] = [:]
+
+        if mode != .lexical {
+            let hasDenseCandidates: Bool
+            if let matrix {
+                hasDenseCandidates = matrix.containsAnyChunk(in: filterKeys)
+            } else {
+                hasDenseCandidates = initialSnapshot.hasDenseChunksInDB
+            }
+
+            if hasDenseCandidates {
+                let rawQuery = try embedder.embed(text: cleaned, purpose: .query)
+                let queryVector = Self.normalizedIfNeeded(rawQuery)
+                let activeMatrix: VectorMatrix
+                if let matrix {
+                    activeMatrix = matrix
+                } else {
+                    // Short read #2 (cold-cache only): load vectors and immediately release the connection.
+                    activeMatrix = try store.database.read { database in
+                        try VectorMatrix.load(
+                            from: database,
+                            itemKeys: filterKeys,
+                            dimension: queryVector.count
+                        )
                     }
                 }
-                bodyRankOrder.sort { lhs, rhs in
-                    let lScore = bestBodyBM25[lhs] ?? Double.infinity
-                    let rScore = bestBodyBM25[rhs] ?? Double.infinity
+                let topDensePapers = try activeMatrix.topPapers(
+                    query: queryVector,
+                    allowedItemKeys: filterKeys,
+                    paperLimit: config.denseCandidateLimit,
+                    maxPassagesPerPaper: passagePoolLimit
+                )
+                var allPassages: [ScoredChunkID] = []
+                for paper in topDensePapers {
+                    allPassages.append(contentsOf: paper.passages)
+                }
+                allPassages.sort { lhs, rhs in
+                    if lhs.score != rhs.score { return lhs.score > rhs.score }
+                    return lhs.chunkID < rhs.chunkID
+                }
+                var globalRankByChunkID: [String: Int] = [:]
+                globalRankByChunkID.reserveCapacity(allPassages.count)
+                for (idx, chunk) in allPassages.enumerated() {
+                    globalRankByChunkID[chunk.chunkID] = idx + 1
+                }
+
+                var denseRankOrder: [String] = []
+                denseRankOrder.reserveCapacity(topDensePapers.count)
+                for paper in topDensePapers {
+                    guard itemByKey[paper.itemKey] != nil else { continue }
+                    bestDenseScore[paper.itemKey] = paper.bestScore
+                    denseRankOrder.append(paper.itemKey)
+                    densePassagesByItem[paper.itemKey] = paper.passages.map { chunk in
+                        DensePassageCandidate(
+                            chunkID: chunk.chunkID,
+                            denseScore: chunk.score,
+                            rank: globalRankByChunkID[chunk.chunkID] ?? 1
+                        )
+                    }
+                }
+                // Break exact score ties by itemKey deterministically when assigning paper ranks.
+                denseRankOrder.sort { lhs, rhs in
+                    let lScore = bestDenseScore[lhs] ?? -Float.infinity
+                    let rScore = bestDenseScore[rhs] ?? -Float.infinity
                     if lScore != rScore {
-                        return lScore < rScore
+                        return lScore > rScore
                     }
                     return lhs < rhs
                 }
-                var currentBodyRank = 1
-                for (index, itemKey) in bodyRankOrder.enumerated() {
-                    if index > 0, bestBodyBM25[bodyRankOrder[index - 1]] != bestBodyBM25[itemKey] {
-                        currentBodyRank = index + 1
+                var currentDenseRank = 1
+                for (index, itemKey) in denseRankOrder.enumerated() {
+                    if index > 0, bestDenseScore[denseRankOrder[index - 1]] != bestDenseScore[itemKey] {
+                        currentDenseRank = index + 1
                     }
-                    bodyPaperRank[itemKey] = currentBodyRank
+                    densePaperRank[itemKey] = currentDenseRank
                 }
             }
+        }
 
-            // 3. Meta BM25 + identifier (cite_key / zotero_key / arxiv_id) leg (hybrid / lexical)
-            var metaPaperRank: [String: Int] = [:]
-            if mode != .semantic {
-                var metaByItem: [String: (identifier: Double, bm25: Double)] = [:]
-                if let ftsMatch {
-                    let metaHits = try fetchMetaBM25Items(
-                        database,
-                        match: ftsMatch,
-                        allowedItemKeys: allowedItemKeys,
-                        limit: config.metaCandidateLimit
-                    )
-                    for entry in metaHits {
-                        metaByItem[entry.itemKey] = (0, entry.bm25)
-                    }
+        // 2. Body BM25 leg ranking (hybrid / lexical) — in-memory outside SQLite.
+        var bodyPaperRank: [String: Int] = [:]
+        var bodyPassagesByItem: [String: [BodyPassageCandidate]] = [:]
+
+        if mode != .semantic && !initialSnapshot.bodyChunks.isEmpty {
+            var bestBodyBM25: [String: Double] = [:]
+            var bodyRankOrder: [String] = []
+            for (idx, candidate) in initialSnapshot.bodyChunks.enumerated() {
+                guard itemByKey[candidate.itemKey] != nil else { continue }
+                let chunkRank = idx + 1
+                if bestBodyBM25[candidate.itemKey] == nil {
+                    bestBodyBM25[candidate.itemKey] = candidate.bm25
+                    bodyRankOrder.append(candidate.itemKey)
                 }
-                for item in items {
-                    let idScore = Self.identifierMatchScore(for: item, query: cleaned, keywords: fallbackKeywords)
-                    if idScore > 0 {
-                        let existingBM25 = metaByItem[item.key]?.bm25 ?? 0
-                        metaByItem[item.key] = (idScore, existingBM25)
-                    }
-                }
-                let combinedMeta = metaByItem.sorted { lhs, rhs in
-                    if lhs.value.identifier != rhs.value.identifier {
-                        return lhs.value.identifier > rhs.value.identifier
-                    }
-                    if lhs.value.bm25 != rhs.value.bm25 {
-                        return lhs.value.bm25 < rhs.value.bm25
-                    }
-                    return lhs.key < rhs.key
-                }
-                for (index, entry) in combinedMeta.prefix(max(config.metaCandidateLimit, items.count)).enumerated() {
-                    if index >= config.metaCandidateLimit && entry.value.identifier <= 0 {
-                        break
-                    }
-                    metaPaperRank[entry.key] = index + 1
+                var existing = bodyPassagesByItem[candidate.itemKey] ?? []
+                if existing.count < passagePoolLimit,
+                   !existing.contains(where: { $0.chunkID == candidate.chunkID }) {
+                    existing.append(BodyPassageCandidate(
+                        chunkID: candidate.chunkID,
+                        bm25: candidate.bm25,
+                        rank: chunkRank
+                    ))
+                    bodyPassagesByItem[candidate.itemKey] = existing
                 }
             }
+            bodyRankOrder.sort { lhs, rhs in
+                let lScore = bestBodyBM25[lhs] ?? Double.infinity
+                let rScore = bestBodyBM25[rhs] ?? Double.infinity
+                if lScore != rScore {
+                    return lScore < rScore
+                }
+                return lhs < rhs
+            }
+            var currentBodyRank = 1
+            for (index, itemKey) in bodyRankOrder.enumerated() {
+                if index > 0, bestBodyBM25[bodyRankOrder[index - 1]] != bestBodyBM25[itemKey] {
+                    currentBodyRank = index + 1
+                }
+                bodyPaperRank[itemKey] = currentBodyRank
+            }
+        }
 
-            // 4. Paper-level RRF fusion
-            var candidateKeys = Set<String>()
+        // 3. Meta BM25 + identifier (cite_key / zotero_key / arxiv_id) leg (hybrid / lexical) — in-memory outside SQLite.
+        var metaPaperRank: [String: Int] = [:]
+        if mode != .semantic {
+            var metaByItem: [String: (identifier: Double, bm25: Double)] = [:]
+            for entry in initialSnapshot.metaHits {
+                metaByItem[entry.itemKey] = (0, entry.bm25)
+            }
+            for item in items {
+                let idScore = Self.identifierMatchScore(for: item, query: cleaned, keywords: fallbackKeywords)
+                if idScore > 0 {
+                    let existingBM25 = metaByItem[item.key]?.bm25 ?? 0
+                    metaByItem[item.key] = (idScore, existingBM25)
+                }
+            }
+            let combinedMeta = metaByItem.sorted { lhs, rhs in
+                if lhs.value.identifier != rhs.value.identifier {
+                    return lhs.value.identifier > rhs.value.identifier
+                }
+                if lhs.value.bm25 != rhs.value.bm25 {
+                    return lhs.value.bm25 < rhs.value.bm25
+                }
+                return lhs.key < rhs.key
+            }
+            for (index, entry) in combinedMeta.prefix(max(config.metaCandidateLimit, items.count)).enumerated() {
+                if index >= config.metaCandidateLimit && entry.value.identifier <= 0 {
+                    break
+                }
+                metaPaperRank[entry.key] = index + 1
+            }
+        }
+
+        // 4. Paper-level RRF fusion — in-memory outside SQLite.
+        var candidateKeys = Set<String>()
+        switch mode {
+        case .semantic:
+            candidateKeys = Set(densePaperRank.keys)
+        case .lexical:
+            candidateKeys = Set(bodyPaperRank.keys)
+            candidateKeys.formUnion(metaPaperRank.keys)
+        case .hybrid:
+            candidateKeys = Set(densePaperRank.keys)
+            candidateKeys.formUnion(bodyPaperRank.keys)
+            candidateKeys.formUnion(metaPaperRank.keys)
+        }
+
+        let topDense = bestDenseScore.values.max().map(Double.init) ?? 0
+        let denseThreshold: Double
+        if topDense > 0 && (config.minDenseCosine > 0 || config.relativeDenseFloorRatio > 0) {
+            denseThreshold = topDense >= config.minDenseCosine
+                ? max(config.minDenseCosine, topDense * config.relativeDenseFloorRatio)
+                : topDense * config.relativeDenseFloorRatio
+        } else {
+            denseThreshold = 0
+        }
+
+        var ranked: [RankedPaper] = []
+        ranked.reserveCapacity(candidateKeys.count)
+        for key in candidateKeys {
+            guard let item = itemByKey[key] else { continue }
+            let denseCosine = bestDenseScore[key].map(Double.init) ?? 0
+            let hasMetaMatch = metaPaperRank[key] != nil
+
+            if mode == .semantic && denseThreshold > 0 && denseCosine < denseThreshold {
+                continue
+            }
+            if mode == .hybrid && topDense > 0 && denseThreshold > 0 && !hasMetaMatch && denseCosine < denseThreshold {
+                continue
+            }
+
+            let denseContrib = densePaperRank[key].map { config.denseWeight / (config.k + Double($0)) } ?? 0
+            let bodyContrib = bodyPaperRank[key].map { config.bodyBM25Weight / (config.k + Double($0)) } ?? 0
+            let metaContrib = metaPaperRank[key].map { config.metaBM25Weight / (config.k + Double($0)) } ?? 0
+            let lexicalTotal = bodyContrib + metaContrib
+
+            let finalScore: Double
+            let reportedDense: Double
+            let reportedLexical: Double
             switch mode {
-            case .semantic:
-                candidateKeys = Set(densePaperRank.keys)
-            case .lexical:
-                candidateKeys = Set(bodyPaperRank.keys)
-                candidateKeys.formUnion(metaPaperRank.keys)
             case .hybrid:
-                candidateKeys = Set(densePaperRank.keys)
-                candidateKeys.formUnion(bodyPaperRank.keys)
-                candidateKeys.formUnion(metaPaperRank.keys)
+                finalScore = denseContrib + lexicalTotal
+                reportedDense = denseCosine
+                reportedLexical = lexicalTotal
+            case .lexical:
+                finalScore = lexicalTotal
+                reportedDense = 0
+                reportedLexical = lexicalTotal
+            case .semantic:
+                finalScore = denseCosine
+                reportedDense = denseCosine
+                reportedLexical = 0
             }
+            ranked.append(RankedPaper(
+                item: item,
+                score: finalScore,
+                denseScore: reportedDense,
+                lexicalScore: reportedLexical
+            ))
+        }
 
-            let topDense = bestDenseScore.values.max().map(Double.init) ?? 0
-            let denseThreshold: Double
-            if topDense > 0 && (config.minDenseCosine > 0 || config.relativeDenseFloorRatio > 0) {
-                denseThreshold = topDense >= config.minDenseCosine
-                    ? max(config.minDenseCosine, topDense * config.relativeDenseFloorRatio)
-                    : topDense * config.relativeDenseFloorRatio
+        ranked.sort { lhs, rhs in
+            let lQuant = (lhs.score * 1_000_000_000).rounded()
+            let rQuant = (rhs.score * 1_000_000_000).rounded()
+            if lQuant != rQuant {
+                return lQuant > rQuant
+            }
+            let lDense = (lhs.denseScore * 1_000_000_000).rounded()
+            let rDense = (rhs.denseScore * 1_000_000_000).rounded()
+            if lDense != rDense {
+                return lDense > rDense
+            }
+            return lhs.item.key < rhs.item.key
+        }
+
+        let topPapers = Array(ranked.prefix(limit))
+        guard !topPapers.isEmpty else {
+            let took = Int(Date().timeIntervalSince(started) * 1000)
+            return SearchResponse(query: cleaned, mode: mode.rawValue, tookMs: max(took, 0), results: [])
+        }
+
+        // 5. Lazy passage hydration ONLY for final top papers, then quality-aware passage selection outside SQLite.
+        var candidatePassagesByItem: [String: [(chunkID: String, score: Double)]] = [:]
+        var chunkIDsToHydrate = Set<String>()
+        var itemsNeedingFallbackChunk: [String] = []
+
+        for paper in topPapers {
+            let key = paper.item.key
+            let candidates = selectPassageCandidates(
+                mode: mode,
+                dense: densePassagesByItem[key] ?? [],
+                body: bodyPassagesByItem[key] ?? [],
+                config: config,
+                poolLimit: passagePoolLimit
+            )
+            if candidates.isEmpty {
+                itemsNeedingFallbackChunk.append(key)
             } else {
-                denseThreshold = 0
+                candidatePassagesByItem[key] = candidates
+                for entry in candidates {
+                    chunkIDsToHydrate.insert(entry.chunkID)
+                }
             }
+        }
 
-            var ranked: [RankedPaper] = []
-            ranked.reserveCapacity(candidateKeys.count)
-            for key in candidateKeys {
-                guard let item = itemByKey[key] else { continue }
-                let denseCosine = bestDenseScore[key].map(Double.init) ?? 0
-                let hasMetaMatch = metaPaperRank[key] != nil
+        // Short final read: verify top items still exist (not concurrently deleted/trashed) and hydrate passage text.
+        let hydrationSnapshot: HydrationSnapshot = try store.database.read { database in
+            let existingItemKeys = try fetchExistingItemKeys(database, itemKeys: topPapers.map(\.item.key))
+            let hydratedChunks = try fetchChunkTexts(database, chunkIDs: chunkIDsToHydrate)
+            let fallbackChunkCandidates = try fetchFallbackChunkCandidates(
+                database,
+                itemKeys: itemsNeedingFallbackChunk
+            )
+            return HydrationSnapshot(
+                existingItemKeys: existingItemKeys,
+                hydratedChunks: hydratedChunks,
+                fallbackChunkCandidates: fallbackChunkCandidates
+            )
+        }
 
-                if mode == .semantic && denseThreshold > 0 && denseCosine < denseThreshold {
-                    continue
+        let hydratedChunks = hydrationSnapshot.hydratedChunks
+        var fallbackChunks: [String: HydratedChunk] = [:]
+        fallbackChunks.reserveCapacity(hydrationSnapshot.fallbackChunkCandidates.count)
+        for (itemKey, chunks) in hydrationSnapshot.fallbackChunkCandidates {
+            if let best = Self.selectBestFallbackChunk(from: chunks, keywords: fallbackKeywords) {
+                fallbackChunks[itemKey] = best
+            }
+        }
+
+        let hits: [SearchHit] = topPapers.compactMap { paper in
+            let key = paper.item.key
+            guard hydrationSnapshot.existingItemKeys.contains(key) else { return nil }
+            let folder = store.absolutePath(paper.item.folderRelative) ?? store.vaultRoot.storagePath
+            var passages: [SearchPassage] = []
+            let cap = max(0, config.maxPassagesPerPaper)
+            if let candidates = candidatePassagesByItem[key], cap > 0 {
+                let reranked = candidates.compactMap { entry -> (chunk: HydratedChunk, baseScore: Double, effectiveScore: Double)? in
+                    guard let hydrated = hydratedChunks[entry.chunkID] else { return nil }
+                    let quality = Self.passageQualityMultiplier(text: hydrated.text, pageNumber: hydrated.pageNumber)
+                    return (hydrated, entry.score, entry.score * quality)
+                }.sorted { lhs, rhs in
+                    let lEff = (lhs.effectiveScore * 1_000_000_000).rounded()
+                    let rEff = (rhs.effectiveScore * 1_000_000_000).rounded()
+                    if lEff != rEff { return lEff > rEff }
+                    let lBase = (lhs.baseScore * 1_000_000_000).rounded()
+                    let rBase = (rhs.baseScore * 1_000_000_000).rounded()
+                    if lBase != rBase { return lBase > rBase }
+                    return lhs.chunk.chunkID < rhs.chunk.chunkID
                 }
-                if mode == .hybrid && topDense > 0 && denseThreshold > 0 && !hasMetaMatch && denseCosine < denseThreshold {
-                    continue
+                passages.reserveCapacity(min(cap, reranked.count))
+                for item in reranked.prefix(cap) {
+                    passages.append(SearchPassage(
+                        pageNum: item.chunk.pageNumber,
+                        text: EmbeddingContract.sanitizePassage(item.chunk.text),
+                        score: Self.round4(item.baseScore)
+                    ))
                 }
-
-                let denseContrib = densePaperRank[key].map { config.denseWeight / (config.k + Double($0)) } ?? 0
-                let bodyContrib = bodyPaperRank[key].map { config.bodyBM25Weight / (config.k + Double($0)) } ?? 0
-                let metaContrib = metaPaperRank[key].map { config.metaBM25Weight / (config.k + Double($0)) } ?? 0
-                let lexicalTotal = bodyContrib + metaContrib
-
-                let finalScore: Double
-                let reportedDense: Double
-                let reportedLexical: Double
-                switch mode {
-                case .hybrid:
-                    finalScore = denseContrib + lexicalTotal
-                    reportedDense = denseCosine
-                    reportedLexical = lexicalTotal
-                case .lexical:
-                    finalScore = lexicalTotal
-                    reportedDense = 0
-                    reportedLexical = lexicalTotal
-                case .semantic:
-                    finalScore = denseCosine
-                    reportedDense = denseCosine
-                    reportedLexical = 0
-                }
-                ranked.append(RankedPaper(
-                    item: item,
-                    score: finalScore,
-                    denseScore: reportedDense,
-                    lexicalScore: reportedLexical
+            } else if let fallback = fallbackChunks[key] {
+                passages.append(SearchPassage(
+                    pageNum: fallback.pageNumber,
+                    text: EmbeddingContract.sanitizePassage(fallback.text),
+                    score: Self.round4(paper.score)
                 ))
             }
 
-            ranked.sort { lhs, rhs in
-                let lQuant = (lhs.score * 1_000_000_000).rounded()
-                let rQuant = (rhs.score * 1_000_000_000).rounded()
-                if lQuant != rQuant {
-                    return lQuant > rQuant
-                }
-                let lDense = (lhs.denseScore * 1_000_000_000).rounded()
-                let rDense = (rhs.denseScore * 1_000_000_000).rounded()
-                if lDense != rDense {
-                    return lDense > rDense
-                }
-                return lhs.item.key < rhs.item.key
-            }
+            let topPage = passages.first?.pageNum
+            let topText = passages.first?.text ?? EmbeddingContract.sanitizePassage(metadataText(paper.item))
 
-            let topPapers = Array(ranked.prefix(limit))
-
-            // 5. Lazy passage hydration ONLY for final top papers, then quality-aware passage selection
-            var candidatePassagesByItem: [String: [(chunkID: String, score: Double)]] = [:]
-            var chunkIDsToHydrate = Set<String>()
-            var itemsNeedingFallbackChunk: [String] = []
-
-            for paper in topPapers {
-                let key = paper.item.key
-                let candidates = selectPassageCandidates(
-                    mode: mode,
-                    dense: densePassagesByItem[key] ?? [],
-                    body: bodyPassagesByItem[key] ?? [],
-                    config: config,
-                    poolLimit: passagePoolLimit
-                )
-                if candidates.isEmpty {
-                    itemsNeedingFallbackChunk.append(key)
-                } else {
-                    candidatePassagesByItem[key] = candidates
-                    for entry in candidates {
-                        chunkIDsToHydrate.insert(entry.chunkID)
-                    }
-                }
-            }
-
-            let hydratedChunks = try fetchChunkTexts(database, chunkIDs: chunkIDsToHydrate)
-            let fallbackChunks = try fetchFallbackChunks(
-                database,
-                itemKeys: itemsNeedingFallbackChunk,
-                keywords: fallbackKeywords
+            return SearchHit(
+                itemKey: paper.item.key,
+                citeKey: paper.item.citeKey,
+                title: paper.item.title,
+                year: paper.item.year,
+                score: Self.round4(paper.score),
+                denseScore: Self.round4(paper.denseScore),
+                lexicalScore: Self.round4(paper.lexicalScore),
+                folderPath: folder,
+                pageNum: topPage,
+                text: topText,
+                passages: passages
             )
-
-            return topPapers.map { paper in
-                let key = paper.item.key
-                let folder = store.absolutePath(paper.item.folderRelative) ?? store.vaultRoot.storagePath
-                var passages: [SearchPassage] = []
-                let cap = max(0, config.maxPassagesPerPaper)
-                if let candidates = candidatePassagesByItem[key], cap > 0 {
-                    let reranked = candidates.compactMap { entry -> (chunk: HydratedChunk, baseScore: Double, effectiveScore: Double)? in
-                        guard let hydrated = hydratedChunks[entry.chunkID] else { return nil }
-                        let quality = Self.passageQualityMultiplier(text: hydrated.text, pageNumber: hydrated.pageNumber)
-                        return (hydrated, entry.score, entry.score * quality)
-                    }.sorted { lhs, rhs in
-                        let lEff = (lhs.effectiveScore * 1_000_000_000).rounded()
-                        let rEff = (rhs.effectiveScore * 1_000_000_000).rounded()
-                        if lEff != rEff { return lEff > rEff }
-                        let lBase = (lhs.baseScore * 1_000_000_000).rounded()
-                        let rBase = (rhs.baseScore * 1_000_000_000).rounded()
-                        if lBase != rBase { return lBase > rBase }
-                        return lhs.chunk.chunkID < rhs.chunk.chunkID
-                    }
-                    passages.reserveCapacity(min(cap, reranked.count))
-                    for item in reranked.prefix(cap) {
-                        passages.append(SearchPassage(
-                            pageNum: item.chunk.pageNumber,
-                            text: EmbeddingContract.sanitizePassage(item.chunk.text),
-                            score: Self.round4(item.baseScore)
-                        ))
-                    }
-                } else if let fallback = fallbackChunks[key] {
-                    passages.append(SearchPassage(
-                        pageNum: fallback.pageNumber,
-                        text: EmbeddingContract.sanitizePassage(fallback.text),
-                        score: Self.round4(paper.score)
-                    ))
-                }
-
-                let topPage = passages.first?.pageNum
-                let topText = passages.first?.text ?? EmbeddingContract.sanitizePassage(metadataText(paper.item))
-
-                return SearchHit(
-                    itemKey: paper.item.key,
-                    citeKey: paper.item.citeKey,
-                    title: paper.item.title,
-                    year: paper.item.year,
-                    score: Self.round4(paper.score),
-                    denseScore: Self.round4(paper.denseScore),
-                    lexicalScore: Self.round4(paper.lexicalScore),
-                    folderPath: folder,
-                    pageNum: topPage,
-                    text: topText,
-                    passages: passages
-                )
-            }
         }
 
         let took = Int(Date().timeIntervalSince(started) * 1000)
@@ -624,6 +685,19 @@ public struct VaultSearch: Sendable {
         var score: Double
         var denseScore: Double
         var lexicalScore: Double
+    }
+
+    private struct InitialSearchSnapshot {
+        var items: [ItemRow]
+        var hasDenseChunksInDB: Bool
+        var bodyChunks: [BodyChunkMatch]
+        var metaHits: [MetaItemMatch]
+    }
+
+    private struct HydrationSnapshot {
+        var existingItemKeys: Set<String>
+        var hydratedChunks: [String: HydratedChunk]
+        var fallbackChunkCandidates: [String: [HydratedChunk]]
     }
 
     // MARK: - Filtering & SQL Queries
@@ -875,14 +949,43 @@ public struct VaultSearch: Sendable {
         return result
     }
 
-    /// Fallback chunk hydration for papers matched solely via `fts_items` (e.g. legacy vaults without `fts_chunks`).
-    private func fetchFallbackChunks(
+    /// Returns the subset of `itemKeys` that still exist and are not trashed in `items`.
+    private func fetchExistingItemKeys(
         _ database: Database,
-        itemKeys: [String],
-        keywords: [String]
-    ) throws -> [String: HydratedChunk] {
+        itemKeys: [String]
+    ) throws -> Set<String> {
+        guard !itemKeys.isEmpty else { return [] }
+        let sorted = Array(Set(itemKeys)).sorted()
+        var existing = Set<String>()
+        existing.reserveCapacity(sorted.count)
+        let batchSize = 500
+        var index = 0
+        while index < sorted.count {
+            let end = min(index + batchSize, sorted.count)
+            let batch = Array(sorted[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let found = try String.fetchAll(
+                database,
+                sql: """
+                SELECT zotero_key
+                FROM items
+                WHERE trashed_at IS NULL AND zotero_key IN (\(placeholders))
+                """,
+                arguments: StatementArguments(batch)
+            )
+            existing.formUnion(found)
+            index = end
+        }
+        return existing
+    }
+
+    /// Fallback chunk hydration for papers matched solely via `fts_items` (e.g. legacy vaults without `fts_chunks`).
+    private func fetchFallbackChunkCandidates(
+        _ database: Database,
+        itemKeys: [String]
+    ) throws -> [String: [HydratedChunk]] {
         guard !itemKeys.isEmpty else { return [:] }
-        var result: [String: HydratedChunk] = [:]
+        var result: [String: [HydratedChunk]] = [:]
         for itemKey in itemKeys {
             let rows = try Row.fetchAll(
                 database,
@@ -896,7 +999,7 @@ public struct VaultSearch: Sendable {
                 arguments: [itemKey]
             )
             guard !rows.isEmpty else { continue }
-            let chunks = rows.map { row in
+            result[itemKey] = rows.map { row in
                 HydratedChunk(
                     chunkID: row["chunk_id"],
                     pageNumber: row["page_num"],
@@ -904,20 +1007,26 @@ public struct VaultSearch: Sendable {
                     text: row["text_content"]
                 )
             }
-            let best = chunks.max { lhs, rhs in
-                let lHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: lhs.text)
-                let rHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: rhs.text)
-                if lHits != rHits { return lHits < rHits }
-                let lQuality = Self.passageQualityMultiplier(text: lhs.text, pageNumber: lhs.pageNumber)
-                let rQuality = Self.passageQualityMultiplier(text: rhs.text, pageNumber: rhs.pageNumber)
-                if lQuality != rQuality { return lQuality < rQuality }
-                if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
-                if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
-                return lhs.chunkID > rhs.chunkID
-            }
-            result[itemKey] = best ?? chunks[0]
         }
         return result
+    }
+
+    private static func selectBestFallbackChunk(
+        from chunks: [HydratedChunk],
+        keywords: [String]
+    ) -> HydratedChunk? {
+        guard !chunks.isEmpty else { return nil }
+        return chunks.max { lhs, rhs in
+            let lHits = keywords.isEmpty ? 0 : keywordHits(keywords, in: lhs.text)
+            let rHits = keywords.isEmpty ? 0 : keywordHits(keywords, in: rhs.text)
+            if lHits != rHits { return lHits < rHits }
+            let lQuality = passageQualityMultiplier(text: lhs.text, pageNumber: lhs.pageNumber)
+            let rQuality = passageQualityMultiplier(text: rhs.text, pageNumber: rhs.pageNumber)
+            if lQuality != rQuality { return lQuality < rQuality }
+            if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
+            if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
+            return lhs.chunkID > rhs.chunkID
+        } ?? chunks[0]
     }
 
     private func collectionSubtree(_ root: String, database: Database) throws -> Set<String> {
