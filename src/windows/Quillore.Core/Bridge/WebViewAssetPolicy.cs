@@ -225,9 +225,21 @@ public static partial class WebViewAssetPolicy
             return true;
         }
 
-        FileSystemInfo? target = (inspection.Attributes & FileAttributes.Directory) != 0
-            ? new DirectoryInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true)
-            : new FileInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true);
+        FileSystemInfo? target;
+        try
+        {
+            target = (inspection.Attributes & FileAttributes.Directory) != 0
+                ? new DirectoryInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true)
+                : new FileInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
         if (target is not null)
         {
             var resolvedTarget = NormalizePath(target.FullName);
