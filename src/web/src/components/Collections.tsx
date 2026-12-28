@@ -22,7 +22,7 @@ import {
   readDraggedItemKeys,
   showEditToast,
 } from "../edit-state"
-import { formatItemCount, t, type MessageKey } from "../i18n"
+import { clearSelectedTagsAriaLabel, formatItemCount, t, type MessageKey } from "../i18n"
 import {
   childCollections,
   collectionCount,
@@ -608,8 +608,8 @@ function SidebarTagPanel() {
           <button
             type="button"
             className="tag-clear-btn"
-            title={t("clearSelectedTagsTitle")}
-            aria-label={t("clearSelectedTagsTitle")}
+            title={clearSelectedTagsAriaLabel(activeTags.length)}
+            aria-label={clearSelectedTagsAriaLabel(activeTags.length)}
             onClick={() => clearTagFilters()}
           >
             <CloseIcon size={10} />

@@ -180,7 +180,8 @@ const zh = {
   dragPapersCount: "{0} 篇文献",
   tagFilterLabel: "标签筛选",
   tags: "标签",
-  clearSelectedTagsTitle: "清除已选标签筛选",
+  clearSelectedTagsTitle: "清除 {0} 个已选标签筛选",
+  clearSelectedTagsTitleOne: "清除 1 个已选标签筛选",
   removeTagFilterAria: "移除标签筛选：{0}",
   removeYearFilterAria: "移除年份筛选：{0}",
   clear: "清除",
@@ -1073,7 +1074,8 @@ const en: Record<MessageKey, MessageValue> = {
   dragPapersCount: "{0} papers",
   tagFilterLabel: "Tag filters",
   tags: "Tags",
-  clearSelectedTagsTitle: "Clear selected tag filters",
+  clearSelectedTagsTitle: "Clear {0} selected tag filters",
+  clearSelectedTagsTitleOne: "Clear 1 selected tag filter",
   removeTagFilterAria: "Remove tag filter: {0}",
   removeYearFilterAria: "Remove year filter: {0}",
   clear: "Clear",
@@ -1885,6 +1887,11 @@ export function intlLocale(): string {
 export function formatItemCount(count: number): string {
   if (locale.value === "zh") return t("itemCount", count)
   return count === 1 ? t("itemCountOne") : t("itemCount", count)
+}
+
+export function clearSelectedTagsAriaLabel(count: number): string {
+  if (locale.value === "zh") return t("clearSelectedTagsTitle", count)
+  return count === 1 ? t("clearSelectedTagsTitleOne") : t("clearSelectedTagsTitle", count)
 }
 
 export function selectPaperAriaLabel(title: string, selected: boolean): string {

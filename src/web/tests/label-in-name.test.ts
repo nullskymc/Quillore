@@ -35,6 +35,7 @@ const {
 const { MenuTriggerButton } = await import("../src/components/a11y/MenuTriggerButton.tsx")
 const { resolveToolbarAriaLabel } = await import("../src/components/a11y/ToolbarActionButton.tsx")
 const {
+  clearSelectedTagsAriaLabel,
   hitPageAriaLabel,
   languagePref,
   readPaperAriaLabel,
@@ -168,6 +169,15 @@ test("Library grid action aria-labels satisfy WCAG 2.2 SC 2.5.3 in English and C
         hasVisibleLabelInName(visibleRead, readLabel),
         `[${lang}] readPaperAriaLabel must contain visible text "${normalizeVisibleLabel(visibleRead)}"`,
       )
+
+      // Tag clear button renders visible count <span>{activeTags.length}</span>
+      for (const count of [1, 2, 10]) {
+        const clearTagsLabel = clearSelectedTagsAriaLabel(count)
+        assert.ok(
+          hasVisibleLabelInName(String(count), clearTagsLabel),
+          `[${lang}] clearSelectedTagsAriaLabel(${count}) must contain visible count "${count}", got: ${clearTagsLabel}`,
+        )
+      }
     }
   } finally {
     languagePref.value = prevLang
