@@ -370,6 +370,123 @@ public sealed class OnnxModelInstallerTests : IDisposable
         Assert.Equal(_modelDir, status.path);
     }
 
+    [Theory]
+    [InlineData("https://mirror.example.invalid/repo")]
+    [InlineData("https://mirror.example.invalid/qwen3.zip")]
+    [InlineData("https://mirror.example.invalid/onnx/model.onnx")]
+    public async Task InstallAsync_OversizedContentLength_RejectsBeforeReadingBodyAndCleansUp(string url)
+    {
+        bool bodyStreamOpened = false;
+        var handler = new StubHttpMessageHandler(_ =>
+        {
+            var content = new TrackingLengthHttpContent(
+                actualBytes: new byte[256],
+                advertisedLength: 256,
+                onStreamOpened: () => bodyStreamOpened = true);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+
+        var installer = CreateInstaller(handler, maxDownloadBytes: 64);
+
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.InstallAsync(url, skipVerify: true, (_, _, _) => { }, CancellationToken.None));
+
+        Assert.Contains("maximum allowed size", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(bodyStreamOpened, "Oversized Content-Length should be rejected before reading the response stream.");
+        Assert.False(installer.IsInstalled());
+        AssertNoStagingOrTempFiles();
+    }
+
+    [Theory]
+    [InlineData("https://mirror.example.invalid/repo")]
+    [InlineData("https://mirror.example.invalid/qwen3.zip")]
+    public async Task InstallAsync_OversizedChunkedStreamWithoutContentLength_ThrowsInvalidDataExceptionAndCleansUp(string url)
+    {
+        var payload = new byte[4096];
+        Array.Fill(payload, (byte)'X');
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new UnknownLengthHttpContent(payload),
+            });
+
+        var installer = CreateInstaller(handler, maxDownloadBytes: 512);
+
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.InstallAsync(url, skipVerify: true, (_, _, _) => { }, CancellationToken.None));
+
+        Assert.Contains("maximum allowed size", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(installer.IsInstalled());
+        AssertNoStagingOrTempFiles();
+    }
+
+    [Theory]
+    [InlineData("https://mirror.example.invalid/repo")]
+    [InlineData("https://mirror.example.invalid/qwen3.zip")]
+    public async Task InstallAsync_SpoofedSmallContentLength_ThrowsInvalidDataExceptionAndCleansUp(string url)
+    {
+        var payload = new byte[4096];
+        Array.Fill(payload, (byte)'S');
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new TruncatedHttpContent(payload, advertisedLength: 16),
+            });
+
+        var installer = CreateInstaller(handler, maxDownloadBytes: 512);
+
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.InstallAsync(url, skipVerify: true, (_, _, _) => { }, CancellationToken.None));
+
+        Assert.Contains("maximum allowed size", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(installer.IsInstalled());
+        AssertNoStagingOrTempFiles();
+    }
+
+    [Theory]
+    [InlineData("https://mirror.example.invalid/repo")]
+    [InlineData("https://mirror.example.invalid/onnx/model.onnx")]
+    public async Task InstallAsync_MultiFileDownloadExceedingCombinedCap_ThrowsInvalidDataExceptionAndCleansUp(string url)
+    {
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var isModel = req.RequestUri!.AbsolutePath.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase);
+            var body = isModel ? ValidModelBytes : ValidTokenizerBytes;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+        });
+
+        // Each file fits individually, but their combined size exceeds the cap.
+        long maxPerFile = Math.Max(ValidModelBytes.Length, ValidTokenizerBytes.Length);
+        long combinedCap = ValidModelBytes.Length + ValidTokenizerBytes.Length - 1;
+        Assert.True(combinedCap >= maxPerFile);
+
+        var installer = CreateInstaller(handler, maxDownloadBytes: combinedCap);
+
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.InstallAsync(url, skipVerify: true, (_, _, _) => { }, CancellationToken.None));
+
+        Assert.Contains("maximum allowed size", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(installer.IsInstalled());
+        AssertNoStagingOrTempFiles();
+    }
+
+    [Fact]
+    public async Task InstallAsync_CombinedDownloadMatchingExactByteCap_Succeeds()
+    {
+        var installer = CreateInstaller(
+            CreateBaseUrlHandler(ValidModelBytes, ValidTokenizerBytes),
+            maxDownloadBytes: ValidModelBytes.Length + ValidTokenizerBytes.Length);
+
+        var status = await installer.InstallAsync(
+            "https://mirror.example.invalid/repo",
+            skipVerify: false,
+            (_, _, _) => { },
+            CancellationToken.None);
+
+        Assert.True(status.installed);
+        AssertNoStagingOrTempFiles();
+    }
+
     [Fact]
     public async Task InstallAndUninstall_HonorQuilloreModelDir()
     {
@@ -509,10 +626,22 @@ public sealed class OnnxModelInstallerTests : IDisposable
         Assert.False(Directory.Exists(activeBackup));
     }
 
+    private void AssertNoStagingOrTempFiles()
+    {
+        var parentDir = Path.GetDirectoryName(_modelDir)!;
+        if (!Directory.Exists(parentDir))
+        {
+            return;
+        }
+        Assert.Empty(Directory.EnumerateDirectories(parentDir, ".qwen3_onnx.staging.*", SearchOption.TopDirectoryOnly));
+        Assert.Empty(Directory.EnumerateFiles(parentDir, ".qwen3_onnx.*.zip", SearchOption.TopDirectoryOnly));
+    }
+
     private static OnnxModelInstaller CreateInstaller(
         HttpMessageHandler? handler = null,
         int maxZipEntries = OnnxModelInstaller.DefaultMaxZipEntries,
-        long maxZipUncompressedBytes = OnnxModelInstaller.DefaultMaxZipUncompressedBytes)
+        long maxZipUncompressedBytes = OnnxModelInstaller.DefaultMaxZipUncompressedBytes,
+        long maxDownloadBytes = OnnxModelInstaller.DefaultMaxDownloadBytes)
     {
         var client = handler is not null ? new HttpClient(handler) : new HttpClient();
         return new OnnxModelInstaller(
@@ -520,7 +649,8 @@ public sealed class OnnxModelInstallerTests : IDisposable
             ValidModelSha256,
             ValidTokenizerSha256,
             maxZipEntries,
-            maxZipUncompressedBytes);
+            maxZipUncompressedBytes,
+            maxDownloadBytes);
     }
 
     private static StubHttpMessageHandler CreateBaseUrlHandler(byte[] modelBytes, byte[] tokenizerBytes) =>
@@ -637,6 +767,39 @@ public sealed class OnnxModelInstallerTests : IDisposable
         {
             length = 0;
             return false;
+        }
+    }
+
+    private sealed class TrackingLengthHttpContent : HttpContent
+    {
+        private readonly byte[] _actualBytes;
+        private readonly long _advertisedLength;
+        private readonly Action _onStreamOpened;
+
+        public TrackingLengthHttpContent(byte[] actualBytes, long advertisedLength, Action onStreamOpened)
+        {
+            _actualBytes = actualBytes;
+            _advertisedLength = advertisedLength;
+            _onStreamOpened = onStreamOpened;
+            Headers.ContentLength = advertisedLength;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            _onStreamOpened();
+            return stream.WriteAsync(_actualBytes, 0, _actualBytes.Length);
+        }
+
+        protected override Task<Stream> CreateContentReadStreamAsync()
+        {
+            _onStreamOpened();
+            return Task.FromResult<Stream>(new MemoryStream(_actualBytes, writable: false));
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _advertisedLength;
+            return true;
         }
     }
 }
