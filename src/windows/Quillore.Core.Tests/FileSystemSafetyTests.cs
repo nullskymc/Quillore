@@ -373,6 +373,7 @@ public sealed class FileSystemSafetyTests : IDisposable
             Assert.False(AutoExportBibStore.TryValidateOutputPath(nestedBib, out _, out var error));
             Assert.NotEmpty(error);
         }
+    }
 
     [Fact]
     public void VaultDatabase_ResolveSafePath_CachesRootsAndProbesOncePerRelativeSegment()

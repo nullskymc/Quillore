@@ -1059,6 +1059,7 @@ VALUES ('ATTESC02', $ik, 'secret.pdf', 'application/pdf', $rel, 'present', 'impo
             cmd.Parameters.AddWithValue("$k", itemKey);
             return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
         }
+    }
 
     [Fact]
     public void UpdateItem_UpdatesAllFields_PreservesOmitted_ClearsOnEmpty_AndRefreshesFts()
