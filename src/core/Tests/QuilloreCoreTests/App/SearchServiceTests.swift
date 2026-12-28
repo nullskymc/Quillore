@@ -818,16 +818,19 @@ struct SearchServiceTests {
         }
 
         // Verify constant-count SQL statements (at most 1 per table = 4 total) and zero full-body note/annotation reads.
-        let chunkQueries = executedSQL.filter { $0.contains("FROM chunks") }.count
+        // Exclude the pre-existing `SELECT COUNT(*) FROM chunks` probe in QuilloreSearchService.search.
+        let fallbackChunkQueries = executedSQL.filter {
+            $0.contains("FROM chunks") && !$0.contains("COUNT(*)")
+        }.count
         let attachmentQueries = executedSQL.filter { $0.contains("FROM attachments") }.count
         let annotationQueries = executedSQL.filter { $0.contains("FROM annotations") }.count
         let noteQueries = executedSQL.filter { $0.contains("FROM notes") }.count
 
-        #expect(chunkQueries == 1, "Expected 1 batched fallback chunks query, got \(chunkQueries)")
+        #expect(fallbackChunkQueries == 1, "Expected 1 batched fallback chunks query, got \(fallbackChunkQueries)")
         #expect(attachmentQueries == 1, "Expected 1 batched attachments query, got \(attachmentQueries)")
         #expect(annotationQueries == 1, "Expected 1 batched annotations query, got \(annotationQueries)")
         #expect(noteQueries == 1, "Expected 1 batched notes query, got \(noteQueries)")
-        #expect(chunkQueries + attachmentQueries + annotationQueries + noteQueries <= 4)
+        #expect(fallbackChunkQueries + attachmentQueries + annotationQueries + noteQueries <= 4)
 
         let rawNoteBodyReads = executedSQL.filter { $0.contains("SELECT markdown FROM notes") }.count
         let rawAnnotationBodyReads = executedSQL.filter { $0.contains("SELECT text, comment FROM annotations") }.count
