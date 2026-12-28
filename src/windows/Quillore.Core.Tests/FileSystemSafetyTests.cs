@@ -251,4 +251,123 @@ public sealed class FileSystemSafetyTests : IDisposable
             Assert.Equal("invalidFormat", ex.Category);
         }
     }
+
+    [Fact]
+    public void AutoExportBibStore_TryValidateOutputPath_AllowsCloudAncestor_AndRejectsAncestorLinksAndReadErrors()
+    {
+        var oneDriveAncestor = Path.Combine(_tempRoot, "OneDrive");
+        var existingDir = Path.Combine(oneDriveAncestor, "Exports");
+        Directory.CreateDirectory(existingDir);
+        var missingNestedBibPath = Path.Combine(existingDir, "missing-subdir", "references.bib");
+
+        using (SimulateReparseTag(oneDriveAncestor, FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagCloud), isDirectory: true))
+        {
+            Assert.True(AutoExportBibStore.TryValidateOutputPath(missingNestedBibPath, out var normalized, out var error));
+            Assert.Equal(Path.GetFullPath(missingNestedBibPath), normalized);
+            Assert.Equal(string.Empty, error);
+            Assert.Equal(Path.GetFullPath(missingNestedBibPath), AutoExportBibStore.ValidateOutputPath(missingNestedBibPath));
+        }
+
+        using (SimulateReparseTag(oneDriveAncestor, FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagSymlink), isDirectory: true))
+        {
+            Assert.False(AutoExportBibStore.TryValidateOutputPath(missingNestedBibPath, out _, out var error));
+            Assert.NotEmpty(error);
+            var ex = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(missingNestedBibPath));
+            Assert.Equal("invalidFormat", ex.Category);
+        }
+
+        using (SimulateReparseTag(oneDriveAncestor, FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagMountPoint), isDirectory: true))
+        {
+            Assert.False(AutoExportBibStore.TryValidateOutputPath(missingNestedBibPath, out _, out var error));
+            Assert.NotEmpty(error);
+            var ex = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(missingNestedBibPath));
+            Assert.Equal("invalidFormat", ex.Category);
+        }
+
+        using (SimulateReparseTag(oneDriveAncestor, FileSystemSafety.ReparseTagLookupResult.Failed, isDirectory: true))
+        {
+            Assert.False(AutoExportBibStore.TryValidateOutputPath(missingNestedBibPath, out _, out var error));
+            Assert.NotEmpty(error);
+            var ex = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(missingNestedBibPath));
+            Assert.Equal("invalidFormat", ex.Category);
+        }
+    }
+
+    [Fact]
+    public void AutoExportBibStore_TryValidateOutputPath_RejectsRealSymlinkAncestorForMissingLeafAndNestedDirs()
+    {
+        var realTargetDir = Path.Combine(_tempRoot, "real-target");
+        Directory.CreateDirectory(realTargetDir);
+        var symlinkAncestor = Path.Combine(_tempRoot, "symlink-parent");
+        Directory.CreateSymbolicLink(symlinkAncestor, realTargetDir);
+
+        var missingLeafUnderSymlink = Path.Combine(symlinkAncestor, "references.bib");
+        var missingNestedUnderSymlink = Path.Combine(symlinkAncestor, "nested", "dir", "references.bib");
+
+        Assert.False(AutoExportBibStore.TryValidateOutputPath(missingLeafUnderSymlink, out _, out var leafError));
+        Assert.NotEmpty(leafError);
+        var leafEx = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(missingLeafUnderSymlink));
+        Assert.Equal("invalidFormat", leafEx.Category);
+
+        Assert.False(AutoExportBibStore.TryValidateOutputPath(missingNestedUnderSymlink, out _, out var nestedError));
+        Assert.NotEmpty(nestedError);
+        var nestedEx = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(missingNestedUnderSymlink));
+        Assert.Equal("invalidFormat", nestedEx.Category);
+
+        // Verify VaultSyncService.TryExportAutoExportBibRule refuses to create directories or export through the symlink.
+        var vaultDir = Path.Combine(_tempRoot, "vault-for-symlink-test");
+        Directory.CreateDirectory(vaultDir);
+        using var db = new VaultDatabase(vaultDir);
+        VaultSyncService.TryExportAutoExportBibRule(db, new AutoExportBibRule("all", missingNestedUnderSymlink, true));
+
+        Assert.False(Directory.Exists(Path.Combine(realTargetDir, "nested")));
+        Assert.False(File.Exists(Path.Combine(realTargetDir, "nested", "dir", "references.bib")));
+    }
+
+    [Fact]
+    public void AutoExportBibStore_TryValidateOutputPath_HandlesUnauthorizedAccessAndIntermediateIOException()
+    {
+        var restrictedAncestor = Path.Combine(_tempRoot, "restricted-parent");
+        var userDir = Path.Combine(restrictedAncestor, "user-exports");
+        Directory.CreateDirectory(userDir);
+        var bibPath = Path.Combine(userDir, "references.bib");
+        File.WriteAllText(bibPath, "@article{test2026, title={Test}}");
+
+        // Unreadable leaf must fail closed.
+        using (FileSystemSafety.UseTestProbe(
+            getAttributes: p => PathEquals(p, bibPath) ? throw new UnauthorizedAccessException("denied") : null))
+        {
+            Assert.False(AutoExportBibStore.TryValidateOutputPath(bibPath, out _, out var error));
+            Assert.NotEmpty(error);
+        }
+
+        // Unreadable higher ancestor must stop walking up without rejecting a valid user path.
+        using (FileSystemSafety.UseTestProbe(
+            getAttributes: p => PathEquals(p, restrictedAncestor) ? throw new UnauthorizedAccessException("denied") : null))
+        {
+            Assert.True(AutoExportBibStore.TryValidateOutputPath(bibPath, out var normalized, out var error));
+            Assert.Equal(Path.GetFullPath(bibPath), normalized);
+            Assert.Equal(string.Empty, error);
+        }
+
+        // IOException on a missing/unstat'able intermediate segment must continue walking to catch an ancestor link.
+        var missingIntermediate = Path.Combine(userDir, "missing-segment");
+        var nestedBib = Path.Combine(missingIntermediate, "references.bib");
+        using (FileSystemSafety.UseTestProbe(
+            getAttributes: p =>
+            {
+                if (PathEquals(p, missingIntermediate))
+                    throw new IOException("simulated transient IO error");
+                if (PathEquals(p, restrictedAncestor))
+                    return FileAttributes.Directory | FileAttributes.ReparsePoint;
+                return null;
+            },
+            readReparseTag: p => PathEquals(p, restrictedAncestor)
+                ? FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagMountPoint)
+                : null))
+        {
+            Assert.False(AutoExportBibStore.TryValidateOutputPath(nestedBib, out _, out var error));
+            Assert.NotEmpty(error);
+        }
+    }
 }

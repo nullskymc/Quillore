@@ -242,19 +242,50 @@ public sealed class AutoExportBibStore
 
     private static bool IsReparsePointOrSymlink(string fullPath)
     {
-        try
+        string? current = fullPath;
+        while (!string.IsNullOrEmpty(current))
         {
-            return FileSystemSafety.IsLinkReparsePoint(fullPath);
+            var isLeaf = string.Equals(current, fullPath, StringComparison.Ordinal);
+            var isSystemAliasAncestor = !isLeaf
+                && !OperatingSystem.IsWindows()
+                && (string.Equals(current, "/var", StringComparison.Ordinal)
+                    || string.Equals(current, "/tmp", StringComparison.Ordinal));
+
+            if (!isSystemAliasAncestor)
+            {
+                try
+                {
+                    if (FileSystemSafety.IsLinkReparsePoint(current))
+                    {
+                        return true;
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (isLeaf)
+                    {
+                        return true;
+                    }
+
+                    // Unreadable ancestor directory; stop walking up.
+                    break;
+                }
+                catch (IOException)
+                {
+                    // Non-existent intermediate directory or leaf; continue checking existing ancestors.
+                }
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            current = parent;
         }
-        catch (UnauthorizedAccessException)
-        {
-            return true;
-        }
-        catch (IOException)
-        {
-            // Target does not exist or cannot be stat'd as a regular file.
-            return false;
-        }
+
+        return false;
     }
 
     private static string? FindVaultPropertyKey(JsonObject map, string normalizedVaultKey)
