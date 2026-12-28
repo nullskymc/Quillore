@@ -486,6 +486,88 @@ final class StorageDatabaseTests: XCTestCase {
         )
     }
 
+    func testDatabasePoolAllowsConcurrentReadsWithActiveWrite() throws {
+        let databaseURL = try makeDatabaseURL()
+        let store = try DatabaseStore(path: databaseURL)
+        try store.applySchema()
+
+        try store.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO items (zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at)
+                VALUES ('SEED0001', 'journalArticle', 'Seed Paper', 'library/SEED0001', '{}', 1, 1)
+                """
+            )
+        }
+
+        let writeEntered = DispatchSemaphore(value: 0)
+        let allowWriteCommit = DispatchSemaphore(value: 0)
+        let writeFinished = DispatchSemaphore(value: 0)
+        let workerQueue = DispatchQueue(label: "quillore.test.dbpool.concurrency", attributes: .concurrent)
+
+        let writeErrorBox = LockedBox<Error?>(nil)
+        workerQueue.async {
+            do {
+                try store.write { db in
+                    try db.execute(
+                        sql: """
+                        INSERT INTO items (zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at)
+                        VALUES ('CONC0002', 'journalArticle', 'Concurrent Paper', 'library/CONC0002', '{}', 2, 2)
+                        """
+                    )
+                    writeEntered.signal()
+                    _ = allowWriteCommit.wait(timeout: .now() + 5)
+                }
+            } catch {
+                writeErrorBox.set(error)
+                writeEntered.signal()
+            }
+            writeFinished.signal()
+        }
+
+        XCTAssertEqual(
+            writeEntered.wait(timeout: .now() + 5),
+            .success,
+            "Expected active write transaction to start"
+        )
+
+        let readerCount = 4
+        let readGroup = DispatchGroup()
+        let readCounts = LockedBox<[Int]>([])
+        let readErrors = LockedBox<[Error]>([])
+
+        for _ in 0..<readerCount {
+            readGroup.enter()
+            workerQueue.async {
+                defer { readGroup.leave() }
+                do {
+                    let count = try store.read { db in
+                        try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items") ?? -1
+                    }
+                    readCounts.mutate { $0.append(count) }
+                } catch {
+                    readErrors.mutate { $0.append(error) }
+                }
+            }
+        }
+
+        // All readers must finish while the write transaction is still open (WAL concurrency).
+        let readersResult = readGroup.wait(timeout: .now() + 5)
+        allowWriteCommit.signal()
+        let writerResult = writeFinished.wait(timeout: .now() + 5)
+
+        XCTAssertEqual(readersResult, .success, "Concurrent reads must complete without blocking on an active write")
+        XCTAssertEqual(writerResult, .success, "Active write transaction must finish cleanly")
+        XCTAssertNil(writeErrorBox.get(), "Unexpected write error: \(String(describing: writeErrorBox.get()))")
+        XCTAssertTrue(readErrors.get().isEmpty, "Unexpected read errors (e.g. SQLITE_BUSY): \(readErrors.get())")
+        XCTAssertEqual(readCounts.get(), Array(repeating: 1, count: readerCount))
+
+        let finalCount = try store.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM items") ?? -1
+        }
+        XCTAssertEqual(finalCount, 2)
+    }
+
     private func makeVaultRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuilloreStoreCache-\(UUID().uuidString)", isDirectory: true)
@@ -531,5 +613,28 @@ private final class SQLRecorder: @unchecked Sendable {
 
     func snapshot() -> [String] {
         lock.withLock { statements }
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+
+    func mutate(_ transform: (inout Value) -> Void) {
+        lock.withLock {
+            transform(&value)
+        }
     }
 }

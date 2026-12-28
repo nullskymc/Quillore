@@ -14,7 +14,7 @@ public final class DatabaseStore: Sendable {
     public static let schemaVersion: Int = 5
 
     public let path: URL
-    private let databaseQueue: DatabaseQueue
+    private let databasePool: DatabasePool
     private let writeCounter = WriteGenerationCounter()
 
     /// Monotonically increasing counter incremented after every committed `write(_:)` transaction.
@@ -37,7 +37,9 @@ public final class DatabaseStore: Sendable {
         configuration.foreignKeysEnabled = true
         configuration.busyMode = .timeout(5)
         configuration.prepareDatabase { database in
-            try database.execute(sql: "PRAGMA journal_mode = WAL")
+            if !database.configuration.readonly {
+                try database.execute(sql: "PRAGMA journal_mode = WAL")
+            }
             try database.execute(sql: "PRAGMA foreign_keys = ON")
             try database.execute(sql: "PRAGMA busy_timeout = 5000")
             if let effectiveSQLObserver {
@@ -46,7 +48,7 @@ public final class DatabaseStore: Sendable {
                 }
             }
         }
-        databaseQueue = try DatabaseQueue(path: path.storagePath, configuration: configuration)
+        databasePool = try DatabasePool(path: path.storagePath, configuration: configuration)
     }
 
     /// Creates the documented schema if it is missing. Existing tables are left in place.
@@ -138,7 +140,7 @@ public final class DatabaseStore: Sendable {
     /// Runs `body` inside a read transaction on `library.sqlite`.
     public func read<T>(_ body: (Database) throws -> T) throws -> T {
         notifyReadObserver()
-        return try databaseQueue.read(body)
+        return try databasePool.read(body)
     }
 
     /// Reads the current chunk generation counter from `cache_versions`.
@@ -159,7 +161,7 @@ public final class DatabaseStore: Sendable {
     /// Runs `body` inside a single write transaction on `library.sqlite`, retrying on `SQLITE_BUSY` / `SQLITE_LOCKED`.
     public func write<T>(_ body: (Database) throws -> T) throws -> T {
         let result = try Self.withBusyRetry {
-            try databaseQueue.write(body)
+            try databasePool.write(body)
         }
         writeCounter.increment()
         return result

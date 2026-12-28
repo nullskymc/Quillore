@@ -837,6 +837,341 @@ struct HybridSearchV2Tests {
         #expect(semantic.results.map(\.itemKey) == ["STRONG"])
     }
 
+    // MARK: - Search Concurrency & Offloaded Compute
+
+    @Test func concurrentWriteCompletesBeforeSlowEmbedderReturns() throws {
+        for usePreloadedMatrix in [true, false] {
+            let fixture = try makeVault(withFTSChunks: true)
+            defer { fixture.cleanup() }
+
+            let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+            try fixture.store.database.write { db in
+                try insertItem(db, key: "P1", title: "Entropy Adaptation", abstract: "test-time entropy adaptation")
+                try insertAttachment(db, key: "A1", item: "P1")
+                try insertChunk(
+                    db,
+                    id: "c1",
+                    item: "P1",
+                    attachment: "A1",
+                    page: 1,
+                    index: 0,
+                    text: "entropy minimization improves robustness",
+                    vector: queryVec,
+                    insertFTS: true
+                )
+                try insertFTSItem(db, itemKey: "P1", title: "Entropy Adaptation", abstract: "test-time entropy adaptation")
+            }
+
+            let preloadedMatrix: VectorMatrix?
+            if usePreloadedMatrix {
+                preloadedMatrix = try fixture.store.database.read { db in
+                    try VectorMatrix.load(from: db, dimension: 4)
+                }
+            } else {
+                preloadedMatrix = nil
+            }
+
+            let embedEntered = DispatchSemaphore(value: 0)
+            let allowEmbedReturn = DispatchSemaphore(value: 0)
+            let searchFinished = DispatchSemaphore(value: 0)
+            let embedder = BlockingEmbedder(
+                vector: queryVec,
+                onEnter: { embedEntered.signal() },
+                waitToReturn: { _ = allowEmbedReturn.wait(timeout: .now() + 5) }
+            )
+
+            let store = fixture.store
+            let searchResultBox = SearchLockedBox<Result<SearchResponse, Error>?>(nil)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result {
+                    try VaultSearch(store: store).search(
+                        query: "entropy minimization",
+                        embedder: embedder,
+                        mode: .hybrid,
+                        top: 5,
+                        collection: nil,
+                        tag: nil,
+                        year: nil,
+                        matrix: preloadedMatrix
+                    )
+                }
+                searchResultBox.set(result)
+                searchFinished.signal()
+            }
+
+            #expect(embedEntered.wait(timeout: .now() + 5) == .success)
+
+            // Perform a write while VaultSearch.search is blocked inside embedder.embed.
+            // Because embedder.embed runs outside SQLite reads on a DatabasePool-backed store,
+            // this write must complete immediately before we release the embedder.
+            let generationBefore = store.database.writeGeneration
+            try store.database.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, year, folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES ('CONC_WRITE', 'journalArticle', 'Saved While Searching', 2026, 'library/CONC_WRITE', '{}', 2, 2)
+                    """
+                )
+            }
+            let writeCompletedBeforeEmbedderReturned = store.database.writeGeneration == generationBefore + 1
+            #expect(writeCompletedBeforeEmbedderReturned)
+            #expect(!embedder.hasReturned)
+
+            allowEmbedReturn.signal()
+            #expect(searchFinished.wait(timeout: .now() + 5) == .success)
+
+            let response = try #require(searchResultBox.get()).get()
+            #expect(response.results.map(\.itemKey) == ["P1"])
+        }
+    }
+
+    @Test func concurrentDeletionBetweenFilterReadAndHydrationIsHandledGracefully() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
+            try insertItem(db, key: "KEEP", title: "Surviving Paper", abstract: "fallback metadata summary")
+            try insertItem(db, key: "DROP", title: "Deleted Paper", abstract: "about to be deleted")
+            try insertAttachment(db, key: "AKEEP", item: "KEEP")
+            try insertAttachment(db, key: "ADROP", item: "DROP")
+            try insertChunk(
+                db,
+                id: "keep-c1",
+                item: "KEEP",
+                attachment: "AKEEP",
+                page: 2,
+                index: 0,
+                text: "entropy adaptation surviving chunk",
+                vector: queryVec,
+                insertFTS: true
+            )
+            try insertChunk(
+                db,
+                id: "drop-c1",
+                item: "DROP",
+                attachment: "ADROP",
+                page: 1,
+                index: 0,
+                text: "entropy adaptation deleted chunk",
+                vector: queryVec,
+                insertFTS: true
+            )
+            try insertFTSItem(db, itemKey: "KEEP", title: "Surviving Paper", abstract: "fallback metadata summary")
+            try insertFTSItem(db, itemKey: "DROP", title: "Deleted Paper", abstract: "about to be deleted")
+        }
+
+        let matrix = try fixture.store.database.read { db in
+            try VectorMatrix.load(from: db, dimension: 4)
+        }
+
+        let embedEntered = DispatchSemaphore(value: 0)
+        let allowEmbedReturn = DispatchSemaphore(value: 0)
+        let searchFinished = DispatchSemaphore(value: 0)
+        let embedder = BlockingEmbedder(
+            vector: queryVec,
+            onEnter: { embedEntered.signal() },
+            waitToReturn: { _ = allowEmbedReturn.wait(timeout: .now() + 5) }
+        )
+
+        let store = fixture.store
+        let searchResultBox = SearchLockedBox<Result<SearchResponse, Error>?>(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result {
+                try VaultSearch(store: store).search(
+                    query: "entropy adaptation",
+                    embedder: embedder,
+                    mode: .hybrid,
+                    top: 10,
+                    collection: nil,
+                    tag: nil,
+                    year: nil,
+                    matrix: matrix
+                )
+            }
+            searchResultBox.set(result)
+            searchFinished.signal()
+        }
+
+        #expect(embedEntered.wait(timeout: .now() + 5) == .success)
+
+        // Delete DROP completely and delete KEEP's chunks while search is between filter read and hydration.
+        try store.database.write { db in
+            try db.execute(sql: "DELETE FROM items WHERE zotero_key = 'DROP'")
+            try db.execute(sql: "DELETE FROM chunks WHERE item_key = 'KEEP'")
+        }
+
+        allowEmbedReturn.signal()
+        #expect(searchFinished.wait(timeout: .now() + 5) == .success)
+
+        let response = try #require(searchResultBox.get()).get()
+        #expect(response.results.map(\.itemKey) == ["KEEP"])
+        let keepHit = try #require(response.results.first)
+        #expect(keepHit.passages.isEmpty)
+        #expect(keepHit.text == "fallback metadata summary")
+    }
+
+    @Test func beforeAndAfterConcurrentSearchWriteWaitBenchmark() throws {
+        let fixture = try makeVault(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let paperCount = 40
+        let chunksPerPaper = 50 // 2,000 chunks total at 1024-dim
+        let dim = EmbeddingContract.vectorDimension
+        var queryVec = [Float](repeating: 0, count: dim)
+        queryVec[0] = 1.0
+
+        try fixture.store.database.write { db in
+            for p in 0..<paperCount {
+                let itemKey = String(format: "BENCH%03d", p)
+                let attKey = String(format: "BATT%03d", p)
+                let title = p == 0
+                    ? "Test-Time Entropy Minimization Benchmark Paper"
+                    : "Benchmark Paper \(p)"
+                try insertItem(db, key: itemKey, title: title, abstract: "abstract for paper \(p)")
+                try insertAttachment(db, key: attKey, item: itemKey)
+                try insertFTSItem(db, itemKey: itemKey, title: title, abstract: "abstract for paper \(p)")
+
+                for c in 0..<chunksPerPaper {
+                    var vec = [Float](repeating: 0, count: dim)
+                    let primary = max(0.05, 1.0 - Float(p) * 0.02 - Float(c) * 0.001)
+                    vec[0] = primary
+                    vec[(p + c + 1) % dim] = 0.25
+                    let normalized = VectorMath.l2Normalize(vec)
+                    let text = p == 0 && c == 0
+                        ? "entropy minimization improves test-time adaptation accuracy"
+                        : "benchmark passage \(c) for paper \(p) with generic experimental details"
+                    try insertChunk(
+                        db,
+                        id: String(format: "b-%03d-%02d", p, c),
+                        item: itemKey,
+                        attachment: attKey,
+                        page: c / 5 + 1,
+                        index: c % 5,
+                        text: text,
+                        vector: normalized,
+                        insertFTS: true
+                    )
+                }
+            }
+        }
+
+        let matrix = try fixture.store.database.read { db in
+            try VectorMatrix.load(from: db, dimension: dim)
+        }
+        #expect(matrix.rowCount == paperCount * chunksPerPaper)
+
+        let simulatedEmbedDelay: TimeInterval = 0.08 // 80ms CoreML inference latency
+        let clock = ContinuousClock()
+
+        // --- Before (baseline): single DatabaseQueue holding read across embedder.embed + VectorMatrix.topPapers ---
+        var legacyConfig = Configuration()
+        legacyConfig.foreignKeysEnabled = true
+        legacyConfig.busyMode = .timeout(5)
+        let legacyQueue = try DatabaseQueue(path: fixture.store.database.path.storagePath, configuration: legacyConfig)
+
+        let beforeEmbedEntered = DispatchSemaphore(value: 0)
+        let beforeSearchDone = DispatchSemaphore(value: 0)
+        let beforeEmbedder = DelayedEmbedder(
+            vector: queryVec,
+            delaySeconds: simulatedEmbedDelay,
+            onEnter: { beforeEmbedEntered.signal() }
+        )
+
+        let beforeSearchError = SearchLockedBox<Error?>(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try legacyQueue.read { _ in
+                    let qVec = try beforeEmbedder.embed(text: "entropy minimization", purpose: .query)
+                    return try matrix.topPapers(query: qVec, paperLimit: 200, maxPassagesPerPaper: 12)
+                }
+            } catch {
+                beforeSearchError.set(error)
+            }
+            beforeSearchDone.signal()
+        }
+
+        #expect(beforeEmbedEntered.wait(timeout: .now() + 5) == .success)
+        let beforeWriteStart = clock.now
+        try legacyQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO sync_state (key, value, updated_at) VALUES ('bench_before', '1', 1)"
+            )
+        }
+        let beforeWriteWait = clock.now - beforeWriteStart
+        #expect(beforeSearchDone.wait(timeout: .now() + 5) == .success)
+        #expect(beforeSearchError.get() == nil)
+        try legacyQueue.close()
+
+        // --- After (refactored): DatabasePool + compute offloaded outside SQLite read closures ---
+        let afterEmbedEntered = DispatchSemaphore(value: 0)
+        let afterSearchDone = DispatchSemaphore(value: 0)
+        let afterEmbedder = DelayedEmbedder(
+            vector: queryVec,
+            delaySeconds: simulatedEmbedDelay,
+            onEnter: { afterEmbedEntered.signal() }
+        )
+
+        let store = fixture.store
+        let afterResponseBox = SearchLockedBox<Result<SearchResponse, Error>?>(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result {
+                try VaultSearch(store: store).search(
+                    query: "entropy minimization",
+                    embedder: afterEmbedder,
+                    mode: .hybrid,
+                    top: 8,
+                    collection: nil,
+                    tag: nil,
+                    year: nil,
+                    matrix: matrix
+                )
+            }
+            afterResponseBox.set(result)
+            afterSearchDone.signal()
+        }
+
+        #expect(afterEmbedEntered.wait(timeout: .now() + 5) == .success)
+        let afterWriteStart = clock.now
+        try store.database.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO sync_state (key, value, updated_at) VALUES ('bench_after', '1', 2)"
+            )
+        }
+        let afterWriteWait = clock.now - afterWriteStart
+        #expect(afterSearchDone.wait(timeout: .now() + 5) == .success)
+
+        let afterResponse = try #require(afterResponseBox.get()).get()
+        let referenceResponse = try VaultSearch(store: store).search(
+            query: "entropy minimization",
+            embedder: MockEmbedder(vector: queryVec),
+            mode: .hybrid,
+            top: 8,
+            collection: nil,
+            tag: nil,
+            year: nil,
+            matrix: matrix
+        )
+        #expect(afterResponse.results == referenceResponse.results)
+        #expect(afterResponse.results.first?.itemKey == "BENCH000")
+
+        let beforeMs = durationMilliseconds(beforeWriteWait)
+        let afterMs = durationMilliseconds(afterWriteWait)
+        let speedup = afterMs > 0 ? beforeMs / afterMs : beforeMs
+        print(
+            String(
+                format: "[SearchConcurrencyBenchmark] chunks=%d before_write_wait_ms=%.2f after_write_wait_ms=%.2f speedup=%.1fx",
+                matrix.rowCount,
+                beforeMs,
+                afterMs,
+                speedup
+            )
+        )
+        #expect(beforeMs >= 50.0, "Expected baseline DatabaseQueue write to stall behind embedder+scan, got \(beforeMs)ms")
+        #expect(afterMs < beforeMs * 0.5, "Expected DatabasePool + offloaded compute write wait (\(afterMs)ms) to be much lower than baseline (\(beforeMs)ms)")
+    }
+
     // MARK: - Test Helpers
 
     private struct VaultFixture {
@@ -929,6 +1264,11 @@ struct HybridSearchV2Tests {
     private func round4(_ value: Double) -> Double {
         (value * 10_000).rounded() / 10_000
     }
+
+    private func durationMilliseconds(_ duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) * 1_000.0 + Double(components.attoseconds) / 1e15
+    }
 }
 
 private struct MockEmbedder: TextEmbedder {
@@ -942,5 +1282,63 @@ private struct MockEmbedder: TextEmbedder {
 private struct FailingEmbedder: TextEmbedder {
     func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
         throw EmbedderError.predictionFailed("should not be called")
+    }
+}
+
+private final class BlockingEmbedder: TextEmbedder, @unchecked Sendable {
+    private let vector: [Float]
+    private let onEnter: @Sendable () -> Void
+    private let waitToReturn: @Sendable () -> Void
+    private let lock = NSLock()
+    private var returned = false
+
+    var hasReturned: Bool {
+        lock.withLock { returned }
+    }
+
+    init(
+        vector: [Float],
+        onEnter: @escaping @Sendable () -> Void,
+        waitToReturn: @escaping @Sendable () -> Void
+    ) {
+        self.vector = vector
+        self.onEnter = onEnter
+        self.waitToReturn = waitToReturn
+    }
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        onEnter()
+        waitToReturn()
+        lock.withLock { returned = true }
+        return vector
+    }
+}
+
+private struct DelayedEmbedder: TextEmbedder {
+    let vector: [Float]
+    let delaySeconds: TimeInterval
+    let onEnter: @Sendable () -> Void
+
+    func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
+        onEnter()
+        Thread.sleep(forTimeInterval: delaySeconds)
+        return vector
+    }
+}
+
+private final class SearchLockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
     }
 }
