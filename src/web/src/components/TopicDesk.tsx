@@ -58,6 +58,7 @@ import { BatchActionBar } from "./BatchActionBar"
 import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
+import { MAIN_CONTENT_ID } from "./a11y/SkipLink"
 import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
 import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import { DeskInspector } from "./DeskInspector"
@@ -599,7 +600,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
       : t("deskFilterInScopePlaceholder", collectionName(collectionKey))
 
   return (
-    <main className="pane desk" aria-label={collectionName(collectionKey)}>
+    <main id={MAIN_CONTENT_ID} tabIndex={-1} className="pane desk" aria-label={collectionName(collectionKey)}>
       <div ref={workspaceRef} className="desk-workspace">
         <div className="desk-main-col">
           <header className={sidebarCollapsed ? "desk-header traffic-pad" : "desk-header"}>

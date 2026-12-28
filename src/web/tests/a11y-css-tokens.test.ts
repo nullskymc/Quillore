@@ -1072,3 +1072,25 @@ test("forced-colors shared tokens, semantic ARIA/Radix state rules, Settings sty
     }
   }
 })
+
+test("skip-link styles use design tokens (--focus-ring, --z-toast, --titlebar-inset-start) and forced-colors border", () => {
+  const skipLinkDefault = extractBlock(stylesCss, ".sr-only,\n.skip-link {")
+  assert.match(skipLinkDefault, /position:\s*absolute/)
+  assert.match(skipLinkDefault, /clip-path:\s*inset\(50%\)/)
+
+  const skipLinkFocused = extractBlock(stylesCss, ".skip-link:focus,\n.skip-link:focus-visible {")
+  assert.match(skipLinkFocused, /position:\s*fixed/)
+  assert.match(skipLinkFocused, /top:\s*var\(--space-2\)/)
+  assert.match(skipLinkFocused, /left:\s*max\(var\(--space-3\),\s*var\(--titlebar-inset-start\)\)/)
+  assert.match(skipLinkFocused, /z-index:\s*var\(--z-toast\)/)
+  assert.match(skipLinkFocused, /background:\s*var\(--raised-strong\)/)
+  assert.match(skipLinkFocused, /color:\s*var\(--text\)/)
+  assert.match(skipLinkFocused, /border:\s*1px solid var\(--control-border\)/)
+  assert.match(skipLinkFocused, /outline:\s*2px solid var\(--focus-ring\)/)
+
+  const mainPointerFocus = extractBlock(stylesCss, 'main[tabindex="-1"]:focus:not(:focus-visible) {')
+  assert.match(mainPointerFocus, /outline:\s*none/)
+
+  const stylesForced = extractBlock(stylesCss, "@media (forced-colors: active)")
+  assert.match(stylesForced, /\.skip-link:focus-visible\s*\{\s*border:\s*1px solid CanvasText/)
+})

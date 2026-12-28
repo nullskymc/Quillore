@@ -121,6 +121,7 @@ const zh = {
   hideSidebar: "收起侧栏",
   hideSidebarShortcut: () => `收起侧栏 (${formatShortcut(["mod", "\\"])})`,
   focusModeShortcut: () => `专注阅读 (${formatShortcut(["mod", "\\"])})`,
+  skipToMainContent: "跳至主要内容",
 
   // Virtual collections & library labels
   allPapers: "全部文献",
@@ -1015,6 +1016,7 @@ const en: Record<MessageKey, MessageValue> = {
   hideSidebar: "Hide sidebar",
   hideSidebarShortcut: () => `Hide sidebar (${formatShortcut(["mod", "\\"])})`,
   focusModeShortcut: () => `Focus mode (${formatShortcut(["mod", "\\"])})`,
+  skipToMainContent: "Skip to main content",
 
   // Virtual collections & library labels
   allPapers: "All Papers",

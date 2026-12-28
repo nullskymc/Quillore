@@ -6,7 +6,8 @@
   scrollbar-color: transparent transparent;
 }
 
-.sr-only {
+.sr-only,
+.skip-link {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -104,6 +105,33 @@ a { color: inherit; text-decoration: none; }
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--reader);
   border-radius: var(--radius-2);
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  position: fixed;
+  top: var(--space-2);
+  left: max(var(--space-3), var(--titlebar-inset-start));
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: var(--space-1-5) var(--space-3);
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  z-index: var(--z-toast);
+  background: var(--raised-strong);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-2);
+  box-shadow: var(--shadow-popover);
+  font-weight: 500;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+main[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .target-24 {
@@ -4768,7 +4796,8 @@ html[data-titlebar-overlay="true"] {
   .tag-popover,
   .ctx-menu,
   .ingest-drawer,
-  .wiki-hover-card {
+  .wiki-hover-card,
+  .skip-link:focus-visible {
     border: 1px solid CanvasText;
   }
 

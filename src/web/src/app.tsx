@@ -23,6 +23,7 @@ import { LazyOverlay } from "./components/LazyOverlay"
 import { LibraryBootSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
+import { SkipLink } from "./components/a11y/SkipLink"
 import { StatusRegion } from "./components/a11y/StatusRegion"
 import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
@@ -631,6 +632,7 @@ export function App() {
     shell = (
       <>
         <div ref={appRef} className="app standalone" data-vault-revision={vaultRevision.value}>
+          <SkipLink />
           {readerLoadError ? (
             <PaneErrorFallback
               paneName="Reader"
@@ -681,6 +683,7 @@ export function App() {
     shell = (
       <>
         <div ref={appRef} className={appClass} style={appStyle} data-vault-revision={vaultRevision.value}>
+          <SkipLink />
           {isNarrowViewport ? (
             <SlideOverDrawer
               open={sidebarDrawerOpen.value}
