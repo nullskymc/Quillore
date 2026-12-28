@@ -197,7 +197,28 @@ export function useNoteSession({
   }
   const noteLoadSeqRef = useRef(0)
   const saveTimerRef = useRef<number>(0)
+  const savedResetTimerRef = useRef<number>(0)
   const mountedRef = useRef(true)
+
+  function clearSavedResetTimer(): void {
+    window.clearTimeout(savedResetTimerRef.current)
+    savedResetTimerRef.current = 0
+  }
+
+  function setAutoSaveStateImmediate(next: AutoSaveState): void {
+    clearSavedResetTimer()
+    setAutoSaveState(next)
+  }
+
+  function markAutoSaved(): void {
+    clearSavedResetTimer()
+    setAutoSaveState("saved")
+    savedResetTimerRef.current = window.setTimeout(() => {
+      savedResetTimerRef.current = 0
+      if (!mountedRef.current) return
+      setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev))
+    }, 1800)
+  }
   const prevItemKeyRef = useRef(item.key)
   const lastCommittedRef = useRef<string>(activeNote?.markdown ?? "")
   const activeTargetRef = useRef<NoteSessionTarget>({
@@ -232,7 +253,7 @@ export function useNoteSession({
     const currentlyActive = isTargetActive(targetItemKey, logicalId)
     if (currentlyActive && markdown === lastCommittedRef.current) return
     if (currentlyActive) {
-      setAutoSaveState("saving")
+      setAutoSaveStateImmediate("saving")
     }
     void queue
       .enqueue({
@@ -246,7 +267,7 @@ export function useNoteSession({
         if (outcome.ok) {
           if (outcome.skipped) {
             if (!queue.hasPending(targetItemKey, logicalId)) {
-              setAutoSaveState("idle")
+              setAutoSaveStateImmediate("idle")
             }
             return
           }
@@ -261,14 +282,10 @@ export function useNoteSession({
           }
           lastCommittedRef.current = outcome.markdown
           if (!queue.hasPending(targetItemKey, logicalId) && draftRef.current === outcome.markdown) {
-            setAutoSaveState("saved")
-            window.setTimeout(() => {
-              if (!mountedRef.current) return
-              setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev))
-            }, 1800)
+            markAutoSaved()
           }
         } else {
-          setAutoSaveState("idle")
+          setAutoSaveStateImmediate("idle")
         }
       })
   }
@@ -310,7 +327,7 @@ export function useNoteSession({
       setNoteDraft("")
       setLoadStateSync(bridgeAvailable() ? "loading" : "ready")
     }
-    setAutoSaveState("idle")
+    setAutoSaveStateImmediate("idle")
     onResetTransientUi?.()
   }
 
@@ -330,7 +347,7 @@ export function useNoteSession({
     draftRef.current = ""
     setNoteDraft("")
     setLoadStateSync("ready")
-    setAutoSaveState("idle")
+    setAutoSaveStateImmediate("idle")
     onResetTransientUi?.()
   }
 
@@ -360,7 +377,7 @@ export function useNoteSession({
     window.clearTimeout(saveTimerRef.current)
     draftRef.current = nextMarkdown
     setNoteDraft(nextMarkdown)
-    setAutoSaveState("saving")
+    setAutoSaveStateImmediate("saving")
 
     const outcome = await queue.enqueue({
       itemKey: snapTarget.itemKey,
@@ -376,7 +393,7 @@ export function useNoteSession({
         setNoteDraft(baseForAppend)
       }
       if (!queue.hasPending(snapTarget.itemKey, snapTarget.logicalId)) {
-        setAutoSaveState("idle")
+        setAutoSaveStateImmediate("idle")
       }
     }
 
@@ -415,11 +432,7 @@ export function useNoteSession({
       })
       lastCommittedRef.current = outcome.markdown
       if (!queue.hasPending(snapTarget.itemKey, snapTarget.logicalId) && draftRef.current === outcome.markdown) {
-        setAutoSaveState("saved")
-        window.setTimeout(() => {
-          if (!mountedRef.current) return
-          setAutoSaveState((prev) => (prev === "saved" ? "idle" : prev))
-        }, 1800)
+        markAutoSaved()
       }
     }
     return savedNote
@@ -468,7 +481,7 @@ export function useNoteSession({
       setNoteDraft("")
       setLoadStateSync(next && bridgeAvailable() ? "loading" : "ready")
     }
-    setAutoSaveState("idle")
+    setAutoSaveStateImmediate("idle")
     onResetTransientUi?.()
   }
 
@@ -493,7 +506,7 @@ export function useNoteSession({
     draftRef.current = initialBody
     setNoteDraft(initialBody)
     setLoadStateSync(bridgeAvailable() && nextNote && nextNote.markdown === undefined ? "loading" : "ready")
-    setAutoSaveState("idle")
+    setAutoSaveStateImmediate("idle")
     onResetTransientUi?.()
   }, [item.key])
 
@@ -536,7 +549,7 @@ export function useNoteSession({
       draftRef.current = ""
       setNoteDraft("")
       setLoadStateSync("loading")
-      setAutoSaveState("idle")
+      setAutoSaveStateImmediate("idle")
       onResetTransientUi?.()
       void loadNoteBody(item.key, resolvedKey)
         .then((loaded) => {
@@ -579,7 +592,7 @@ export function useNoteSession({
       lastCommittedRef.current = incoming
       draftRef.current = incoming
       setNoteDraft(incoming)
-      setAutoSaveState("idle")
+      setAutoSaveStateImmediate("idle")
       onResetTransientUi?.()
       return
     }
@@ -597,6 +610,7 @@ export function useNoteSession({
       mountedRef.current = false
       flushCurrentTarget()
       window.clearTimeout(saveTimerRef.current)
+      clearSavedResetTimer()
     }
   }, [])
 

@@ -6,6 +6,7 @@ import { refreshLibrary } from "../load-library"
 import { conflictsModalOpen } from "../state"
 import { AlertIcon, CloseIcon } from "./Icons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
+import { StatusRegion } from "./a11y/StatusRegion"
 import "./menus-modals.css"
 
 type SyncConflictEntry = {
@@ -97,6 +98,12 @@ export function ConflictsModal() {
     conflictsModalOpen.value = false
   }
 
+  const statusMessage = loading
+    ? t("loadingSettings")
+    : conflicts.length === 0
+      ? t("syncedJustNow")
+      : ""
+
   return (
     <ModalDialog
       open={open}
@@ -123,11 +130,10 @@ export function ConflictsModal() {
         </header>
 
         <div className="conflicts-body">
-          {loading ? (
-            <p className="conflicts-empty">{t("loadingSettings")}</p>
-          ) : conflicts.length === 0 ? (
-            <p className="conflicts-empty">{t("syncedJustNow")}</p>
-          ) : (
+          <StatusRegion as="p" className={statusMessage ? "conflicts-empty" : "sr-only"}>
+            {statusMessage}
+          </StatusRegion>
+          {!loading && conflicts.length > 0 ? (
             <div className="conflicts-split">
               <aside className="conflicts-list" aria-label={t("syncConflictsList")}>
                 {conflicts.map((entry) => (
@@ -193,7 +199,7 @@ export function ConflictsModal() {
                 </div>
               ) : null}
             </div>
-          )}
+          ) : null}
         </div>
     </ModalDialog>
   )
