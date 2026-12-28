@@ -10,7 +10,7 @@ namespace Quillore.Cli;
 
 internal static class Program
 {
-    private const string AppVersion = "0.10.0-win";
+    private const string AppVersion = "0.11.0-win";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 

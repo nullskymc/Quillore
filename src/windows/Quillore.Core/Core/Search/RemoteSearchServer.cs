@@ -15,7 +15,7 @@ public sealed record RemoteSearchServerConfiguration(
     int Port = RemoteSearchServer.DefaultPort,
     int IdleTimeoutSeconds = RemoteSearchServer.DefaultIdleTimeoutSeconds,
     int MaxRequestBodyBytes = 256 * 1024,
-    string Version = "0.10.0-win",
+    string Version = "0.11.0-win",
     int MaxConcurrentConnections = RemoteSearchServer.DefaultMaxConcurrentConnections,
     int ConnectionWriteTimeoutSeconds = RemoteSearchServer.DefaultConnectionWriteTimeoutSeconds);
 
