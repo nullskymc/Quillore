@@ -1,10 +1,11 @@
 import { Button, TextField } from "@radix-ui/themes"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { prefetchCommandPalette, prefetchNotionNoteEditor } from "../lib/chunk-prefetch"
 import { getPdfController, invokePdfController } from "../lib/pdfController"
+import { handleReaderEscape, isReaderEscapeBlocked, restoreReaderFocus } from "../lib/reader-escape"
 import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, isAttachPdfPending, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
@@ -54,7 +55,7 @@ import {
   PaperclipIcon,
   SearchIcon,
 } from "./Icons"
-import { PdfView } from "./PdfView"
+import { PdfView, type PdfViewControlsHandle } from "./PdfView"
 import { PaneErrorBoundary } from "./PaneErrorBoundary"
 import { SlideOverDrawer } from "./SlideOverDrawer"
 
@@ -101,14 +102,25 @@ function EmptyStudio() {
   )
 }
 
+interface PageEditControlsHandle {
+  isEditingPage: () => boolean
+  cancelPageEdit: () => void
+}
+
 function ReaderCenterPdfControls({
   hasActivePdf,
   viewAndPaperExpanded,
   viewAndPaperControls,
+  pageEditControlsRef,
+  findButtonRef,
+  readerShellRef,
 }: {
   hasActivePdf: boolean
   viewAndPaperExpanded: boolean
   viewAndPaperControls: string | undefined
+  pageEditControlsRef: { current: PageEditControlsHandle | null }
+  findButtonRef: { current: HTMLButtonElement | null }
+  readerShellRef: { current: HTMLElement | null }
 }) {
   const pdfState = studioPdfState.value
   const pdfReady = hasActivePdf && pdfState.phase === "ready"
@@ -116,10 +128,17 @@ function ReaderCenterPdfControls({
   const [editingPage, setEditingPage] = useState(false)
   const [pageDraft, setPageDraft] = useState("1")
   const pageInputRef = useRef<HTMLInputElement>(null)
+  const pageButtonRef = useRef<HTMLButtonElement>(null)
+  const restorePageBtnFocusRef = useRef(false)
+  const suppressPageBlurRef = useRef(false)
+  const editingPageRef = useRef(editingPage)
+  editingPageRef.current = editingPage
   const zoomPercentLabel = pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"
 
   function beginPageEdit() {
     if (!pdfReady) return
+    suppressPageBlurRef.current = false
+    restorePageBtnFocusRef.current = false
     setPageDraft(String(pdfState.currentPage))
     setEditingPage(true)
     requestAnimationFrame(() => {
@@ -128,7 +147,18 @@ function ReaderCenterPdfControls({
     })
   }
 
-  function commitPageEdit() {
+  function cancelPageEdit() {
+    suppressPageBlurRef.current = true
+    restorePageBtnFocusRef.current = true
+    setEditingPage(false)
+  }
+
+  function commitPageEdit(options?: { restoreFocus?: boolean }) {
+    const restoreFocus = options?.restoreFocus === true
+    if (restoreFocus) {
+      suppressPageBlurRef.current = true
+      restorePageBtnFocusRef.current = true
+    }
     setEditingPage(false)
     const num = Number.parseInt(pageDraft.trim(), 10)
     if (!Number.isFinite(num) || num < 1) return
@@ -136,6 +166,24 @@ function ReaderCenterPdfControls({
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
 
+  const cancelPageEditRef = useRef(cancelPageEdit)
+  cancelPageEditRef.current = cancelPageEdit
+
+  useLayoutEffect(() => {
+    if (editingPage || !restorePageBtnFocusRef.current) return
+    restorePageBtnFocusRef.current = false
+    restoreReaderFocus(pageButtonRef.current, [findButtonRef.current, readerShellRef.current])
+  }, [editingPage, findButtonRef, readerShellRef])
+
+  useEffect(() => {
+    pageEditControlsRef.current = {
+      isEditingPage: () => editingPageRef.current,
+      cancelPageEdit: () => cancelPageEditRef.current(),
+    }
+    return () => {
+      pageEditControlsRef.current = null
+    }
+  }, [pageEditControlsRef])
   function openViewAndPaperMenu(event: MouseEvent) {
     if (!pdfReady) return
     const triggerElement = event.currentTarget as HTMLElement
@@ -288,11 +336,18 @@ function ReaderCenterPdfControls({
             aria-label={t("goToPageLabel")}
             title={t("pageInputHint")}
             onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
-            onBlur={commitPageEdit}
+            onBlur={() => {
+              if (suppressPageBlurRef.current) {
+                suppressPageBlurRef.current = false
+                return
+              }
+              commitPageEdit({ restoreFocus: false })
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") {
+              if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented && !isReaderEscapeBlocked()) {
                 e.preventDefault()
-                setEditingPage(false)
+                e.stopPropagation()
+                cancelPageEdit()
               }
             }}
           />
@@ -300,6 +355,7 @@ function ReaderCenterPdfControls({
         </form>
       ) : (
         <Button
+          ref={pageButtonRef}
           type="button"
           size="1"
           variant="ghost"
@@ -332,7 +388,15 @@ function ReaderCenterPdfControls({
   )
 }
 
-function ReaderRightPdfActions({ hasActivePdf }: { hasActivePdf: boolean }) {
+function ReaderRightPdfActions({
+  hasActivePdf,
+  findButtonRef,
+  pdfControlsRef,
+}: {
+  hasActivePdf: boolean
+  findButtonRef: { current: HTMLButtonElement | null }
+  pdfControlsRef: { current: PdfViewControlsHandle | null }
+}) {
   const pdfState = studioPdfState.value
   const pdfReady = hasActivePdf && pdfState.phase === "ready"
   const outlineOpen = outlineSidebarOpen.value
@@ -354,6 +418,7 @@ function ReaderRightPdfActions({ hasActivePdf }: { hasActivePdf: boolean }) {
         <OutlineIcon size={14} />
       </AccessibleIconButton>
       <AccessibleIconButton
+        ref={findButtonRef}
         size="1"
         variant={findOpen ? "soft" : "ghost"}
         color={findOpen ? "indigo" : "gray"}
@@ -365,7 +430,11 @@ function ReaderRightPdfActions({ hasActivePdf }: { hasActivePdf: boolean }) {
         onFocus={prefetchCommandPalette}
         onClick={() => {
           if (findOpen) {
-            studioFindOpen.value = false
+            if (pdfControlsRef.current) {
+              pdfControlsRef.current.closeFind()
+            } else {
+              studioFindOpen.value = false
+            }
           } else {
             window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
           }
@@ -405,6 +474,35 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     typeof window !== "undefined" ? window.innerWidth : 1280,
   )
   const studioBodyRef = useRef<HTMLDivElement>(null)
+  const findButtonRef = useRef<HTMLButtonElement>(null)
+  const readerShellRef = useRef<HTMLElement>(null)
+  const pdfControlsRef = useRef<PdfViewControlsHandle>(null)
+  const pageEditControlsRef = useRef<PageEditControlsHandle | null>(null)
+
+  useEffect(() => {
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      handleReaderEscape(event, {
+        isEditingPage: () => Boolean(pageEditControlsRef.current?.isEditingPage()),
+        cancelPageEdit: () => {
+          pageEditControlsRef.current?.cancelPageEdit()
+        },
+        isFindOpen: () => studioFindOpen.value,
+        closeFind: () => {
+          if (pdfControlsRef.current) {
+            pdfControlsRef.current.closeFind()
+          } else {
+            studioFindOpen.value = false
+          }
+        },
+        hasNotice: () => Boolean(pdfControlsRef.current?.hasNotice()),
+        dismissNotice: () => {
+          pdfControlsRef.current?.dismissNotice()
+        },
+      })
+    }
+    document.addEventListener("keydown", onDocumentKeyDown)
+    return () => document.removeEventListener("keydown", onDocumentKeyDown)
+  }, [])
   const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
   const maxCompanionWidth = Math.max(
     COMPANION_WIDTH_MIN,
@@ -599,6 +697,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
   return (
     <main
       id={MAIN_CONTENT_ID}
+      ref={readerShellRef}
       tabIndex={-1}
       className={standalone ? "studio-shell standalone" : "studio-shell"}
       aria-label={t("readerAria")}
@@ -637,10 +736,17 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           hasActivePdf={Boolean(activePdf)}
           viewAndPaperExpanded={viewAndPaperMenu.expanded}
           viewAndPaperControls={viewAndPaperMenu.controls}
+          pageEditControlsRef={pageEditControlsRef}
+          findButtonRef={findButtonRef}
+          readerShellRef={readerShellRef}
         />
 
         <div className="studio-top-right">
-          <ReaderRightPdfActions hasActivePdf={Boolean(activePdf)} />
+          <ReaderRightPdfActions
+            hasActivePdf={Boolean(activePdf)}
+            findButtonRef={findButtonRef}
+            pdfControlsRef={pdfControlsRef}
+          />
 
           {item ? (
             <>
@@ -703,7 +809,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <EmptyStudio />
           ) : activePdf ? (
             <PaneErrorBoundary key={item.key} paneName="PdfView">
-              <PdfView item={item} initialPage={readerPage.value} />
+              <PdfView
+                item={item}
+                initialPage={readerPage.value}
+                controlsRef={pdfControlsRef}
+                findTriggerRef={findButtonRef}
+                fallbackFocusRef={readerShellRef}
+              />
             </PaneErrorBoundary>
           ) : (
             <NoPdfStudioStage item={item} />
