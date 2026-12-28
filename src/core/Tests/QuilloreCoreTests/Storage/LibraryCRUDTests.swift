@@ -686,7 +686,8 @@ struct LibraryCRUDTests {
             $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
         }
         let scopedCollectionReads = purgeStatements.filter {
-            $0.localizedCaseInsensitiveContains("FROM collection_items")
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key")
+                && $0.localizedCaseInsensitiveContains("FROM collection_items")
                 && $0.localizedCaseInsensitiveContains("WHERE item_key IN (")
         }
         let orphanTagCleanups = purgeStatements.filter {
@@ -771,10 +772,19 @@ struct LibraryCRUDTests {
         #expect(purgedCount == expiredKeys.count)
         #expect(store.database.writeGeneration == writeGenBeforeExpired + 1)
         let expiredStatements = recorder.snapshot()
-        #expect(expiredStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }.count == 1)
-        #expect(expiredStatements.filter {
+        let expiredFullCollectionScans = expiredStatements.filter {
             $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key")
-        }.count == 1)
+        }
+        let expiredScopedCollectionReads = expiredStatements.filter {
+            $0.localizedCaseInsensitiveContains("SELECT item_key, collection_key")
+                && $0.localizedCaseInsensitiveContains("FROM collection_items")
+                && $0.localizedCaseInsensitiveContains("WHERE item_key IN (")
+        }
+        #expect(expiredStatements.filter { $0.uppercased().contains("BEGIN IMMEDIATE") }.count == 1)
+        #expect(expiredFullCollectionScans.isEmpty)
+        // Expired items are already trashed (trashed_at IS NOT NULL), so projectionLinks(forItemKeys:)
+        // short-circuits after the items query and skips querying collection_items altogether.
+        #expect(expiredScopedCollectionReads.isEmpty)
     }
 }
 
