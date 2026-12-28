@@ -285,12 +285,21 @@ WHERE i.trashed_at IS NULL
                 var chunks = chunker.Chunk(pages, candidate.AttachmentKey);
 
                 var embedded = new List<(TextChunk Chunk, byte[] VectorBytes)>(chunks.Count);
-                foreach (var chunk in chunks)
+                if (chunks.Count > 0)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var vec = embedder.Embed(chunk.EmbedText, EmbeddingPurpose.Passage);
-                    var bytes = MemoryMarshal.AsBytes(vec.AsSpan()).ToArray();
-                    embedded.Add((chunk, bytes));
+                    var texts = new string[chunks.Count];
+                    for (int i = 0; i < chunks.Count; i++)
+                    {
+                        texts[i] = chunks[i].EmbedText;
+                    }
+
+                    var vectors = embedder.EmbedBatch(texts, EmbeddingPurpose.Passage, ct);
+                    for (int i = 0; i < chunks.Count; i++)
+                    {
+                        var bytes = MemoryMarshal.AsBytes(vectors[i].AsSpan()).ToArray();
+                        embedded.Add((chunks[i], bytes));
+                    }
                 }
 
                 SaveAttachmentChunks(

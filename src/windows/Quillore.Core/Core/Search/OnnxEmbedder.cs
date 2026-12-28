@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -23,6 +24,21 @@ internal interface ITextEmbedder : IDisposable
     bool IsPoisoned => false;
     int TokenCount(string text);
     float[] Embed(string text, EmbeddingPurpose purpose);
+
+    float[][] EmbedBatch(
+        IReadOnlyList<string> texts,
+        EmbeddingPurpose purpose,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(texts);
+        var results = new float[texts.Count][];
+        for (int i = 0; i < texts.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            results[i] = Embed(texts[i], purpose);
+        }
+        return results;
+    }
 }
 
 internal interface IOnnxInferenceRunner : IDisposable
@@ -32,7 +48,27 @@ internal interface IOnnxInferenceRunner : IDisposable
         IReadOnlyCollection<string> outputNames,
         string outputName,
         int lastTokenIndex);
+
+    float[][] RunAndExtractBatch(
+        IReadOnlyCollection<NamedOnnxValue> inputs,
+        IReadOnlyCollection<string> outputNames,
+        string outputName,
+        IReadOnlyList<int> lastTokenIndices)
+    {
+        var results = new float[lastTokenIndices.Count][];
+        for (int i = 0; i < lastTokenIndices.Count; i++)
+        {
+            results[i] = RunAndExtract(inputs, outputNames, outputName, lastTokenIndices[i]);
+        }
+        return results;
+    }
 }
+
+internal readonly record struct PastKvInputSpec(
+    string Name,
+    int NumKvHeads,
+    int HeadDim,
+    bool IsFloat16);
 
 /// <summary>
 /// On-demand Qwen3-Embedding ONNX Runtime runner with DirectML GPU acceleration and automatic CPU fallback.
@@ -40,20 +76,29 @@ internal interface IOnnxInferenceRunner : IDisposable
 /// </summary>
 public sealed class OnnxEmbedder : ITextEmbedder
 {
+    internal const int DefaultDirectMlBatchSize = 16;
+    internal const int DefaultCpuBatchSize = 8;
+
     public string EmbedderId => OnnxEmbeddingContract.EmbedderId;
     public string ExecutionProvider => _executionProvider;
     public int Dimension { get; }
     public bool IsPoisoned => _poisoned;
+    internal bool SupportsDynamicBatch => _supportsDynamicBatch;
 
     private readonly object _inferLock = new();
     private readonly string _modelPath;
     private readonly QwenBpeTokenizer _tokenizer;
     private readonly bool _inputsAreInt32;
     private readonly int? _fixedSequenceLength;
+    private readonly bool _supportsDynamicBatch;
     private readonly bool _hasPositionIds;
     private readonly string _outputName;
     private readonly string[] _outputNames;
-    private readonly List<NamedOnnxValue> _emptyPastKvInputs;
+    private readonly IReadOnlyList<PastKvInputSpec> _pastKvSpecs;
+    private readonly IReadOnlyList<NamedOnnxValue>? _legacyEmptyPastKvInputs;
+    private readonly ConcurrentDictionary<int, IReadOnlyList<NamedOnnxValue>> _emptyPastKvCache = new();
+    private readonly int _directMlBatchSize;
+    private readonly int _cpuBatchSize;
     private readonly Func<string, IOnnxInferenceRunner> _cpuSessionFactory;
     private IOnnxInferenceRunner? _session;
     private volatile string _executionProvider;
@@ -71,7 +116,11 @@ public sealed class OnnxEmbedder : ITextEmbedder
         bool hasPositionIds,
         string outputName,
         List<NamedOnnxValue> emptyPastKvInputs,
-        Func<string, IOnnxInferenceRunner>? cpuSessionFactory = null)
+        Func<string, IOnnxInferenceRunner>? cpuSessionFactory = null,
+        bool supportsDynamicBatch = true,
+        IReadOnlyList<PastKvInputSpec>? pastKvSpecs = null,
+        int directMlBatchSize = DefaultDirectMlBatchSize,
+        int cpuBatchSize = DefaultCpuBatchSize)
     {
         _session = session;
         _modelPath = modelPath;
@@ -80,10 +129,16 @@ public sealed class OnnxEmbedder : ITextEmbedder
         Dimension = dimension;
         _inputsAreInt32 = inputsAreInt32;
         _fixedSequenceLength = fixedSequenceLength;
+        _supportsDynamicBatch = supportsDynamicBatch;
         _hasPositionIds = hasPositionIds;
         _outputName = outputName;
         _outputNames = new[] { outputName };
-        _emptyPastKvInputs = emptyPastKvInputs;
+        _pastKvSpecs = pastKvSpecs ?? Array.Empty<PastKvInputSpec>();
+        _legacyEmptyPastKvInputs = _pastKvSpecs.Count == 0 && emptyPastKvInputs.Count > 0
+            ? emptyPastKvInputs
+            : null;
+        _directMlBatchSize = Math.Max(1, directMlBatchSize);
+        _cpuBatchSize = Math.Max(1, cpuBatchSize);
         _cpuSessionFactory = cpuSessionFactory ?? (path => new InferenceSessionRunner(CreateCpuSession(path)));
     }
 
@@ -107,10 +162,15 @@ public sealed class OnnxEmbedder : ITextEmbedder
 
             bool inputsAreInt32 = false;
             int? fixedSeqLen = null;
+            bool supportsDynamicBatch = false;
             if (inputMeta.TryGetValue("input_ids", out var idMeta))
             {
                 inputsAreInt32 = idMeta.ElementType == typeof(int);
                 var dims = idMeta.Dimensions;
+                if (dims.Length >= 1 && dims[0] <= 0)
+                {
+                    supportsDynamicBatch = true;
+                }
                 if (dims.Length >= 2 && dims[1] > 0)
                 {
                     fixedSeqLen = dims[1];
@@ -118,7 +178,11 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
 
             bool hasPositionIds = inputMeta.ContainsKey("position_ids");
-            var emptyPastKv = BuildEmptyPastKvInputs(inputMeta);
+            var pastKvSpecs = ExtractPastKvSpecs(inputMeta, out bool pastKvFixesBatchSize);
+            if (pastKvFixesBatchSize)
+            {
+                supportsDynamicBatch = false;
+            }
 
             string outputName = SelectOutputName(outputMeta.Keys);
 
@@ -142,7 +206,9 @@ public sealed class OnnxEmbedder : ITextEmbedder
                 fixedSeqLen,
                 hasPositionIds,
                 outputName,
-                emptyPastKv);
+                emptyPastKvInputs: new List<NamedOnnxValue>(),
+                supportsDynamicBatch: supportsDynamicBatch,
+                pastKvSpecs: pastKvSpecs);
         }
         catch
         {
@@ -159,7 +225,8 @@ public sealed class OnnxEmbedder : ITextEmbedder
         var seqLen = prepared.InputIds.Length;
         var shape = new[] { 1, seqLen };
 
-        var inputs = new List<NamedOnnxValue>(3 + _emptyPastKvInputs.Count);
+        var emptyPastKv = GetEmptyPastKvInputs(batchSize: 1);
+        var inputs = new List<NamedOnnxValue>(3 + emptyPastKv.Count);
         if (_inputsAreInt32)
         {
             var ids = new int[seqLen];
@@ -188,12 +255,203 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
         }
 
-        if (_emptyPastKvInputs.Count > 0)
+        if (emptyPastKv.Count > 0)
         {
-            inputs.AddRange(_emptyPastKvInputs);
+            inputs.AddRange(emptyPastKv);
         }
 
-        float[] vector;
+        var vector = ExecuteWithFallback(session =>
+            session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex));
+        return VectorMath.L2Normalize(vector);
+    }
+
+    public float[][] EmbedBatch(
+        IReadOnlyList<string> texts,
+        EmbeddingPurpose purpose,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(texts);
+        ct.ThrowIfCancellationRequested();
+
+        int count = texts.Count;
+        if (count == 0)
+        {
+            return Array.Empty<float[]>();
+        }
+
+        if (count == 1)
+        {
+            return new[] { Embed(texts[0], purpose) };
+        }
+
+        if (!_supportsDynamicBatch)
+        {
+            var serialResults = new float[count][];
+            for (int i = 0; i < count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                serialResults[i] = Embed(texts[i], purpose);
+            }
+            return serialResults;
+        }
+
+        var prepared = new PreparedTokens[count];
+        var sortedIndices = new int[count];
+        for (int i = 0; i < count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            prepared[i] = _tokenizer.Prepare(texts[i], purpose, _fixedSequenceLength);
+            sortedIndices[i] = i;
+        }
+
+        Array.Sort(sortedIndices, (a, b) =>
+        {
+            int lenCmp = prepared[a].InputIds.Length.CompareTo(prepared[b].InputIds.Length);
+            return lenCmp != 0 ? lenCmp : a.CompareTo(b);
+        });
+
+        var results = new float[count][];
+        int offset = 0;
+        while (offset < count)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            int maxBatchSize = string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal)
+                ? _directMlBatchSize
+                : _cpuBatchSize;
+            int batchSize = Math.Min(maxBatchSize, count - offset);
+
+            var (inputs, lastTokenIndices) = BuildBatchInputs(prepared, sortedIndices, offset, batchSize);
+            var rawVectors = ExecuteWithFallback(session =>
+                session.RunAndExtractBatch(inputs, _outputNames, _outputName, lastTokenIndices));
+
+            if (rawVectors.Length != batchSize)
+            {
+                throw new InvalidOperationException(
+                    $"ONNX batch inference returned {rawVectors.Length} vectors for batch size {batchSize}.");
+            }
+
+            for (int row = 0; row < batchSize; row++)
+            {
+                results[sortedIndices[offset + row]] = VectorMath.L2Normalize(rawVectors[row]);
+            }
+
+            offset += batchSize;
+        }
+
+        return results;
+    }
+
+    private (List<NamedOnnxValue> Inputs, int[] LastTokenIndices) BuildBatchInputs(
+        PreparedTokens[] prepared,
+        int[] sortedIndices,
+        int offset,
+        int batchSize)
+    {
+        int maxSeqLen = 0;
+        for (int row = 0; row < batchSize; row++)
+        {
+            int len = prepared[sortedIndices[offset + row]].InputIds.Length;
+            if (len > maxSeqLen) maxSeqLen = len;
+        }
+
+        var shape = new[] { batchSize, maxSeqLen };
+        var lastTokenIndices = new int[batchSize];
+        var emptyPastKv = GetEmptyPastKvInputs(batchSize);
+        var inputs = new List<NamedOnnxValue>(3 + emptyPastKv.Count);
+
+        if (_inputsAreInt32)
+        {
+            var ids = new int[batchSize * maxSeqLen];
+            var mask = new int[batchSize * maxSeqLen];
+            var pos = _hasPositionIds ? new int[batchSize * maxSeqLen] : null;
+
+            for (int row = 0; row < batchSize; row++)
+            {
+                var item = prepared[sortedIndices[offset + row]];
+                int seqLen = item.InputIds.Length;
+                int padLen = maxSeqLen - seqLen;
+                int rowBase = row * maxSeqLen;
+
+                for (int j = 0; j < padLen; j++)
+                {
+                    ids[rowBase + j] = OnnxEmbeddingContract.PadTokenId;
+                    mask[rowBase + j] = 0;
+                    if (pos is not null) pos[rowBase + j] = 0;
+                }
+                for (int j = 0; j < seqLen; j++)
+                {
+                    ids[rowBase + padLen + j] = (int)item.InputIds[j];
+                    mask[rowBase + padLen + j] = (int)item.AttentionMask[j];
+                    if (pos is not null) pos[rowBase + padLen + j] = (int)item.PositionIds[j];
+                }
+
+                lastTokenIndices[row] = padLen + item.LastTokenIndex;
+            }
+
+            inputs.Add(NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<int>(ids, shape)));
+            inputs.Add(NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<int>(mask, shape)));
+            if (pos is not null)
+            {
+                inputs.Add(NamedOnnxValue.CreateFromTensor("position_ids", new DenseTensor<int>(pos, shape)));
+            }
+        }
+        else
+        {
+            var ids = new long[batchSize * maxSeqLen];
+            var mask = new long[batchSize * maxSeqLen];
+            var pos = _hasPositionIds ? new long[batchSize * maxSeqLen] : null;
+
+            for (int row = 0; row < batchSize; row++)
+            {
+                var item = prepared[sortedIndices[offset + row]];
+                int seqLen = item.InputIds.Length;
+                int padLen = maxSeqLen - seqLen;
+                int rowBase = row * maxSeqLen;
+
+                for (int j = 0; j < padLen; j++)
+                {
+                    ids[rowBase + j] = OnnxEmbeddingContract.PadTokenId;
+                    mask[rowBase + j] = 0;
+                    if (pos is not null) pos[rowBase + j] = 0;
+                }
+                for (int j = 0; j < seqLen; j++)
+                {
+                    ids[rowBase + padLen + j] = item.InputIds[j];
+                    mask[rowBase + padLen + j] = item.AttentionMask[j];
+                    if (pos is not null) pos[rowBase + padLen + j] = item.PositionIds[j];
+                }
+
+                lastTokenIndices[row] = padLen + item.LastTokenIndex;
+            }
+
+            inputs.Add(NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(ids, shape)));
+            inputs.Add(NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(mask, shape)));
+            if (pos is not null)
+            {
+                inputs.Add(NamedOnnxValue.CreateFromTensor("position_ids", new DenseTensor<long>(pos, shape)));
+            }
+        }
+
+        if (emptyPastKv.Count > 0)
+        {
+            inputs.AddRange(emptyPastKv);
+        }
+
+        return (inputs, lastTokenIndices);
+    }
+
+    private IReadOnlyList<NamedOnnxValue> GetEmptyPastKvInputs(int batchSize)
+    {
+        if (_pastKvSpecs.Count == 0)
+        {
+            return _legacyEmptyPastKvInputs ?? Array.Empty<NamedOnnxValue>();
+        }
+        return _emptyPastKvCache.GetOrAdd(batchSize, bs => BuildEmptyPastKvInputs(_pastKvSpecs, bs));
+    }
+
+    private T ExecuteWithFallback<T>(Func<IOnnxInferenceRunner, T> run)
+    {
         lock (_inferLock)
         {
             if (_poisoned)
@@ -206,7 +464,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
             }
             try
             {
-                vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+                return run(_session);
             }
             catch (Exception dmlEx) when (string.Equals(_executionProvider, "DirectML", StringComparison.Ordinal))
             {
@@ -238,7 +496,7 @@ public sealed class OnnxEmbedder : ITextEmbedder
 
                 try
                 {
-                    vector = _session.RunAndExtract(inputs, _outputNames, _outputName, prepared.LastTokenIndex);
+                    return run(_session);
                 }
                 catch (Exception cpuRunEx)
                 {
@@ -252,8 +510,6 @@ public sealed class OnnxEmbedder : ITextEmbedder
                 }
             }
         }
-
-        return VectorMath.L2Normalize(vector);
     }
 
     public void Dispose()
@@ -346,12 +602,28 @@ public sealed class OnnxEmbedder : ITextEmbedder
             return ExtractPooledVector(outputValue, lastTokenIndex);
         }
 
+        public float[][] RunAndExtractBatch(
+            IReadOnlyCollection<NamedOnnxValue> inputs,
+            IReadOnlyCollection<string> outputNames,
+            string outputName,
+            IReadOnlyList<int> lastTokenIndices)
+        {
+            using var results = _session.Run(inputs, outputNames);
+            var outputValue = results.FirstOrDefault(r => r.Name == outputName)
+                ?? results.FirstOrDefault()
+                ?? throw new InvalidOperationException("ONNX model returned no output tensor.");
+            return ExtractPooledVectors(outputValue, lastTokenIndices);
+        }
+
         public void Dispose() => _session.Dispose();
     }
 
-    private static List<NamedOnnxValue> BuildEmptyPastKvInputs(IReadOnlyDictionary<string, NodeMetadata> inputMeta)
+    internal static IReadOnlyList<PastKvInputSpec> ExtractPastKvSpecs(
+        IReadOnlyDictionary<string, NodeMetadata> inputMeta,
+        out bool fixesBatchSize)
     {
-        var list = new List<NamedOnnxValue>();
+        var list = new List<PastKvInputSpec>();
+        fixesBatchSize = false;
         foreach (var (name, meta) in inputMeta)
         {
             if (!name.StartsWith("past_key_values.", StringComparison.Ordinal))
@@ -359,20 +631,35 @@ public sealed class OnnxEmbedder : ITextEmbedder
                 continue;
             }
             var dims = meta.Dimensions;
+            if (dims.Length >= 1 && dims[0] > 0)
+            {
+                fixesBatchSize = true;
+            }
             int numKvHeads = dims.Length > 1 && dims[1] > 0 ? dims[1] : 8;
             int headDim = dims.Length > 3 && dims[3] > 0 ? dims[3] : 128;
-            var emptyShape = new[] { 1, numKvHeads, 0, headDim };
+            list.Add(new PastKvInputSpec(name, numKvHeads, headDim, meta.ElementType == typeof(Float16)));
+        }
+        return list;
+    }
 
-            if (meta.ElementType == typeof(Float16))
+    internal static List<NamedOnnxValue> BuildEmptyPastKvInputs(
+        IReadOnlyList<PastKvInputSpec> specs,
+        int batchSize)
+    {
+        var list = new List<NamedOnnxValue>(specs.Count);
+        foreach (var spec in specs)
+        {
+            var emptyShape = new[] { batchSize, spec.NumKvHeads, 0, spec.HeadDim };
+            if (spec.IsFloat16)
             {
                 list.Add(NamedOnnxValue.CreateFromTensor(
-                    name,
+                    spec.Name,
                     new DenseTensor<Float16>(Array.Empty<Float16>(), emptyShape)));
             }
             else
             {
                 list.Add(NamedOnnxValue.CreateFromTensor(
-                    name,
+                    spec.Name,
                     new DenseTensor<float>(Array.Empty<float>(), emptyShape)));
             }
         }
@@ -463,6 +750,106 @@ public sealed class OnnxEmbedder : ITextEmbedder
         throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
     }
 
+    internal static float[][] PoolTensorBatch(Tensor<Float16> tensor, IReadOnlyList<int> lastTokenIndices)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int batch = dims[0];
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            if (batch < lastTokenIndices.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Float16 output batch size {batch} is smaller than requested batch size {lastTokenIndices.Count}.");
+            }
+            var results = new float[lastTokenIndices.Count][];
+            for (int b = 0; b < lastTokenIndices.Count; b++)
+            {
+                int tokIdx = Math.Clamp(lastTokenIndices[b], 0, Math.Max(0, seqLen - 1));
+                var vec = new float[hidden];
+                for (int i = 0; i < hidden; i++)
+                {
+                    vec[i] = (float)tensor[b, tokIdx, i];
+                }
+                results[b] = vec;
+            }
+            return results;
+        }
+        if (dims.Length == 2)
+        {
+            int batch = dims[0];
+            int hidden = dims[1];
+            if (batch < lastTokenIndices.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Float16 output batch size {batch} is smaller than requested batch size {lastTokenIndices.Count}.");
+            }
+            var results = new float[lastTokenIndices.Count][];
+            for (int b = 0; b < lastTokenIndices.Count; b++)
+            {
+                var vec = new float[hidden];
+                for (int i = 0; i < hidden; i++)
+                {
+                    vec[i] = (float)tensor[b, i];
+                }
+                results[b] = vec;
+            }
+            return results;
+        }
+        throw new InvalidOperationException($"Unsupported Float16 output rank: {dims.Length}");
+    }
+
+    internal static float[][] PoolTensorBatch(Tensor<float> tensor, IReadOnlyList<int> lastTokenIndices)
+    {
+        var dims = tensor.Dimensions;
+        if (dims.Length == 3)
+        {
+            int batch = dims[0];
+            int seqLen = dims[1];
+            int hidden = dims[2];
+            if (batch < lastTokenIndices.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Float32 output batch size {batch} is smaller than requested batch size {lastTokenIndices.Count}.");
+            }
+            var results = new float[lastTokenIndices.Count][];
+            for (int b = 0; b < lastTokenIndices.Count; b++)
+            {
+                int tokIdx = Math.Clamp(lastTokenIndices[b], 0, Math.Max(0, seqLen - 1));
+                var vec = new float[hidden];
+                for (int i = 0; i < hidden; i++)
+                {
+                    vec[i] = tensor[b, tokIdx, i];
+                }
+                results[b] = vec;
+            }
+            return results;
+        }
+        if (dims.Length == 2)
+        {
+            int batch = dims[0];
+            int hidden = dims[1];
+            if (batch < lastTokenIndices.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Float32 output batch size {batch} is smaller than requested batch size {lastTokenIndices.Count}.");
+            }
+            var results = new float[lastTokenIndices.Count][];
+            for (int b = 0; b < lastTokenIndices.Count; b++)
+            {
+                var vec = new float[hidden];
+                for (int i = 0; i < hidden; i++)
+                {
+                    vec[i] = tensor[b, i];
+                }
+                results[b] = vec;
+            }
+            return results;
+        }
+        throw new InvalidOperationException($"Unsupported Float32 output rank: {dims.Length}");
+    }
+
     private static float[] ExtractPooledVector(DisposableNamedOnnxValue outputValue, int lastTokenIndex)
     {
         if (outputValue.ElementType == TensorElementType.Float16)
@@ -472,6 +859,18 @@ public sealed class OnnxEmbedder : ITextEmbedder
         else
         {
             return PoolTensor(outputValue.AsTensor<float>(), lastTokenIndex);
+        }
+    }
+
+    private static float[][] ExtractPooledVectors(DisposableNamedOnnxValue outputValue, IReadOnlyList<int> lastTokenIndices)
+    {
+        if (outputValue.ElementType == TensorElementType.Float16)
+        {
+            return PoolTensorBatch(outputValue.AsTensor<Float16>(), lastTokenIndices);
+        }
+        else
+        {
+            return PoolTensorBatch(outputValue.AsTensor<float>(), lastTokenIndices);
         }
     }
 }
