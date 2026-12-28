@@ -183,9 +183,18 @@ private func makeVectorOnlyPDF(contentRect: CGRect, pageSize: CGSize = CGSize(wi
 @MainActor
 @Test func autoCropEngineComputesTextAndPixelBoundsOffMainActor() async throws {
     // 1. Text-layer path
+    let bodyParagraph = [
+        "Centered body paragraph with wide margins around the text frame.",
+        "Second line of academic content describing experimental methodology.",
+        "Third line discussing benchmark evaluation and ablation results.",
+        "Fourth line detailing statistical significance across datasets.",
+        "Fifth line summarizing related work in document layout analysis.",
+        "Sixth line explaining margin detection and crop box calculation.",
+        "Seventh line concluding the section with reproducibility notes.",
+    ].joined(separator: "\n")
     let textURL = try makeTextPDF(pageTexts: [
-        "Centered body paragraph with wide margins around the text frame.\nSecond line of academic content.",
-        "Another page with body text inside the same margins.",
+        bodyParagraph,
+        bodyParagraph,
     ])
     defer { try? FileManager.default.removeItem(at: textURL) }
 
@@ -281,11 +290,19 @@ private func makeVectorOnlyPDF(contentRect: CGRect, pageSize: CGSize = CGSize(wi
 
 @MainActor
 @Test func large200PagePDFWorkflowsRunOffMainActor() async throws {
+    let fillerLines = [
+        "Standard academic prose paragraph discussing methodology and ablation studies.",
+        "Additional experimental analysis covering throughput and latency measurements.",
+        "Detailed breakdown of memory footprints across representative workloads.",
+        "Comparative evaluation against baseline architectures on held-out splits.",
+        "Error analysis highlighting edge cases and robustness under distribution shift.",
+        "Summary of implementation details, hyperparameters, and validation metrics.",
+    ].joined(separator: "\n")
     let pages = (1...200).map { idx in
         if idx % 50 == 0 {
-            return "Chapter \(idx): Empirical evaluation of needleterm on benchmark suite."
+            return "Chapter \(idx): Empirical evaluation of needleterm on benchmark suite.\n\(fillerLines)"
         }
-        return "Page \(idx): Standard academic prose paragraph discussing methodology and ablation studies."
+        return "Page \(idx): \(fillerLines)"
     }
     let url = try makeTextPDF(pageTexts: pages)
     defer { try? FileManager.default.removeItem(at: url) }
