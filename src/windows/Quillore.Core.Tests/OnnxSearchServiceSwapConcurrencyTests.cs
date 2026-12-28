@@ -451,6 +451,230 @@ public sealed class OnnxSearchServiceSwapConcurrencyTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task QueryAsync_CpuRuntimeFault_EvictsPoisonedEmbedderAndNextQueryReloads()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "vault-cpu-query-poison");
+        Directory.CreateDirectory(vaultDir);
+        using var db = new VaultDatabase(vaultDir);
+        SeedItemWithChunk(db, "CPU Query Paper", "c-cpu-q1", "semantic query cpu fault recovery test", new[] { 1f, 0f, 0f, 0f });
+
+        var tokPath = Path.Combine(_tempRoot, OnnxEmbeddingContract.TokenizerFileName);
+        File.WriteAllText(
+            tokPath,
+            """{"model":{"vocab":{"semantic":1,"query":2,"cpu":3,"<|endoftext|>":151643},"merges":[]}}""");
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        int factoryCalls = 0;
+        OnnxEmbedder? faultedEmbedder = null;
+        StubRunner? failingCpuRunner = null;
+        var healthyRunner = new StubRunner(_ => new[] { 1f, 0f, 0f, 0f });
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                int call = Interlocked.Increment(ref factoryCalls);
+                if (call == 1)
+                {
+                    failingCpuRunner = new StubRunner(_ => throw new InvalidOperationException("CPU query runtime fault"));
+                    faultedEmbedder = new OnnxEmbedder(
+                        session: failingCpuRunner,
+                        modelPath: "/fake/model.onnx",
+                        tokenizer: tokenizer,
+                        executionProvider: "CPU",
+                        dimension: 4,
+                        inputsAreInt32: false,
+                        fixedSequenceLength: null,
+                        hasPositionIds: false,
+                        outputName: "last_hidden_state",
+                        emptyPastKvInputs: new List<NamedOnnxValue>());
+                    return faultedEmbedder;
+                }
+
+                return new OnnxEmbedder(
+                    session: healthyRunner,
+                    modelPath: "/fake/model.onnx",
+                    tokenizer: tokenizer,
+                    executionProvider: "CPU",
+                    dimension: 4,
+                    inputsAreInt32: false,
+                    fixedSequenceLength: null,
+                    hasPositionIds: false,
+                    outputName: "last_hidden_state",
+                    emptyPastKvInputs: new List<NamedOnnxValue>());
+            });
+
+        // First query hits a CPU inference fault, degrades to lexical with an ONNX warning, and evicts the poisoned embedder.
+        var firstResp = await service.QueryAsync(db, new SearchRequest("semantic query", Mode: "hybrid"));
+        Assert.NotNull(firstResp.warning);
+        Assert.Contains("ONNX", firstResp.warning, StringComparison.Ordinal);
+        Assert.Contains("CPU query runtime fault", firstResp.warning, StringComparison.Ordinal);
+        Assert.NotEmpty(firstResp.results);
+        Assert.NotNull(faultedEmbedder);
+        Assert.True(faultedEmbedder!.IsPoisoned);
+        Assert.NotNull(failingCpuRunner);
+        Assert.True(failingCpuRunner!.IsDisposed);
+        Assert.Equal(0, service.ActiveLeaseCount);
+        Assert.False(service.GetServerStatus().ModelLoaded);
+
+        // Next query reloads a fresh healthy CPU embedder and succeeds without warning.
+        var secondResp = await service.QueryAsync(db, new SearchRequest("semantic query", Mode: "hybrid"));
+        Assert.Null(secondResp.warning);
+        Assert.NotEmpty(secondResp.results);
+        Assert.Equal(2, factoryCalls);
+        Assert.True(service.GetServerStatus().ModelLoaded);
+    }
+
+    [Fact]
+    public async Task IndexLibraryAsync_CpuRuntimeFaultOnFirstPdf_AbortsEarlyEvictsEmbedderAndReloadsCleanly()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "vault-cpu-index-poison");
+        Directory.CreateDirectory(vaultDir);
+        using var db = new VaultDatabase(vaultDir);
+
+        AddPdfItem(db, "CPU Paper One", "c1.pdf", new[] { "First CPU indexing paper about neural retrieval and semantic search architectures across corpora." });
+        AddPdfItem(db, "CPU Paper Two", "c2.pdf", new[] { "Second CPU indexing paper about vector search and approximate nearest neighbor indexing methods." });
+        AddPdfItem(db, "CPU Paper Three", "c3.pdf", new[] { "Third CPU indexing paper about semantic embeddings and transformer pooling strategies for documents." });
+
+        var tokPath = Path.Combine(_tempRoot, OnnxEmbeddingContract.TokenizerFileName);
+        File.WriteAllText(
+            tokPath,
+            """{"model":{"vocab":{"paper":1,"first":2,"second":3,"third":4,"<|endoftext|>":151643},"merges":[]}}""");
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        int factoryCalls = 0;
+        int cpuRunCalls = 0;
+        OnnxEmbedder? faultedEmbedder = null;
+        StubRunner? failingCpuRunner = null;
+        var healthyRunner = new StubRunner(_ => new[] { 1f, 0f, 0f, 0f });
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                int call = Interlocked.Increment(ref factoryCalls);
+                if (call == 1)
+                {
+                    failingCpuRunner = new StubRunner(_ =>
+                    {
+                        Interlocked.Increment(ref cpuRunCalls);
+                        throw new InvalidOperationException("CPU indexing runtime fault");
+                    });
+                    faultedEmbedder = new OnnxEmbedder(
+                        session: failingCpuRunner,
+                        modelPath: "/fake/model.onnx",
+                        tokenizer: tokenizer,
+                        executionProvider: "CPU",
+                        dimension: 4,
+                        inputsAreInt32: false,
+                        fixedSequenceLength: null,
+                        hasPositionIds: false,
+                        outputName: "last_hidden_state",
+                        emptyPastKvInputs: new List<NamedOnnxValue>());
+                    return faultedEmbedder;
+                }
+
+                return new OnnxEmbedder(
+                    session: healthyRunner,
+                    modelPath: "/fake/model.onnx",
+                    tokenizer: tokenizer,
+                    executionProvider: "CPU",
+                    dimension: 4,
+                    inputsAreInt32: false,
+                    fixedSequenceLength: null,
+                    hasPositionIds: false,
+                    outputName: "last_hidden_state",
+                    emptyPastKvInputs: new List<NamedOnnxValue>());
+            });
+
+        // First indexing pass must abort on the first PDF with EmbedderFaultException instead of retrying remaining PDFs.
+        var ex = await Assert.ThrowsAsync<EmbedderFaultException>(() =>
+            service.IndexLibraryAsync(db, rebuild: false, onProgress: null));
+        Assert.Contains("CPU indexing runtime fault", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, cpuRunCalls);
+        Assert.NotNull(faultedEmbedder);
+        Assert.True(faultedEmbedder!.IsPoisoned);
+        Assert.NotNull(failingCpuRunner);
+        Assert.True(failingCpuRunner!.IsDisposed);
+        Assert.Equal(0, service.ActiveLeaseCount);
+        Assert.False(service.GetServerStatus().ModelLoaded);
+
+        // Next indexing pass reloads a fresh embedder and indexes all 3 PDFs cleanly.
+        var summary = await service.IndexLibraryAsync(db, rebuild: false, onProgress: null);
+        Assert.Equal(2, factoryCalls);
+        Assert.Equal(3, summary.indexed);
+        Assert.Equal(0, summary.failed);
+        Assert.False(summary.cancelled);
+    }
+
+    [Fact]
+    public async Task TriggerBackgroundIndexIfReady_CpuRuntimeFault_EvictsCacheSoNextQueryReloads()
+    {
+        var vaultDir = Path.Combine(_tempRoot, "vault-cpu-bg-poison");
+        Directory.CreateDirectory(vaultDir);
+        using var db = new VaultDatabase(vaultDir);
+        AddPdfItem(db, "CPU BG Paper", "cbg1.pdf", new[] { "Background CPU indexing fault paper with enough characters to pass the minimum page length threshold." });
+
+        var tokPath = Path.Combine(_tempRoot, OnnxEmbeddingContract.TokenizerFileName);
+        File.WriteAllText(
+            tokPath,
+            """{"model":{"vocab":{"paper":1,"background":2,"<|endoftext|>":151643},"merges":[]}}""");
+        var tokenizer = QwenBpeTokenizer.LoadFromFile(tokPath);
+
+        int factoryCalls = 0;
+        OnnxEmbedder? faultedEmbedder = null;
+        StubRunner? failingCpuRunner = null;
+        var bgDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var service = new OnnxSearchService(
+            isInstalled: () => true,
+            embedderFactory: () =>
+            {
+                int call = Interlocked.Increment(ref factoryCalls);
+                if (call == 1)
+                {
+                    failingCpuRunner = new StubRunner(_ => throw new InvalidOperationException("CPU background runtime fault"));
+                    faultedEmbedder = new OnnxEmbedder(
+                        session: failingCpuRunner,
+                        modelPath: "/fake/model.onnx",
+                        tokenizer: tokenizer,
+                        executionProvider: "CPU",
+                        dimension: 4,
+                        inputsAreInt32: false,
+                        fixedSequenceLength: null,
+                        hasPositionIds: false,
+                        outputName: "last_hidden_state",
+                        emptyPastKvInputs: new List<NamedOnnxValue>());
+                    return faultedEmbedder;
+                }
+                return new TrackedFakeEmbedder();
+            });
+
+        service.TriggerBackgroundIndexIfReady(
+            db,
+            singleAttachmentKey: null,
+            onProgress: null,
+            vaultLease: new CallbackDisposable(() => bgDone.TrySetResult()));
+
+        await bgDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, factoryCalls);
+        Assert.NotNull(faultedEmbedder);
+        Assert.True(faultedEmbedder!.IsPoisoned);
+        Assert.NotNull(failingCpuRunner);
+        Assert.True(failingCpuRunner!.IsDisposed);
+        Assert.Equal(0, service.ActiveLeaseCount);
+        Assert.False(service.GetServerStatus().ModelLoaded);
+
+        // Next load must create a fresh embedder instead of returning the poisoned CPU session.
+        var (lease, _) = await service.EnsureLoadedAsync(db);
+        using (lease)
+        {
+            Assert.Equal(2, factoryCalls);
+            Assert.False(lease.Embedder.IsPoisoned);
+        }
+    }
+
     private static void SeedModelDirectory(string dir, string modelText, string tokenizerJson)
     {
         Directory.CreateDirectory(dir);

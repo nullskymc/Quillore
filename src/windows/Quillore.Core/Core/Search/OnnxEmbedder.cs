@@ -251,6 +251,18 @@ public sealed class OnnxEmbedder : ITextEmbedder
                         cpuRunEx);
                 }
             }
+            catch (Exception cpuRunEx) when (cpuRunEx is not OperationCanceledException and not EmbedderFaultException)
+            {
+                // Runtime non-DirectML (CPU) inference failure: poison and dispose the failed
+                // session so OnnxSearchService evicts it and LibraryIndexer aborts early.
+                _poisoned = true;
+                var failedSession = _session;
+                _session = null;
+                try { failedSession?.Dispose(); } catch { }
+                throw new EmbedderFaultException(
+                    $"ONNX {_executionProvider} inference failed: {cpuRunEx.Message}",
+                    cpuRunEx);
+            }
         }
 
         return VectorMath.L2Normalize(vector);
