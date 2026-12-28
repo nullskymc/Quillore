@@ -1552,4 +1552,226 @@ VALUES ('ATTDEL01', 'local', 'delete_canary.txt', $t);";
             BlobFileHelper.SetFileHashObserver(null);
         }
     }
+
+    [Fact]
+    public async Task RpcDispatcher_SyncRunNow_RemoteSha256UpdateDownloadsNewBlobInsteadOfUploadingStaleLocalFile()
+    {
+        var credentials = new InMemoryCredentialStore();
+        var blobRoot = Path.Combine(_tempRoot, "local-blobs-stale-pull");
+        Directory.CreateDirectory(blobRoot);
+
+        var oldBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nstale-local-v1\n%%EOF\n");
+        var newBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nnewer-remote-v2-content\n%%EOF\n");
+        var oldSha = BlobFileHelper.ComputeBytesSha256Hex(oldBytes);
+        var newSha = BlobFileHelper.ComputeBytesSha256Hex(newBytes);
+
+        string itemKey = "";
+        string attKey = "ATTSTALE1";
+        string relPath = "";
+        string? capturedPushBody = null;
+
+        var handler = new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url.EndsWith("/rpc/sync_pull", StringComparison.Ordinal))
+            {
+                var pullPayload = JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 2,
+                    sinceSeq = 0L,
+                    nextSeq = 10L,
+                    hasMore = false,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items = Array.Empty<object>(),
+                        attachments = new[]
+                        {
+                            new
+                            {
+                                zotero_key = attKey,
+                                parent_item_key = itemKey,
+                                filename = "paper.pdf",
+                                content_type = "application/pdf",
+                                rel_path = relPath,
+                                sha256 = newSha,
+                                size_bytes = newBytes.LongLength,
+                                remote_backend = "local",
+                                remote_object_key = relPath,
+                                zotero_link_mode = "imported_file",
+                                updated_at = 9000L,
+                                deleted_at = (long?)null,
+                                seq = 10L,
+                            },
+                        },
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(pullPayload, Encoding.UTF8, "application/json"),
+                };
+            }
+            if (url.EndsWith("/rpc/sync_push", StringComparison.Ordinal))
+            {
+                capturedPushBody = await req.Content!.ReadAsStringAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"schemaVersion":2,"serverSeq":10,"applied":[],"conflicts":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        using var vault = new VaultSessionCoordinator(_vaultDir, http);
+        var blobs = new S3BlobClient(http);
+        var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(credentials, http);
+        var host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        var rpc = new RpcDispatcher(vault, credentials, blobs, search, google, host, http);
+
+        await CallRpcOkAsync(rpc, "settings.saveBlobConfig", new
+        {
+            activeBlobBackend = "local",
+            cachePolicy = "full",
+            localBlobPath = blobRoot,
+            postgresSyncURL = "https://sync.example.test",
+            postgresSyncToken = "secret-key",
+        });
+
+        var itemRes = await CallRpcOkAsync(rpc, "items.create", new { title = "Stale Pull Paper" });
+        itemKey = itemRes.GetProperty("itemKey").GetString()!;
+        relPath = $"library/{itemKey}/paper.pdf";
+
+        // Seed stale local file on disk and synced local attachment row with oldSha
+        string localPath;
+        using (var lease = vault.AcquireLease())
+        {
+            localPath = lease.Db.ResolveSafePath(relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            await File.WriteAllBytesAsync(localPath, oldBytes);
+            var (_, oldMtime) = BlobFileHelper.GetFileMetadata(localPath);
+
+            InsertAttachmentRow(lease.Db, attKey, itemKey, "paper.pdf", relPath, "present",
+                remoteBackend: "local", remoteObjectKey: relPath, sha256: oldSha, sizeBytes: oldBytes.LongLength, syncState: "synced");
+            lease.Db.UpdateAttachmentLocalMetadata(attKey, oldBytes.LongLength, oldMtime);
+        }
+
+        // Seed newer remote blob in local blob store
+        var remoteBlobPath = Path.Combine(blobRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(remoteBlobPath)!);
+        await File.WriteAllBytesAsync(remoteBlobPath, newBytes);
+
+        // Run full sync cycle: pull -> AttachmentFileSync -> push
+        var syncRes = await CallRpcOkAsync(rpc, "sync.runNow");
+
+        Assert.Equal(0, syncRes.GetProperty("files").GetProperty("uploaded").GetInt32());
+        Assert.Equal(1, syncRes.GetProperty("files").GetProperty("downloaded").GetInt32());
+
+        // Remote blob must NOT have been overwritten by stale local bytes
+        Assert.Equal(newBytes, await File.ReadAllBytesAsync(remoteBlobPath));
+        // Local file must now have the newer remote bytes
+        Assert.Equal(newBytes, await File.ReadAllBytesAsync(localPath));
+
+        // Attachment must not have been pushed back as dirty
+        if (capturedPushBody is not null)
+        {
+            Assert.DoesNotContain(attKey, capturedPushBody);
+        }
+
+        using (var lease = vault.AcquireLease())
+        {
+            var row = lease.Db.FetchAttachmentsForSync().Single(r => r.Key == attKey);
+            Assert.Equal("present", row.LocalState);
+            Assert.Equal(newSha, row.Sha256);
+        }
+    }
+
+    [Fact]
+    public async Task RpcDispatcher_OnDemandMaterializeAndOpen_ReplacesStaleLocalFileAndAcceptsMatchingFile()
+    {
+        using var vault = new VaultSessionCoordinator(_vaultDir);
+        var credentials = new InMemoryCredentialStore();
+        var blobRoot = Path.Combine(_tempRoot, "local-blobs-ondemand-stale");
+        Directory.CreateDirectory(blobRoot);
+
+        using var http = new HttpClient(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var blobs = new S3BlobClient(http);
+        var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(credentials, http);
+        var host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        var rpc = new RpcDispatcher(vault, credentials, blobs, search, google, host, http);
+
+        await CallRpcOkAsync(rpc, "settings.saveBlobConfig", new
+        {
+            activeBlobBackend = "local",
+            cachePolicy = "on_demand",
+            localBlobPath = blobRoot,
+        });
+
+        var itemRes = await CallRpcOkAsync(rpc, "items.create", new { title = "On-Demand Stale Guard" });
+        var itemKey = itemRes.GetProperty("itemKey").GetString()!;
+
+        var staleBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nstale-on-demand\n%%EOF\n");
+        var freshBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nfresh-remote-content\n%%EOF\n");
+        var freshSha = BlobFileHelper.ComputeBytesSha256Hex(freshBytes);
+
+        var relMaterialize = $"library/{itemKey}/stale-materialize.pdf";
+        var relOpen = $"library/{itemKey}/stale-open.pdf";
+        var relMatching = $"library/{itemKey}/matching-missing.pdf";
+
+        string localMaterialize, localOpen, localMatching;
+        using (var lease = vault.AcquireLease())
+        {
+            localMaterialize = lease.Db.ResolveSafePath(relMaterialize);
+            localOpen = lease.Db.ResolveSafePath(relOpen);
+            localMatching = lease.Db.ResolveSafePath(relMatching);
+            Directory.CreateDirectory(Path.GetDirectoryName(localMaterialize)!);
+
+            await File.WriteAllBytesAsync(localMaterialize, staleBytes);
+            await File.WriteAllBytesAsync(localOpen, staleBytes);
+            await File.WriteAllBytesAsync(localMatching, freshBytes);
+
+            InsertAttachmentRow(lease.Db, "ATTOND01", itemKey, "stale-materialize.pdf", relMaterialize, "missing",
+                remoteBackend: "local", remoteObjectKey: relMaterialize, sha256: freshSha, sizeBytes: freshBytes.LongLength);
+            InsertAttachmentRow(lease.Db, "ATTOND02", itemKey, "stale-open.pdf", relOpen, "missing",
+                remoteBackend: "local", remoteObjectKey: relOpen, sha256: freshSha, sizeBytes: freshBytes.LongLength);
+            InsertAttachmentRow(lease.Db, "ATTOND03", itemKey, "matching-missing.pdf", relMatching, "missing",
+                remoteBackend: "local", remoteObjectKey: relMatching, sha256: freshSha, sizeBytes: freshBytes.LongLength);
+        }
+
+        // Seed fresh remote blobs for ATTOND01 and ATTOND02; intentionally omit ATTOND03 from remote store
+        // to prove matching SHA-256 on disk is accepted without downloading.
+        foreach (var rel in new[] { relMaterialize, relOpen })
+        {
+            var remotePath = Path.Combine(blobRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(remotePath)!);
+            await File.WriteAllBytesAsync(remotePath, freshBytes);
+        }
+
+        // 1. attachments.materialize must detect stale local file and replace it atomically with fresh remote bytes
+        var matRes = await CallRpcOkAsync(rpc, "attachments.materialize", new { attachmentKey = "ATTOND01" });
+        Assert.Equal("present", matRes.GetProperty("localState").GetString());
+        Assert.Equal(freshBytes, await File.ReadAllBytesAsync(localMaterialize));
+
+        // 2. attachments.open must also detect local_state='missing' with stale file on disk and download fresh bytes before opening
+        var openRes = await CallRpcOkAsync(rpc, "attachments.open", new { attachmentKey = "ATTOND02" });
+        Assert.True(openRes.GetProperty("opened").GetBoolean());
+        Assert.Equal(freshBytes, await File.ReadAllBytesAsync(localOpen));
+
+        // 3. attachments.materialize accepts an already-matching file on disk without requiring a remote download
+        var matchRes = await CallRpcOkAsync(rpc, "attachments.materialize", new { attachmentKey = "ATTOND03" });
+        Assert.Equal("present", matchRes.GetProperty("localState").GetString());
+        Assert.Equal(freshBytes, await File.ReadAllBytesAsync(localMatching));
+
+        using (var lease = vault.AcquireLease())
+        {
+            Assert.Equal("present", lease.Db.GetAttachmentLocalState("ATTOND01"));
+            Assert.Equal("present", lease.Db.GetAttachmentLocalState("ATTOND02"));
+            Assert.Equal("present", lease.Db.GetAttachmentLocalState("ATTOND03"));
+        }
+    }
 }

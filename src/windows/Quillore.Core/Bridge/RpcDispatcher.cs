@@ -1294,7 +1294,8 @@ public sealed class RpcDispatcher : IDisposable
         var fullPath = await RunWithVaultAsync(async lease =>
         {
             var resolved = lease.Db.ResolveSafePath(target.RelPath);
-            if (!File.Exists(resolved))
+            if (!File.Exists(resolved)
+                || string.Equals(lease.Db.GetAttachmentLocalState(attachmentKey), "missing", StringComparison.Ordinal))
             {
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Token);
                 await EnsureAttachmentDownloadedAsync(lease.Db, attachmentKey, linkedCts.Token).ConfigureAwait(false);
@@ -1350,12 +1351,33 @@ public sealed class RpcDispatcher : IDisposable
         var (rel, remoteKey, providerId, expectedSha256, remoteBackend) = db.GetAttachmentBlobInfo(attachmentKey);
         if (string.IsNullOrEmpty(rel)) throw new RpcException($"Attachment not found: {attachmentKey}", "notFound");
         var localPath = db.ResolveSafePath(rel);
+        var currentState = db.GetAttachmentLocalState(attachmentKey);
         if (File.Exists(localPath))
         {
-            var currentState = db.GetAttachmentLocalState(attachmentKey);
-            var targetState = string.Equals(currentState, "dirty", StringComparison.Ordinal) ? "dirty" : "present";
-            db.MarkAttachmentLocal(attachmentKey, targetState);
-            return targetState;
+            if (string.Equals(currentState, "dirty", StringComparison.Ordinal))
+            {
+                db.MarkAttachmentLocal(attachmentKey, "dirty");
+                return "dirty";
+            }
+
+            if (string.Equals(currentState, "present", StringComparison.Ordinal)
+                || string.Equals(currentState, "local", StringComparison.Ordinal))
+            {
+                db.MarkAttachmentLocal(attachmentKey, "present");
+                return "present";
+            }
+
+            // currentState is 'missing' (e.g. invalidated by a remote update) while a file still exists on disk.
+            // Verify its SHA-256 against expectedSha256 before accepting it; otherwise download and replace atomically.
+            if (!string.IsNullOrWhiteSpace(expectedSha256))
+            {
+                var (actualSha, localSize, localMtime) = BlobFileHelper.ComputeFileDigestAndMetadata(localPath);
+                if (string.Equals(actualSha, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    db.UpdateAttachmentLocalMetadata(attachmentKey, localSize, localMtime);
+                    return "present";
+                }
+            }
         }
 
         var blobStore = ResolveBlobStoreOrThrow(db);
