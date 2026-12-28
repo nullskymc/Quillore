@@ -425,8 +425,24 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
         using var services = new VaultServices(_vaultDir, credentials: new MemoryCredentialStore());
         var mainEvents = new List<(string Name, object? Payload)>();
         var readerEvents = new List<(string Name, object? Payload)>();
-        using var mainSub = services.EventHub.Register((n, p) => mainEvents.Add((n, p)));
-        using var readerSub = services.EventHub.Register((n, p) => readerEvents.Add((n, p)));
+        var mainVaultChanged = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readerVaultChanged = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var mainSub = services.EventHub.Register((n, p) =>
+        {
+            mainEvents.Add((n, p));
+            if (string.Equals(n, "vaultDidChange", StringComparison.Ordinal))
+            {
+                mainVaultChanged.TrySetResult(p);
+            }
+        });
+        using var readerSub = services.EventHub.Register((n, p) =>
+        {
+            readerEvents.Add((n, p));
+            if (string.Equals(n, "vaultDidChange", StringComparison.Ordinal))
+            {
+                readerVaultChanged.TrySetResult(p);
+            }
+        });
 
         var localEvents = new List<(string Name, object? Payload)>();
         var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)));
@@ -440,7 +456,7 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
         Assert.Single(localEvents);
         Assert.Equal("window.externalFileDrag", localEvents[0].Name);
 
-        // Drop PDF onto library -> ingests item and broadcasts vaultDidChange to all windows.
+        // Drop PDF onto library -> ingests item and notifies all windows via coalesced vaultDidChange.
         var libDrop = router.ResolveDrop(new[] { pdfPath }, rootX: 25, rootY: 65);
         Assert.True(libDrop.Accepted);
         Assert.Equal(2, localEvents.Count); // second event is active: false
@@ -452,8 +468,10 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
             services.ApiHttpClient,
             services.EventHub);
         Assert.True(ingested);
-        Assert.Contains(mainEvents, e => e.Name == "vaultDidChange");
-        Assert.Contains(readerEvents, e => e.Name == "vaultDidChange");
+        var mainLibPayload = await mainVaultChanged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var readerLibPayload = await readerVaultChanged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AssertVaultChangePayload(mainLibPayload, expectedSource: "external", expectMutationToken: false);
+        AssertVaultChangePayload(readerLibPayload, expectedSource: "external", expectMutationToken: false);
 
         string itemKey;
         using (var lease = services.Vault.AcquireLease())
@@ -468,6 +486,8 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
         localEvents.Clear();
         mainEvents.Clear();
         readerEvents.Clear();
+        mainVaultChanged = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        readerVaultChanged = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         router.SetAttachmentDropTarget(itemKey, new RpcDropTargetRect(100, 50, 200, 100));
 
         var attDrag = router.HandleDragOver(new[] { txtPath }, rootX: 150, rootY: 100);
@@ -486,8 +506,10 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
             services.ApiHttpClient,
             services.EventHub);
         Assert.True(attached);
-        Assert.Contains(mainEvents, e => e.Name == "vaultDidChange");
-        Assert.Contains(readerEvents, e => e.Name == "vaultDidChange");
+        var mainAttPayload = await mainVaultChanged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var readerAttPayload = await readerVaultChanged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AssertVaultChangePayload(mainAttPayload, expectedSource: "external", expectMutationToken: false);
+        AssertVaultChangePayload(readerAttPayload, expectedSource: "external", expectMutationToken: false);
 
         using (var lease = services.Vault.AcquireLease())
         {
@@ -562,6 +584,151 @@ public sealed class SharedServicesAndShellParityTests : IDisposable
 
         Assert.False(ok);
         Assert.DoesNotContain(localEvents, e => e.Name == "window.externalDropError");
+    }
+
+    [Fact]
+    public async Task ExternalDropRouter_ExecuteDropAsync_RunsAutoExportBibAndCoalescesVaultChange()
+    {
+        var pdfPath = Path.Combine(_tempRoot, "auto_export_drop.pdf");
+        await File.WriteAllBytesAsync(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+
+        var userConfigPath = Path.Combine(_tempRoot, "auto-export-drop-config.json");
+        var bibPath = Path.Combine(_tempRoot, "dropped-library.bib");
+        var autoExportStore = new AutoExportBibStore(userConfigPath);
+
+        await using var vault = new VaultSessionCoordinator(_vaultDir);
+        using var search = new OnnxSearchService();
+        using var http = new HttpClient();
+        using var eventHub = new WindowEventHub(TimeSpan.FromMilliseconds(20));
+
+        using (var lease = vault.AcquireLease())
+        {
+            autoExportStore.SetRule(lease.Db.VaultRoot, "all", bibPath, enabled: true);
+        }
+
+        var vaultChangedTcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = eventHub.Register((name, payload) =>
+        {
+            if (string.Equals(name, "vaultDidChange", StringComparison.Ordinal))
+            {
+                vaultChangedTcs.TrySetResult(payload);
+            }
+        });
+
+        var localEvents = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)), autoExportStore);
+
+        var decision = new ExternalDragDecision(Accepted: true, AttachmentItemKey: null, FilePaths: new[] { pdfPath });
+        var ok = await router.ExecuteDropAsync(decision, vault, search, http, eventHub);
+
+        Assert.True(ok);
+        Assert.DoesNotContain(localEvents, e => e.Name == "window.externalDropError");
+
+        var payload = await vaultChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AssertVaultChangePayload(payload, expectedSource: "external", expectMutationToken: false);
+
+        Assert.True(File.Exists(bibPath));
+        var bibContent = await File.ReadAllTextAsync(bibPath);
+        Assert.Contains("@", bibContent);
+    }
+
+    [Fact]
+    public async Task ExternalDropRouter_ExecuteDropAsync_PartialFailureStillAutoExportsRefreshesAndEmitsError()
+    {
+        var validPdf = Path.Combine(_tempRoot, "valid_first.pdf");
+        var missingPdf = Path.Combine(_tempRoot, "missing_second.pdf");
+        await File.WriteAllBytesAsync(validPdf, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+
+        var validAttachment = Path.Combine(_tempRoot, "valid_note.txt");
+        var missingAttachment = Path.Combine(_tempRoot, "missing_note.txt");
+        await File.WriteAllTextAsync(validAttachment, "valid attachment content");
+
+        var userConfigPath = Path.Combine(_tempRoot, "partial-failure-config.json");
+        var bibPath = Path.Combine(_tempRoot, "partial-failure.bib");
+        var autoExportStore = new AutoExportBibStore(userConfigPath);
+
+        await using var vault = new VaultSessionCoordinator(_vaultDir);
+        using var search = new OnnxSearchService();
+        using var http = new HttpClient();
+        using var eventHub = new WindowEventHub(TimeSpan.FromMilliseconds(20));
+
+        using (var lease = vault.AcquireLease())
+        {
+            autoExportStore.SetRule(lease.Db.VaultRoot, "all", bibPath, enabled: true);
+        }
+
+        var vaultChangedTcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = eventHub.Register((name, payload) =>
+        {
+            if (string.Equals(name, "vaultDidChange", StringComparison.Ordinal))
+            {
+                vaultChangedTcs.TrySetResult(payload);
+            }
+        });
+
+        var localEvents = new List<(string Name, object? Payload)>();
+        var router = new ExternalDropRouter((n, p) => localEvents.Add((n, p)), autoExportStore);
+
+        // 1. Multi-file library drop: first PDF succeeds, second path fails.
+        var libDecision = new ExternalDragDecision(
+            Accepted: true,
+            AttachmentItemKey: null,
+            FilePaths: new[] { validPdf, missingPdf });
+        var libOk = await router.ExecuteDropAsync(libDecision, vault, search, http, eventHub);
+
+        Assert.False(libOk);
+        var libVaultPayload = await vaultChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AssertVaultChangePayload(libVaultPayload, expectedSource: "external", expectMutationToken: false);
+
+        var libDropError = Assert.Single(localEvents, e => e.Name == "window.externalDropError");
+        using (var errDoc = JsonDocument.Parse(JsonSerializer.Serialize(libDropError.Payload)))
+        {
+            var msg = errDoc.RootElement.GetProperty("message").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(msg));
+        }
+
+        Assert.True(File.Exists(bibPath));
+        var bibAfterLib = await File.ReadAllTextAsync(bibPath);
+        Assert.Contains("@", bibAfterLib);
+
+        string itemKey;
+        using (var lease = vault.AcquireLease())
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(lease.Db.GetLibrarySnapshot()));
+            var items = doc.RootElement.GetProperty("items");
+            Assert.Equal(1, items.GetArrayLength());
+            itemKey = items[0].GetProperty("key").GetString()!;
+        }
+
+        // 2. Multi-file attachment drop: first attachment succeeds, second path fails.
+        localEvents.Clear();
+        File.Delete(bibPath);
+        vaultChangedTcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var attDecision = new ExternalDragDecision(
+            Accepted: true,
+            AttachmentItemKey: itemKey,
+            FilePaths: new[] { validAttachment, missingAttachment });
+        var attOk = await router.ExecuteDropAsync(attDecision, vault, search, http, eventHub);
+
+        Assert.False(attOk);
+        var attVaultPayload = await vaultChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AssertVaultChangePayload(attVaultPayload, expectedSource: "external", expectMutationToken: false);
+
+        var attDropError = Assert.Single(localEvents, e => e.Name == "window.externalDropError");
+        using (var errDoc = JsonDocument.Parse(JsonSerializer.Serialize(attDropError.Payload)))
+        {
+            var msg = errDoc.RootElement.GetProperty("message").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(msg));
+        }
+
+        Assert.True(File.Exists(bibPath));
+        using (var lease = vault.AcquireLease())
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(lease.Db.GetLibrarySnapshot()));
+            var attachments = doc.RootElement.GetProperty("items")[0].GetProperty("attachments");
+            Assert.Equal(2, attachments.GetArrayLength());
+        }
     }
 
     private sealed class BlockingCancelHttpHandler : HttpMessageHandler

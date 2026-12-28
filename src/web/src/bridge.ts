@@ -41,6 +41,7 @@ let deepLinkImpl: ((payload: unknown) => void) | null = null
 const pendingDeepLinks: unknown[] = []
 let ingestProgressImpl = (_payload: unknown): void => {}
 let externalFileDragImpl = (_payload: unknown): void => {}
+let externalDropErrorImpl = (_payload: unknown): void => {}
 
 function dispatchDeepLink(payload: unknown): void {
   if (deepLinkImpl) {
@@ -88,6 +89,21 @@ export function setIngestProgressListener(handler: (payload: unknown) => void): 
 
 export function setExternalFileDragListener(handler: (payload: unknown) => void): void {
   externalFileDragImpl = handler
+}
+
+export function setExternalDropErrorListener(handler: (payload: unknown) => void): void {
+  externalDropErrorImpl = handler
+}
+
+export function extractExternalDropErrorMessage(payload: unknown): string {
+  if (typeof payload === "string" && payload.trim()) return payload.trim()
+  if (payload && typeof payload === "object") {
+    const record = payload as { message?: unknown }
+    if (typeof record.message === "string" && record.message.trim()) {
+      return record.message.trim()
+    }
+  }
+  return t("operationFailed")
 }
 
 export function setModelProgressListener(handler: (payload: unknown) => void): void {
@@ -281,6 +297,7 @@ window.quillore = {
       if (event === "app.deepLink") dispatchDeepLink(payload)
       if (event === "ingest.progress") ingestProgressImpl(payload)
       if (event === "window.externalFileDrag") externalFileDragImpl(payload)
+      if (event === "window.externalDropError") externalDropErrorImpl(payload)
       if (event === "window.state" && payload && typeof payload === "object") {
         const state = payload as { nativeVibrancy?: unknown; focused?: unknown; fullscreen?: unknown }
         const root = document.documentElement

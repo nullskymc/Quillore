@@ -22,12 +22,16 @@ public sealed class ExternalDropRouter
 
     private readonly object _gate = new();
     private readonly Action<string, object?> _emitLocalEvent;
+    private readonly AutoExportBibStore _autoExportBibStore;
     private ExternalDropTarget? _attachmentTarget;
     private string? _activeDragTarget;
 
-    public ExternalDropRouter(Action<string, object?> emitLocalEvent)
+    public ExternalDropRouter(
+        Action<string, object?> emitLocalEvent,
+        AutoExportBibStore? autoExportBibStore = null)
     {
         _emitLocalEvent = emitLocalEvent ?? throw new ArgumentNullException(nameof(emitLocalEvent));
+        _autoExportBibStore = autoExportBibStore ?? new AutoExportBibStore();
     }
 
     public ExternalDropTarget? CurrentAttachmentTarget
@@ -204,7 +208,9 @@ public sealed class ExternalDropRouter
     /// <summary>
     /// Executes a resolved external file drop against the shared vault services:
     /// attaches regular files to the targeted item or ingests dropped PDFs into the library,
-    /// then broadcasts <c>vaultDidChange</c> to all open windows.
+    /// runs BibTeX auto-export, triggers background indexing for persisted attachments,
+    /// and notifies all open windows via coalesced <c>vaultDidChange</c>.
+    /// Per-file failures are isolated so earlier persisted files still index, export, and refresh.
     /// </summary>
     public async Task<bool> ExecuteDropAsync(
         ExternalDragDecision decision,
@@ -222,6 +228,9 @@ public sealed class ExternalDropRouter
         try
         {
             var addedAttachmentKeys = new List<string>();
+            var errors = new List<string>();
+            var succeededCount = 0;
+
             if (!string.IsNullOrEmpty(decision.AttachmentItemKey))
             {
                 var itemKey = decision.AttachmentItemKey;
@@ -233,7 +242,24 @@ public sealed class ExternalDropRouter
                     foreach (var path in decision.FilePaths)
                     {
                         token.ThrowIfCancellationRequested();
-                        addedAttachmentKeys.Add(lease.Db.ImportLocalFile(itemKey, path));
+                        try
+                        {
+                            addedAttachmentKeys.Add(lease.Db.ImportLocalFile(itemKey, path));
+                            succeededCount++;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            errors.Add(FormatExceptionMessage(ex));
+                        }
+                    }
+
+                    if (succeededCount > 0 && !token.IsCancellationRequested)
+                    {
+                        VaultSyncService.RunAutoExportBibSafe(lease.Db, _autoExportBibStore, token);
                     }
                 }, ct).ConfigureAwait(false);
             }
@@ -249,23 +275,40 @@ public sealed class ExternalDropRouter
                     foreach (var path in decision.FilePaths)
                     {
                         token.ThrowIfCancellationRequested();
-                        var rawResult = await LibraryCliService.IngestAsync(
-                            lease.Db,
-                            path,
-                            emptyCols,
-                            emptyTags,
-                            offline: false,
-                            dryRun: false,
-                            http: httpClient,
-                            ct: token).ConfigureAwait(false);
-
-                        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
-                        if (doc.RootElement.TryGetProperty("attachment_key", out var attEl)
-                            && attEl.ValueKind == JsonValueKind.String
-                            && !string.IsNullOrEmpty(attEl.GetString()))
+                        try
                         {
-                            addedAttachmentKeys.Add(attEl.GetString()!);
+                            var rawResult = await LibraryCliService.IngestAsync(
+                                lease.Db,
+                                path,
+                                emptyCols,
+                                emptyTags,
+                                offline: false,
+                                dryRun: false,
+                                http: httpClient,
+                                ct: token).ConfigureAwait(false);
+
+                            succeededCount++;
+                            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(rawResult));
+                            if (doc.RootElement.TryGetProperty("attachment_key", out var attEl)
+                                && attEl.ValueKind == JsonValueKind.String
+                                && !string.IsNullOrEmpty(attEl.GetString()))
+                            {
+                                addedAttachmentKeys.Add(attEl.GetString()!);
+                            }
                         }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            errors.Add(FormatExceptionMessage(ex));
+                        }
+                    }
+
+                    if (succeededCount > 0 && !token.IsCancellationRequested)
+                    {
+                        VaultSyncService.RunAutoExportBibSafe(lease.Db, _autoExportBibStore, token);
                     }
                 }, ct).ConfigureAwait(false);
             }
@@ -283,8 +326,18 @@ public sealed class ExternalDropRouter
                 }
             }
 
-            eventHub.Broadcast("vaultDidChange", new { });
-            return true;
+            if (succeededCount > 0)
+            {
+                eventHub.NotifyExternalVaultChanged();
+            }
+
+            if (errors.Count > 0)
+            {
+                _emitLocalEvent("window.externalDropError", new { message = string.Join("; ", errors) });
+                return false;
+            }
+
+            return succeededCount > 0;
         }
         catch (OperationCanceledException)
         {
@@ -292,10 +345,13 @@ public sealed class ExternalDropRouter
         }
         catch (Exception ex)
         {
-            _emitLocalEvent("window.externalDropError", new { message = ex.Message });
+            _emitLocalEvent("window.externalDropError", new { message = FormatExceptionMessage(ex) });
             return false;
         }
     }
+
+    private static string FormatExceptionMessage(Exception ex) =>
+        string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
 
     internal static List<string> FilterRegularFiles(IReadOnlyList<string> paths)
     {

@@ -3,8 +3,10 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import {
   bridgeAvailable,
   callBridge,
+  extractExternalDropErrorMessage,
   lastVaultChange,
   setDeepLinkListener,
+  setExternalDropErrorListener,
   setExternalFileDragListener,
   setIngestProgressListener,
   setPdfExcerptToNoteListener,
@@ -39,6 +41,7 @@ import {
   editItemTarget,
   editToast,
   openAddItemModal,
+  showEditToast,
   tagModalState,
   trashItems,
   triggerEditToastUndo,
@@ -481,6 +484,9 @@ export function App() {
         externalDragActive.value = null
       }
     })
+    setExternalDropErrorListener((payload) => {
+      showEditToast(extractExternalDropErrorMessage(payload))
+    })
     if (startupInfo.initialLink) {
       applyDeepLink(startupInfo.initialLink)
     }
@@ -491,6 +497,7 @@ export function App() {
       setDeepLinkListener(() => {})
       setIngestProgressListener(() => {})
       setExternalFileDragListener(() => {})
+      setExternalDropErrorListener(() => {})
     }
   }, [])
 

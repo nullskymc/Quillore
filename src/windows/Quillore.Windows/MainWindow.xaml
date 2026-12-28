@@ -32,7 +32,7 @@
         <controls:WebView2
             x:Name="WebView"
             Grid.Row="1"
-            AllowDrop="True"
+            AllowDrop="False"
             DefaultBackgroundColor="Transparent" />
 
         <StackPanel
