@@ -459,10 +459,280 @@ function clampSubmenuPosition(anchor: DOMRect, width: number, height: number): {
   return { left, top }
 }
 
+export type Point = {
+  x: number
+  y: number
+}
+
+export type RectLike = {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+export const CORRIDOR_FALLBACK_MS = 280
+const SUBMENU_LEAVE_CLOSE_MS = 120
+
+function crossProduct(p1: Point, p2: Point, p3: Point): number {
+  return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
+}
+
+export function isPointInTriangle(point: Point, a: Point, b: Point, c: Point): boolean {
+  const area2 = crossProduct(a, b, c)
+  if (Math.abs(area2) < 1e-6) return false
+
+  const d1 = crossProduct(point, a, b)
+  const d2 = crossProduct(point, b, c)
+  const d3 = crossProduct(point, c, a)
+
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0
+  return !(hasNeg && hasPos)
+}
+
+export function getSubmenuPlacement(
+  origin: Point,
+  submenuRect: RectLike,
+  anchorRect?: RectLike,
+): "right" | "left" {
+  if (anchorRect) {
+    const anchorCenterX = (anchorRect.left + anchorRect.right) / 2
+    const submenuCenterX = (submenuRect.left + submenuRect.right) / 2
+    return submenuCenterX >= anchorCenterX ? "right" : "left"
+  }
+  if (origin.x <= submenuRect.left) return "right"
+  if (origin.x >= submenuRect.right) return "left"
+  return Math.abs(origin.x - submenuRect.left) <= Math.abs(origin.x - submenuRect.right) ? "right" : "left"
+}
+
+export function getSafeTriangle(
+  origin: Point,
+  submenuRect: RectLike,
+  placement?: "right" | "left",
+): [Point, Point, Point] {
+  const side = placement ?? getSubmenuPlacement(origin, submenuRect)
+  const edgeX = side === "right" ? submenuRect.left : submenuRect.right
+  return [
+    origin,
+    { x: edgeX, y: submenuRect.top },
+    { x: edgeX, y: submenuRect.bottom },
+  ]
+}
+
+export function isPointInSubmenuCorridor(
+  point: Point,
+  origin: Point,
+  submenuRect: RectLike,
+  placement?: "right" | "left",
+): boolean {
+  if (point.x === origin.x && point.y === origin.y) return false
+  const [a, b, c] = getSafeTriangle(origin, submenuRect, placement)
+  return isPointInTriangle(point, a, b, c)
+}
+
+function getMouseEventPoint(event: { clientX?: number; clientY?: number }): Point | null {
+  if (typeof event.clientX !== "number" || typeof event.clientY !== "number") return null
+  if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null
+  return { x: event.clientX, y: event.clientY }
+}
+
 type OpenSubState = {
   index: number
   rect: DOMRect
   focusNonce: number
+}
+
+type PendingHoverState = {
+  index: number
+  target: HTMLButtonElement
+}
+
+function useSubmenuHoverCorridor({
+  items,
+  openSub,
+  setOpenSub,
+  setActiveIndex,
+  itemRefs,
+}: {
+  items: ContextMenuItem[]
+  openSub: OpenSubState | null
+  setOpenSub: (next: OpenSubState | null | ((prev: OpenSubState | null) => OpenSubState | null)) => void
+  setActiveIndex: (index: number) => void
+  itemRefs: { current: Array<HTMLButtonElement | null> }
+}) {
+  const openSubElRef = useRef<HTMLDivElement | null>(null)
+  const closeTimerRef = useRef<number>(0)
+  const corridorTimerRef = useRef<number>(0)
+  const triggerPointerRef = useRef<Point | null>(null)
+  const corridorOriginRef = useRef<Point | null>(null)
+  const pendingHoverRef = useRef<PendingHoverState | null>(null)
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const openSubRef = useRef(openSub)
+  openSubRef.current = openSub
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = 0
+    }
+  }
+
+  const clearCorridorTimer = () => {
+    if (corridorTimerRef.current) {
+      window.clearTimeout(corridorTimerRef.current)
+      corridorTimerRef.current = 0
+    }
+  }
+
+  const clearSubTimers = () => {
+    clearCloseTimer()
+    clearCorridorTimer()
+    corridorOriginRef.current = null
+    pendingHoverRef.current = null
+  }
+
+  useEffect(() => clearSubTimers, [])
+
+  const applyItemHover = (index: number, target: HTMLButtonElement) => {
+    const item = itemsRef.current[index]
+    if (!item || item.type !== "item") {
+      setOpenSub(null)
+      return
+    }
+    const disabled = isContextMenuItemDisabled(item)
+    if (disabled) {
+      setOpenSub(null)
+      return
+    }
+    setActiveIndex(index)
+    const hasSubmenu = Boolean(item.children && item.children.length > 0)
+    if (!hasSubmenu) {
+      setOpenSub(null)
+      return
+    }
+    const rect = target.getBoundingClientRect()
+    setOpenSub((prev) => (prev && prev.index === index ? { ...prev, rect } : { index, rect, focusNonce: 0 }))
+  }
+
+  const armCorridorFallbackTimer = () => {
+    clearCorridorTimer()
+    corridorTimerRef.current = window.setTimeout(() => {
+      corridorTimerRef.current = 0
+      const pending = pendingHoverRef.current
+      corridorOriginRef.current = null
+      pendingHoverRef.current = null
+      if (pending) {
+        applyItemHover(pending.index, pending.target)
+      } else {
+        setOpenSub(null)
+      }
+    }, CORRIDOR_FALLBACK_MS)
+  }
+
+  const scheduleSubClose = () => {
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = 0
+      clearCorridorTimer()
+      corridorOriginRef.current = null
+      pendingHoverRef.current = null
+      setOpenSub(null)
+    }, SUBMENU_LEAVE_CLOSE_MS)
+  }
+
+  const isInsideOpenSubCorridor = (point: Point, origin: Point, currentOpenSub: OpenSubState): boolean => {
+    const subEl = openSubElRef.current
+    if (!subEl) return false
+    const submenuRect = subEl.getBoundingClientRect()
+    const placement = getSubmenuPlacement(origin, submenuRect, currentOpenSub.rect)
+    return isPointInSubmenuCorridor(point, origin, submenuRect, placement)
+  }
+
+  const handleMenuMouseMove = (event: JSX.TargetedMouseEvent<HTMLDivElement>) => {
+    const currentOpenSub = openSubRef.current
+    if (!currentOpenSub) return
+    const target = event.target as Node | null
+    if (target && openSubElRef.current?.contains(target)) return
+
+    const point = getMouseEventPoint(event)
+    if (!point) return
+
+    const triggerEl = itemRefs.current[currentOpenSub.index]
+    if (target && triggerEl?.contains(target)) {
+      triggerPointerRef.current = point
+      if (pendingHoverRef.current || corridorTimerRef.current) {
+        clearSubTimers()
+      }
+      return
+    }
+
+    const pending = pendingHoverRef.current
+    const origin = corridorOriginRef.current
+    if (!pending || !origin) return
+
+    if (isInsideOpenSubCorridor(point, origin, currentOpenSub)) {
+      armCorridorFallbackTimer()
+    } else {
+      clearSubTimers()
+      applyItemHover(pending.index, pending.target)
+    }
+  }
+
+  const handleItemMouseEnter = (
+    event: JSX.TargetedMouseEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    const point = getMouseEventPoint(event)
+    const currentOpenSub = openSubRef.current
+
+    if (currentOpenSub && currentOpenSub.index === index) {
+      clearSubTimers()
+      if (point) {
+        triggerPointerRef.current = point
+      }
+      applyItemHover(index, event.currentTarget)
+      return
+    }
+
+    if (currentOpenSub && point) {
+      const origin = corridorOriginRef.current ?? triggerPointerRef.current
+      if (origin && isInsideOpenSubCorridor(point, origin, currentOpenSub)) {
+        clearCloseTimer()
+        corridorOriginRef.current = origin
+        pendingHoverRef.current = { index, target: event.currentTarget }
+        armCorridorFallbackTimer()
+        return
+      }
+    }
+
+    clearSubTimers()
+    if (point) {
+      triggerPointerRef.current = point
+    }
+    applyItemHover(index, event.currentTarget)
+  }
+
+  const handleItemMouseLeave = (index: number, hasSubmenu: boolean) => {
+    if (hasSubmenu && openSubRef.current?.index === index) {
+      scheduleSubClose()
+    }
+  }
+
+  const handleSubmenuEnter = () => {
+    clearSubTimers()
+  }
+
+  return {
+    openSubElRef,
+    clearSubTimers,
+    scheduleSubClose,
+    handleMenuMouseMove,
+    handleItemMouseEnter,
+    handleItemMouseLeave,
+    handleSubmenuEnter,
+  }
 }
 
 function createMenuKeyDownHandler({
@@ -491,9 +761,9 @@ function createMenuKeyDownHandler({
   onDismissMenu: () => void
 }) {
   const focusItemAt = (index: number) => {
+    clearSubCloseTimer()
     setActiveIndex(index)
     if (openSub && openSub.index !== index) {
-      clearSubCloseTimer()
       setOpenSub(null)
     }
     itemRefs.current[index]?.focus()
@@ -517,6 +787,7 @@ function createMenuKeyDownHandler({
       case "ArrowDown": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         const next = findNextEnabledIndex(items, activeIndex, 1)
         if (next >= 0) focusItemAt(next)
         break
@@ -524,6 +795,7 @@ function createMenuKeyDownHandler({
       case "ArrowUp": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         const prev = findNextEnabledIndex(items, activeIndex, -1)
         if (prev >= 0) focusItemAt(prev)
         break
@@ -531,6 +803,7 @@ function createMenuKeyDownHandler({
       case "Home": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         const first = findFirstEnabledIndex(items)
         if (first >= 0) focusItemAt(first)
         break
@@ -538,6 +811,7 @@ function createMenuKeyDownHandler({
       case "End": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         const last = findLastEnabledIndex(items)
         if (last >= 0) focusItemAt(last)
         break
@@ -545,16 +819,17 @@ function createMenuKeyDownHandler({
       case "ArrowRight": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         if (activeIndex >= 0) openSubmenuAt(activeIndex)
         break
       }
       case "ArrowLeft": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         if (isSubmenu) {
           onRequestClose?.()
         } else if (openSub) {
-          clearSubCloseTimer()
           setOpenSub(null)
         }
         break
@@ -562,6 +837,7 @@ function createMenuKeyDownHandler({
       case "Escape": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         if (isSubmenu) {
           onRequestClose?.()
         } else {
@@ -571,6 +847,7 @@ function createMenuKeyDownHandler({
       }
       case "Tab": {
         event.stopPropagation()
+        clearSubCloseTimer()
         onDismissMenu()
         break
       }
@@ -578,6 +855,7 @@ function createMenuKeyDownHandler({
       case " ": {
         event.preventDefault()
         event.stopPropagation()
+        clearSubCloseTimer()
         if (activeIndex < 0) return
         const item = items[activeIndex]
         if (!item || item.type !== "item" || isContextMenuItemDisabled(item)) return
@@ -602,6 +880,7 @@ function Submenu({
   items,
   anchorRect,
   focusNonce,
+  panelRef,
   onSelectItem,
   onRequestClose,
   onDismissMenu,
@@ -611,21 +890,38 @@ function Submenu({
   items: ContextMenuItem[]
   anchorRect: DOMRect
   focusNonce: number
+  panelRef?: { current: HTMLDivElement | null }
   onSelectItem: () => void
   onRequestClose: () => void
   onDismissMenu: () => void
   onMouseEnterMenu: () => void
   onMouseLeaveMenu: () => void
 }): JSX.Element {
-  const subRef = useRef<HTMLDivElement>(null)
+  const subRef = useRef<HTMLDivElement | null>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
-  const closeTimerRef = useRef<number>(0)
   const [activeIndex, setActiveIndex] = useState<number>(() => findFirstEnabledIndex(items))
   const [openSub, setOpenSub] = useState<OpenSubState | null>(null)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
   const lastFocusedNonceRef = useRef<number>(0)
 
+  const {
+    openSubElRef,
+    clearSubTimers,
+    scheduleSubClose,
+    handleMenuMouseMove,
+    handleItemMouseEnter,
+    handleItemMouseLeave,
+    handleSubmenuEnter,
+  } = useSubmenuHoverCorridor({
+    items,
+    openSub,
+    setOpenSub,
+    setActiveIndex,
+    itemRefs,
+  })
+
   useLayoutEffect(() => {
+    clearSubTimers()
     setOpenSub(null)
     setActiveIndex(findFirstEnabledIndex(items))
     lastFocusedNonceRef.current = 0
@@ -653,22 +949,6 @@ function Submenu({
     }
   }, [focusNonce, items, pos])
 
-  useEffect(() => () => window.clearTimeout(closeTimerRef.current), [])
-
-  const clearSubCloseTimer = () => {
-    if (closeTimerRef.current) {
-      window.clearTimeout(closeTimerRef.current)
-      closeTimerRef.current = 0
-    }
-  }
-
-  const scheduleSubClose = () => {
-    clearSubCloseTimer()
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpenSub(null)
-    }, 120)
-  }
-
   const openSubTarget = openSub ? items[openSub.index] : undefined
   const openSubChildren = openSubTarget?.type === "item" ? openSubTarget.children : undefined
 
@@ -679,7 +959,7 @@ function Submenu({
     itemRefs,
     openSub,
     setOpenSub,
-    clearSubCloseTimer,
+    clearSubCloseTimer: clearSubTimers,
     isSubmenu: true,
     onSelectItem,
     onRequestClose,
@@ -688,7 +968,10 @@ function Submenu({
 
   return (
     <div
-      ref={subRef}
+      ref={(el) => {
+        subRef.current = el
+        if (panelRef) panelRef.current = el
+      }}
       className="ctx-menu ctx-submenu"
       role="menu"
       tabIndex={-1}
@@ -698,8 +981,9 @@ function Submenu({
           : { left: "0px", top: "0px", visibility: "hidden" as const }
       }
       onKeyDown={handleKeyDown}
+      onMouseMove={handleMenuMouseMove}
       onMouseEnter={() => {
-        clearSubCloseTimer()
+        handleSubmenuEnter()
         onMouseEnterMenu()
       }}
       onMouseLeave={() => {
@@ -736,29 +1020,12 @@ function Submenu({
             onFocus={() => {
               if (!disabled) setActiveIndex(index)
             }}
-            onMouseEnter={(event) => {
-              clearSubCloseTimer()
-              if (disabled) {
-                setOpenSub(null)
-                return
-              }
-              setActiveIndex(index)
-              if (!hasSubmenu) {
-                setOpenSub(null)
-                return
-              }
-              const rect = event.currentTarget.getBoundingClientRect()
-              setOpenSub((prev) =>
-                prev && prev.index === index ? { ...prev, rect } : { index, rect, focusNonce: 0 },
-              )
-            }}
-            onMouseLeave={() => {
-              if (hasSubmenu) scheduleSubClose()
-            }}
+            onMouseEnter={(event) => handleItemMouseEnter(event, index)}
+            onMouseLeave={() => handleItemMouseLeave(index, hasSubmenu)}
             onClick={(event) => {
+              clearSubTimers()
               if (disabled) return
               if (hasSubmenu) {
-                clearSubCloseTimer()
                 setActiveIndex(index)
                 if (isSubOpen && openSub && openSub.focusNonce > 0) {
                   setOpenSub(null)
@@ -796,17 +1063,18 @@ function Submenu({
           items={openSubChildren}
           anchorRect={openSub.rect}
           focusNonce={openSub.focusNonce}
+          panelRef={openSubElRef}
           onSelectItem={onSelectItem}
           onRequestClose={() => {
             const parentIndex = openSub.index
-            clearSubCloseTimer()
+            clearSubTimers()
             setOpenSub(null)
             setActiveIndex(parentIndex)
             itemRefs.current[parentIndex]?.focus()
           }}
           onDismissMenu={onDismissMenu}
           onMouseEnterMenu={() => {
-            clearSubCloseTimer()
+            handleSubmenuEnter()
             onMouseEnterMenu()
           }}
           onMouseLeaveMenu={() => {
@@ -826,12 +1094,28 @@ export function GlobalContextMenu(): JSX.Element | null {
   const rootRef = useRef<HTMLDivElement>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const focusedMenuRef = useRef<MenuState | null>(null)
-  const closeTimerRef = useRef<number>(0)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
   const [activeIndex, setActiveIndex] = useState<number>(-1)
   const [openSub, setOpenSub] = useState<OpenSubState | null>(null)
 
+  const {
+    openSubElRef,
+    clearSubTimers,
+    scheduleSubClose,
+    handleMenuMouseMove,
+    handleItemMouseEnter,
+    handleItemMouseLeave,
+    handleSubmenuEnter,
+  } = useSubmenuHoverCorridor({
+    items: snapshot?.items ?? [],
+    openSub,
+    setOpenSub,
+    setActiveIndex,
+    itemRefs,
+  })
+
   useLayoutEffect(() => {
+    clearSubTimers()
     setOpenSub(null)
     if (!current || !rootRef.current) {
       if (!mounted) {
@@ -890,7 +1174,7 @@ export function GlobalContextMenu(): JSX.Element | null {
     window.addEventListener("resize", handleDismiss)
     window.addEventListener("blur", handleDismiss)
     return () => {
-      window.clearTimeout(closeTimerRef.current)
+      clearSubTimers()
       window.removeEventListener("pointerdown", handlePointerDown, true)
       window.removeEventListener("scroll", handleDismiss, true)
       window.removeEventListener("resize", handleDismiss)
@@ -899,20 +1183,6 @@ export function GlobalContextMenu(): JSX.Element | null {
   }, [current])
 
   if (!mounted || !snapshot) return null
-
-  const clearSubCloseTimer = () => {
-    if (closeTimerRef.current) {
-      window.clearTimeout(closeTimerRef.current)
-      closeTimerRef.current = 0
-    }
-  }
-
-  const scheduleSubClose = () => {
-    clearSubCloseTimer()
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpenSub(null)
-    }, 120)
-  }
 
   const isClosing = state === "closing"
 
@@ -932,7 +1202,7 @@ export function GlobalContextMenu(): JSX.Element | null {
     itemRefs,
     openSub,
     setOpenSub,
-    clearSubCloseTimer,
+    clearSubCloseTimer: clearSubTimers,
     isSubmenu: false,
     onSelectItem: () => closeContextMenu(),
     onDismissMenu: handleDismissMenu,
@@ -950,6 +1220,7 @@ export function GlobalContextMenu(): JSX.Element | null {
       style={rootStyle}
       onAnimationEnd={onAnimationEnd}
       onKeyDown={handleKeyDown}
+      onMouseMove={handleMenuMouseMove}
       onContextMenu={(event) => event.preventDefault()}
     >
       {snapshot.items.map((item, index) => {
@@ -981,29 +1252,12 @@ export function GlobalContextMenu(): JSX.Element | null {
             onFocus={() => {
               if (!disabled) setActiveIndex(index)
             }}
-            onMouseEnter={(event) => {
-              clearSubCloseTimer()
-              if (disabled) {
-                setOpenSub(null)
-                return
-              }
-              setActiveIndex(index)
-              if (!hasSubmenu) {
-                setOpenSub(null)
-                return
-              }
-              const rect = event.currentTarget.getBoundingClientRect()
-              setOpenSub((prev) =>
-                prev && prev.index === index ? { ...prev, rect } : { index, rect, focusNonce: 0 },
-              )
-            }}
-            onMouseLeave={() => {
-              if (hasSubmenu) scheduleSubClose()
-            }}
+            onMouseEnter={(event) => handleItemMouseEnter(event, index)}
+            onMouseLeave={() => handleItemMouseLeave(index, hasSubmenu)}
             onClick={(event) => {
+              clearSubTimers()
               if (disabled) return
               if (hasSubmenu) {
-                clearSubCloseTimer()
                 setActiveIndex(index)
                 if (isSubOpen && openSub && openSub.focusNonce > 0) {
                   setOpenSub(null)
@@ -1040,16 +1294,17 @@ export function GlobalContextMenu(): JSX.Element | null {
           items={openSubChildren}
           anchorRect={openSub.rect}
           focusNonce={openSub.focusNonce}
+          panelRef={openSubElRef}
           onSelectItem={() => closeContextMenu()}
           onRequestClose={() => {
             const parentIndex = openSub.index
-            clearSubCloseTimer()
+            clearSubTimers()
             setOpenSub(null)
             setActiveIndex(parentIndex)
             itemRefs.current[parentIndex]?.focus()
           }}
           onDismissMenu={handleDismissMenu}
-          onMouseEnterMenu={clearSubCloseTimer}
+          onMouseEnterMenu={handleSubmenuEnter}
           onMouseLeaveMenu={scheduleSubClose}
         />
       ) : null}
