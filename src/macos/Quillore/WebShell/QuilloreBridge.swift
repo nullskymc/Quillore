@@ -659,12 +659,16 @@ final class QuilloreBridge: NSObject {
                 self.deliver(id: focusID, ok: true, result: ["ok": true], error: nil)
             }
         case "pdf.find":
+            let findID = id
             let query = params["query"] as? String ?? ""
             let preferredPage = Self.intParam(params["preferredPage"])
-            if let pdfContainer {
-                deliver(pdfContainer.find(query: query, preferredPage: preferredPage), id: id)
-            } else {
-                deliver(id: id, ok: true, result: ["query": query, "total": 0, "current": 0, "page": NSNull()], error: nil)
+            Task { @MainActor in
+                guard let pdfContainer = self.pdfContainer else {
+                    self.deliver(id: findID, ok: true, result: ["query": query, "total": 0, "current": 0, "page": NSNull()], error: nil)
+                    return
+                }
+                let reply = await pdfContainer.find(query: query, preferredPage: preferredPage)
+                self.deliver(reply, id: findID)
             }
         case "pdf.findNext":
             if let pdfContainer {
