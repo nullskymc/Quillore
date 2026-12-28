@@ -1068,6 +1068,334 @@ SELECT
         }
     }
 
+    [Fact]
+    public async Task NonSyncCommands_RejectUnknownFlagsAndOptions_WithExitCode2()
+    {
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db,
+                title: "Validation Guard Paper",
+                itemType: "journalArticle",
+                authors: new List<string> { "Ada Lovelace" },
+                year: 2025,
+                venue: "Nature",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Lovelace2025",
+                cols: new List<string>(),
+                tags: new List<string>()).item_key;
+        }
+
+        var commands = new[]
+        {
+            new[] { "--bogus-top-flag" },
+            new[] { "version", "--bogus" },
+            new[] { "help", "--bogus" },
+            new[] { "init", Path.Combine(_vaultRoot, "new-vault"), "--bogus" },
+            new[] { "status", "--vault", _vaultRoot, "--bogus" },
+            new[] { "doctor", "--vault", _vaultRoot, "--bogus" },
+            new[] { "search", "query", "--vault", _vaultRoot, "--limit", "5" },
+            new[] { "list", "--vault", _vaultRoot, "--bogus" },
+            new[] { "show", itemKey, "--vault", _vaultRoot, "--bogus" },
+            new[] { "read", itemKey, "--vault", _vaultRoot, "--bogus" },
+            new[] { "render", itemKey, "--pages", "1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "serve", "--vault", _vaultRoot, "--bogus" },
+            new[] { "note", itemKey, "get", "--vault", _vaultRoot, "--bogus" },
+            new[] { "note", itemKey, "set", "--text", "hi", "--vault", _vaultRoot, "--bogus" },
+            new[] { "note", itemKey, "append", "--text", "hi", "--vault", _vaultRoot, "--bogus" },
+            new[] { "note", itemKey, "create", "--text", "hi", "--vault", _vaultRoot, "--bogus" },
+            new[] { "note", itemKey, "delete", "NOTE1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "annotate", itemKey, "list", "--vault", _vaultRoot, "--bogus" },
+            new[] { "annotate", itemKey, "add", "--page", "1", "--text", "q", "--vault", _vaultRoot, "--bogus" },
+            new[] { "annotate", itemKey, "update", "ANN1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "annotate", itemKey, "delete", "ANN1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "item", "create", "--title", "X", "--vault", _vaultRoot, "--bogus" },
+            new[] { "item", "update", itemKey, "--publsher", "ACM", "--vault", _vaultRoot },
+            new[] { "item", "delete", itemKey, "--vault", _vaultRoot, "--bogus" },
+            new[] { "attach", "add", itemKey, "/tmp/x.pdf", "--vault", _vaultRoot, "--bogus" },
+            new[] { "attach", "add-link", itemKey, "https://example.org", "--vault", _vaultRoot, "--bogus" },
+            new[] { "attach", "rename", "ATT1", "--title", "T", "--vault", _vaultRoot, "--bogus" },
+            new[] { "attach", "set-primary", itemKey, "ATT1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "attach", "delete", "ATT1", "--vault", _vaultRoot, "--bogus" },
+            new[] { "collection", "create", "ML", "--vault", _vaultRoot, "--bogus" },
+            new[] { "collection", "rename", "ML", "AI", "--vault", _vaultRoot, "--bogus" },
+            new[] { "collection", "delete", "ML", "--vault", _vaultRoot, "--bogus" },
+            new[] { "organize", itemKey, "--vault", _vaultRoot, "--bogus" },
+            new[] { "bib", "--vault", _vaultRoot, "--bogus" },
+            new[] { "ingest", "2602.15927", "--vault", _vaultRoot, "--bogus" },
+            new[] { "index", "--vault", _vaultRoot, "--bogus" },
+            new[] { "model", "status", "--bogus" },
+            new[] { "model", "install", "--bogus" },
+            new[] { "model", "uninstall", "--bogus" },
+            new[] { "auth", "gdrive", "status", "--bogus" },
+            new[] { "open", itemKey, "--vault", _vaultRoot, "--bogus" },
+        };
+
+        foreach (var argv in commands)
+        {
+            var code = await Program.RunAsync(argv);
+            Assert.True(code == 2, $"Expected exit code 2 for '{string.Join(' ', argv)}', got {code}");
+        }
+
+        // Out-of-process JSON error format check and vault immutability check
+        var (exitCode, stdoutBytes, stderr) = RunCliProcess(
+            "item", "update", itemKey, "--title", "Should Not Apply", "--publsher", "ACM", "--vault", _vaultRoot, "--json");
+        Assert.Equal(2, exitCode);
+        Assert.True(string.IsNullOrEmpty(stderr), $"Expected empty stderr in --json mode, got: {stderr}");
+        AssertNoUtf8Bom(stdoutBytes);
+        using var errDoc = JsonDocument.Parse(stdoutBytes);
+        var errObj = errDoc.RootElement.GetProperty("error");
+        Assert.Equal(2, errObj.GetProperty("code").GetInt32());
+        Assert.Contains("--publsher", errObj.GetProperty("message").GetString());
+
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            var detail = LibraryCliService.ShowItem(db, itemKey);
+            Assert.Equal("Validation Guard Paper", detail.title);
+            Assert.Null(detail.publisher);
+        }
+    }
+
+    [Fact]
+    public void ItemUpdate_AllMetadataOptionsAndEmptyClearing_OutOfProcessParity()
+    {
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db,
+                title: "Initial Title",
+                itemType: "journalArticle",
+                authors: new List<string> { "Old Author" },
+                year: 2020,
+                venue: "Old Venue",
+                doi: "10.1000/old",
+                arxiv: "2001.00001",
+                url: "https://old.example.org",
+                abs: "Old abstract",
+                citeKey: "Old2020",
+                cols: new List<string>(),
+                tags: new List<string>()).item_key;
+        }
+
+        var (updateExit, updateStdout, updateStderr) = RunCliProcess(
+            "item", "update", itemKey,
+            "--title", "Updated Paper Title",
+            "--type", "conferencePaper",
+            "--author", "Alice Smith",
+            "--author", "Bob Jones",
+            "--year", "2026",
+            "--date", "2026-06-15",
+            "--venue", "SIGMOD",
+            "--publisher", "ACM",
+            "--pages", "1-12",
+            "--volume", "4",
+            "--issue", "2",
+            "--place", "New York, NY",
+            "--doi", "10.1145/1234567.8901234",
+            "--arxiv", "2602.15927",
+            "--url", "https://example.org/paper",
+            "--abstract", "Updated abstract text.",
+            "--cite-key", "Smith2026Updated",
+            "--vault", _vaultRoot,
+            "--json");
+
+        Assert.Equal(0, updateExit);
+        Assert.True(string.IsNullOrEmpty(updateStderr), $"Unexpected stderr: {updateStderr}");
+        AssertNoUtf8Bom(updateStdout);
+
+        using (var doc = JsonDocument.Parse(updateStdout))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("Updated Paper Title", root.GetProperty("title").GetString());
+            Assert.Equal("conferencePaper", root.GetProperty("item_type").GetString());
+            Assert.Equal(new[] { "Alice Smith", "Bob Jones" }, root.GetProperty("creators").EnumerateArray().Select(e => e.GetString()).ToArray());
+            Assert.Equal(2026, root.GetProperty("year").GetInt32());
+            Assert.Equal("2026-06-15", root.GetProperty("date_raw").GetString());
+            Assert.Equal("SIGMOD", root.GetProperty("venue").GetString());
+            Assert.Equal("ACM", root.GetProperty("publisher").GetString());
+            Assert.Equal("1-12", root.GetProperty("pages").GetString());
+            Assert.Equal("4", root.GetProperty("volume").GetString());
+            Assert.Equal("2", root.GetProperty("issue").GetString());
+            Assert.Equal("New York, NY", root.GetProperty("place").GetString());
+            Assert.Equal("10.1145/1234567.8901234", root.GetProperty("doi").GetString());
+            Assert.Equal("2602.15927", root.GetProperty("arxiv_id").GetString());
+            Assert.Equal("https://example.org/paper", root.GetProperty("url").GetString());
+            Assert.Equal("Updated abstract text.", root.GetProperty("abstract").GetString());
+            Assert.Equal("Smith2026Updated", root.GetProperty("cite_key").GetString());
+            Assert.Equal("dirty", root.GetProperty("sync_state").GetString());
+        }
+
+        // Clear optional fields using empty strings
+        var (clearExit, clearStdout, _) = RunCliProcess(
+            "item", "update", itemKey,
+            "--year", "",
+            "--date", "",
+            "--venue", "",
+            "--publisher", "",
+            "--pages", "",
+            "--volume", "",
+            "--issue", "",
+            "--place", "",
+            "--doi", "",
+            "--arxiv", "",
+            "--url", "",
+            "--abstract", "",
+            "--cite-key", "",
+            "--vault", _vaultRoot,
+            "--json");
+
+        Assert.Equal(0, clearExit);
+        using (var doc = JsonDocument.Parse(clearStdout))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("Updated Paper Title", root.GetProperty("title").GetString());
+            Assert.Equal("conferencePaper", root.GetProperty("item_type").GetString());
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("year").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("date_raw").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("venue").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("publisher").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("pages").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("volume").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("issue").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("place").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("doi").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("arxiv_id").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("url").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("abstract").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("cite_key").ValueKind);
+        }
+
+        // Blank --title and blank --type must be rejected with exit code 2
+        var (blankTitleExit, _, _) = RunCliProcess("item", "update", itemKey, "--title", "   ", "--vault", _vaultRoot, "--json");
+        Assert.Equal(2, blankTitleExit);
+
+        var (blankTypeExit, _, _) = RunCliProcess("item", "update", itemKey, "--type", "", "--vault", _vaultRoot, "--json");
+        Assert.Equal(2, blankTypeExit);
+    }
+
+    [Fact]
+    public void Attach_AllFiveActions_OutOfProcessParityWithMacOs()
+    {
+        string itemKey;
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            itemKey = LibraryCliService.CreateItemFull(
+                db,
+                title: "Attach Parity Paper",
+                itemType: "journalArticle",
+                authors: new List<string> { "Grace Hopper" },
+                year: 2026,
+                venue: "PLDI",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Hopper2026",
+                cols: new List<string>(),
+                tags: new List<string>()).item_key;
+        }
+
+        var pdfPath = Path.Combine(_vaultRoot, "paper.pdf");
+        CreateSamplePdf(pdfPath, "Attachment parity test content.");
+
+        // 1. attach add with optional --title
+        var (addExit, addOut, _) = RunCliProcess("attach", "add", itemKey, pdfPath, "--title", "Original PDF", "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, addExit);
+        string pdfAttKey;
+        using (var doc = JsonDocument.Parse(addOut))
+        {
+            Assert.Equal(itemKey, doc.RootElement.GetProperty("item_key").GetString());
+            pdfAttKey = doc.RootElement.GetProperty("attachment_key").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(pdfAttKey));
+        }
+
+        // 2. attach add-link with optional --title
+        var (linkExit, linkOut, _) = RunCliProcess("attach", "add-link", itemKey, "https://example.org/slides", "--title", "Slides", "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, linkExit);
+        string linkAttKey;
+        using (var doc = JsonDocument.Parse(linkOut))
+        {
+            Assert.Equal(itemKey, doc.RootElement.GetProperty("item_key").GetString());
+            linkAttKey = doc.RootElement.GetProperty("attachment_key").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(linkAttKey));
+        }
+
+        // Invalid link scheme -> exit 2
+        var (badLinkExit, _, _) = RunCliProcess("attach", "add-link", itemKey, "ftp://example.org/file", "--vault", _vaultRoot, "--json");
+        Assert.Equal(2, badLinkExit);
+
+        // 3. attach rename
+        var (renameExit, renameOut, _) = RunCliProcess("attach", "rename", pdfAttKey, "--title", "Main PDF", "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, renameExit);
+        using (var doc = JsonDocument.Parse(renameOut))
+        {
+            Assert.Equal(pdfAttKey, doc.RootElement.GetProperty("attachment_key").GetString());
+            Assert.Equal("Main PDF", doc.RootElement.GetProperty("title").GetString());
+        }
+
+        // Missing or blank --title on rename -> exit 2; unknown key -> exit 4
+        Assert.Equal(2, RunCliProcess("attach", "rename", pdfAttKey, "--vault", _vaultRoot, "--json").ExitCode);
+        Assert.Equal(2, RunCliProcess("attach", "rename", pdfAttKey, "--title", "  ", "--vault", _vaultRoot, "--json").ExitCode);
+        Assert.Equal(4, RunCliProcess("attach", "rename", "NO_SUCH_ATT", "--title", "X", "--vault", _vaultRoot, "--json").ExitCode);
+
+        // 4. attach set-primary
+        var (primaryExit, primaryOut, _) = RunCliProcess("attach", "set-primary", itemKey, pdfAttKey, "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, primaryExit);
+        using (var doc = JsonDocument.Parse(primaryOut))
+        {
+            Assert.Equal(itemKey, doc.RootElement.GetProperty("item_key").GetString());
+            Assert.Equal(pdfAttKey, doc.RootElement.GetProperty("primary_attachment_key").GetString());
+        }
+
+        // Unknown attachment on set-primary -> exit 4
+        Assert.Equal(4, RunCliProcess("attach", "set-primary", itemKey, "NO_SUCH_ATT", "--vault", _vaultRoot, "--json").ExitCode);
+
+        // Verify SQLite state
+        using (var db = new VaultDatabase(_vaultRoot))
+        {
+            using var conn = db.OpenReadConnection();
+            using var itemCmd = conn.CreateCommand();
+            itemCmd.CommandText = "SELECT primary_attachment_key FROM items WHERE zotero_key = $k";
+            itemCmd.Parameters.AddWithValue("$k", itemKey);
+            Assert.Equal(pdfAttKey, itemCmd.ExecuteScalar() as string);
+
+            using var attCmd = conn.CreateCommand();
+            attCmd.CommandText = "SELECT title, zotero_link_mode, url FROM attachments WHERE zotero_key = $k";
+            attCmd.Parameters.AddWithValue("$k", linkAttKey);
+            using var r = attCmd.ExecuteReader();
+            Assert.True(r.Read());
+            Assert.Equal("Slides", r.GetString(0));
+            Assert.Equal("linked_url", r.GetString(1));
+            Assert.Equal("https://example.org/slides", r.GetString(2));
+        }
+
+        // 5. attach delete
+        var (delExit, delOut, _) = RunCliProcess("attach", "delete", linkAttKey, "--vault", _vaultRoot, "--json");
+        Assert.Equal(0, delExit);
+        using (var doc = JsonDocument.Parse(delOut))
+        {
+            Assert.Equal(linkAttKey, doc.RootElement.GetProperty("deleted").GetString());
+        }
+    }
+
+    [Fact]
+    public void HelpOutput_ListsAllItemUpdateOptionsAndAttachActions()
+    {
+        var (exitCode, stdoutBytes, _) = RunCliProcess("--help");
+        Assert.Equal(0, exitCode);
+        var help = Encoding.UTF8.GetString(stdoutBytes);
+        Assert.Contains("--publisher", help);
+        Assert.Contains("--place", help);
+        Assert.Contains("add-link", help);
+        Assert.Contains("rename", help);
+        Assert.Contains("set-primary", help);
+    }
+
     private sealed class InMemoryCredentialStore : ICredentialStore
     {
         private readonly Dictionary<(string Service, string Account), string> _secrets = new();

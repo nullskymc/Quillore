@@ -4236,7 +4236,7 @@ VALUES ($k, $pk, $ti, $md, 0, 'dirty', $t)";
         return JsonSerializer.Serialize(list);
     }
 
-    private static string BuildRawBibJson(string? existingJson, JsonElement p)
+    internal static string BuildRawBibJson(string? existingJson, JsonElement p)
     {
         var dict = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!string.IsNullOrWhiteSpace(existingJson))

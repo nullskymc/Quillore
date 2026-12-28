@@ -626,6 +626,154 @@ VALUES ('ATTESC02', $ik, 'secret.pdf', 'application/pdf', $rel, 'present', 'impo
         Assert.Contains("PDF not found", ex.Message);
     }
 
+    [Fact]
+    public void UpdateItem_UpdatesAllFields_PreservesOmitted_ClearsOnEmpty_AndRefreshesFts()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db,
+            title: "Original Paper",
+            itemType: "journalArticle",
+            authors: new List<string> { "Initial Author" },
+            year: 2021,
+            venue: "ICML",
+            doi: "10.1000/initial",
+            arxiv: "2101.00001",
+            url: "https://initial.example.org",
+            abs: "Initial abstract",
+            citeKey: "Author2021Original",
+            cols: new List<string>(),
+            tags: new List<string>());
+
+        // Seed an unrelated raw_zotero_json key to confirm it is preserved across bibliographic updates
+        lock (db.SyncRoot)
+        {
+            using var seed = db.Connection.CreateCommand();
+            seed.CommandText = "UPDATE items SET raw_zotero_json = '{\"conferenceName\":\"ICML 2021\"}', sync_state = 'synced', updated_at = 1 WHERE zotero_key = $k";
+            seed.Parameters.AddWithValue("$k", created.item_key);
+            seed.ExecuteNonQuery();
+        }
+
+        // Update all metadata fields
+        var updated = LibraryCliService.UpdateItem(
+            db,
+            created.item_key,
+            title: "Expanded Paper",
+            venue: "NeurIPS",
+            year: 2026,
+            doi: "10.1145/9999.1111",
+            arxiv: "2602.15927",
+            url: "https://updated.example.org",
+            abs: "Expanded abstract with unique_fts_token",
+            citeKey: "Turing2026Expanded",
+            itemType: "conferencePaper",
+            authors: new List<string> { "Alan Turing", "Ada Lovelace" },
+            dateRaw: "2026-12-01",
+            publisher: "ACM",
+            pages: "10-25",
+            volume: "12",
+            issue: "3",
+            place: "Montreal");
+
+        Assert.Equal("Expanded Paper", updated.title);
+        Assert.Equal("conferencePaper", updated.item_type);
+        Assert.Equal(new List<string> { "Alan Turing", "Ada Lovelace" }, updated.creators);
+        Assert.Equal(2026, updated.year);
+        Assert.Equal("2026-12-01", updated.date_raw);
+        Assert.Equal("NeurIPS", updated.venue);
+        Assert.Equal("ACM", updated.publisher);
+        Assert.Equal("10-25", updated.pages);
+        Assert.Equal("12", updated.volume);
+        Assert.Equal("3", updated.issue);
+        Assert.Equal("Montreal", updated.place);
+        Assert.Equal("10.1145/9999.1111", updated.doi);
+        Assert.Equal("2602.15927", updated.arxiv_id);
+        Assert.Equal("https://updated.example.org", updated.url);
+        Assert.Equal("Expanded abstract with unique_fts_token", updated.@abstract);
+        Assert.Equal("Turing2026Expanded", updated.cite_key);
+        Assert.Equal("dirty", updated.sync_state);
+
+        // Verify FTS index was refreshed
+        using (var conn = db.OpenReadConnection())
+        {
+            using var fts = conn.CreateCommand();
+            fts.CommandText = "SELECT COUNT(*) FROM fts_items WHERE fts_items MATCH 'unique_fts_token'";
+            Assert.Equal(1L, Convert.ToInt64(fts.ExecuteScalar()));
+        }
+
+        // Omitted options must preserve existing values
+        var partial = LibraryCliService.UpdateItem(db, created.item_key, publisher: "IEEE");
+        Assert.Equal("Expanded Paper", partial.title);
+        Assert.Equal("IEEE", partial.publisher);
+        Assert.Equal("10-25", partial.pages);
+        Assert.Equal("NeurIPS", partial.venue);
+        Assert.Equal(new List<string> { "Alan Turing", "Ada Lovelace" }, partial.creators);
+
+        // Empty-string values clear optional columns to NULL and remove keys from raw_zotero_json
+        var cleared = LibraryCliService.UpdateItem(
+            db,
+            created.item_key,
+            venue: "",
+            doi: "",
+            arxiv: "",
+            url: "",
+            abs: "",
+            citeKey: "",
+            dateRaw: "",
+            publisher: "",
+            pages: "",
+            volume: "",
+            issue: "",
+            place: "",
+            clearYear: true);
+
+        Assert.Equal("Expanded Paper", cleared.title);
+        Assert.Equal("conferencePaper", cleared.item_type);
+        Assert.Null(cleared.year);
+        Assert.Null(cleared.date_raw);
+        Assert.Null(cleared.venue);
+        Assert.Null(cleared.doi);
+        Assert.Null(cleared.arxiv_id);
+        Assert.Null(cleared.url);
+        Assert.Null(cleared.@abstract);
+        Assert.Null(cleared.cite_key);
+        Assert.Null(cleared.publisher);
+        Assert.Null(cleared.pages);
+        Assert.Null(cleared.volume);
+        Assert.Null(cleared.issue);
+        Assert.Null(cleared.place);
+
+        // Confirm SQLite columns are NULL and conferenceName survived in raw_zotero_json
+        using (var conn = db.OpenReadConnection())
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key, raw_zotero_json, updated_at FROM items WHERE zotero_key = $k";
+            cmd.Parameters.AddWithValue("$k", created.item_key);
+            using var r = cmd.ExecuteReader();
+            Assert.True(r.Read());
+            for (int i = 0; i < 8; i++)
+            {
+                Assert.True(r.IsDBNull(i), $"Expected column {i} to be NULL after clearing");
+            }
+            var rawJson = r.GetString(8);
+            using var rawDoc = JsonDocument.Parse(rawJson);
+            Assert.False(rawDoc.RootElement.TryGetProperty("publisher", out _));
+            Assert.False(rawDoc.RootElement.TryGetProperty("pages", out _));
+            Assert.False(rawDoc.RootElement.TryGetProperty("volume", out _));
+            Assert.False(rawDoc.RootElement.TryGetProperty("issue", out _));
+            Assert.False(rawDoc.RootElement.TryGetProperty("place", out _));
+            Assert.Equal("ICML 2021", rawDoc.RootElement.GetProperty("conferenceName").GetString());
+            Assert.True(r.GetInt64(9) > 1);
+        }
+
+        // Blank title or type is rejected with exit code 2
+        var blankTitleEx = Assert.Throws<CliErrorException>(() => LibraryCliService.UpdateItem(db, created.item_key, title: "   "));
+        Assert.Equal(2, blankTitleEx.ExitCode);
+
+        var blankTypeEx = Assert.Throws<CliErrorException>(() => LibraryCliService.UpdateItem(db, created.item_key, itemType: ""));
+        Assert.Equal(2, blankTypeEx.ExitCode);
+    }
+
     private sealed class StubHttpMessageHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

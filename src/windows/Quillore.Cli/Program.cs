@@ -14,6 +14,16 @@ internal static class Program
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
+    private static readonly string[] GlobalFlags = { "json", "quiet", "help" };
+    private static readonly string[] GlobalOptions = { "vault" };
+
+    private static void ValidateArgs(CliArgs args, string[]? flags = null, string[]? options = null)
+    {
+        args.ValidateAllowedArgs(
+            flags is null ? GlobalFlags : GlobalFlags.Concat(flags),
+            options is null ? GlobalOptions : GlobalOptions.Concat(options));
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -42,8 +52,23 @@ internal static class Program
         bool json = args.HasFlag("json");
         bool quiet = args.HasFlag("quiet") || json;
 
-        if (args.Positionals.Count == 0 || args.HasFlag("help"))
+        if (args.HasFlag("help"))
         {
+            PrintHelp();
+            return 0;
+        }
+
+        if (args.Positionals.Count == 0)
+        {
+            try
+            {
+                ValidateArgs(args, flags: new[] { "version" });
+            }
+            catch (ArgumentException ex)
+            {
+                WriteError(json, 2, ex.Message);
+                return 2;
+            }
             if (args.HasFlag("version"))
             {
                 WriteVersion(json);
@@ -56,11 +81,29 @@ internal static class Program
         var cmd = args.Positionals[0].ToLowerInvariant();
         if (cmd is "help")
         {
+            try
+            {
+                ValidateArgs(args);
+            }
+            catch (ArgumentException ex)
+            {
+                WriteError(json, 2, ex.Message);
+                return 2;
+            }
             PrintHelp();
             return 0;
         }
         if (cmd is "version")
         {
+            try
+            {
+                ValidateArgs(args, flags: new[] { "version" });
+            }
+            catch (ArgumentException ex)
+            {
+                WriteError(json, 2, ex.Message);
+                return 2;
+            }
             WriteVersion(json);
             return 0;
         }
@@ -77,6 +120,7 @@ internal static class Program
             {
                 case "init":
                 {
+                    ValidateArgs(args);
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore init <emptyDir>");
                     var target = Path.GetFullPath(VaultConfigStore.ExpandHome(args.Positionals[1]));
                     if (Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
@@ -90,6 +134,7 @@ internal static class Program
 
                 case "status":
                 {
+                    ValidateArgs(args);
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
                     var doc = LibraryCliService.Doctor(db, searchService);
@@ -99,6 +144,7 @@ internal static class Program
 
                 case "doctor":
                 {
+                    ValidateArgs(args);
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
                     var report = (doctorRunner ?? LibraryCliService.Doctor)(db, searchService);
@@ -111,6 +157,7 @@ internal static class Program
 
                 case "search":
                 {
+                    ValidateArgs(args, options: new[] { "mode", "top", "col", "tag", "year" });
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore search <query>");
                     var query = args.Positionals[1];
                     var mode = args.GetOption("mode") ?? "hybrid";
@@ -202,6 +249,7 @@ internal static class Program
 
                 case "list":
                 {
+                    ValidateArgs(args, flags: new[] { "tree", "unfiled" }, options: new[] { "col", "tag", "recent" });
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
                     if (args.HasFlag("tree"))
@@ -224,6 +272,7 @@ internal static class Program
 
                 case "show":
                 {
+                    ValidateArgs(args);
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore show <id>");
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
@@ -234,6 +283,7 @@ internal static class Program
 
                 case "read":
                 {
+                    ValidateArgs(args, flags: new[] { "outline", "notes", "annotations" }, options: new[] { "pages", "max-chars" });
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore read <id> [--pages 1-3] [--outline] [--notes] [--annotations] [--max-chars N]");
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
@@ -273,6 +323,7 @@ internal static class Program
 
                 case "organize":
                 {
+                    ValidateArgs(args, options: new[] { "add-col", "rm-col", "add-tag", "rm-tag" });
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore organize <id> [--add-col C] [--rm-col C] [--add-tag T] [--rm-tag T]");
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
@@ -289,6 +340,7 @@ internal static class Program
 
                 case "bib":
                 {
+                    ValidateArgs(args, flags: new[] { "stdout" }, options: new[] { "col", "keys", "output" });
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
                     var entries = LibraryCliService.ExportBibTeX(db, args.GetOption("col"), args.GetOption("keys"));
@@ -329,6 +381,7 @@ internal static class Program
 
                 case "ingest":
                 {
+                    ValidateArgs(args, flags: new[] { "offline", "dry-run" }, options: new[] { "col", "tag" });
                     if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore ingest <doi|arxiv|url|pdf>");
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
@@ -347,6 +400,7 @@ internal static class Program
 
                 case "index":
                 {
+                    ValidateArgs(args, flags: new[] { "rebuild" });
                     var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
                     using var db = OpenVault(vaultRoot);
                     bool rebuild = args.HasFlag("rebuild");
@@ -425,6 +479,27 @@ internal static class Program
         if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore note <id> <get|set|append|create|delete> [noteKey]");
         var id = args.Positionals[1];
         var action = args.Positionals[2].ToLowerInvariant();
+        switch (action)
+        {
+            case "get":
+                ValidateArgs(args);
+                break;
+            case "set":
+                ValidateArgs(args, flags: new[] { "stdin" }, options: new[] { "text", "note-key" });
+                break;
+            case "append":
+                ValidateArgs(args, flags: new[] { "stdin" }, options: new[] { "text" });
+                break;
+            case "create":
+                ValidateArgs(args, flags: new[] { "stdin" }, options: new[] { "text" });
+                break;
+            case "delete":
+                ValidateArgs(args, options: new[] { "note-key" });
+                break;
+            default:
+                throw new CliErrorException(2, $"Unknown note action: {action}");
+        }
+
         var posKey = args.Positionals.Count >= 4 ? args.Positionals[3] : null;
         var optKey = args.GetOption("note-key");
         var chosenKey = optKey ?? posKey;
@@ -484,6 +559,24 @@ internal static class Program
         if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore annotate <id> <list|add|update|delete> [annKey]");
         var id = args.Positionals[1];
         var action = args.Positionals[2].ToLowerInvariant();
+        switch (action)
+        {
+            case "list":
+                ValidateArgs(args);
+                break;
+            case "add":
+                ValidateArgs(args, flags: new[] { "to-note" }, options: new[] { "page", "text", "comment", "color" });
+                break;
+            case "update":
+                ValidateArgs(args, options: new[] { "comment", "color" });
+                break;
+            case "delete":
+                ValidateArgs(args);
+                break;
+            default:
+                throw new CliErrorException(2, $"Unknown annotate action: {action}");
+        }
+
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
 
@@ -532,6 +625,21 @@ internal static class Program
     {
         if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore item <create|update|delete>");
         var action = args.Positionals[1].ToLowerInvariant();
+        switch (action)
+        {
+            case "create":
+                ValidateArgs(args, options: new[] { "title", "type", "author", "year", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "col", "tag" });
+                break;
+            case "update":
+                ValidateArgs(args, options: new[] { "title", "type", "author", "year", "date", "venue", "publisher", "pages", "volume", "issue", "place", "doi", "arxiv", "url", "abstract", "cite-key" });
+                break;
+            case "delete":
+                ValidateArgs(args);
+                break;
+            default:
+                throw new CliErrorException(2, $"Unknown item action: {action}");
+        }
+
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
 
@@ -559,18 +667,34 @@ internal static class Program
             }
             case "update":
             {
-                if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore item update <id> [options]");
+                if (args.Positionals.Count < 3)
+                {
+                    throw new CliErrorException(2, "Usage: quillore item update <id> [--title ...] [--type ...] [--author ...] [--year N] [--date ...] [--venue ...] [--publisher ...] [--pages ...] [--volume ...] [--issue ...] [--place ...] [--doi ...] [--arxiv ...] [--url ...] [--abstract ...] [--cite-key ...]");
+                }
+                var rawYear = args.GetOption("year");
+                bool clearYear = rawYear is not null && string.IsNullOrWhiteSpace(rawYear);
+                int? year = clearYear ? null : args.GetInt("year");
+                var authors = args.GetOptions("author");
                 var updated = LibraryCliService.UpdateItem(
                     db,
                     args.Positionals[2],
-                    args.GetOption("title"),
-                    args.GetOption("venue"),
-                    args.GetInt("year"),
-                    args.GetOption("doi"),
-                    args.GetOption("arxiv"),
-                    args.GetOption("url"),
-                    args.GetOption("abstract"),
-                    args.GetOption("cite-key"));
+                    title: args.GetOption("title"),
+                    venue: args.GetOption("venue"),
+                    year: year,
+                    doi: args.GetOption("doi"),
+                    arxiv: args.GetOption("arxiv"),
+                    url: args.GetOption("url"),
+                    abs: args.GetOption("abstract"),
+                    citeKey: args.GetOption("cite-key"),
+                    itemType: args.GetOption("type"),
+                    authors: authors.Count > 0 ? authors : null,
+                    dateRaw: args.GetOption("date"),
+                    publisher: args.GetOption("publisher"),
+                    pages: args.GetOption("pages"),
+                    volume: args.GetOption("volume"),
+                    issue: args.GetOption("issue"),
+                    place: args.GetOption("place"),
+                    clearYear: clearYear);
                 Emit(json, quiet, updated, JsonSerializer.Serialize(updated, JsonOptions));
                 return 0;
             }
@@ -595,8 +719,23 @@ internal static class Program
         ICredentialStore? credentialStore = null,
         IBlobStore? blobStoreOverride = null)
     {
-        if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore attach <add|delete> ...");
+        if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore attach <add|add-link|rename|set-primary|delete> ...");
         var action = args.Positionals[1].ToLowerInvariant();
+        switch (action)
+        {
+            case "add":
+            case "add-link":
+            case "rename":
+                ValidateArgs(args, options: new[] { "title" });
+                break;
+            case "set-primary":
+            case "delete":
+                ValidateArgs(args);
+                break;
+            default:
+                throw new CliErrorException(2, $"Unknown attach action: {action}");
+        }
+
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
 
@@ -604,12 +743,39 @@ internal static class Program
         {
             case "add":
             {
-                if (args.Positionals.Count < 4) throw new CliErrorException(2, "Usage: quillore attach add <id> <pdfPath>");
+                if (args.Positionals.Count < 4) throw new CliErrorException(2, "Usage: quillore attach add <id> <filePath> [--title <title>]");
                 var itemKey = LibraryCliService.ResolveItemKey(db, args.Positionals[2]);
-                var pdfPath = Path.GetFullPath(VaultConfigStore.ExpandHome(args.Positionals[3]));
-                if (!File.Exists(pdfPath)) throw new CliErrorException(4, $"File not found: {pdfPath}");
-                var attKey = db.ImportLocalPdf(itemKey, pdfPath);
-                Emit(json, quiet, new { item_key = itemKey, attachment_key = attKey, path = pdfPath }, attKey);
+                var filePath = Path.GetFullPath(VaultConfigStore.ExpandHome(args.Positionals[3]));
+                if (!File.Exists(filePath)) throw new CliErrorException(4, $"File not found: {filePath}");
+                var attKey = db.ImportLocalFile(itemKey, filePath, contentType: null, title: args.GetOption("title"));
+                Emit(json, quiet, new { item_key = itemKey, attachment_key = attKey, path = filePath }, attKey);
+                return 0;
+            }
+            case "add-link":
+            {
+                if (args.Positionals.Count < 4) throw new CliErrorException(2, "Usage: quillore attach add-link <id> <url> [--title <title>]");
+                var itemKey = LibraryCliService.ResolveItemKey(db, args.Positionals[2]);
+                var url = args.Positionals[3];
+                var attKey = db.AddLinkAttachment(itemKey, url, args.GetOption("title"));
+                Emit(json, quiet, new { attachment_key = attKey, item_key = itemKey }, attKey);
+                return 0;
+            }
+            case "rename":
+            {
+                if (args.Positionals.Count < 3) throw new CliErrorException(2, "Usage: quillore attach rename <attachmentKey> --title <title>");
+                var attKey = args.Positionals[2];
+                var title = args.GetOption("title") ?? throw new CliErrorException(2, "--title is required.");
+                db.RenameAttachment(attKey, title);
+                Emit(json, quiet, new { attachment_key = attKey, title = title.Trim() }, $"renamed {attKey}");
+                return 0;
+            }
+            case "set-primary":
+            {
+                if (args.Positionals.Count < 4) throw new CliErrorException(2, "Usage: quillore attach set-primary <id> <attachmentKey>");
+                var itemKey = LibraryCliService.ResolveItemKey(db, args.Positionals[2]);
+                var attKey = args.Positionals[3];
+                db.SetPrimaryAttachment(itemKey, attKey);
+                Emit(json, quiet, new { item_key = itemKey, primary_attachment_key = attKey }, $"primary {attKey}");
                 return 0;
             }
             case "delete":
@@ -659,6 +825,19 @@ internal static class Program
     {
         if (args.Positionals.Count < 2) throw new CliErrorException(2, "Usage: quillore collection <create|rename|delete> ...");
         var action = args.Positionals[1].ToLowerInvariant();
+        switch (action)
+        {
+            case "create":
+                ValidateArgs(args, options: new[] { "parent" });
+                break;
+            case "rename":
+            case "delete":
+                ValidateArgs(args);
+                break;
+            default:
+                throw new CliErrorException(2, $"Unknown collection action: {action}");
+        }
+
         var vaultRoot = VaultConfigStore.ResolveVaultRoot(args.GetOption("vault"));
         using var db = OpenVault(vaultRoot);
 
@@ -702,12 +881,14 @@ internal static class Program
         {
             case "status":
             {
+                ValidateArgs(args);
                 var status = searchService.GetModelStatus();
                 Emit(json, quiet, status, FormatModelStatus(status));
                 return 0;
             }
             case "install":
             {
+                ValidateArgs(args, flags: new[] { "skip-verify" }, options: new[] { "url" });
                 var status = await searchService.InstallModelAsync(
                     args.GetOption("url"),
                     args.HasFlag("skip-verify"),
@@ -729,6 +910,7 @@ internal static class Program
             }
             case "uninstall":
             {
+                ValidateArgs(args);
                 var status = await searchService.UninstallModelAsync();
                 Emit(json, quiet, status, FormatModelStatus(status));
                 return 0;
@@ -1076,6 +1258,7 @@ internal static class Program
 
     private static async Task<int> HandleAuthAsync(CliArgs args, bool json, bool quiet, ICredentialStore? credentialStore = null)
     {
+        ValidateArgs(args);
         var provider = args.Positionals.Count >= 2 ? args.Positionals[1].ToLowerInvariant() : "gdrive";
         if (provider != "gdrive") throw new CliErrorException(2, $"Unsupported auth provider: {provider}");
         var action = args.Positionals.Count >= 3 ? args.Positionals[2].ToLowerInvariant() : "status";
@@ -1118,6 +1301,7 @@ internal static class Program
         bool quiet,
         IPdfPageRasterizer? pdfRasterizer = null)
     {
+        ValidateArgs(args, options: new[] { "pages", "dpi", "out" });
         if (args.Positionals.Count < 2)
         {
             throw new CliErrorException(2, "Usage: quillore render <id|pdfPath> --pages <spec> [--dpi 72-300] [--out <dir>] [--json] [--vault <path>] [--quiet]");
@@ -1161,6 +1345,7 @@ internal static class Program
         CancellationToken externalCancellation = default,
         Action<int>? onServeStarted = null)
     {
+        ValidateArgs(args, options: new[] { "host", "port", "token", "idle-timeout" });
         var host = args.GetOption("host") ?? RemoteSearchServer.DefaultHost;
         int port = args.GetInt("port") ?? RemoteSearchServer.DefaultPort;
         if (port < 0 || port > 65535)
@@ -1270,6 +1455,7 @@ internal static class Program
 
     private static int HandleOpen(CliArgs args, bool json, bool quiet, Action<string>? openUrlHandler = null)
     {
+        ValidateArgs(args, flags: new[] { "new-window", "url" }, options: new[] { "page", "tab", "note", "annotation" });
         if (args.Positionals.Count < 2)
         {
             throw new CliErrorException(2, "Usage: quillore open <id> [--page N] [--tab read|overview|notes|cite] [--note KEY] [--annotation KEY] [--new-window] [--url]");
@@ -1440,8 +1626,8 @@ Commands:
   serve              Run authenticated HTTP/1.1 JSON-RPC 2.0 search server (--host, --port, --token, --idle-timeout)
   note <id>          get | set | append | create | delete
   annotate <id>      list | add | update | delete
-  item               create | update | delete
-  attach             add | delete
+  item               create | update | delete (update: --title, --type, --author, --year, --date, --venue, --publisher, --pages, --volume, --issue, --place, --doi, --arxiv, --url, --abstract, --cite-key)
+  attach             add | add-link | rename | set-primary | delete
   collection         create | rename | delete
   organize <id>      --add-col, --rm-col, --add-tag, --rm-tag
   bib                Export BibTeX (--col, --keys, -o, --stdout)

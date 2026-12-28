@@ -157,4 +157,50 @@ public sealed class CliArgsTests
         Assert.Equal(new[] { "open", "ITEM1234" }, args.Positionals);
         Assert.Equal(12, args.GetInt("page"));
     }
+
+    [Fact]
+    public void Parse_BibliographicOptions_ParseSeparatedAndEmptyValuesAsOptions()
+    {
+        var args = CliArgs.Parse(new[]
+        {
+            "item", "update", "ITEM1234",
+            "--publisher", "ACM",
+            "--date", "2026-05-01",
+            "--volume", "4",
+            "--issue", "2",
+            "--place", "New York",
+            "--json",
+        });
+
+        Assert.Equal(new[] { "item", "update", "ITEM1234" }, args.Positionals);
+        Assert.Equal("ACM", args.GetOption("publisher"));
+        Assert.Equal("2026-05-01", args.GetOption("date"));
+        Assert.Equal("4", args.GetOption("volume"));
+        Assert.Equal("2", args.GetOption("issue"));
+        Assert.Equal("New York", args.GetOption("place"));
+        Assert.True(args.HasFlag("json"));
+
+        var clearArgs = CliArgs.Parse(new[]
+        {
+            "item", "update", "ITEM1234",
+            "--publisher", "",
+            "--date", "",
+            "--volume", "",
+            "--issue", "",
+            "--place", "",
+            "--json",
+        });
+
+        Assert.Equal("", clearArgs.GetOption("publisher"));
+        Assert.Equal("", clearArgs.GetOption("date"));
+        Assert.Equal("", clearArgs.GetOption("volume"));
+        Assert.Equal("", clearArgs.GetOption("issue"));
+        Assert.Equal("", clearArgs.GetOption("place"));
+        Assert.False(clearArgs.HasFlag("publisher"));
+        Assert.False(clearArgs.HasFlag("date"));
+        Assert.False(clearArgs.HasFlag("volume"));
+        Assert.False(clearArgs.HasFlag("issue"));
+        Assert.False(clearArgs.HasFlag("place"));
+        Assert.True(clearArgs.HasFlag("json"));
+    }
 }

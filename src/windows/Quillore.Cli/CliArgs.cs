@@ -20,7 +20,8 @@ public sealed class CliArgs
         "pages", "dpi", "out", "host", "port", "token", "token-file", "idle-timeout",
         "add-col", "rm-col", "add-tag", "rm-tag", "keys", "output",
         "note-key", "page", "text", "comment", "color", "title", "type",
-        "author", "venue", "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
+        "author", "date", "venue", "publisher", "volume", "issue", "place",
+        "doi", "arxiv", "url", "abstract", "cite-key", "endpoint",
         "parent", "tab", "note", "annotation",
     };
 

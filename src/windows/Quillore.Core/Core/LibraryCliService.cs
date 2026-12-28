@@ -71,7 +71,12 @@ public sealed record ItemDetailDto(
     int note_count,
     int annotation_count,
     List<object> attachments,
-    string sync_state);
+    string sync_state,
+    string? publisher = null,
+    string? pages = null,
+    string? volume = null,
+    string? issue = null,
+    string? place = null);
 
 /// <summary>
 /// High-level library operations backing the Windows <c>quillore.exe</c> CLI,
@@ -609,14 +614,14 @@ WHERE zotero_key IN ({inClause})";
         lock (db.SyncRoot)
         {
             string title = "", itemType = "journalArticle", creatorsJson = "[]", folderRel = "", syncState = "synced";
-            string? citeKey = null, venue = null, doi = null, arxivId = null, url = null, abs = null, dateRaw = null, readStatus = null, primaryAtt = null;
+            string? citeKey = null, venue = null, doi = null, arxivId = null, url = null, abs = null, dateRaw = null, readStatus = null, primaryAtt = null, rawZoteroJson = null;
             int? year = null;
             bool starred = false;
 
             using (var cmd = db.Connection.CreateCommand())
             {
                 cmd.CommandText = @"
-SELECT item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key, folder_rel_path, starred, read_status, primary_attachment_key, sync_state
+SELECT item_type, title, creators_json, year, date_raw, venue, doi, arxiv_id, url, abstract, cite_key, folder_rel_path, starred, read_status, primary_attachment_key, sync_state, raw_zotero_json
 FROM items WHERE zotero_key = $k";
                 cmd.Parameters.AddWithValue("$k", itemKey);
                 using var r = cmd.ExecuteReader();
@@ -637,6 +642,7 @@ FROM items WHERE zotero_key = $k";
                 readStatus = r.IsDBNull(13) ? null : r.GetString(13);
                 primaryAtt = r.IsDBNull(14) ? null : r.GetString(14);
                 syncState = r.IsDBNull(15) ? "synced" : r.GetString(15);
+                rawZoteroJson = r.IsDBNull(16) ? null : r.GetString(16);
             }
 
             var collections = new List<string>();
@@ -721,6 +727,29 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                 annCount = Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
             }
 
+            string? publisher = null, pages = null, volume = null, issue = null, place = null;
+            if (!string.IsNullOrWhiteSpace(rawZoteroJson))
+            {
+                try
+                {
+                    using var rawDoc = JsonDocument.Parse(rawZoteroJson);
+                    if (rawDoc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        static string? ReadRawField(JsonElement root, string name) =>
+                            root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+                                ? NullIfBlank(el.GetString())
+                                : null;
+
+                        publisher = ReadRawField(rawDoc.RootElement, "publisher");
+                        pages = ReadRawField(rawDoc.RootElement, "pages");
+                        volume = ReadRawField(rawDoc.RootElement, "volume");
+                        issue = ReadRawField(rawDoc.RootElement, "issue");
+                        place = ReadRawField(rawDoc.RootElement, "place");
+                    }
+                }
+                catch { }
+            }
+
             var folderPath = folderRel.Length > 0 ? SafeResolve(db, folderRel) ?? db.VaultRoot : db.VaultRoot;
             return new ItemDetailDto(
                 item_key: itemKey,
@@ -745,7 +774,12 @@ FROM attachments WHERE parent_item_key = $k ORDER BY zotero_key";
                 note_count: noteCount,
                 annotation_count: annCount,
                 attachments: attachments,
-                sync_state: syncState);
+                sync_state: syncState,
+                publisher: publisher,
+                pages: pages,
+                volume: volume,
+                issue: issue,
+                place: place);
         }
     }
 
@@ -1202,44 +1236,138 @@ VALUES ($k, $it, $ti, $cr, $yr, $ve, $doi, $ax, $ur, $ab, $ck, $fp, '{}', 0, 'di
     public static ItemDetailDto UpdateItem(
         VaultDatabase db,
         string id,
-        string? title,
-        string? venue,
-        int? year,
-        string? doi,
-        string? arxiv,
-        string? url,
-        string? abs,
-        string? citeKey)
+        string? title = null,
+        string? venue = null,
+        int? year = null,
+        string? doi = null,
+        string? arxiv = null,
+        string? url = null,
+        string? abs = null,
+        string? citeKey = null,
+        string? itemType = null,
+        IReadOnlyList<string>? authors = null,
+        string? dateRaw = null,
+        string? publisher = null,
+        string? pages = null,
+        string? volume = null,
+        string? issue = null,
+        string? place = null,
+        bool clearYear = false)
     {
+        if (title is not null && string.IsNullOrWhiteSpace(title))
+        {
+            throw new CliErrorException(2, "--title cannot be empty.");
+        }
+        if (itemType is not null && string.IsNullOrWhiteSpace(itemType))
+        {
+            throw new CliErrorException(2, "--type cannot be empty.");
+        }
+
         var itemKey = ResolveItemKey(db, id);
         lock (db.SyncRoot)
         {
+            string? existingRawJson = null;
+            bool hasRawBibUpdate = publisher is not null || pages is not null || volume is not null || issue is not null || place is not null;
+            if (hasRawBibUpdate)
+            {
+                using var sel = db.Connection.CreateCommand();
+                sel.CommandText = "SELECT raw_zotero_json FROM items WHERE zotero_key = $k";
+                sel.Parameters.AddWithValue("$k", itemKey);
+                existingRawJson = sel.ExecuteScalar() as string;
+            }
+
+            var updates = new List<string>();
             using var tx = db.Connection.BeginTransaction();
             using var cmd = db.Connection.CreateCommand();
             cmd.Transaction = tx;
-            cmd.CommandText = @"
-UPDATE items SET
-  title = COALESCE($ti, title),
-  venue = COALESCE($ve, venue),
-  year = COALESCE($yr, year),
-  doi = COALESCE($doi, doi),
-  arxiv_id = COALESCE($ax, arxiv_id),
-  url = COALESCE($ur, url),
-  abstract = COALESCE($ab, abstract),
-  cite_key = COALESCE($ck, cite_key),
-  sync_state = 'dirty',
-  updated_at = $t
-WHERE zotero_key = $k";
-            cmd.Parameters.AddWithValue("$ti", (object?)NullIfBlank(title) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ve", (object?)NullIfBlank(venue) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$yr", (object?)year ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$doi", (object?)NormalizeDoi(doi) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ax", (object?)NormalizeArxivId(arxiv) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ur", (object?)NullIfBlank(url) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ab", (object?)NullIfBlank(abs) ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ck", (object?)NullIfBlank(citeKey) ?? DBNull.Value);
+
+            if (title is not null)
+            {
+                updates.Add("title = $ti");
+                cmd.Parameters.AddWithValue("$ti", title.Trim());
+            }
+            if (itemType is not null)
+            {
+                updates.Add("item_type = $it");
+                cmd.Parameters.AddWithValue("$it", itemType.Trim());
+            }
+            if (authors is { Count: > 0 })
+            {
+                var parsedCreators = authors
+                    .Where(a => !string.IsNullOrWhiteSpace(a))
+                    .Select(ParseCreatorName)
+                    .ToList();
+                updates.Add("creators_json = $cr");
+                cmd.Parameters.AddWithValue("$cr", JsonSerializer.Serialize(parsedCreators));
+            }
+            if (clearYear)
+            {
+                updates.Add("year = NULL");
+            }
+            else if (year.HasValue)
+            {
+                updates.Add("year = $yr");
+                cmd.Parameters.AddWithValue("$yr", year.Value > 0 ? (object)year.Value : DBNull.Value);
+            }
+            if (dateRaw is not null)
+            {
+                updates.Add("date_raw = $dr");
+                cmd.Parameters.AddWithValue("$dr", (object?)NullIfBlank(dateRaw) ?? DBNull.Value);
+            }
+            if (venue is not null)
+            {
+                updates.Add("venue = $ve");
+                cmd.Parameters.AddWithValue("$ve", (object?)NullIfBlank(venue) ?? DBNull.Value);
+            }
+            if (doi is not null)
+            {
+                updates.Add("doi = $doi");
+                cmd.Parameters.AddWithValue("$doi", (object?)NormalizeDoi(doi) ?? DBNull.Value);
+            }
+            if (arxiv is not null)
+            {
+                updates.Add("arxiv_id = $ax");
+                cmd.Parameters.AddWithValue("$ax", (object?)NormalizeArxivId(arxiv) ?? DBNull.Value);
+            }
+            if (url is not null)
+            {
+                updates.Add("url = $ur");
+                cmd.Parameters.AddWithValue("$ur", (object?)NullIfBlank(url) ?? DBNull.Value);
+            }
+            if (abs is not null)
+            {
+                updates.Add("abstract = $ab");
+                cmd.Parameters.AddWithValue("$ab", (object?)NullIfBlank(abs) ?? DBNull.Value);
+            }
+            if (citeKey is not null)
+            {
+                updates.Add("cite_key = $ck");
+                cmd.Parameters.AddWithValue("$ck", (object?)NullIfBlank(citeKey) ?? DBNull.Value);
+            }
+
+            if (hasRawBibUpdate)
+            {
+                var rawPatch = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (publisher is not null) rawPatch["publisher"] = publisher;
+                if (pages is not null) rawPatch["pages"] = pages;
+                if (volume is not null) rawPatch["volume"] = volume;
+                if (issue is not null) rawPatch["issue"] = issue;
+                if (place is not null) rawPatch["place"] = place;
+
+                using var patchDoc = JsonDocument.Parse(JsonSerializer.Serialize(rawPatch));
+                var updatedRawJson = VaultDatabase.BuildRawBibJson(existingRawJson, patchDoc.RootElement);
+                if (!string.Equals(updatedRawJson, existingRawJson ?? "{}", StringComparison.Ordinal))
+                {
+                    updates.Add("raw_zotero_json = $rz");
+                    cmd.Parameters.AddWithValue("$rz", updatedRawJson);
+                }
+            }
+
+            updates.Add("sync_state = 'dirty'");
+            updates.Add("updated_at = $t");
             cmd.Parameters.AddWithValue("$t", VaultDatabase.NowMs());
             cmd.Parameters.AddWithValue("$k", itemKey);
+            cmd.CommandText = $"UPDATE items SET {string.Join(", ", updates)} WHERE zotero_key = $k";
             cmd.ExecuteNonQuery();
             db.RefreshFtsItem(tx, itemKey);
             tx.Commit();
