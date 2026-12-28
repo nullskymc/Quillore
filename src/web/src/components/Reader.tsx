@@ -1,9 +1,10 @@
 import { Button, TextField } from "@radix-ui/themes"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { getPdfController, invokePdfController } from "../lib/pdfController"
+import { handleReaderEscape, isReaderEscapeBlocked, restoreReaderFocus } from "../lib/reader-escape"
 import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
 import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
@@ -52,7 +53,7 @@ import {
   PaperclipIcon,
   SearchIcon,
 } from "./Icons"
-import { PdfView } from "./PdfView"
+import { PdfView, type PdfViewControlsHandle } from "./PdfView"
 import { PaneErrorBoundary } from "./PaneErrorBoundary"
 import { SlideOverDrawer } from "./SlideOverDrawer"
 
@@ -107,7 +108,15 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     typeof window !== "undefined" ? window.innerWidth : 1280,
   )
   const pageInputRef = useRef<HTMLInputElement>(null)
+  const pageButtonRef = useRef<HTMLButtonElement>(null)
+  const findButtonRef = useRef<HTMLButtonElement>(null)
+  const readerShellRef = useRef<HTMLElement>(null)
+  const pdfControlsRef = useRef<PdfViewControlsHandle>(null)
   const studioBodyRef = useRef<HTMLDivElement>(null)
+  const restorePageBtnFocusRef = useRef(false)
+  const suppressPageBlurRef = useRef(false)
+  const editingPageRef = useRef(editingPage)
+  editingPageRef.current = editingPage
   const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
   const showCompanionResizer = Boolean(item && companion && !isCompanionDrawer)
 
@@ -179,6 +188,8 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
   function beginPageEdit() {
     if (!pdfReady) return
+    suppressPageBlurRef.current = false
+    restorePageBtnFocusRef.current = false
     setPageDraft(String(pdfState.currentPage))
     setEditingPage(true)
     requestAnimationFrame(() => {
@@ -187,13 +198,56 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     })
   }
 
-  function commitPageEdit() {
+  function cancelPageEdit() {
+    suppressPageBlurRef.current = true
+    restorePageBtnFocusRef.current = true
+    setEditingPage(false)
+  }
+
+  function commitPageEdit(options?: { restoreFocus?: boolean }) {
+    const restoreFocus = options?.restoreFocus === true
+    if (restoreFocus) {
+      suppressPageBlurRef.current = true
+      restorePageBtnFocusRef.current = true
+    }
     setEditingPage(false)
     const num = Number.parseInt(pageDraft.trim(), 10)
     if (!Number.isFinite(num) || num < 1) return
     const clamped = pdfState.pageCount > 0 ? Math.min(pdfState.pageCount, num) : num
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
+
+  const cancelPageEditRef = useRef(cancelPageEdit)
+  cancelPageEditRef.current = cancelPageEdit
+
+  useLayoutEffect(() => {
+    if (editingPage || !restorePageBtnFocusRef.current) return
+    restorePageBtnFocusRef.current = false
+    restoreReaderFocus(pageButtonRef.current, [findButtonRef.current, readerShellRef.current])
+  }, [editingPage])
+
+  useEffect(() => {
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      handleReaderEscape(event, {
+        isEditingPage: () => editingPageRef.current,
+        cancelPageEdit: () => cancelPageEditRef.current(),
+        isFindOpen: () => studioFindOpen.value,
+        closeFind: () => {
+          if (pdfControlsRef.current) {
+            pdfControlsRef.current.closeFind()
+          } else {
+            studioFindOpen.value = false
+          }
+        },
+        hasNotice: () => Boolean(pdfControlsRef.current?.hasNotice()),
+        dismissNotice: () => {
+          pdfControlsRef.current?.dismissNotice()
+        },
+      })
+    }
+    document.addEventListener("keydown", onDocumentKeyDown)
+    return () => document.removeEventListener("keydown", onDocumentKeyDown)
+  }, [])
 
   const attachmentMenu = useContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
   const viewAndPaperMenu = useContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
@@ -423,6 +477,8 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
   return (
     <main
+      ref={readerShellRef}
+      tabIndex={-1}
       className={standalone ? "studio-shell standalone" : "studio-shell"}
       aria-label={t("readerAria")}
     >
@@ -485,7 +541,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
               className="studio-page-form"
               onSubmit={(event) => {
                 event.preventDefault()
-                commitPageEdit()
+                commitPageEdit({ restoreFocus: true })
               }}
             >
               <TextField.Root
@@ -498,11 +554,18 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
                 aria-label={t("goToPageLabel")}
                 title={t("pageInputHint")}
                 onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
-                onBlur={commitPageEdit}
+                onBlur={() => {
+                  if (suppressPageBlurRef.current) {
+                    suppressPageBlurRef.current = false
+                    return
+                  }
+                  commitPageEdit({ restoreFocus: false })
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === "Escape") {
+                  if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented && !isReaderEscapeBlocked()) {
                     e.preventDefault()
-                    setEditingPage(false)
+                    e.stopPropagation()
+                    cancelPageEdit()
                   }
                 }}
               />
@@ -510,6 +573,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             </form>
           ) : (
             <Button
+              ref={pageButtonRef}
               type="button"
               size="1"
               variant="ghost"
@@ -554,6 +618,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <OutlineIcon size={14} />
           </AccessibleIconButton>
           <AccessibleIconButton
+            ref={findButtonRef}
             size="1"
             variant={findOpen ? "soft" : "ghost"}
             color={findOpen ? "indigo" : "gray"}
@@ -562,7 +627,11 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             disabled={!pdfReady}
             onClick={() => {
               if (findOpen) {
-                studioFindOpen.value = false
+                if (pdfControlsRef.current) {
+                  pdfControlsRef.current.closeFind()
+                } else {
+                  studioFindOpen.value = false
+                }
               } else {
                 window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
               }
@@ -646,7 +715,13 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <EmptyStudio />
           ) : activePdf ? (
             <PaneErrorBoundary key={item.key} paneName="PdfView">
-              <PdfView item={item} initialPage={readerPage.value} />
+              <PdfView
+                item={item}
+                initialPage={readerPage.value}
+                controlsRef={pdfControlsRef}
+                findTriggerRef={findButtonRef}
+                fallbackFocusRef={readerShellRef}
+              />
             </PaneErrorBoundary>
           ) : (
             <NoPdfStudioStage item={item} />

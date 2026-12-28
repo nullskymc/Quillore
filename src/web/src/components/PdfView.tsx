@@ -1,5 +1,6 @@
 import { TextField } from "@radix-ui/themes"
-import { useEffect, useRef, useState } from "preact/hooks"
+import type { RefObject } from "preact"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { hasClosingOccludingOverlay } from "./useAnimatedPresence"
 import {
@@ -41,6 +42,12 @@ import {
 import type { Attachment, LibraryItem, PaperTone, PdfDisplayMode, PdfFindResult, PdfOpenResult, PdfOutlineNode, PdfStateEvent, PdfZoomMode } from "../types"
 import { activePdfController, getPdfController, invokePdfController } from "../lib/pdfController"
 import { hasBlockingOverlay } from "../lib/blocking-overlay"
+import {
+  captureReturnFocus,
+  isFocusableElement,
+  isReaderEscapeBlocked,
+  restoreReaderFocus,
+} from "../lib/reader-escape"
 import { selectPdfRenderMode } from "../lib/pdfMode"
 import { useNarrowViewport } from "../lib/viewport"
 import { annotations } from "../annotations-state"
@@ -139,12 +146,24 @@ export function isPdfFindBlocked(): boolean {
   )
 }
 
+export interface PdfViewControlsHandle {
+  closeFind: (options?: { restoreFocus?: boolean }) => void
+  hasNotice: () => boolean
+  dismissNotice: () => void
+}
+
 export function PdfView({
   item,
   initialPage = null,
+  controlsRef,
+  findTriggerRef,
+  fallbackFocusRef,
 }: {
   item: LibraryItem
   initialPage?: number | null
+  controlsRef?: RefObject<PdfViewControlsHandle>
+  findTriggerRef?: RefObject<HTMLButtonElement>
+  fallbackFocusRef?: RefObject<HTMLElement>
 }) {
   const attachment = chosenPdf(item)
   const stageSlotRef = useRef<HTMLDivElement>(null)
@@ -158,6 +177,14 @@ export function PdfView({
   const [findText, setFindText] = useState("")
   const [findResult, setFindResult] = useState<PdfFindResult>({ query: "", total: 0, current: 0, page: null })
   const findInputRef = useRef<HTMLInputElement>(null)
+  const findBarRef = useRef<HTMLDivElement>(null)
+  const findReturnFocusRef = useRef<HTMLElement | null>(null)
+  const noticeElRef = useRef<HTMLDivElement>(null)
+  const noticeReturnFocusRef = useRef<HTMLElement | null>(null)
+  const noticeRef = useRef("")
+  const prevNoticeRef = useRef("")
+  const suppressNoticeRestoreRef = useRef(false)
+  noticeRef.current = notice
   const pdfJsFindStepperRef = useRef<((direction: "next" | "prev") => void) | null>(null)
   const findRequestSeqRef = useRef(0)
   const demo = downloadDemo()
@@ -220,6 +247,10 @@ export function PdfView({
       if (!payload || typeof payload !== "object") return
       const text = (payload as { message?: unknown }).message
       if (typeof text === "string" && text.trim()) {
+        if (!noticeRef.current) {
+          noticeReturnFocusRef.current = captureReturnFocus(noticeElRef.current)
+        }
+        suppressNoticeRestoreRef.current = false
         setNotice(text)
       }
     })
@@ -292,6 +323,8 @@ export function PdfView({
         return
       }
       setMessage("")
+      suppressNoticeRestoreRef.current = true
+      noticeReturnFocusRef.current = null
       setNotice("")
       void runMaterialize(() => {
         setPhase("ready")
@@ -310,6 +343,8 @@ export function PdfView({
     setPhase("loading")
     studioPdfState.value = { ...DEFAULT_STUDIO_PDF_STATE, phase: "loading" }
     setMessage("")
+    suppressNoticeRestoreRef.current = true
+    noticeReturnFocusRef.current = null
     setNotice("")
     setOutline([])
 
@@ -418,9 +453,12 @@ export function PdfView({
   useEffect(() => {
     const onOpenFind = () => {
       if (isPdfFindBlocked()) return
+      if (!studioFindOpen.value) {
+        findReturnFocusRef.current = captureReturnFocus(findBarRef.current)
+      }
       studioFindOpen.value = true
       requestAnimationFrame(() => {
-        if (isPdfFindBlocked()) return
+        if (isPdfFindBlocked() || !studioFindOpen.value) return
         findInputRef.current?.focus()
         findInputRef.current?.select()
       })
@@ -431,10 +469,28 @@ export function PdfView({
 
   useEffect(() => {
     findRequestSeqRef.current += 1
+    findReturnFocusRef.current = null
     studioFindOpen.value = false
     setFindText("")
     setFindResult({ query: "", total: 0, current: 0, page: null })
   }, [attachment?.key])
+
+  useLayoutEffect(() => {
+    const prev = prevNoticeRef.current
+    prevNoticeRef.current = notice
+    if (!prev || notice) return
+    if (suppressNoticeRestoreRef.current) {
+      suppressNoticeRestoreRef.current = false
+      noticeReturnFocusRef.current = null
+      return
+    }
+    const savedTarget = noticeReturnFocusRef.current
+    noticeReturnFocusRef.current = null
+    if (typeof document !== "undefined" && isFocusableElement(document.activeElement)) {
+      return
+    }
+    restoreReaderFocus(savedTarget, [findTriggerRef?.current, fallbackFocusRef?.current])
+  }, [notice, findTriggerRef, fallbackFocusRef])
 
   useEffect(() => {
     if (!nativePdfActive || phase !== "ready" || !findOpen) {
@@ -507,7 +563,10 @@ export function PdfView({
       .catch(() => undefined)
   }
 
-  function closeFind() {
+  function closeFind(options?: { restoreFocus?: boolean }) {
+    const shouldRestore = options?.restoreFocus ?? true
+    const savedTarget = findReturnFocusRef.current
+    findReturnFocusRef.current = null
     findRequestSeqRef.current += 1
     studioFindOpen.value = false
     setFindText("")
@@ -515,7 +574,25 @@ export function PdfView({
     if (nativePdfActive) {
       void callBridge("pdf.clearFind").catch(() => undefined)
     }
+    if (shouldRestore) {
+      restoreReaderFocus(savedTarget, [findTriggerRef?.current, fallbackFocusRef?.current])
+    }
   }
+
+  const closeFindRef = useRef(closeFind)
+  closeFindRef.current = closeFind
+
+  useEffect(() => {
+    if (!controlsRef) return
+    controlsRef.current = {
+      closeFind: (options) => closeFindRef.current(options),
+      hasNotice: () => Boolean(noticeRef.current),
+      dismissNotice: () => setNotice(""),
+    }
+    return () => {
+      controlsRef.current = null
+    }
+  }, [controlsRef])
 
   useEffect(() => {
     if (!nativePdfActive || phase !== "ready") return
@@ -626,10 +703,17 @@ export function PdfView({
     <div className="pdf-view">
       {notice ? (
         <div
+          ref={noticeElRef}
           className="pdf-inline-notice"
           role="alert"
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
+            if (
+              event.key === "Escape" &&
+              !event.isComposing &&
+              !event.defaultPrevented &&
+              !isReaderEscapeBlocked() &&
+              !studioFindOpen.value
+            ) {
               event.preventDefault()
               event.stopPropagation()
               setNotice("")
@@ -643,6 +727,12 @@ export function PdfView({
             color="gray"
             className="pdf-inline-notice-close"
             label={t("close")}
+            onFocus={(event) => {
+              const related = event.relatedTarget as HTMLElement | null
+              if (isFocusableElement(related) && !noticeElRef.current?.contains(related)) {
+                noticeReturnFocusRef.current = related
+              }
+            }}
             onClick={() => setNotice("")}
           >
             <CloseIcon size={12} />
@@ -650,7 +740,23 @@ export function PdfView({
         </div>
       ) : null}
       {findOpen ? (
-        <div className="pdf-find-bar" role="search">
+        <div
+          ref={findBarRef}
+          className="pdf-find-bar"
+          role="search"
+          onKeyDown={(event) => {
+            if (
+              event.key === "Escape" &&
+              !event.isComposing &&
+              !event.defaultPrevented &&
+              !isReaderEscapeBlocked()
+            ) {
+              event.preventDefault()
+              event.stopPropagation()
+              closeFind()
+            }
+          }}
+        >
           <TextField.Root
             ref={findInputRef}
             size="1"
@@ -662,10 +768,7 @@ export function PdfView({
             spellcheck={false}
             onInput={(event) => setFindText((event.currentTarget as HTMLInputElement).value)}
             onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                event.preventDefault()
-                closeFind()
-              } else if (event.key === "Enter") {
+              if (event.key === "Enter") {
                 event.preventDefault()
                 stepFind(event.shiftKey ? "prev" : "next")
               }
@@ -707,7 +810,7 @@ export function PdfView({
             variant="ghost"
             color="gray"
             label={t("findClose")}
-            onClick={closeFind}
+            onClick={() => closeFind()}
           >
             <CloseIcon size={12} />
           </AccessibleIconButton>
