@@ -61,10 +61,23 @@ function sortAnnotations(list: PdfAnnotation[]): PdfAnnotation[] {
   })
 }
 
+type PendingTempMutation = {
+  color?: string
+  comment?: string
+  deleted?: boolean
+}
+
 let loadAnnotationsSeq = 0
 let activeAttachmentKey = ""
 let tempAnnotationSeq = 0
 const pendingAnnotations = new Map<string, { attachmentKey: string; annotation: PdfAnnotation }>()
+const pendingCreatePromises = new Map<string, Promise<PdfAnnotation | null>>()
+const pendingTempMutations = new Map<string, PendingTempMutation>()
+const resolvedTempKeys = new Map<string, string>()
+
+export function resolveAnnotationKey(key: string): string {
+  return resolvedTempKeys.get(key) ?? key
+}
 
 function nextTempAnnotationKey(): string {
   tempAnnotationSeq += 1
@@ -83,8 +96,20 @@ function mergePendingAnnotations(attachmentKey: string, list: PdfAnnotation[]): 
   return sortAnnotations(pendingForAttachment.length > 0 ? [...list, ...pendingForAttachment] : list)
 }
 
+function notifyAnnotationError(error: unknown, notifyError?: (message: string) => void): void {
+  const message = error instanceof Error && error.message.trim() ? error.message : t("operationFailed")
+  if (notifyError) {
+    notifyError(message)
+  } else {
+    showEditToast(message, undefined, 3600)
+  }
+}
+
 export async function loadAnnotations(attachmentKey: string): Promise<void> {
   const seq = ++loadAnnotationsSeq
+  if (activeAttachmentKey !== attachmentKey) {
+    resolvedTempKeys.clear()
+  }
   activeAttachmentKey = attachmentKey
   if (!attachmentKey) {
     annotations.value = []
@@ -156,22 +181,26 @@ export async function materializeAttachment(attachmentKey: string): Promise<{ at
   throw new BridgeCallError(t("devCannotDownload"))
 }
 
+export type CreateAnnotationInput = {
+  attachmentKey: string
+  parentItemKey: string
+  color: string
+  pageIndex: number
+  pageLabel?: string
+  text: string
+  comment?: string | null
+  rects: [number, number, number, number][]
+  pageHeight?: number
+}
+
 export async function createAnnotation(
-  input: {
-    attachmentKey: string
-    parentItemKey: string
-    color: string
-    pageIndex: number
-    pageLabel?: string
-    text: string
-    rects: [number, number, number, number][]
-    pageHeight?: number
-  },
+  input: CreateAnnotationInput,
   options?: {
     notifyError?: (message: string) => void
   },
 ): Promise<PdfAnnotation | null> {
   if (!input.attachmentKey || input.rects.length === 0) return null
+  const initialComment = typeof input.comment === "string" ? input.comment : ""
   if (bridgeAvailable()) {
     const tempKey = nextTempAnnotationKey()
     const tempAnnotation: PdfAnnotation = {
@@ -181,7 +210,7 @@ export async function createAnnotation(
       pageIndex: input.pageIndex,
       rects: input.rects,
       text: input.text,
-      comment: "",
+      comment: initialComment,
       pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
       syncState: "dirty",
       updatedAt: Date.now(),
@@ -192,50 +221,71 @@ export async function createAnnotation(
       annotations.value = sortAnnotations([...annotations.value, tempAnnotation])
     }
 
-    try {
-      const created = await callCoreRpc("annotations.create", {
-        attachmentKey: input.attachmentKey,
-        parentItemKey: input.parentItemKey,
-        annotationType: "highlight",
-        color: input.color,
-        pageIndex: input.pageIndex,
-        pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
-        text: input.text,
-        comment: null,
-        rects: input.rects,
-        textOffset: 0,
-        pageHeight: input.pageHeight ?? null,
-      })
-      pendingAnnotations.delete(tempKey)
-      const normalized = normalize(created)
-      const isSameAttachment = !activeAttachmentKey || activeAttachmentKey === input.attachmentKey
-      if (normalized) {
-        if (isSameAttachment) {
-          annotations.value = sortAnnotations([
-            ...annotations.value.filter((a) => a.key !== tempKey && a.key !== normalized.key),
-            normalized,
-          ])
+    const rpcPromise = (async (): Promise<PdfAnnotation | null> => {
+      try {
+        const created = await callCoreRpc("annotations.create", {
+          attachmentKey: input.attachmentKey,
+          parentItemKey: input.parentItemKey,
+          annotationType: "highlight",
+          color: input.color,
+          pageIndex: input.pageIndex,
+          pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
+          text: input.text,
+          comment: initialComment ? initialComment : null,
+          rects: input.rects,
+          textOffset: 0,
+          pageHeight: input.pageHeight ?? null,
+        })
+        pendingAnnotations.delete(tempKey)
+        const normalized = normalize(created)
+        const pendingMutation = pendingTempMutations.get(tempKey)
+        const isSameAttachment = !activeAttachmentKey || activeAttachmentKey === input.attachmentKey
+        if (normalized) {
+          resolvedTempKeys.set(tempKey, normalized.key)
+          if (pendingMutation?.deleted) {
+            if (isSameAttachment) {
+              annotations.value = annotations.value.filter(
+                (a) => a.key !== tempKey && a.key !== normalized.key,
+              )
+            }
+            return normalized
+          }
+          const reconciled: PdfAnnotation = pendingMutation
+            ? {
+                ...normalized,
+                ...(pendingMutation.color !== undefined ? { color: pendingMutation.color } : {}),
+                ...(pendingMutation.comment !== undefined ? { comment: pendingMutation.comment } : {}),
+                syncState: "dirty",
+              }
+            : normalized
+          if (isSameAttachment) {
+            annotations.value = sortAnnotations([
+              ...annotations.value.filter((a) => a.key !== tempKey && a.key !== normalized.key),
+              reconciled,
+            ])
+          }
+          return reconciled
         }
-        return normalized
+        if (isSameAttachment) {
+          annotations.value = annotations.value.filter((a) => a.key !== tempKey)
+          await loadAnnotations(input.attachmentKey)
+        }
+        return null
+      } catch (error) {
+        pendingAnnotations.delete(tempKey)
+        if (annotations.value.some((a) => a.key === tempKey)) {
+          annotations.value = annotations.value.filter((a) => a.key !== tempKey)
+        }
+        notifyAnnotationError(error, options?.notifyError)
+        return null
+      } finally {
+        pendingCreatePromises.delete(tempKey)
+        pendingTempMutations.delete(tempKey)
       }
-      if (isSameAttachment) {
-        annotations.value = annotations.value.filter((a) => a.key !== tempKey)
-        await loadAnnotations(input.attachmentKey)
-      }
-      return null
-    } catch (error) {
-      pendingAnnotations.delete(tempKey)
-      if (annotations.value.some((a) => a.key === tempKey)) {
-        annotations.value = annotations.value.filter((a) => a.key !== tempKey)
-      }
-      const message = error instanceof Error && error.message.trim() ? error.message : t("operationFailed")
-      if (options?.notifyError) {
-        options.notifyError(message)
-      } else {
-        showEditToast(message, undefined, 3600)
-      }
-      return null
-    }
+    })()
+
+    pendingCreatePromises.set(tempKey, rpcPromise)
+    return rpcPromise
   }
   const local: PdfAnnotation = {
     key: "LOCAL-" + Math.random().toString(36).slice(2, 10).toUpperCase(),
@@ -244,7 +294,7 @@ export async function createAnnotation(
     pageIndex: input.pageIndex,
     rects: input.rects,
     text: input.text,
-    comment: "",
+    comment: initialComment,
     pageLabel: input.pageLabel ?? String(input.pageIndex + 1),
     syncState: "dirty",
     updatedAt: Date.now(),
@@ -254,4 +304,183 @@ export async function createAnnotation(
     annotations.value = sortAnnotations([...annotations.value, local])
   }
   return local
+}
+
+export type AnnotationUpdatePatch = {
+  color?: string
+  comment?: string
+}
+
+export async function updateAnnotation(
+  key: string,
+  patch: AnnotationUpdatePatch,
+  options?: {
+    notifyError?: (message: string) => void
+  },
+): Promise<PdfAnnotation | null> {
+  if (!key) return null
+  if (patch.color === undefined && patch.comment === undefined) return null
+  const effectiveKey = resolveAnnotationKey(key)
+  const existing = annotations.value.find((a) => a.key === effectiveKey || a.key === key)
+  if (!existing) return null
+
+  const targetKey = existing.key
+  const updated: PdfAnnotation = {
+    ...existing,
+    ...(patch.color !== undefined ? { color: patch.color } : {}),
+    ...(patch.comment !== undefined ? { comment: patch.comment } : {}),
+    syncState: "dirty",
+    updatedAt: Date.now(),
+  }
+
+  annotations.value = annotations.value.map((a) => (a.key === targetKey ? updated : a))
+
+  const pendingEntry = pendingAnnotations.get(targetKey)
+  if (pendingEntry) {
+    pendingAnnotations.set(targetKey, { ...pendingEntry, annotation: updated })
+  }
+
+  if (!bridgeAvailable()) {
+    return updated
+  }
+
+  let rpcKey = effectiveKey
+  const inFlightCreate = pendingCreatePromises.get(targetKey)
+  if (inFlightCreate) {
+    const prevPending = pendingTempMutations.get(targetKey) ?? {}
+    pendingTempMutations.set(targetKey, {
+      ...prevPending,
+      ...(patch.color !== undefined ? { color: patch.color } : {}),
+      ...(patch.comment !== undefined ? { comment: patch.comment } : {}),
+    })
+    const created = await inFlightCreate
+    if (!created) return null
+    rpcKey = created.key
+    if (!annotations.value.some((a) => a.key === rpcKey)) {
+      // Deleted while create was in flight.
+      return null
+    }
+  } else {
+    rpcKey = resolveAnnotationKey(targetKey)
+  }
+
+  const rpcParams: Record<string, unknown> = { key: rpcKey }
+  if (patch.color !== undefined) rpcParams.color = patch.color
+  if (patch.comment !== undefined) rpcParams.comment = patch.comment
+
+  try {
+    const result = await callCoreRpc("annotations.update", rpcParams)
+    const normalized = normalize(result)
+    if (normalized) {
+      annotations.value = annotations.value.map((a) => (a.key === rpcKey ? normalized : a))
+      return normalized
+    }
+    const current = annotations.value.find((a) => a.key === rpcKey)
+    return current ?? updated
+  } catch (error) {
+    annotations.value = annotations.value.map((a) => {
+      if (a.key !== rpcKey) return a
+      return {
+        ...a,
+        ...(patch.color !== undefined ? { color: existing.color } : {}),
+        ...(patch.comment !== undefined ? { comment: existing.comment } : {}),
+        syncState: existing.syncState,
+        updatedAt: existing.updatedAt,
+      }
+    })
+    notifyAnnotationError(error, options?.notifyError)
+    return null
+  }
+}
+
+export async function deleteAnnotation(
+  key: string,
+  options?: {
+    notifyError?: (message: string) => void
+  },
+): Promise<PdfAnnotation | null> {
+  if (!key) return null
+  const effectiveKey = resolveAnnotationKey(key)
+  const existing = annotations.value.find((a) => a.key === effectiveKey || a.key === key)
+  if (!existing) return null
+
+  const targetKey = existing.key
+  annotations.value = annotations.value.filter((a) => a.key !== targetKey)
+  pendingAnnotations.delete(targetKey)
+
+  if (!bridgeAvailable()) {
+    return existing
+  }
+
+  let rpcKey = effectiveKey
+  let rollbackAnnotation = existing
+  const inFlightCreate = pendingCreatePromises.get(targetKey)
+  if (inFlightCreate) {
+    const prevPending = pendingTempMutations.get(targetKey) ?? {}
+    pendingTempMutations.set(targetKey, { ...prevPending, deleted: true })
+    const created = await inFlightCreate
+    if (!created) return existing
+    rpcKey = created.key
+    rollbackAnnotation = created
+  } else {
+    rpcKey = resolveAnnotationKey(targetKey)
+  }
+
+  try {
+    await callCoreRpc("annotations.delete", { key: rpcKey })
+    return rollbackAnnotation
+  } catch (error) {
+    if (!annotations.value.some((a) => a.key === rollbackAnnotation.key)) {
+      annotations.value = sortAnnotations([...annotations.value, rollbackAnnotation])
+    }
+    notifyAnnotationError(error, options?.notifyError)
+    return null
+  }
+}
+
+export function deleteAnnotationWithUndo(
+  annotation: PdfAnnotation,
+  context: {
+    attachmentKey: string
+    parentItemKey: string
+    pageHeight?: number
+  },
+  options?: {
+    notifyError?: (message: string) => void
+    onDeleted?: (deleted: PdfAnnotation) => void
+    onUndone?: (recreated: PdfAnnotation | null) => void
+  },
+): Promise<PdfAnnotation | null> {
+  const snapshot: PdfAnnotation = {
+    ...annotation,
+    rects: annotation.rects.map((rect) => [...rect]),
+  }
+  const deletePromise = deleteAnnotation(annotation.key, options)
+  showEditToast(t("highlightDeleted"), () => {
+    const rects = snapshot.rects
+      .filter((r) => r.length >= 4)
+      .map((r) => [r[0], r[1], r[2], r[3]] as [number, number, number, number])
+    void createAnnotation(
+      {
+        attachmentKey: context.attachmentKey,
+        parentItemKey: context.parentItemKey,
+        color: snapshot.color,
+        pageIndex: snapshot.pageIndex,
+        pageLabel: snapshot.pageLabel,
+        text: snapshot.text,
+        comment: snapshot.comment,
+        rects,
+        pageHeight: context.pageHeight,
+      },
+      options,
+    ).then((recreated) => {
+      options?.onUndone?.(recreated)
+    })
+  })
+  return deletePromise.then((deleted) => {
+    if (deleted) {
+      options?.onDeleted?.(deleted)
+    }
+    return deleted
+  })
 }

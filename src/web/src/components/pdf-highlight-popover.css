@@ -1,0 +1,93 @@
+.pdf-js-highlight.is-editing {
+  opacity: 0.56;
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pdf-js-highlight:focus-visible {
+  opacity: 0.6;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.pdf-js-highlight-popover {
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 248px;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-3);
+  background: var(--reader, var(--list));
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.pdf-js-highlight-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pdf-js-highlight-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pdf-js-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  padding: 4px 6px;
+  color: var(--danger);
+}
+
+.pdf-js-btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft, var(--hover));
+  color: var(--danger);
+}
+
+.pdf-js-highlight-popover-comment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pdf-js-comment-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-2);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.pdf-js-comment-input::placeholder {
+  color: var(--text-3);
+}
+
+.pdf-js-comment-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+@media (forced-colors: active) {
+  .pdf-js-highlight-popover {
+    border: 1px solid CanvasText;
+  }
+
+  .pdf-js-highlight.is-editing,
+  .pdf-js-highlight:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

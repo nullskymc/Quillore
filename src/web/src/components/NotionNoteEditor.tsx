@@ -2,7 +2,7 @@ import { Button } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { HIGHLIGHT_COLORS } from "../annotation-geometry"
-import { annotations, type PdfAnnotation } from "../annotations-state"
+import { annotations, deleteAnnotationWithUndo, updateAnnotation, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { figureUrl } from "../lib/assetUrl"
 import { invokePdfController } from "../lib/pdfController"
@@ -21,7 +21,7 @@ import { AnchoredPopover } from "./AnchoredPopover"
 import { usePresenceSnapshot } from "./useAnimatedPresence"
 import { computeRovingIndex } from "./AriaPrimitives"
 import { copyToClipboard } from "./Annotations"
-import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PlusIcon, TrashIcon } from "./Icons"
+import { AnnotationsIcon, CheckIcon, CopyIcon, OutlineIcon, PenIcon, PlusIcon, TrashIcon } from "./Icons"
 import {
   LiveMarkdownEditor,
   type LiveCursorTrigger,
@@ -29,6 +29,7 @@ import {
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
 import { NoteEditorSkeleton } from "./LoadingSkeletons"
 import { compactNoteLabel } from "./note-label"
@@ -79,6 +80,8 @@ export function NotionNoteEditor({
 
   const [viewingAnnotations, setViewingAnnotations] = useState(false)
   const [annColorFilter, setAnnColorFilter] = useState<string | null>(null)
+  const [editingCommentKey, setEditingCommentKey] = useState<string | null>(null)
+  const [commentDraft, setCommentDraft] = useState("")
   const allAnnotations = annotations.value
   const filteredAnnotations = useMemo(
     () =>
@@ -127,6 +130,8 @@ export function NotionNoteEditor({
     onPaperResetUi: () => {
       setViewingAnnotations(false)
       setAnnColorFilter(null)
+      setEditingCommentKey(null)
+      setCommentDraft("")
       setOutlineOpen(false)
     },
   })
@@ -865,26 +870,107 @@ export function NotionNoteEditor({
                       {entry.comment ? <span className="ann-row-comment">{entry.comment}</span> : null}
                     </span>
                   </button>
-                  <div className="ann-card-actions">
-                    <button
-                      type="button"
-                      className="ann-pin-btn"
-                      onClick={() => quoteAnnotationToNote(entry)}
+                  {editingCommentKey === entry.key ? (
+                    <form
+                      className="ann-card-comment-form"
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        const nextComment = commentDraft.trim()
+                        setEditingCommentKey(null)
+                        if (nextComment !== entry.comment.trim()) {
+                          void updateAnnotation(entry.key, { comment: nextComment })
+                        }
+                      }}
                     >
-                      {t("noteQuoteToNote")}
-                    </button>
-                    {isImage ? (
+                      <input
+                        type="text"
+                        className="ann-card-comment-input"
+                        aria-label={t("annotationCommentAria")}
+                        placeholder={t("annotationCommentPlaceholder")}
+                        value={commentDraft}
+                        autoFocus
+                        onInput={(event) => setCommentDraft((event.currentTarget as HTMLInputElement).value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            setEditingCommentKey(null)
+                          }
+                        }}
+                      />
+                      <button type="submit" className="ann-pin-btn active">
+                        {t("save")}
+                      </button>
                       <button
                         type="button"
-                        className={isPinned ? "ann-pin-btn active" : "ann-pin-btn"}
+                        className="ann-pin-btn"
+                        onClick={() => setEditingCommentKey(null)}
+                      >
+                        {t("cancel")}
+                      </button>
+                    </form>
+                  ) : null}
+                  <div className="ann-card-actions">
+                    <HighlightColorPicker
+                      className="ann-card-swatches"
+                      swatchClassName="ann-card-swatch"
+                      label={t("highlightColorPickerAria")}
+                      selectedColor={entry.color}
+                      onSelect={(color) => {
+                        void updateAnnotation(entry.key, { color })
+                      }}
+                    />
+                    <div className="ann-card-action-btns">
+                      <button
+                        type="button"
+                        className={editingCommentKey === entry.key ? "ann-pin-btn active" : "ann-pin-btn"}
                         onClick={() => {
-                          void updateItemState(item.key, { coverAnnotationKey: isPinned ? null : entry.key })
-                          showEditToast(isPinned ? t("unpinCardCover") : t("cardCoverPinned"))
+                          if (editingCommentKey === entry.key) {
+                            setEditingCommentKey(null)
+                          } else {
+                            setEditingCommentKey(entry.key)
+                            setCommentDraft(entry.comment)
+                          }
                         }}
                       >
-                        {isPinned ? t("unpinCardCover") : t("setAsCardCover")}
+                        <PenIcon size={11} />
+                        <span>{entry.comment ? t("editComment") : t("addComment")}</span>
                       </button>
-                    ) : null}
+                      <button
+                        type="button"
+                        className="ann-pin-btn"
+                        onClick={() => quoteAnnotationToNote(entry)}
+                      >
+                        {t("noteQuoteToNote")}
+                      </button>
+                      {isImage ? (
+                        <button
+                          type="button"
+                          className={isPinned ? "ann-pin-btn active" : "ann-pin-btn"}
+                          onClick={() => {
+                            void updateItemState(item.key, { coverAnnotationKey: isPinned ? null : entry.key })
+                            showEditToast(isPinned ? t("unpinCardCover") : t("cardCoverPinned"))
+                          }}
+                        >
+                          {isPinned ? t("unpinCardCover") : t("setAsCardCover")}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ann-pin-btn ann-delete-btn"
+                        aria-label={t("deleteHighlightAria")}
+                        title={t("delete")}
+                        onClick={() => {
+                          if (editingCommentKey === entry.key) setEditingCommentKey(null)
+                          void deleteAnnotationWithUndo(entry, {
+                            attachmentKey: attachmentKey ?? item.primaryAttachmentKey ?? "",
+                            parentItemKey: item.key,
+                          })
+                        }}
+                      >
+                        <TrashIcon size={11} />
+                      </button>
+                    </div>
                   </div>
                 </div>
               )

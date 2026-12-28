@@ -15,7 +15,7 @@ struct AnnotationCreateRequest: Sendable {
 
     init(_ params: [String: Any]) {
         attachmentKey = params["attachmentKey"] as? String ?? ""
-        type = params["type"] as? String ?? "highlight"
+        type = (params["type"] as? String) ?? (params["annotationType"] as? String) ?? "highlight"
         color = params["color"] as? String ?? "#ffd400"
         pageIndex = Self.int(params["pageIndex"]) ?? 0
         rects = Self.rects(params["rects"])
@@ -125,11 +125,43 @@ private struct AnnotationListDTO: Encodable {
     var annotations: [AnnotationDTO]
 }
 
+private struct AnnotationDeleteDTO: Encodable {
+    var ok: Bool
+    var key: String
+}
+
 enum AnnotationBridge {
     static func list(attachmentKey: String) -> SettingsReply {
         do {
             let records = try listRecords(attachmentKey: attachmentKey)
             return .success(AnnotationListDTO(annotations: records.map(AnnotationDTO.init)))
+        } catch {
+            return failure(error)
+        }
+    }
+
+    static func create(_ request: AnnotationCreateRequest) -> SettingsReply {
+        do {
+            let created = try createRecord(request)
+            return .success(AnnotationDTO(created))
+        } catch {
+            return failure(error)
+        }
+    }
+
+    static func update(_ request: AnnotationUpdateRequest) -> SettingsReply {
+        do {
+            let updated = try updateRecord(request)
+            return .success(AnnotationDTO(updated))
+        } catch {
+            return failure(error)
+        }
+    }
+
+    static func delete(key: String) -> SettingsReply {
+        do {
+            try deleteRecord(key: key)
+            return .success(AnnotationDeleteDTO(ok: true, key: key))
         } catch {
             return failure(error)
         }
