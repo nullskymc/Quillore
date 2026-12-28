@@ -22,6 +22,7 @@ const { HIGHLIGHT_COLORS, ZOTERO_COLORS, highlightColorOptionByHex } = await imp
 const { languagePref, t } = await import("../src/i18n.ts")
 const { AccessibleIconButton } = await import("../src/components/a11y/AccessibleIconButton.tsx")
 const { HighlightColorPicker } = await import("../src/components/a11y/HighlightColorPicker.tsx")
+const { MAIN_CONTENT_ID, SkipLink } = await import("../src/components/a11y/SkipLink.tsx")
 const { ToolbarActionButton } = await import("../src/components/a11y/ToolbarActionButton.tsx")
 const { usePaneResizeDrag } = await import("../src/components/a11y/usePaneResizeDrag.ts")
 const { CopyField, SettingRow, StatusPill } = await import("../src/components/settings/SettingsPrimitives.tsx")
@@ -490,6 +491,7 @@ test("All new accessibility i18n keys resolve to non-empty localized strings in 
     "copyTitleAria",
     "codeSnippet",
     "cliPathCommandLabel",
+    "skipToMainContent",
   ] as const
 
   try {
@@ -980,4 +982,72 @@ test("usePaneResizeDrag rolls back CSS value without committing on Escape, blur,
     })
   }
 })
+
+test("SkipLink renders localized anchor href/labels and focuses #main-content without mutating location.hash", () => {
+  const prevLang = languagePref.value
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  const prevLocation = (globalThis as Record<string, unknown>).location
+
+  try {
+    assert.equal(MAIN_CONTENT_ID, "main-content")
+
+    languagePref.value = "en"
+    const enVNode = SkipLink({}) as AnyVNode
+    assert.equal(enVNode.type, "a")
+    assert.equal(enVNode.props.className, "skip-link")
+    assert.equal(enVNode.props.href, "#main-content")
+    assert.equal(enVNode.props.children, "Skip to main content")
+
+    languagePref.value = "zh-Hans"
+    const zhVNode = SkipLink({}) as AnyVNode
+    assert.equal(zhVNode.type, "a")
+    assert.equal(zhVNode.props.href, "#main-content")
+    assert.equal(zhVNode.props.children, "跳至主要内容")
+
+    const customVNode = SkipLink({ targetId: "custom-main", label: "Jump to content" }) as AnyVNode
+    assert.equal(customVNode.props.href, "#custom-main")
+    assert.equal(customVNode.props.children, "Jump to content")
+
+    let focusCount = 0
+    const mockTarget = {
+      focus: () => {
+        focusCount += 1
+      },
+    }
+    const mockLocation = { hash: "" }
+    ;(globalThis as Record<string, unknown>).location = mockLocation
+    ;(globalThis as Record<string, unknown>).document = {
+      getElementById: (id: string) => (id === "main-content" ? mockTarget : null),
+    }
+
+    let prevented = false
+    const onClick = enVNode.props.onClick as (event: { preventDefault: () => void }) => void
+    onClick({
+      preventDefault: () => {
+        prevented = true
+      },
+    })
+
+    assert.equal(prevented, true)
+    assert.equal(focusCount, 1)
+    assert.equal(mockLocation.hash, "")
+
+    // Clicking when target element is absent (e.g., boot skeleton) must not throw.
+    let customPrevented = false
+    const onCustomClick = customVNode.props.onClick as (event: { preventDefault: () => void }) => void
+    onCustomClick({
+      preventDefault: () => {
+        customPrevented = true
+      },
+    })
+    assert.equal(customPrevented, true)
+    assert.equal(focusCount, 1)
+    assert.equal(mockLocation.hash, "")
+  } finally {
+    languagePref.value = prevLang
+    ;(globalThis as Record<string, unknown>).document = prevDoc
+    ;(globalThis as Record<string, unknown>).location = prevLocation
+  }
+})
+
 

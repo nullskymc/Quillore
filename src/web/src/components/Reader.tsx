@@ -37,6 +37,7 @@ import { CompanionPane } from "./CompanionPane"
 import { DisclosureIconButton } from "./a11y/DisclosureIconButton"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { PaneResizer } from "./a11y/PaneResizer"
+import { MAIN_CONTENT_ID } from "./a11y/SkipLink"
 import { usePaneResizeDrag } from "./a11y/usePaneResizeDrag"
 import { openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import {
@@ -423,6 +424,8 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
 
   return (
     <main
+      id={MAIN_CONTENT_ID}
+      tabIndex={-1}
       className={standalone ? "studio-shell standalone" : "studio-shell"}
       aria-label={t("readerAria")}
     >
