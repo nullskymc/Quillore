@@ -475,7 +475,7 @@
 .notion-workspace .notes-pill.special.active {
   background: var(--accent-soft);
   color: var(--accent-text);
-  box-shadow: inset 0 0 0 0.5px var(--accent-ring);
+  box-shadow: inset 0 0 0 1px var(--accent-ring);
 }
 .notion-workspace .notes-pill-count {
   font-size: 10.5px;

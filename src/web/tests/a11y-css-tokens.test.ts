@@ -65,6 +65,14 @@ function hslToRgb(h: number, sPct: number, lPct: number): Rgb {
   return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)]
 }
 
+function blendRgb(fg: Rgb, bg: Rgb, alpha: number): Rgb {
+  return [
+    Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
+    Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
+    Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
+  ]
+}
+
 function contrastRatioRgb(fg: Rgb, bg: Rgb): number {
   const l1 = relativeLuminance(fg)
   const l2 = relativeLuminance(bg)
@@ -275,6 +283,82 @@ test("light and dark CSS tokens meet WCAG 2.2 AA contrast thresholds", () => {
       `Dark --status-bound (${darkStatusBound}) on ${label} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
     )
   }
+
+  for (const theme of [
+    { name: "Light", block: lightRoot },
+    { name: "Dark", block: darkRoot },
+  ] as const) {
+    const windowRgb = parseColor(getVar(theme.block, "--window"), [0, 0, 0])
+    const sidebarRgb = parseColor(getVar(theme.block, "--sidebar"), windowRgb)
+    const listRgb = parseColor(getVar(theme.block, "--list"), [0, 0, 0])
+    const readerRgb = parseColor(getVar(theme.block, "--reader"), [0, 0, 0])
+    const raisedRgb = parseColor(getVar(theme.block, "--raised"), [0, 0, 0])
+    const raisedStrongRgb = parseColor(getVar(theme.block, "--raised-strong"), [0, 0, 0])
+    const hoverOverSidebarRgb = parseColor(getVar(theme.block, "--hover"), sidebarRgb)
+    const selectedNavOverSidebarRgb = parseColor(getVar(theme.block, "--selected-nav"), sidebarRgb)
+    const accentSoftRaw = getVar(theme.block, "--accent-soft")
+    const accentSoftOverListRgb = parseColor(accentSoftRaw, listRgb)
+    const accentSoftOverSidebarRgb = parseColor(accentSoftRaw, sidebarRgb)
+
+    const accentRingRaw = getVar(theme.block, "--accent-ring")
+    for (const [label, bgRgb] of [
+      ["--reader", readerRgb],
+      ["--list", listRgb],
+      ["--window", windowRgb],
+      ["--raised", raisedRgb],
+      ["--raised-strong", raisedStrongRgb],
+      ["--sidebar", sidebarRgb],
+      ["--accent-soft on --list", accentSoftOverListRgb],
+      ["--accent-soft on --sidebar", accentSoftOverSidebarRgb],
+    ] as const) {
+      const ringRgb = parseColor(accentRingRaw, bgRgb)
+      const ratio = contrastRatioRgb(ringRgb, bgRgb)
+      assert.ok(
+        ratio >= 3.0,
+        `${theme.name} --accent-ring (${accentRingRaw}) on ${label} should be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+
+    const accentRgb = parseColor(getVar(theme.block, "--accent"), [0, 0, 0])
+    const accentTextStrongRaw = getVar(theme.block, "--accent-text-strong")
+    for (const [label, baseRgb] of [
+      ["resting --sidebar", sidebarRgb],
+      ["hovered --hover on --sidebar", hoverOverSidebarRgb],
+    ] as const) {
+      const avatarBgRgb = blendRgb(accentRgb, baseRgb, 0.18)
+      const avatarFgRgb = parseColor(accentTextStrongRaw, avatarBgRgb)
+      const ratio = contrastRatioRgb(avatarFgRgb, avatarBgRgb)
+      assert.ok(
+        ratio >= 4.5,
+        `${theme.name} --accent-text-strong (${accentTextStrongRaw}) on 18% --accent over ${label} should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+
+    const warnTextStrongRaw = getVar(theme.block, "--warn-text-strong")
+    for (const [label, bgRgb] of [
+      ["--selected-nav on --sidebar", selectedNavOverSidebarRgb],
+      ["resting --sidebar", sidebarRgb],
+    ] as const) {
+      const warnFgRgb = parseColor(warnTextStrongRaw, bgRgb)
+      const ratio = contrastRatioRgb(warnFgRgb, bgRgb)
+      assert.ok(
+        ratio >= 4.5,
+        `${theme.name} --warn-text-strong (${warnTextStrongRaw}) on ${label} should be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      )
+    }
+  }
+
+  const signedInAvatar = extractBlock(stylesCss, ".sidebar-account.signed-in .sidebar-account-avatar {")
+  assert.match(signedInAvatar, /color:\s*var\(--accent-text-strong\)/)
+
+  const navCountWarn = extractBlock(stylesCss, ".nav-count.warn {")
+  assert.match(navCountWarn, /color:\s*var\(--warn-text-strong\)/)
+
+  const deskPillActive = extractBlock(stylesCss, ".desk-pill-btn.active {")
+  assert.match(deskPillActive, /box-shadow:\s*inset 0 0 0 1px var\(--accent-ring\)/)
+
+  const notesPillActive = extractBlock(notionNoteCss, ".notion-workspace .notes-pill.special.active {")
+  assert.match(notesPillActive, /box-shadow:\s*inset 0 0 0 1px var\(--accent-ring\)/)
 })
 
 test("all 360 dynamic --tag-hue values meet 4.5:1 contrast in light and dark themes", () => {
@@ -551,6 +635,9 @@ test("tokens.css, styles.css, and component stylesheets enforce forced-colors su
   assert.match(tokensForced, /--focus-ring:\s*Highlight/)
   assert.match(tokensForced, /--control-border:\s*ButtonText/)
   assert.match(tokensForced, /--surface-border:\s*CanvasText/)
+  assert.match(tokensForced, /--accent-ring:\s*Highlight/)
+  assert.match(tokensForced, /--accent-text-strong:\s*Highlight/)
+  assert.match(tokensForced, /--warn-text-strong:\s*CanvasText/)
   assert.match(tokensForced, /--status-bound:\s*Highlight/)
   assert.match(tokensForced, /CanvasText/)
 
