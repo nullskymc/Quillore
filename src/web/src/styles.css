@@ -341,7 +341,7 @@ kbd {
 }
 .section-label:first-child { margin-top: 2px; }
 
-.nav-line { display: flex; align-items: center; min-width: 0; }
+.nav-line { position: relative; display: flex; align-items: center; min-width: 0; }
 .disclosure {
   min-width: var(--target-min);
   min-height: var(--target-min);
@@ -360,7 +360,7 @@ button.disclosure:hover { color: var(--text); }
   flex: 1;
   min-width: 0;
   height: 28px;
-  padding: 0 8px 0 6px;
+  padding: 0 10px 0 8px;
   border-radius: var(--radius-2);
   display: flex;
   align-items: center;
@@ -372,12 +372,23 @@ button.disclosure:hover { color: var(--text); }
 .nav-row.selected { background: var(--selected-nav); font-weight: 550; }
 .nav-icon { color: var(--accent); display: grid; place-items: center; }
 .nav-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-count { flex: none; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
-.nav-row-more {
+.nav-count {
   flex: none;
-  margin-left: 2px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
+}
+.nav-row-more {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  flex: none;
+  margin-left: 0;
   color: var(--text-3);
   opacity: 0;
+  pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease-enter-snappy), color var(--dur-fast) var(--ease-enter-snappy), background var(--dur-fast) var(--ease-enter-snappy);
 }
 .nav-line:hover .nav-row-more,
@@ -385,6 +396,15 @@ button.disclosure:hover { color: var(--text); }
 .nav-row-more:focus-visible,
 .nav-row-more[aria-expanded="true"] {
   opacity: 1;
+  pointer-events: auto;
+}
+.nav-line.has-menu:hover .nav-count,
+.nav-line.has-menu:focus-within .nav-count,
+.nav-line.has-menu:has(.nav-row-more[aria-expanded="true"]) .nav-count,
+.nav-line.has-menu:hover .bib-bound-dot,
+.nav-line.has-menu:focus-within .bib-bound-dot,
+.nav-line.has-menu:has(.nav-row-more[aria-expanded="true"]) .bib-bound-dot {
+  opacity: 0;
 }
 .nav-row-more:hover,
 .nav-row-more:focus-visible,
@@ -4175,6 +4195,7 @@ a.wiki-link:hover {
   height: 6px;
   border-radius: 50%;
   background: var(--status-bound);
+  transition: opacity var(--dur-fast) var(--ease-enter-snappy);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-bound) 20%, transparent);
 }
 .external-drop-overlay {
@@ -5041,6 +5062,9 @@ html[data-titlebar-overlay="true"] {
   .app.browse,
   .app.browse.focus,
   .sidebar,
+  .nav-count,
+  .bib-bound-dot,
+  .nav-row-more,
   .chev,
   .segment,
   .segment::after,

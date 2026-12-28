@@ -437,8 +437,15 @@ function NavRow({
   }
   return (
     <div
-      className={targeted ? (drop?.move ? "nav-line drop-target drop-move" : "nav-line drop-target") : "nav-line"}
-      style={{ paddingLeft: `${6 + depth * 14}px` }}
+      className={[
+        "nav-line",
+        targeted ? "drop-target" : "",
+        targeted && drop?.move ? "drop-move" : "",
+        hasMenu ? "has-menu" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={{ paddingLeft: `${collection ? 6 + depth * 14 : 0}px` }}
       onContextMenu={
         hasMenu
           ? (event) => {
@@ -494,9 +501,9 @@ function NavRow({
         >
           <ChevronIcon open={open} size={12} />
         </DisclosureButton>
-      ) : (
+      ) : collection ? (
         <span className="disclosure" aria-hidden="true" />
-      )}
+      ) : null}
       <button
         type="button"
         className={selected ? "nav-row selected" : "nav-row"}
