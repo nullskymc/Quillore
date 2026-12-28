@@ -291,6 +291,7 @@ DECLARE
     v_uid TEXT := quillore.current_user_id();
     v_device TEXT := COALESCE(NULLIF(trim(p_device_id), ''), 'unknown');
     v_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint;
+    v_mutation_count INT;
     v_bad_key_entity TEXT;
     v_bad_entity TEXT;
     v_has_bad_key BOOLEAN := FALSE;
@@ -311,7 +312,8 @@ BEGIN
         RAISE EXCEPTION 'p_mutations must be a JSON array' USING ERRCODE = '22023';
     END IF;
 
-    IF jsonb_array_length(p_mutations) = 0 THEN
+    v_mutation_count := jsonb_array_length(p_mutations);
+    IF v_mutation_count = 0 THEN
         RETURN jsonb_build_object(
             'schemaVersion', 2,
             'userId', v_uid,
@@ -319,6 +321,11 @@ BEGIN
             'applied', '[]'::jsonb,
             'conflicts', '[]'::jsonb
         );
+    END IF;
+
+    IF v_mutation_count > 2000 THEN
+        RAISE EXCEPTION 'p_mutations batch size % exceeds maximum of 2000', v_mutation_count
+            USING ERRCODE = '22023';
     END IF;
 
     -- Lazily create a session-scoped lightweight staging table (no wide payload column)
@@ -336,6 +343,8 @@ BEGIN
             new_seq BIGINT,
             server_row JSONB
         ) ON COMMIT DELETE ROWS;
+        CREATE INDEX _quillore_sync_push_stage_wave_entity_ord_idx
+            ON pg_temp._quillore_sync_push_stage (wave, entity, ord);
     ELSE
         TRUNCATE pg_temp._quillore_sync_push_stage;
     END IF;
@@ -429,6 +438,10 @@ BEGIN
     END IF;
     IF v_has_bad_entity THEN
         RAISE EXCEPTION 'Unknown entity: %', NULLIF(v_bad_entity, '') USING ERRCODE = '22023';
+    END IF;
+    IF v_max_wave > 32 THEN
+        RAISE EXCEPTION 'p_mutations duplicate-key wave count % exceeds maximum of 32', v_max_wave
+            USING ERRCODE = '22023';
     END IF;
 
     -- Process waves (1 wave for all unique-key batches; sequential waves for duplicate keys)
@@ -652,18 +665,10 @@ BEGIN
                 s.deleted_at,
                 v_device,
                 s.new_seq
-            FROM ROWS FROM (
-                jsonb_to_recordset(p_mutations) AS (payload JSONB)
-            ) WITH ORDINALITY AS raw(payload, ord)
-            JOIN LATERAL (
-                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
-                FROM pg_temp._quillore_sync_push_stage s0
-                WHERE s0.ord = raw.ord::int
-                  AND s0.wave = v_wave
-                  AND s0.entity = 'collections'
-                  AND s0.action IN ('insert', 'update')
-                LIMIT 1
-            ) s ON TRUE
+            FROM pg_temp._quillore_sync_push_stage s
+            CROSS JOIN LATERAL (
+                SELECT p_mutations->(s.ord - 1)->'payload' AS payload
+            ) raw
             LEFT JOIN LATERAL (
                 SELECT e0.zotero_key, e0.name
                 FROM quillore.collections e0
@@ -673,6 +678,9 @@ BEGIN
             CROSS JOIN LATERAL jsonb_to_record(
                 CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
             ) AS p(parent_key TEXT, name TEXT)
+            WHERE s.wave = v_wave
+              AND s.entity = 'collections'
+              AND s.action IN ('insert', 'update')
             ON CONFLICT (user_id, zotero_key) DO UPDATE SET
                 parent_key = EXCLUDED.parent_key,
                 name = EXCLUDED.name,
@@ -732,18 +740,10 @@ BEGIN
                 s.deleted_at,
                 v_device,
                 s.new_seq
-            FROM ROWS FROM (
-                jsonb_to_recordset(p_mutations) AS (payload JSONB)
-            ) WITH ORDINALITY AS raw(payload, ord)
-            JOIN LATERAL (
-                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
-                FROM pg_temp._quillore_sync_push_stage s0
-                WHERE s0.ord = raw.ord::int
-                  AND s0.wave = v_wave
-                  AND s0.entity = 'items'
-                  AND s0.action IN ('insert', 'update')
-                LIMIT 1
-            ) s ON TRUE
+            FROM pg_temp._quillore_sync_push_stage s
+            CROSS JOIN LATERAL (
+                SELECT p_mutations->(s.ord - 1)->'payload' AS payload
+            ) raw
             LEFT JOIN LATERAL (
                 SELECT e0.zotero_key, e0.item_type, e0.title, e0.folder_rel_path
                 FROM quillore.items e0
@@ -759,6 +759,9 @@ BEGIN
                 cover_annotation_key TEXT, primary_attachment_key TEXT, collection_keys JSONB, tags JSONB,
                 created_at BIGINT
             )
+            WHERE s.wave = v_wave
+              AND s.entity = 'items'
+              AND s.action IN ('insert', 'update')
             ON CONFLICT (user_id, zotero_key) DO UPDATE SET
                 item_type = EXCLUDED.item_type,
                 title = EXCLUDED.title,
@@ -837,18 +840,10 @@ BEGIN
                 s.deleted_at,
                 v_device,
                 s.new_seq
-            FROM ROWS FROM (
-                jsonb_to_recordset(p_mutations) AS (payload JSONB)
-            ) WITH ORDINALITY AS raw(payload, ord)
-            JOIN LATERAL (
-                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
-                FROM pg_temp._quillore_sync_push_stage s0
-                WHERE s0.ord = raw.ord::int
-                  AND s0.wave = v_wave
-                  AND s0.entity = 'attachments'
-                  AND s0.action IN ('insert', 'update')
-                LIMIT 1
-            ) s ON TRUE
+            FROM pg_temp._quillore_sync_push_stage s
+            CROSS JOIN LATERAL (
+                SELECT p_mutations->(s.ord - 1)->'payload' AS payload
+            ) raw
             LEFT JOIN LATERAL (
                 SELECT e0.zotero_key, e0.parent_item_key, e0.filename, e0.rel_path
                 FROM quillore.attachments e0
@@ -864,6 +859,9 @@ BEGIN
                 linked_path TEXT, last_read_page INT, last_read_scale DOUBLE PRECISION,
                 last_read_zoom_mode TEXT, last_read_dest_y DOUBLE PRECISION, auto_crop BOOLEAN
             )
+            WHERE s.wave = v_wave
+              AND s.entity = 'attachments'
+              AND s.action IN ('insert', 'update')
             ON CONFLICT (user_id, zotero_key) DO UPDATE SET
                 parent_item_key = EXCLUDED.parent_item_key,
                 filename = EXCLUDED.filename,
@@ -921,18 +919,10 @@ BEGIN
                 s.deleted_at,
                 v_device,
                 s.new_seq
-            FROM ROWS FROM (
-                jsonb_to_recordset(p_mutations) AS (payload JSONB)
-            ) WITH ORDINALITY AS raw(payload, ord)
-            JOIN LATERAL (
-                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
-                FROM pg_temp._quillore_sync_push_stage s0
-                WHERE s0.ord = raw.ord::int
-                  AND s0.wave = v_wave
-                  AND s0.entity = 'notes'
-                  AND s0.action IN ('insert', 'update')
-                LIMIT 1
-            ) s ON TRUE
+            FROM pg_temp._quillore_sync_push_stage s
+            CROSS JOIN LATERAL (
+                SELECT p_mutations->(s.ord - 1)->'payload' AS payload
+            ) raw
             LEFT JOIN LATERAL (
                 SELECT e0.zotero_key, e0.parent_item_key, e0.title
                 FROM quillore.notes e0
@@ -942,6 +932,9 @@ BEGIN
             CROSS JOIN LATERAL jsonb_to_record(
                 CASE WHEN jsonb_typeof(raw.payload) = 'object' THEN raw.payload ELSE NULL END
             ) AS p(parent_item_key TEXT, title TEXT, markdown TEXT, html_raw TEXT)
+            WHERE s.wave = v_wave
+              AND s.entity = 'notes'
+              AND s.action IN ('insert', 'update')
             ON CONFLICT (user_id, zotero_key) DO UPDATE SET
                 parent_item_key = EXCLUDED.parent_item_key,
                 title = EXCLUDED.title,
@@ -989,18 +982,10 @@ BEGIN
                 s.deleted_at,
                 v_device,
                 s.new_seq
-            FROM ROWS FROM (
-                jsonb_to_recordset(p_mutations) AS (payload JSONB)
-            ) WITH ORDINALITY AS raw(payload, ord)
-            JOIN LATERAL (
-                SELECT s0.zotero_key, s0.updated_at, s0.deleted_at, s0.new_seq, s0.action
-                FROM pg_temp._quillore_sync_push_stage s0
-                WHERE s0.ord = raw.ord::int
-                  AND s0.wave = v_wave
-                  AND s0.entity = 'annotations'
-                  AND s0.action IN ('insert', 'update')
-                LIMIT 1
-            ) s ON TRUE
+            FROM pg_temp._quillore_sync_push_stage s
+            CROSS JOIN LATERAL (
+                SELECT p_mutations->(s.ord - 1)->'payload' AS payload
+            ) raw
             LEFT JOIN LATERAL (
                 SELECT e0.zotero_key, e0.attachment_key, e0.parent_item_key, e0.annotation_type
                 FROM quillore.annotations e0
@@ -1013,6 +998,9 @@ BEGIN
                 attachment_key TEXT, parent_item_key TEXT, annotation_type TEXT, color TEXT,
                 page_index INT, text TEXT, comment TEXT, position_json JSONB, sort_index TEXT
             )
+            WHERE s.wave = v_wave
+              AND s.entity = 'annotations'
+              AND s.action IN ('insert', 'update')
             ON CONFLICT (user_id, zotero_key) DO UPDATE SET
                 attachment_key = EXCLUDED.attachment_key,
                 parent_item_key = EXCLUDED.parent_item_key,

@@ -18,6 +18,7 @@ END
 $$;
 
 ALTER ROLE quillore_authenticator WITH PASSWORD :'auth_pass';
+ALTER ROLE quillore_api SET statement_timeout = '15s';
 GRANT quillore_anon TO quillore_authenticator;
 GRANT quillore_api TO quillore_authenticator;
 EOSQL
