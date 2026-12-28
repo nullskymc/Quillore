@@ -35,6 +35,7 @@
   min-width: 0;
   padding: 10px 20px 36px;
   font-family: var(--sans);
+  line-height: inherit;
 }
 
 .lm-editor-host .cm-content {
@@ -51,6 +52,10 @@
   padding: 1px 0;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.lm-editor-host .cm-line:has(.cm-md-checkbox) {
+  min-height: var(--target-min, 24px);
 }
 
 .lm-editor-host .cm-placeholder {
@@ -223,12 +228,64 @@
 
 /* Task checkbox widget */
 .lm-editor-host .cm-md-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: var(--target-min, 24px);
+  min-height: var(--target-min, 24px);
+  width: var(--target-min, 24px);
+  height: var(--target-min, 24px);
+  margin: 0 1px 0 -5px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-1);
+  background: transparent;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.lm-editor-host .cm-md-checkbox::before {
+  content: "";
+  display: block;
   width: 14px;
   height: 14px;
-  margin: 0 6px 0 0;
-  vertical-align: -2px;
-  accent-color: var(--accent);
-  cursor: pointer;
+  box-sizing: border-box;
+  border-radius: var(--radius-1);
+  border: 1.5px solid var(--control-border);
+  background: var(--well);
+  transition:
+    background var(--dur-fast) var(--ease-enter-snappy),
+    border-color var(--dur-fast) var(--ease-enter-snappy);
+}
+
+.lm-editor-host .cm-md-checkbox:hover::before {
+  border-color: var(--accent);
+}
+
+.lm-editor-host .cm-md-checkbox:checked::before {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.lm-editor-host .cm-md-checkbox:checked::after {
+  content: "";
+  position: absolute;
+  width: 4px;
+  height: 7.5px;
+  border-right: 1.75px solid var(--on-accent);
+  border-bottom: 1.75px solid var(--on-accent);
+  transform: translateY(-1px) rotate(45deg);
+  box-sizing: border-box;
+}
+
+.lm-editor-host .cm-md-checkbox:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+  box-shadow: 0 0 0 2px var(--reader);
 }
 
 /* Horizontal rule widget */
@@ -345,4 +402,30 @@
 .lm-editor-host .cm-md-table a.cm-md-link,
 .lm-editor-host .cm-md-table a.cm-md-wiki {
   cursor: pointer;
+}
+
+@media (forced-colors: active) {
+  .lm-editor-host .cm-md-checkbox::before {
+    background: Canvas;
+    border-color: ButtonText;
+  }
+
+  .lm-editor-host .cm-md-checkbox:hover::before {
+    border-color: Highlight;
+  }
+
+  .lm-editor-host .cm-md-checkbox:checked::before {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  .lm-editor-host .cm-md-checkbox:checked::after {
+    border-color: HighlightText;
+  }
+
+  .lm-editor-host .cm-md-checkbox:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+    box-shadow: none;
+  }
 }

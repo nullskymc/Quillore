@@ -546,6 +546,35 @@ test("compact interactive controls enforce 24x24 CSS px minimum pointer targets"
   const pdfOutlineToggle = extractBlock(readerInspectorCss, ".pdf-outline-toggle {")
   assert.match(pdfOutlineToggle, /min-width:\s*var\(--target-min,\s*24px\)/)
   assert.match(pdfOutlineToggle, /min-height:\s*var\(--target-min,\s*24px\)/)
+
+  const cmScroller = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-scroller {")
+  assert.match(cmScroller, /line-height:\s*inherit/)
+
+  const cmChecklistLine = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-line:has(.cm-md-checkbox) {")
+  assert.match(cmChecklistLine, /min-height:\s*var\(--target-min,\s*24px\)/)
+
+  const cmCheckbox = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-md-checkbox {")
+  assert.match(cmCheckbox, /min-width:\s*var\(--target-min,\s*24px\)/)
+  assert.match(cmCheckbox, /min-height:\s*var\(--target-min,\s*24px\)/)
+  assert.match(cmCheckbox, /width:\s*var\(--target-min,\s*24px\)/)
+  assert.match(cmCheckbox, /height:\s*var\(--target-min,\s*24px\)/)
+  assert.match(cmCheckbox, /appearance:\s*none/)
+
+  const cmCheckboxVisual = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-md-checkbox::before {")
+  assert.match(cmCheckboxVisual, /width:\s*14px/)
+  assert.match(cmCheckboxVisual, /height:\s*14px/)
+
+  const cmCheckboxFocus = extractBlock(liveMarkdownCss, ".lm-editor-host .cm-md-checkbox:focus-visible {")
+  assert.doesNotMatch(cmCheckboxFocus, /outline:\s*(none|0)/)
+  assert.match(cmCheckboxFocus, /outline:\s*2px solid var\(--focus-ring\)/)
+
+  const cmForced = extractBlock(liveMarkdownCss, "@media (forced-colors: active)")
+  assert.match(cmForced, /\.lm-editor-host \.cm-md-checkbox::before/)
+  assert.match(cmForced, /background:\s*Canvas/)
+  assert.match(cmForced, /border-color:\s*ButtonText/)
+  assert.match(cmForced, /background:\s*Highlight/)
+  assert.match(cmForced, /border-color:\s*HighlightText/)
+  assert.match(cmForced, /outline:\s*2px solid Highlight/)
 })
 
 test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce --target-min", () => {
@@ -873,9 +902,9 @@ function extractTsxClassNames(source: string, out: Set<string>): void {
   }
 }
 
-test("every class selector inside @media (forced-colors: active) blocks exists in src/web/src TSX or Radix primitives", () => {
+test("every class selector inside @media (forced-colors: active) blocks exists in src/web/src TSX/TS or Radix primitives", () => {
   const tsxClasses = new Set<string>()
-  for (const file of walkSrcFiles(WEB_SRC, ".tsx")) {
+  for (const file of [...walkSrcFiles(WEB_SRC, ".tsx"), ...walkSrcFiles(WEB_SRC, ".ts")]) {
     extractTsxClassNames(readFileSync(file, "utf8"), tsxClasses)
   }
 
