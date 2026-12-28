@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
     private CoreWebView2? _coreWebView;
     private bool _webViewEventsAttached;
     private bool _fallbackNewWindowAttached;
+    private bool _webViewClosed;
     private bool _navigationCompleted;
     private QuilloreDeepLink? _pendingDeepLink;
     private volatile bool _isClosing;
@@ -117,10 +118,35 @@ public sealed partial class MainWindow : Window
         _bridge.MarkClosing();
         _dropRouter.HandleDragLeave();
 
-        DetachWebViewEvents();
+        CloseWebView();
+        _bridge.Dispose();
         _hubSubscription.Dispose();
         _rpc.Dispose();
         _app.OnWindowClosed(this, _isPrimary);
+    }
+
+    private void CloseWebView()
+    {
+        DetachWebViewEvents();
+        if (_webViewClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            if (WebView.CoreWebView2 is null)
+            {
+                return;
+            }
+
+            _webViewClosed = true;
+            WebView.Close();
+        }
+        catch (Exception ex)
+        {
+            LogBridgeError("CloseWebView", ex);
+        }
     }
 
     private void DetachWebViewEvents()
@@ -328,6 +354,7 @@ public sealed partial class MainWindow : Window
                 await WebView.EnsureCoreWebView2Async();
                 if (_bridge.IsClosing || _isClosing)
                 {
+                    CloseWebView();
                     return false;
                 }
 
@@ -355,6 +382,7 @@ public sealed partial class MainWindow : Window
                     WebViewStartupScript.BuildStartupScript(AssetHost, _nativeVibrancySupported));
                 if (_bridge.IsClosing || _isClosing)
                 {
+                    CloseWebView();
                     return false;
                 }
 
