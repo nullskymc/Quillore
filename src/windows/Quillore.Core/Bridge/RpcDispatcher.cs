@@ -370,7 +370,8 @@ public sealed class RpcDispatcher : IDisposable
                 }).ConfigureAwait(false);
 
             case "sync.runNow":
-                return await RunWithVaultAsync(async lease =>
+            {
+                var (syncPayload, shouldScheduleAutoExportBib) = await RunWithVaultAsync(async lease =>
                 {
                     await lease.SyncGate.WaitAsync(lease.Token).ConfigureAwait(false);
                     try
@@ -389,7 +390,7 @@ public sealed class RpcDispatcher : IDisposable
                             _credentials,
                             _google,
                             _blobs,
-                            new VaultSyncOptions(RunIndexing: false),
+                            new VaultSyncOptions(RunIndexing: false, RunAutoExportBib: false),
                             ct: lease.Token,
                             autoExportBibStore: _autoExportBibStore).ConfigureAwait(false);
 
@@ -413,7 +414,7 @@ public sealed class RpcDispatcher : IDisposable
                         });
                         NotifyVaultChanged(isExternal: true);
                         TriggerBackgroundIndexIfReady(null);
-                        return (object)res;
+                        return ((object)res, syncResult.Pulled > 0);
                     }
                     catch (Exception ex)
                     {
@@ -433,6 +434,14 @@ public sealed class RpcDispatcher : IDisposable
                         lease.SyncGate.Release();
                     }
                 }).ConfigureAwait(false);
+
+                if (shouldScheduleAutoExportBib)
+                {
+                    _autoExportBibScheduler.Schedule();
+                }
+
+                return syncPayload;
+            }
 
             case "sync.listConflicts":
                 return await RunWithVaultAsync(lease => (object)new { conflicts = lease.Db.ListConflicts(reconcile: true) }).ConfigureAwait(false);

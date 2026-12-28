@@ -36,7 +36,8 @@ internal static class Program
         IBlobStore? blobStoreOverride = null,
         IPdfPageRasterizer? pdfRasterizer = null,
         CancellationToken serveCancellationToken = default,
-        Action<int>? onServeStarted = null)
+        Action<int>? onServeStarted = null,
+        AutoExportBibStore? autoExportBibStore = null)
     {
         var args = CliArgs.Parse(rawArgs);
         bool json = args.HasFlag("json");
@@ -374,7 +375,7 @@ internal static class Program
                     return await HandleModelAsync(args, searchService, json, quiet);
 
                 case "sync":
-                    return await HandleSyncAsync(args, searchService, json, quiet, credentialStore, pgClientFactory, blobStoreOverride);
+                    return await HandleSyncAsync(args, searchService, json, quiet, credentialStore, pgClientFactory, blobStoreOverride, autoExportBibStore);
 
                 case "auth":
                     return await HandleAuthAsync(args, json, quiet, credentialStore);
@@ -766,7 +767,8 @@ internal static class Program
         bool quiet,
         ICredentialStore? credentialStore = null,
         Func<VaultDatabase, PostgresSyncClient>? pgClientFactory = null,
-        IBlobStore? blobStoreOverride = null)
+        IBlobStore? blobStoreOverride = null,
+        AutoExportBibStore? autoExportBibStore = null)
     {
         bool explicitSubcommand = args.Positionals.Count >= 2;
         var subcommand = explicitSubcommand ? args.Positionals[1].ToLowerInvariant() : "run";
@@ -820,7 +822,8 @@ internal static class Program
                     searchService: searchService,
                     blobStoreOverride: blobStoreOverride,
                     onProgress: onProgress,
-                    ct: CancellationToken.None);
+                    ct: CancellationToken.None,
+                    autoExportBibStore: autoExportBibStore);
 
                 if (result.DryRun)
                 {
