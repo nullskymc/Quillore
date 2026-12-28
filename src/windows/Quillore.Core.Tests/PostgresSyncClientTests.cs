@@ -260,7 +260,7 @@ VALUES ('ATT1', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/paper.pdf
                             filename = "paper.pdf",
                             content_type = "application/pdf",
                             rel_path = "library/test/paper.pdf",
-                            sha256 = "newsha",
+                            sha256 = "OLDSHA",
                             size_bytes = 2048L,
                             page_count = 14,
                             remote_backend = "gdrive",
@@ -299,7 +299,7 @@ VALUES ('ATT1', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/paper.pdf
         Assert.Equal("gdrive", QueryScalar<string>(db, "SELECT remote_backend FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal("file_999", QueryScalar<string>(db, "SELECT remote_object_key FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal("etag_2", QueryScalar<string>(db, "SELECT remote_etag FROM attachments WHERE zotero_key = 'ATT1'"));
-        Assert.Equal("newsha", QueryScalar<string>(db, "SELECT sha256 FROM attachments WHERE zotero_key = 'ATT1'"));
+        Assert.Equal("OLDSHA", QueryScalar<string>(db, "SELECT sha256 FROM attachments WHERE zotero_key = 'ATT1'"));
         Assert.Equal(12L, QueryScalar<long>(db, "SELECT version FROM attachments WHERE zotero_key = 'ATT1'"));
     }
 
@@ -379,8 +379,8 @@ VALUES
                     {
                         MakeRemoteAttachment("ATT_DIRTY_DISK", "dirty-disk.pdf", "library/test/dirty-disk.pdf", 7, 1.35, "newsha1", 21L),
                         MakeRemoteAttachment("ATT_DIRTY_ABSENT", "dirty-absent.pdf", "library/test/dirty-absent.pdf", 8, 1.4, "newsha2", 22L),
-                        MakeRemoteAttachment("ATT_LEGACY_LOCAL", "legacy.pdf", "library/test/legacy.pdf", 4, 1.1, "newsha3", 23L),
-                        MakeRemoteAttachment("ATT_MISSING_DISK", "missing-disk.pdf", "library/test/missing-disk.pdf", 5, 1.2, "newsha4", 24L),
+                        MakeRemoteAttachment("ATT_LEGACY_LOCAL", "legacy.pdf", "library/test/legacy.pdf", 4, 1.1, "oldsha3", 23L),
+                        MakeRemoteAttachment("ATT_MISSING_DISK", "missing-disk.pdf", "library/test/missing-disk.pdf", 5, 1.2, "oldsha4", 24L),
                         MakeRemoteAttachment("ATT_MISSING_ABSENT", "missing-absent.pdf", "library/test/missing-absent.pdf", 6, 1.25, "newsha5", 25L),
                     },
                     notes = Array.Empty<object>(),
@@ -436,7 +436,7 @@ VALUES ('ATT_CONFLICT', 'ITEM1', 'paper.pdf', 'application/pdf', 'library/test/p
             filename = "paper.pdf",
             content_type = "application/pdf",
             rel_path = "library/test/paper.pdf",
-            sha256 = "serversha",
+            sha256 = "oldsha",
             size_bytes = 4096L,
             page_count = 20,
             zotero_link_mode = "linked_url",
@@ -2625,5 +2625,298 @@ VALUES ('ITEM_DEL', 'journalArticle', 'Initial Title', '[]', 'library/ITEM_DEL',
         Assert.Equal(1L, QueryScalar<long>(db, "SELECT COUNT(*) FROM collection_items WHERE collection_key = 'COL_REVIVE' AND item_key = 'ITEM_DUP'"));
 
         Assert.Equal(0L, QueryScalar<long>(db, "SELECT COUNT(*) FROM items WHERE zotero_key = 'ITEM_DEL'"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullInvalidatesLocalStateAndMtimeWhenRemoteSha256Changes()
+    {
+        using var db = CreateDb("attachment-sha-invalidation");
+        var relPath = "library/item1/paper.pdf";
+        var fullPath = db.ResolveSafePath(relPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        await File.WriteAllBytesAsync(fullPath, "%PDF-1.4\nstale local bytes\n%%EOF\n"u8.ToArray());
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Updated Paper', '[]', 'library/item1', '{}', 1, 'synced', 100, 100)");
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, local_mtime, zotero_link_mode, version, sync_state, updated_at)
+VALUES ('ATT1', 'ITEM1', 'paper.pdf', 'application/pdf', $rp, 'aaa111', 1000, 'present', 123456789, 'imported_file', 1, 'synced', 100)",
+            ("$rp", relPath));
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 15L,
+            hasMore = false,
+            changes = new
+            {
+                collections = Array.Empty<object>(),
+                items = Array.Empty<object>(),
+                attachments = new[]
+                {
+                    new
+                    {
+                        zotero_key = "ATT1",
+                        parent_item_key = "ITEM1",
+                        filename = "paper.pdf",
+                        content_type = "application/pdf",
+                        rel_path = relPath,
+                        sha256 = "bbb222",
+                        size_bytes = 2048L,
+                        remote_backend = "s3",
+                        remote_object_key = relPath,
+                        zotero_link_mode = "imported_file",
+                        updated_at = 5000L,
+                        deleted_at = (long?)null,
+                        seq = 15L,
+                    },
+                },
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT1'"));
+        Assert.Null(QueryScalar<long?>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT1'"));
+        Assert.Equal("bbb222", QueryScalar<string>(db, "SELECT sha256 FROM attachments WHERE zotero_key = 'ATT1'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM attachments WHERE zotero_key = 'ATT1'"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullMetadataOnlyUpdatePreservesPresentAndLocalMtime()
+    {
+        using var db = CreateDb("attachment-metadata-only-preserve");
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Paper', '[]', 'library/item1', '{}', 1, 'synced', 100, 100)");
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, local_mtime, zotero_link_mode, last_read_page, version, sync_state, updated_at)
+VALUES
+  ('ATT_SAME', 'ITEM1', 'same.pdf', 'application/pdf', 'library/item1/same.pdf', 'abcdef1234', 1000, 'present', 111222333, 'imported_file', 1, 1, 'synced', 100),
+  ('ATT_EMPTY_SHA', 'ITEM1', 'empty.pdf', 'application/pdf', 'library/item1/empty.pdf', 'fedcba9876', 1000, 'present', 444555666, 'imported_file', 1, 1, 'synced', 100)");
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 20L,
+            hasMore = false,
+            changes = new
+            {
+                collections = Array.Empty<object>(),
+                items = Array.Empty<object>(),
+                attachments = new object[]
+                {
+                    new
+                    {
+                        zotero_key = "ATT_SAME",
+                        parent_item_key = "ITEM1",
+                        filename = "same.pdf",
+                        content_type = "application/pdf",
+                        rel_path = "library/item1/same.pdf",
+                        sha256 = "ABCDEF1234",
+                        size_bytes = 1000L,
+                        zotero_link_mode = "imported_file",
+                        title = "Renamed Title Only",
+                        last_read_page = 8,
+                        updated_at = 5000L,
+                        deleted_at = (long?)null,
+                        seq = 19L,
+                    },
+                    new
+                    {
+                        zotero_key = "ATT_EMPTY_SHA",
+                        parent_item_key = "ITEM1",
+                        filename = "empty.pdf",
+                        content_type = "application/pdf",
+                        rel_path = "library/item1/empty.pdf",
+                        sha256 = (string?)null,
+                        size_bytes = 1000L,
+                        zotero_link_mode = "imported_file",
+                        last_read_page = 5,
+                        updated_at = 5000L,
+                        deleted_at = (long?)null,
+                        seq = 20L,
+                    },
+                },
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_SAME'"));
+        Assert.Equal(111222333L, QueryScalar<long>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_SAME'"));
+        Assert.Equal(8, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_SAME'"));
+
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_EMPTY_SHA'"));
+        Assert.Equal(444555666L, QueryScalar<long>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_EMPTY_SHA'"));
+        Assert.Equal(5, QueryScalar<int>(db, "SELECT last_read_page FROM attachments WHERE zotero_key = 'ATT_EMPTY_SHA'"));
+    }
+
+    [Fact]
+    public async Task SyncAsync_PullRemoteRenameInvalidatesLocalStateAndDeletesOnlyUnreferencedPriorFile()
+    {
+        using var db = CreateDb("attachment-remote-rename");
+        var orphanOldRel = "library/item1/old-orphan.pdf";
+        var orphanNewRel = "library/item1/renamed-orphan.pdf";
+        var sharedOldRel = "library/item1/shared.pdf";
+        var sharedNewRel = "library/item1/renamed-copy.pdf";
+
+        var orphanOldFull = db.ResolveSafePath(orphanOldRel);
+        var sharedOldFull = db.ResolveSafePath(sharedOldRel);
+        Directory.CreateDirectory(Path.GetDirectoryName(orphanOldFull)!);
+        await File.WriteAllBytesAsync(orphanOldFull, "%PDF-1.4\norphan\n%%EOF\n"u8.ToArray());
+        await File.WriteAllBytesAsync(sharedOldFull, "%PDF-1.4\nshared\n%%EOF\n"u8.ToArray());
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Renamed Paper', '[]', 'library/item1', '{}', 1, 'synced', 100, 100)");
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, local_state, local_mtime, zotero_link_mode, version, sync_state, updated_at)
+VALUES
+  ('ATT_ORPHAN', 'ITEM1', 'old-orphan.pdf', 'application/pdf', $r1, 'sha1', 100, 'present', 11111, 'imported_file', 1, 'synced', 100),
+  ('ATT_SHARED_1', 'ITEM1', 'shared.pdf', 'application/pdf', $r2, 'sha2', 100, 'present', 22222, 'imported_file', 1, 'synced', 100),
+  ('ATT_SHARED_2', 'ITEM1', 'shared.pdf', 'application/pdf', $r2, 'sha2', 100, 'present', 33333, 'imported_file', 1, 'synced', 100)",
+            ("$r1", orphanOldRel), ("$r2", sharedOldRel));
+
+        using var http = new HttpClient(new StubHttpMessageHandler((_, _) => JsonResponse(new
+        {
+            schemaVersion = 2,
+            sinceSeq = 0L,
+            nextSeq = 25L,
+            hasMore = false,
+            changes = new
+            {
+                collections = Array.Empty<object>(),
+                items = Array.Empty<object>(),
+                attachments = new[]
+                {
+                    new
+                    {
+                        zotero_key = "ATT_ORPHAN",
+                        parent_item_key = "ITEM1",
+                        filename = "renamed-orphan.pdf",
+                        content_type = "application/pdf",
+                        rel_path = orphanNewRel,
+                        sha256 = "sha1",
+                        size_bytes = 100L,
+                        zotero_link_mode = "imported_file",
+                        updated_at = 6000L,
+                        deleted_at = (long?)null,
+                        seq = 24L,
+                    },
+                    new
+                    {
+                        zotero_key = "ATT_SHARED_1",
+                        parent_item_key = "ITEM1",
+                        filename = "renamed-copy.pdf",
+                        content_type = "application/pdf",
+                        rel_path = sharedNewRel,
+                        sha256 = "sha2",
+                        size_bytes = 100L,
+                        zotero_link_mode = "imported_file",
+                        updated_at = 6000L,
+                        deleted_at = (long?)null,
+                        seq = 25L,
+                    },
+                },
+                notes = Array.Empty<object>(),
+                annotations = Array.Empty<object>(),
+            },
+        })));
+
+        var client = new PostgresSyncClient(db, http);
+        await client.PullAsync("https://sync.example.invalid", _ => Task.FromResult("jwt"), allowRetryOn401: false);
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_ORPHAN'"));
+        Assert.Null(QueryScalar<long?>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_ORPHAN'"));
+        Assert.Equal(orphanNewRel, QueryScalar<string>(db, "SELECT rel_path FROM attachments WHERE zotero_key = 'ATT_ORPHAN'"));
+        Assert.False(File.Exists(orphanOldFull));
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_SHARED_1'"));
+        Assert.Null(QueryScalar<long?>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_SHARED_1'"));
+        Assert.Equal(sharedNewRel, QueryScalar<string>(db, "SELECT rel_path FROM attachments WHERE zotero_key = 'ATT_SHARED_1'"));
+        // ATT_SHARED_2 still references shared.pdf, so the file on disk must NOT be deleted.
+        Assert.True(File.Exists(sharedOldFull));
+        Assert.Equal("present", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_SHARED_2'"));
+    }
+
+    [Fact]
+    public void ApplyServerRow_KeepRemoteConflictOverwriteResetsDirtyToMissingOnHashOrPathChange()
+    {
+        using var db = CreateDb("attachment-keep-remote-conflict");
+
+        ExecSql(db, @"
+INSERT INTO items (zotero_key, item_type, title, creators_json, folder_rel_path, raw_zotero_json, version, sync_state, created_at, updated_at)
+VALUES ('ITEM1', 'journalArticle', 'Conflict Paper', '[]', 'library/test', '{}', 1, 'synced', 100, 100)");
+
+        ExecSql(db, @"
+INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, local_mtime, zotero_link_mode, last_read_page, version, sync_state, updated_at)
+VALUES
+  ('ATT_SHA', 'ITEM1', 'sha.pdf', 'application/pdf', 'library/test/sha.pdf', 'localsha', 100, 5, 'dirty', 55555, 'imported_file', 2, 1, 'conflict', 100),
+  ('ATT_PATH', 'ITEM1', 'old.pdf', 'application/pdf', 'library/test/old.pdf', 'samesha', 100, 5, 'dirty', 66666, 'imported_file', 2, 1, 'conflict', 100)");
+
+        using var shaRowDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            zotero_key = "ATT_SHA",
+            parent_item_key = "ITEM1",
+            filename = "sha.pdf",
+            content_type = "application/pdf",
+            rel_path = "library/test/sha.pdf",
+            sha256 = "serversha",
+            size_bytes = 4096L,
+            page_count = 20,
+            zotero_link_mode = "imported_file",
+            last_read_page = 11,
+            updated_at = 9000L,
+            seq = 30L,
+        }));
+
+        using var pathRowDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            zotero_key = "ATT_PATH",
+            parent_item_key = "ITEM1",
+            filename = "new.pdf",
+            content_type = "application/pdf",
+            rel_path = "library/test/new.pdf",
+            sha256 = "samesha",
+            size_bytes = 100L,
+            page_count = 5,
+            zotero_link_mode = "imported_file",
+            last_read_page = 3,
+            updated_at = 9001L,
+            seq = 31L,
+        }));
+
+        var dirtyFts = new HashSet<string>(StringComparer.Ordinal);
+        lock (db.SyncRoot)
+        {
+            using var tx = db.Connection.BeginTransaction();
+            Assert.True(PostgresSyncClient.ApplyServerRow(db, tx, "attachment", shaRowDoc.RootElement, dirtyFts));
+            Assert.True(PostgresSyncClient.ApplyServerRow(db, tx, "attachment", pathRowDoc.RootElement, dirtyFts));
+            tx.Commit();
+        }
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_SHA'"));
+        Assert.Null(QueryScalar<long?>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_SHA'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM attachments WHERE zotero_key = 'ATT_SHA'"));
+        Assert.Equal("serversha", QueryScalar<string>(db, "SELECT sha256 FROM attachments WHERE zotero_key = 'ATT_SHA'"));
+
+        Assert.Equal("missing", QueryScalar<string>(db, "SELECT local_state FROM attachments WHERE zotero_key = 'ATT_PATH'"));
+        Assert.Null(QueryScalar<long?>(db, "SELECT local_mtime FROM attachments WHERE zotero_key = 'ATT_PATH'"));
+        Assert.Equal("synced", QueryScalar<string>(db, "SELECT sync_state FROM attachments WHERE zotero_key = 'ATT_PATH'"));
+        Assert.Equal("library/test/new.pdf", QueryScalar<string>(db, "SELECT rel_path FROM attachments WHERE zotero_key = 'ATT_PATH'"));
     }
 }

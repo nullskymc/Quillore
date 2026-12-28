@@ -149,6 +149,8 @@ public sealed class PostgresSyncClient : IDisposable
         }
 
         long safeSeq;
+        var renamedPriorRelPaths = new HashSet<string>(StringComparer.Ordinal);
+        var unreferencedPriorRelPaths = new List<string>();
         lock (_db.SyncRoot)
         {
             using var tx = _db.Connection.BeginTransaction();
@@ -182,7 +184,7 @@ public sealed class PostgresSyncClient : IDisposable
             {
                 count++;
                 var key = att.GetProperty("zotero_key").GetString()!;
-                var affected = ApplyAttachmentRow(_db, tx, att, forceOverwrite: false, attachmentExistsByRelPath);
+                var affected = ApplyAttachmentRow(_db, tx, att, forceOverwrite: false, attachmentExistsByRelPath, renamedPriorRelPaths);
                 if (affected == 0 && IsRowGuarded(tx, "attachments", key))
                 {
                     RecordSkipped(ref minSkippedSeq, att);
@@ -278,8 +280,37 @@ INSERT INTO sync_state (key, value, updated_at) VALUES ('pg_last_seq', $v, $t)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                 ("$v", safeSeq.ToString()), ("$t", VaultDatabase.NowMs()));
 
+            if (renamedPriorRelPaths.Count > 0)
+            {
+                foreach (var priorRel in renamedPriorRelPaths)
+                {
+                    if (!IsAttachmentRelPathReferenced(tx, priorRel))
+                    {
+                        unreferencedPriorRelPaths.Add(priorRel);
+                    }
+                }
+            }
+
             tx.Commit();
         }
+
+        // Delete orphaned local files from remote renames outside the DB write lock; errors are non-fatal.
+        foreach (var priorRel in unreferencedPriorRelPaths)
+        {
+            try
+            {
+                var fullPath = _db.ResolveSafePath(priorRel);
+                if (File.Exists(fullPath))
+                {
+                    File.Delete(fullPath);
+                }
+            }
+            catch
+            {
+                // Locked or inaccessible files on Windows must not fail committed metadata sync.
+            }
+        }
+
         return (count, safeSeq);
     }
 
@@ -407,7 +438,8 @@ ON CONFLICT(zotero_key) DO UPDATE SET
         SqliteTransaction tx,
         JsonElement att,
         bool forceOverwrite,
-        IReadOnlyDictionary<string, bool>? attachmentExistsByRelPath = null)
+        IReadOnlyDictionary<string, bool>? attachmentExistsByRelPath = null,
+        HashSet<string>? renamedPriorRelPaths = null)
     {
         var key = att.GetProperty("zotero_key").GetString()!;
         var guard = forceOverwrite ? "" : " AND sync_state NOT IN ('dirty', 'local', 'conflict')";
@@ -418,6 +450,22 @@ ON CONFLICT(zotero_key) DO UPDATE SET
         }
 
         var rel = Str(att, "rel_path") ?? "";
+        string? priorRelPath = null;
+        string? priorLocalState = null;
+        if (renamedPriorRelPaths is not null)
+        {
+            using var priorCmd = tx.Connection!.CreateCommand();
+            priorCmd.Transaction = tx;
+            priorCmd.CommandText = "SELECT rel_path, local_state FROM attachments WHERE zotero_key = $k LIMIT 1";
+            priorCmd.Parameters.AddWithValue("$k", key);
+            using var reader = priorCmd.ExecuteReader();
+            if (reader.Read())
+            {
+                priorRelPath = reader.IsDBNull(0) ? null : reader.GetString(0);
+                priorLocalState = reader.IsDBNull(1) ? null : reader.GetString(1);
+            }
+        }
+
         var existsLocally = false;
         if (!string.IsNullOrEmpty(rel))
         {
@@ -431,7 +479,37 @@ ON CONFLICT(zotero_key) DO UPDATE SET
             }
         }
 
-        return Exec(tx, $@"
+        const string contentOrPathChanged =
+            "(COALESCE(attachments.rel_path, '') <> COALESCE(excluded.rel_path, '') " +
+            "OR (TRIM(COALESCE(excluded.sha256, '')) <> '' " +
+            "AND LOWER(TRIM(COALESCE(attachments.sha256, ''))) <> LOWER(TRIM(excluded.sha256))))";
+
+        var localStateExpr = forceOverwrite
+            ? $@"CASE
+    WHEN {contentOrPathChanged} THEN 'missing'
+    WHEN attachments.local_state = 'dirty' THEN 'dirty'
+    WHEN attachments.local_state IN ('present', 'local') THEN 'present'
+    ELSE excluded.local_state
+  END"
+            : $@"CASE
+    WHEN attachments.local_state = 'dirty' THEN 'dirty'
+    WHEN {contentOrPathChanged} THEN 'missing'
+    WHEN attachments.local_state IN ('present', 'local') THEN 'present'
+    ELSE excluded.local_state
+  END";
+
+        var localMtimeExpr = forceOverwrite
+            ? $@"CASE
+    WHEN {contentOrPathChanged} THEN NULL
+    ELSE attachments.local_mtime
+  END"
+            : $@"CASE
+    WHEN attachments.local_state = 'dirty' THEN attachments.local_mtime
+    WHEN {contentOrPathChanged} THEN NULL
+    ELSE attachments.local_mtime
+  END";
+
+        var affected = Exec(tx, $@"
 INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, sha256, size_bytes, page_count, local_state, remote_backend, remote_object_key, remote_provider_id, remote_etag, zotero_link_mode, title, url, linked_path, last_read_page, last_read_scale, last_read_zoom_mode, last_read_dest_y, auto_crop, version, sync_state, updated_at)
 SELECT $k, $pk, $fn, $ct, $rp, $sh, $sz, $pc, $ls, $rb, $rk, $rp2, $re, $lm, $ti, $ur, $lp, $lrp, $lrs, $lrz, $lrd, $ac, $v, 'synced', $ua
 WHERE EXISTS (SELECT 1 FROM items WHERE zotero_key = $pk)
@@ -443,11 +521,8 @@ ON CONFLICT(zotero_key) DO UPDATE SET
   sha256=excluded.sha256,
   size_bytes=excluded.size_bytes,
   page_count=excluded.page_count,
-  local_state=CASE
-    WHEN attachments.local_state = 'dirty' THEN 'dirty'
-    WHEN attachments.local_state IN ('present', 'local') THEN 'present'
-    ELSE excluded.local_state
-  END,
+  local_state={localStateExpr},
+  local_mtime={localMtimeExpr},
   remote_backend=excluded.remote_backend,
   remote_object_key=excluded.remote_object_key,
   remote_provider_id=excluded.remote_provider_id,
@@ -474,6 +549,26 @@ ON CONFLICT(zotero_key) DO UPDATE SET
             ("$lrp", IntOpt(att, "last_read_page")), ("$lrs", DblOpt(att, "last_read_scale")),
             ("$lrz", Str(att, "last_read_zoom_mode")), ("$lrd", DblOpt(att, "last_read_dest_y")),
             ("$ac", BoolIntOpt(att, "auto_crop")), ("$v", LongVal(att, "seq", 0)), ("$ua", LongVal(att, "updated_at", VaultDatabase.NowMs())));
+
+        if (affected > 0
+            && renamedPriorRelPaths is not null
+            && !string.IsNullOrWhiteSpace(priorRelPath)
+            && !string.Equals(priorRelPath, rel, StringComparison.Ordinal)
+            && (forceOverwrite || !string.Equals(priorLocalState, "dirty", StringComparison.Ordinal)))
+        {
+            renamedPriorRelPaths.Add(priorRelPath);
+        }
+
+        return affected;
+    }
+
+    private static bool IsAttachmentRelPathReferenced(SqliteTransaction tx, string relPath)
+    {
+        using var cmd = tx.Connection!.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT 1 FROM attachments WHERE LOWER(rel_path) = LOWER($rp) LIMIT 1";
+        cmd.Parameters.AddWithValue("$rp", relPath);
+        return cmd.ExecuteScalar() is not null;
     }
 
     private static int ApplyNoteRow(SqliteTransaction tx, JsonElement note, bool forceOverwrite, HashSet<string> dirtyFts)
