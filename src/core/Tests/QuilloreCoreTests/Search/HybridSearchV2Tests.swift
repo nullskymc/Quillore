@@ -928,127 +928,6 @@ struct HybridSearchV2Tests {
 
     @Test func concurrentDeletionBetweenFilterReadAndHydrationIsHandledGracefully() throws {
         let fixture = try makeVault(withFTSChunks: true)
-
-    // MARK: - SQLite Collection Filtering & Lazy Abstract Fallback
-
-    @Test func collectionSubtreeFilteringUsesSQLiteInClausesAndSkipsEmptySubtree() throws {
-        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
-        defer { fixture.cleanup() }
-
-        try fixture.store.database.write { db in
-            try insertCollection(db, key: "COLROOT", parentKey: nil, name: "Root")
-            try insertCollection(db, key: "COLCHILD", parentKey: "COLROOT", name: "Child")
-            try insertCollection(db, key: "COLGRAND", parentKey: "COLCHILD", name: "Grandchild")
-            try insertCollection(db, key: "COLOTHER", parentKey: nil, name: "Other")
-            try insertCollection(db, key: "COLEMPTY", parentKey: nil, name: "Empty")
-
-            for key in ["INROOT", "INCHILD", "INGRAND", "INOTHER"] {
-                try insertItem(db, key: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
-                try insertFTSItem(db, itemKey: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
-            }
-
-            try insertCollectionItem(db, collectionKey: "COLROOT", itemKey: "INROOT")
-            try insertCollectionItem(db, collectionKey: "COLCHILD", itemKey: "INCHILD")
-            try insertCollectionItem(db, collectionKey: "COLGRAND", itemKey: "INGRAND")
-            try insertCollectionItem(db, collectionKey: "COLOTHER", itemKey: "INOTHER")
-        }
-
-        // 1. Subtree search returns root + descendants only, using WHERE collection_key IN (...)
-        fixture.recorder.reset()
-        let subtreeResponse = try VaultSearch(store: fixture.store).search(
-            query: "quantum calibration",
-            embedder: FailingEmbedder(),
-            mode: .lexical,
-            top: 10,
-            collection: "COLROOT",
-            tag: nil,
-            year: nil
-        )
-        #expect(Set(subtreeResponse.results.map(\.itemKey)) == Set(["INROOT", "INCHILD", "INGRAND"]))
-
-        let subtreeSQL = fixture.recorder.snapshot()
-        let filteredCollectionQueries = subtreeSQL.filter {
-            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
-        }
-        let unfilteredCollectionQueries = subtreeSQL.filter {
-            $0.contains("SELECT collection_key, item_key FROM collection_items")
-        }
-        #expect(filteredCollectionQueries.count == 1)
-        #expect(unfilteredCollectionQueries.isEmpty)
-
-        // 2. Empty collection subtree exits early without reading the items table
-        fixture.recorder.reset()
-        let emptyResponse = try VaultSearch(store: fixture.store).search(
-            query: "quantum calibration",
-            embedder: FailingEmbedder(),
-            mode: .lexical,
-            top: 10,
-            collection: "COLEMPTY",
-            tag: nil,
-            year: nil
-        )
-        #expect(emptyResponse.results.isEmpty)
-
-        let emptySQL = fixture.recorder.snapshot()
-        let emptyCollectionQueries = emptySQL.filter {
-            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
-        }
-        let itemTableQueries = emptySQL.filter { $0.contains("FROM items") }
-        #expect(emptyCollectionQueries.count == 1)
-        #expect(itemTableQueries.isEmpty, "Empty collection filter should skip querying items table")
-    }
-
-    @Test func collectionSubtreeFilteringBatchesOver500KeysInSQLite() throws {
-        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
-        defer { fixture.cleanup() }
-
-        try fixture.store.database.write { db in
-            try insertCollection(db, key: "ROOT500", parentKey: nil, name: "LargeRoot")
-            try insertCollection(db, key: "UNREL", parentKey: nil, name: "Unrelated")
-            for idx in 0..<520 {
-                let childKey = String(format: "SUB%04d", idx)
-                try insertCollection(db, key: childKey, parentKey: "ROOT500", name: "Child \(idx)")
-            }
-
-            try insertItem(db, key: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
-            try insertItem(db, key: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
-            try insertItem(db, key: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
-            try insertFTSItem(db, itemKey: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
-            try insertFTSItem(db, itemKey: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
-            try insertFTSItem(db, itemKey: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
-
-            // Sorted keys: ROOT500 + SUB0000..SUB0519 => 521 keys (500 in batch 1, 21 in batch 2)
-            try insertCollectionItem(db, collectionKey: "SUB0005", itemKey: "BATCH1")
-            try insertCollectionItem(db, collectionKey: "SUB0515", itemKey: "BATCH2")
-            try insertCollectionItem(db, collectionKey: "UNREL", itemKey: "OUTSIDE")
-        }
-
-        fixture.recorder.reset()
-        let response = try VaultSearch(store: fixture.store).search(
-            query: "batched subtree",
-            embedder: FailingEmbedder(),
-            mode: .lexical,
-            top: 10,
-            collection: "ROOT500",
-            tag: nil,
-            year: nil
-        )
-        #expect(Set(response.results.map(\.itemKey)) == Set(["BATCH1", "BATCH2"]))
-
-        let sql = fixture.recorder.snapshot()
-        let collectionQueries = sql.filter {
-            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
-        }
-        #expect(collectionQueries.count == 2, "Expected 2 SQLite batches for 521 collection keys, got \(collectionQueries.count)")
-        for query in collectionQueries {
-            let placeholderCount = query.filter { $0 == "?" }.count
-            #expect(placeholderCount > 0 && placeholderCount <= 500)
-        }
-        #expect(sql.filter { $0.contains("SELECT collection_key, item_key FROM collection_items") }.isEmpty)
-    }
-
-    @Test func lazyAbstractFetchSkipsPassageHitsAndFallsBackToAbstractOrTitle() throws {
-        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
         defer { fixture.cleanup() }
 
         let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
@@ -1291,7 +1170,132 @@ struct HybridSearchV2Tests {
         )
         #expect(beforeMs >= 50.0, "Expected baseline DatabaseQueue write to stall behind embedder+scan, got \(beforeMs)ms")
         #expect(afterMs < beforeMs * 0.5, "Expected DatabasePool + offloaded compute write wait (\(afterMs)ms) to be much lower than baseline (\(beforeMs)ms)")
+    }
 
+    // MARK: - SQLite Collection Filtering & Lazy Abstract Fallback
+
+    @Test func collectionSubtreeFilteringUsesSQLiteInClausesAndSkipsEmptySubtree() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        try fixture.store.database.write { db in
+            try insertCollection(db, key: "COLROOT", parentKey: nil, name: "Root")
+            try insertCollection(db, key: "COLCHILD", parentKey: "COLROOT", name: "Child")
+            try insertCollection(db, key: "COLGRAND", parentKey: "COLCHILD", name: "Grandchild")
+            try insertCollection(db, key: "COLOTHER", parentKey: nil, name: "Other")
+            try insertCollection(db, key: "COLEMPTY", parentKey: nil, name: "Empty")
+
+            for key in ["INROOT", "INCHILD", "INGRAND", "INOTHER"] {
+                try insertItem(db, key: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
+                try insertFTSItem(db, itemKey: key, title: "Quantum Calibration \(key)", abstract: "quantum calibration study")
+            }
+
+            try insertCollectionItem(db, collectionKey: "COLROOT", itemKey: "INROOT")
+            try insertCollectionItem(db, collectionKey: "COLCHILD", itemKey: "INCHILD")
+            try insertCollectionItem(db, collectionKey: "COLGRAND", itemKey: "INGRAND")
+            try insertCollectionItem(db, collectionKey: "COLOTHER", itemKey: "INOTHER")
+        }
+
+        // 1. Subtree search returns root + descendants only, using WHERE collection_key IN (...)
+        fixture.recorder.reset()
+        let subtreeResponse = try VaultSearch(store: fixture.store).search(
+            query: "quantum calibration",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "COLROOT",
+            tag: nil,
+            year: nil
+        )
+        #expect(Set(subtreeResponse.results.map(\.itemKey)) == Set(["INROOT", "INCHILD", "INGRAND"]))
+
+        let subtreeSQL = fixture.recorder.snapshot()
+        let filteredCollectionQueries = subtreeSQL.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        let unfilteredCollectionQueries = subtreeSQL.filter {
+            $0.contains("SELECT collection_key, item_key FROM collection_items")
+        }
+        #expect(filteredCollectionQueries.count == 1)
+        #expect(unfilteredCollectionQueries.isEmpty)
+
+        // 2. Empty collection subtree exits early without reading the items table
+        fixture.recorder.reset()
+        let emptyResponse = try VaultSearch(store: fixture.store).search(
+            query: "quantum calibration",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "COLEMPTY",
+            tag: nil,
+            year: nil
+        )
+        #expect(emptyResponse.results.isEmpty)
+
+        let emptySQL = fixture.recorder.snapshot()
+        let emptyCollectionQueries = emptySQL.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        let itemTableQueries = emptySQL.filter { $0.contains("FROM items") }
+        #expect(emptyCollectionQueries.count == 1)
+        #expect(itemTableQueries.isEmpty, "Empty collection filter should skip querying items table")
+    }
+
+    @Test func collectionSubtreeFilteringBatchesOver500KeysInSQLite() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        try fixture.store.database.write { db in
+            try insertCollection(db, key: "ROOT500", parentKey: nil, name: "LargeRoot")
+            try insertCollection(db, key: "UNREL", parentKey: nil, name: "Unrelated")
+            for idx in 0..<520 {
+                let childKey = String(format: "SUB%04d", idx)
+                try insertCollection(db, key: childKey, parentKey: "ROOT500", name: "Child \(idx)")
+            }
+
+            try insertItem(db, key: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
+            try insertItem(db, key: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
+            try insertItem(db, key: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "BATCH1", title: "Batched Subtree Paper One", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "BATCH2", title: "Batched Subtree Paper Two", abstract: "batched subtree")
+            try insertFTSItem(db, itemKey: "OUTSIDE", title: "Batched Subtree Outside", abstract: "batched subtree")
+
+            // Sorted keys: ROOT500 + SUB0000..SUB0519 => 521 keys (500 in batch 1, 21 in batch 2)
+            try insertCollectionItem(db, collectionKey: "SUB0005", itemKey: "BATCH1")
+            try insertCollectionItem(db, collectionKey: "SUB0515", itemKey: "BATCH2")
+            try insertCollectionItem(db, collectionKey: "UNREL", itemKey: "OUTSIDE")
+        }
+
+        fixture.recorder.reset()
+        let response = try VaultSearch(store: fixture.store).search(
+            query: "batched subtree",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 10,
+            collection: "ROOT500",
+            tag: nil,
+            year: nil
+        )
+        #expect(Set(response.results.map(\.itemKey)) == Set(["BATCH1", "BATCH2"]))
+
+        let sql = fixture.recorder.snapshot()
+        let collectionQueries = sql.filter {
+            $0.contains("FROM collection_items") && $0.contains("WHERE collection_key IN (")
+        }
+        #expect(collectionQueries.count == 2, "Expected 2 SQLite batches for 521 collection keys, got \(collectionQueries.count)")
+        for query in collectionQueries {
+            let placeholderCount = query.filter { $0 == "?" }.count
+            #expect(placeholderCount > 0 && placeholderCount <= 500)
+        }
+        #expect(sql.filter { $0.contains("SELECT collection_key, item_key FROM collection_items") }.isEmpty)
+    }
+
+    @Test func lazyAbstractFetchSkipsPassageHitsAndFallsBackToAbstractOrTitle() throws {
+        let fixture = try makeVaultWithSQLRecorder(withFTSChunks: true)
+        defer { fixture.cleanup() }
+
+        let queryVec = VectorMath.l2Normalize([1, 0, 0, 0])
+        try fixture.store.database.write { db in
             try insertItem(
                 db,
                 key: "WITHPDF",
