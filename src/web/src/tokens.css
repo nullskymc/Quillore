@@ -31,8 +31,9 @@
   /* Accent & selection */
   --accent: #3b63d6;
   --accent-text: #2f55c4;
+  --accent-text-strong: #2343a4;
   --accent-soft: rgba(59, 99, 214, 0.1);
-  --accent-ring: rgba(59, 99, 214, 0.38);
+  --accent-ring: rgba(47, 85, 196, 0.80);
   --focus-ring: #2f55c4;
   --on-accent: #ffffff;
   --selected-row: rgba(59, 99, 214, 0.1);
@@ -42,6 +43,7 @@
   --ok: #1e7a49;
   --status-bound: #15803d;
   --warn: #9e560e;
+  --warn-text-strong: #854506;
   --star: #a16b08;
   --star-hover: #8c5a00;
   --danger: #c9362b;
@@ -162,8 +164,9 @@
 
     --accent: #7d9bff;
     --accent-text: #a1b7ff;
+    --accent-text-strong: #a1b7ff;
     --accent-soft: rgba(125, 155, 255, 0.14);
-    --accent-ring: rgba(125, 155, 255, 0.46);
+    --accent-ring: rgba(125, 155, 255, 0.72);
     --focus-ring: #7d9bff;
     --on-accent: #0e1320;
     --selected-row: rgba(125, 155, 255, 0.15);
@@ -172,6 +175,7 @@
     --ok: #5cc28a;
     --status-bound: #22c55e;
     --warn: #e69a4c;
+    --warn-text-strong: #e69a4c;
     --star: #e5a928;
     --star-hover: #eab308;
     --danger: #c9362b;
@@ -228,7 +232,9 @@
     --surface-border: CanvasText;
     --accent: Highlight;
     --accent-text: Highlight;
+    --accent-text-strong: Highlight;
     --accent-ring: Highlight;
+    --warn-text-strong: CanvasText;
     --status-bound: Highlight;
     --hc-active-border: Highlight;
     --hc-control-border: ButtonBorder;
