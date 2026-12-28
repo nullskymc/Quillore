@@ -15,7 +15,9 @@ public sealed record RemoteSearchServerConfiguration(
     int Port = RemoteSearchServer.DefaultPort,
     int IdleTimeoutSeconds = RemoteSearchServer.DefaultIdleTimeoutSeconds,
     int MaxRequestBodyBytes = 256 * 1024,
-    string Version = "0.10.0-win");
+    string Version = "0.10.0-win",
+    int MaxConcurrentConnections = RemoteSearchServer.DefaultMaxConcurrentConnections,
+    int ConnectionWriteTimeoutSeconds = RemoteSearchServer.DefaultConnectionWriteTimeoutSeconds);
 
 /// <summary>
 /// Lightweight HTTP/1.1 + JSON-RPC 2.0 search server backed by <see cref="OnnxSearchService"/>,
@@ -28,6 +30,8 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
     public const string DefaultHost = "127.0.0.1";
     public const int DefaultPort = 7420;
     public const int DefaultIdleTimeoutSeconds = 600;
+    public const int DefaultMaxConcurrentConnections = 64;
+    public const int DefaultConnectionWriteTimeoutSeconds = 10;
 
     private const int MaxHeaderBytes = 16 * 1024;
     private static readonly TimeSpan ConnectionReadTimeout = TimeSpan.FromSeconds(10);
@@ -48,6 +52,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
     private readonly HashSet<Task> _activeClientTasks = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
+    private SemaphoreSlim? _connectionSlots;
     private Task? _acceptLoop;
     private bool _stopped;
 
@@ -63,6 +68,19 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             }
         }
     }
+
+    internal int ActiveConnectionCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _activeClients.Count;
+            }
+        }
+    }
+
+    internal Func<NetworkStream, Stream>? WrapResponseStreamForTesting { get; set; }
 
     public RemoteSearchServer(
         RemoteSearchServerConfiguration configuration,
@@ -106,6 +124,20 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             throw new CliErrorException(2, $"Invalid port: {_config.Port}");
         }
 
+        if (_config.MaxConcurrentConnections <= 0)
+        {
+            throw new CliErrorException(
+                2,
+                $"MaxConcurrentConnections must be greater than 0 (got {_config.MaxConcurrentConnections}).");
+        }
+
+        if (_config.ConnectionWriteTimeoutSeconds <= 0)
+        {
+            throw new CliErrorException(
+                2,
+                $"ConnectionWriteTimeoutSeconds must be greater than 0 (got {_config.ConnectionWriteTimeoutSeconds}).");
+        }
+
         var ip = ResolveHost(_config.Host);
         var listener = new TcpListener(ip, _config.Port);
         if (OperatingSystem.IsWindows())
@@ -132,14 +164,18 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         BoundPort = endpoint.Port;
 
         var cts = new CancellationTokenSource();
+        var connectionSlots = new SemaphoreSlim(
+            _config.MaxConcurrentConnections,
+            _config.MaxConcurrentConnections);
         lock (_lock)
         {
             _listener = listener;
             _cts = cts;
+            _connectionSlots = connectionSlots;
             _stopped = false;
         }
 
-        _acceptLoop = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
+        _acceptLoop = Task.Run(() => AcceptLoopAsync(listener, connectionSlots, cts.Token));
         return BoundPort;
     }
 
@@ -147,6 +183,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
     {
         TcpListener? listener;
         CancellationTokenSource? cts;
+        SemaphoreSlim? connectionSlots;
         TcpClient[] clients;
         Task[] activeClientTasks;
         Task? acceptLoop;
@@ -159,6 +196,8 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             _listener = null;
             cts = _cts;
             _cts = null;
+            connectionSlots = _connectionSlots;
+            _connectionSlots = null;
             clients = _activeClients.ToArray();
             _activeClients.Clear();
             activeClientTasks = _activeClientTasks.ToArray();
@@ -184,6 +223,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         }
 
         cts?.Dispose();
+        connectionSlots?.Dispose();
         await _searchService.UnloadAsync().ConfigureAwait(false);
 
         VaultDatabase? ownedDatabase = null;
@@ -216,14 +256,13 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+    private async Task AcceptLoopAsync(TcpListener listener, SemaphoreSlim connectionSlots, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
-            TcpClient client;
             try
             {
-                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                await connectionSlots.WaitAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -233,23 +272,58 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             {
                 break;
             }
+
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                connectionSlots.Release();
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                connectionSlots.Release();
+                break;
+            }
             catch (SocketException)
             {
+                connectionSlots.Release();
+                if (ct.IsCancellationRequested) break;
+                continue;
+            }
+            catch
+            {
+                connectionSlots.Release();
                 if (ct.IsCancellationRequested) break;
                 continue;
             }
 
             Task clientTask;
-            lock (_lock)
+            bool handedOff = false;
+            try
             {
-                if (_stopped)
+                lock (_lock)
                 {
-                    client.Dispose();
-                    break;
+                    if (_stopped)
+                    {
+                        client.Dispose();
+                        break;
+                    }
+                    _activeClients.Add(client);
+                    clientTask = Task.Run(() => HandleClientAsync(client, connectionSlots, ct));
+                    _activeClientTasks.Add(clientTask);
+                    handedOff = true;
                 }
-                _activeClients.Add(client);
-                clientTask = Task.Run(() => HandleClientAsync(client, ct));
-                _activeClientTasks.Add(clientTask);
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    connectionSlots.Release();
+                }
             }
 
             _ = clientTask.ContinueWith(
@@ -268,7 +342,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
+    private async Task HandleClientAsync(TcpClient client, SemaphoreSlim connectionSlots, CancellationToken serverCt)
     {
         try
         {
@@ -279,6 +353,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                 readCts.CancelAfter(ConnectionReadTimeout);
 
                 var (readStatus, request) = await ReadHttpRequestAsync(stream, readCts.Token).ConfigureAwait(false);
+                var responseStream = WrapResponseStreamForTesting?.Invoke(stream) ?? stream;
                 if (readStatus != 0)
                 {
                     var (reason, msg) = readStatus switch
@@ -288,12 +363,12 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                         431 => ("Request Header Fields Too Large", "headers too large"),
                         _ => ("Bad Request", "malformed HTTP request"),
                     };
-                    await SendJsonResponseAsync(stream, readStatus, reason, ErrorBody(msg), serverCt).ConfigureAwait(false);
+                    await SendJsonResponseAsync(responseStream, readStatus, reason, ErrorBody(msg), serverCt).ConfigureAwait(false);
                     return;
                 }
 
                 var (status, reasonPhrase, responseBody) = await RouteAsync(request!, serverCt).ConfigureAwait(false);
-                await SendJsonResponseAsync(stream, status, reasonPhrase, responseBody, serverCt).ConfigureAwait(false);
+                await SendJsonResponseAsync(responseStream, status, reasonPhrase, responseBody, serverCt).ConfigureAwait(false);
             }
         }
         catch
@@ -306,6 +381,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             {
                 _activeClients.Remove(client);
             }
+            connectionSlots.Release();
         }
     }
 
@@ -719,12 +795,12 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
     private static byte[] ErrorBody(string message) =>
         JsonSerializer.SerializeToUtf8Bytes(new { error = message }, WireJsonOptions);
 
-    private static async Task SendJsonResponseAsync(
-        NetworkStream stream,
+    private async Task SendJsonResponseAsync(
+        Stream stream,
         int status,
         string reason,
         byte[] body,
-        CancellationToken ct)
+        CancellationToken serverCt)
     {
         var header = $"HTTP/1.1 {status} {reason}\r\n"
             + "Content-Type: application/json; charset=utf-8\r\n"
@@ -732,9 +808,11 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
             + "Connection: close\r\n"
             + "Cache-Control: no-store\r\n\r\n";
         var headerBytes = Encoding.ASCII.GetBytes(header);
-        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-        await stream.WriteAsync(body, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        writeCts.CancelAfter(TimeSpan.FromSeconds(_config.ConnectionWriteTimeoutSeconds));
+        await stream.WriteAsync(headerBytes, writeCts.Token).ConfigureAwait(false);
+        await stream.WriteAsync(body, writeCts.Token).ConfigureAwait(false);
+        await stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
     }
 
     private static int FindHeaderDelimiter(byte[] buffer, int length)
