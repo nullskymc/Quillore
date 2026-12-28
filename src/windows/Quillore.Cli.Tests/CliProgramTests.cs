@@ -1120,6 +1120,168 @@ SELECT
         }
     }
 
+    [Fact]
+    public async Task Sync_GatesAutoExportBib_OnMetadataChangesAndSkipsFilesOnlyAndNoOp()
+    {
+        var syncVaultRoot = Path.Combine(_vaultRoot, "cli-sync-vault");
+        var blobDir = Path.Combine(_vaultRoot, "cli-sync-blobs");
+        var bibPath = Path.Combine(_vaultRoot, "cli-sync-exports", "refs.bib");
+        var pdfPath = Path.Combine(_vaultRoot, "cli-sync-paper.pdf");
+        Directory.CreateDirectory(syncVaultRoot);
+        Directory.CreateDirectory(blobDir);
+        File.WriteAllBytes(pdfPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
+
+        var creds = new InMemoryCredentialStore();
+        PostgresSyncSettings.SetEndpoint(creds, "https://sync.example.test");
+        PostgresSyncSettings.SetStaticToken(creds, "https://sync.example.test", "test-jwt");
+
+        var autoExportStore = new AutoExportBibStore(Path.Combine(_vaultRoot, "cli-auto-export.json"));
+        using (var db = new VaultDatabase(syncVaultRoot))
+        {
+            db.SetSyncState("blob_backend", "local");
+            LocalBlobSettings.SetPath(creds, syncVaultRoot, blobDir);
+            autoExportStore.SetRule(syncVaultRoot, "all", bibPath, enabled: true);
+        }
+
+        var pulledItems = Array.Empty<object>();
+        long nextSeq = 1;
+        using var http = new HttpClient(new CliSyncMockHandler(() => (pulledItems, nextSeq)));
+
+        // 1. No-op CLI sync: pulled == 0 && pushed == 0 -> must not write .bib file.
+        var noOpExit = await Program.RunAsync(
+            new[] { "sync", "--vault", syncVaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: db => new PostgresSyncClient(db, http),
+            autoExportBibStore: autoExportStore);
+        Assert.Equal(0, noOpExit);
+        Assert.False(File.Exists(bibPath));
+
+        // 2. Attachment-only CLI sync (--files): must not write .bib file.
+        using (var db = new VaultDatabase(syncVaultRoot))
+        {
+            var item = LibraryCliService.CreateItemFull(
+                db,
+                title: "CLI Local Paper",
+                itemType: "journalArticle",
+                authors: new List<string> { "Grace Hopper" },
+                year: 2025,
+                venue: "SOSP",
+                doi: null,
+                arxiv: null,
+                url: null,
+                abs: null,
+                citeKey: "Hopper2025Cli",
+                cols: new List<string>(),
+                tags: new List<string>());
+            db.ImportLocalPdf(item.item_key, pdfPath);
+        }
+
+        var filesExit = await Program.RunAsync(
+            new[] { "sync", "--files", "--vault", syncVaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: db => new PostgresSyncClient(db, http),
+            autoExportBibStore: autoExportStore);
+        Assert.Equal(0, filesExit);
+        Assert.False(File.Exists(bibPath));
+
+        // 3. CLI sync with pushed > 0 -> writes .bib file synchronously before exit.
+        var pushExit = await Program.RunAsync(
+            new[] { "sync", "--vault", syncVaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: db => new PostgresSyncClient(db, http),
+            autoExportBibStore: autoExportStore);
+        Assert.Equal(0, pushExit);
+        Assert.True(File.Exists(bibPath));
+        Assert.Contains("CLI Local Paper", File.ReadAllText(bibPath));
+
+        // 4. CLI sync with pulled > 0 -> updates .bib file synchronously before exit.
+        pulledItems = new object[]
+        {
+            new
+            {
+                zotero_key = "CLI_PULL1",
+                item_type = "journalArticle",
+                title = "CLI Pulled Paper",
+                creators_json = """[{"firstName":"Ada","lastName":"Lovelace","creatorType":"author"}]""",
+                year = 2026,
+                venue = "OSDI",
+                cite_key = "Lovelace2026Cli",
+                seq = 20L,
+                is_deleted = false,
+            },
+        };
+        nextSeq = 20;
+
+        var pullExit = await Program.RunAsync(
+            new[] { "sync", "--vault", syncVaultRoot, "--json" },
+            credentialStore: creds,
+            pgClientFactory: db => new PostgresSyncClient(db, http),
+            autoExportBibStore: autoExportStore);
+        Assert.Equal(0, pullExit);
+        Assert.Contains("CLI Pulled Paper", File.ReadAllText(bibPath));
+    }
+
+    private sealed class CliSyncMockHandler : HttpMessageHandler
+    {
+        private readonly Func<(object[] PulledItems, long NextSeq)> _getPullState;
+
+        public CliSyncMockHandler(Func<(object[] PulledItems, long NextSeq)> getPullState) =>
+            _getPullState = getPullState;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath.TrimStart('/');
+            if (path.EndsWith("rpc/sync_pull", StringComparison.Ordinal))
+            {
+                var (items, nextSeq) = _getPullState();
+                var payload = JsonSerializer.Serialize(new
+                {
+                    nextSeq,
+                    hasMore = false,
+                    changes = new
+                    {
+                        collections = Array.Empty<object>(),
+                        items,
+                        attachments = Array.Empty<object>(),
+                        notes = Array.Empty<object>(),
+                        annotations = Array.Empty<object>(),
+                    },
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (path.EndsWith("rpc/sync_push", StringComparison.Ordinal))
+            {
+                var body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "{}";
+                using var doc = JsonDocument.Parse(body);
+                var applied = new List<object>();
+                long seq = 10;
+                if (doc.RootElement.TryGetProperty("p_mutations", out var muts) && muts.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var m in muts.EnumerateArray())
+                    {
+                        applied.Add(new
+                        {
+                            entity = m.GetProperty("entity").GetString(),
+                            key = m.GetProperty("key").GetString(),
+                            seq = ++seq,
+                        });
+                    }
+                }
+                var resp = JsonSerializer.Serialize(new { applied, conflicts = Array.Empty<object>(), serverSeq = seq });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(resp, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+    }
+
     private (int ExitCode, byte[] StdoutBytes, string Stderr) RunCliProcess(params string[] cliArgs)
     {
         Assert.True(File.Exists(_cliDllPath), $"Expected CLI assembly at {_cliDllPath}");

@@ -11,7 +11,8 @@ public sealed record VaultSyncOptions(
     bool Reindex = false,
     bool DryRun = false,
     string? ExplicitEndpoint = null,
-    bool RunIndexing = false);
+    bool RunIndexing = false,
+    bool RunAutoExportBib = true);
 
 public sealed record VaultSyncProgress(
     string Phase,
@@ -64,7 +65,7 @@ public sealed class VaultSyncResult
 /// <summary>
 /// Shared sync orchestration service used by both the desktop WinUI <see cref="RpcDispatcher"/>
 /// and the Windows <c>quillore</c> CLI so both entrypoints run the exact same pipeline:
-/// metadata pull -> attachment file sync -> metadata push -> BibTeX auto-export -> optional incremental indexing.
+/// metadata pull -> attachment file sync -> metadata push -> optional BibTeX auto-export -> optional incremental indexing.
 /// </summary>
 public static class VaultSyncService
 {
@@ -384,7 +385,10 @@ public static class VaultSyncService
             onProgress?.Invoke(new VaultSyncProgress("push", 1, 1, $"pushed {pushed} mutations"));
         }
 
-        RunAutoExportBibSafe(db, autoExportBibStore);
+        if (opts.RunAutoExportBib && !opts.FilesOnly && (pulled > 0 || pushed > 0))
+        {
+            RunAutoExportBibSafe(db, autoExportBibStore, ct);
+        }
 
         IndexSummary? indexSummary = null;
         bool shouldIndex = opts.RunIndexing
