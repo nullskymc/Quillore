@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.Web.WebView2.Core;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
 
@@ -7,10 +8,12 @@ namespace Quillore.Windows;
 public partial class App : Application
 {
     private readonly object _windowsLock = new();
+    private readonly object _webViewEnvironmentLock = new();
     private readonly HashSet<MainWindow> _childWindows = new();
     private VaultServices? _services;
     private MainWindow? _primaryWindow;
     private SingleInstanceDeepLinkChannel? _deepLinkChannel;
+    private Task<CoreWebView2Environment>? _webViewEnvironmentTask;
 
     public App()
     {
@@ -126,6 +129,48 @@ public partial class App : Application
 
         var reader = new MainWindow(this, services, isPrimary: false, startQuery: query);
         reader.Activate();
+    }
+
+    internal Task<CoreWebView2Environment> GetWebViewEnvironmentAsync()
+    {
+        Task<CoreWebView2Environment> task;
+        lock (_webViewEnvironmentLock)
+        {
+            if (_webViewEnvironmentTask is { IsFaulted: false, IsCanceled: false })
+            {
+                return _webViewEnvironmentTask;
+            }
+
+            task = CreateWebViewEnvironmentAsync();
+            _webViewEnvironmentTask = task;
+        }
+
+        _ = task.ContinueWith(
+            completed =>
+            {
+                lock (_webViewEnvironmentLock)
+                {
+                    if (ReferenceEquals(_webViewEnvironmentTask, completed))
+                    {
+                        _webViewEnvironmentTask = null;
+                    }
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        return task;
+    }
+
+    private static async Task<CoreWebView2Environment> CreateWebViewEnvironmentAsync()
+    {
+        var userDataFolder = WebViewUserDataFolder.Resolve();
+        Directory.CreateDirectory(userDataFolder);
+        return await CoreWebView2Environment.CreateWithOptionsAsync(
+            browserExecutableFolder: string.Empty,
+            userDataFolder: userDataFolder,
+            options: null);
     }
 
     internal void OnWindowClosed(MainWindow window, bool isPrimary)

@@ -325,7 +325,13 @@ public sealed partial class MainWindow : Window
             initializeCoreAsync: async () =>
             {
                 WebViewRetryButton.IsEnabled = false;
-                await WebView.EnsureCoreWebView2Async();
+                var environment = await _app.GetWebViewEnvironmentAsync();
+                if (_bridge.IsClosing || _isClosing)
+                {
+                    return false;
+                }
+
+                await WebView.EnsureCoreWebView2Async(environment);
                 if (_bridge.IsClosing || _isClosing)
                 {
                     return false;
