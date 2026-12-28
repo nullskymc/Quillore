@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { effect } from "@preact/signals"
 import type { VNode } from "preact"
 import type { Item } from "../src/types.ts"
 
@@ -36,6 +37,8 @@ const {
   clearDeskSelection,
   deskFilterText,
   deskOrderedKeys,
+  extendDeskSelectionRange,
+  hasDeskSelection,
   pruneDeskSelection,
   rangeSelectDesk,
   selectedCollectionKey,
@@ -43,6 +46,7 @@ const {
   selectedTags,
   setSingleDeskSelection,
   standaloneMode,
+  toggleDeskSelection,
   visibleSelectedItemKeys,
 } = await import("../src/state.ts")
 const { BatchActionBar } = await import("../src/components/BatchActionBar.tsx")
@@ -235,4 +239,84 @@ test("BatchActionBar unmounts when no selected items remain and never shows Tras
   assert.ok(trashBar)
   const trashText = collectText(trashBar)
   assert.match(trashText, /1/)
+})
+
+test("hasDeskSelection fires only on zero-to-nonzero transitions while visibleSelectedItemKeys stays reactive", () => {
+  resetState([makeItem("A"), makeItem("B"), makeItem("C")], ["A", "B", "C"])
+
+  let hasSelectionFires = 0
+  const observed: boolean[] = []
+  const dispose = effect(() => {
+    hasSelectionFires += 1
+    observed.push(hasDeskSelection.value)
+  })
+
+  try {
+    assert.equal(hasSelectionFires, 1)
+    assert.deepEqual(observed, [false])
+
+    // 0 -> 1 triggers transition
+    toggleDeskSelection("A")
+    assert.equal(hasSelectionFires, 2)
+    assert.deepEqual(observed, [false, true])
+
+    // 1 -> 2 -> 3 -> 2 -> 1 must NOT re-fire hasDeskSelection
+    toggleDeskSelection("B")
+    toggleDeskSelection("C")
+    toggleDeskSelection("B")
+    toggleDeskSelection("C")
+    assert.equal(hasSelectionFires, 2)
+    assert.deepEqual(visibleSelectedItemKeys.value, ["A"])
+
+    // 1 -> 0 triggers transition
+    toggleDeskSelection("A")
+    assert.equal(hasSelectionFires, 3)
+    assert.deepEqual(observed, [false, true, false])
+  } finally {
+    dispose()
+  }
+})
+
+test("BatchActionBar reacts to trashedAt and item updates resolved via findItem", () => {
+  resetState([makeItem("A", { tags: ["ml"] }), makeItem("B", { tags: ["nlp"] })], ["A", "B"])
+  selectedItemKeys.value = ["A", "B"]
+
+  const activeBar = BatchActionBar()
+  assert.ok(activeBar)
+  assert.doesNotMatch(collectText(activeBar), /Restore from Trash|Purge Forever/)
+
+  // Updating trashedAt on itemsSignal recomputes itemsByKey so findItem returns trashed items.
+  itemsSignal.value = [
+    makeItem("A", { trashedAt: 1700000000000 }),
+    makeItem("B", { trashedAt: 1700000000001 }),
+  ]
+  const trashedBar = BatchActionBar()
+  assert.ok(trashedBar)
+  assert.match(collectText(trashedBar), /Restore from Trash|Purge Forever/)
+})
+
+test("extendDeskSelectionRange seeds anchor from focused paper and adjusts contiguous range", () => {
+  const ordered = ["A", "B", "C", "D", "E"]
+  resetState(ordered.map((k) => makeItem(k)), ordered)
+
+  // Keyboard-only start: lastClickedItemKey is null, seeds anchor from fromKey ("B")
+  extendDeskSelectionRange("B", "C", ordered)
+  assert.deepEqual(selectedItemKeys.value, ["B", "C"])
+
+  // Extend further forward to "D"
+  extendDeskSelectionRange("C", "D", ordered)
+  assert.deepEqual(selectedItemKeys.value, ["B", "C", "D"])
+
+  // Shrink back toward anchor "B"
+  extendDeskSelectionRange("D", "C", ordered)
+  assert.deepEqual(selectedItemKeys.value, ["B", "C"])
+
+  // Cross anchor backwards to "A"
+  extendDeskSelectionRange("C", "A", ordered)
+  assert.deepEqual(selectedItemKeys.value, ["A", "B"])
+
+  // Clear selection resets anchor so next Shift+Arrow seeds from new starting paper "D"
+  clearDeskSelection()
+  extendDeskSelectionRange("D", "E", ordered)
+  assert.deepEqual(selectedItemKeys.value, ["D", "E"])
 })

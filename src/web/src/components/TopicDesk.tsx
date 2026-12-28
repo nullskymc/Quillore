@@ -48,7 +48,6 @@ import {
   toggleDeskInspector,
   toggleSortDir,
   toggleTagFilter,
-  visibleSelectedItemKeys,
   type GroupByMode,
   type SortBy,
 } from "../state"
@@ -593,7 +592,7 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
 
   const sidebarCollapsed = focusMode.value || isNarrowViewport
   const sidebarDrawerVisible = isNarrowViewport && sidebarDrawerOpen.value
-  const hasBatchBar = visibleSelectedItemKeys.value.length > 0
+  const hasBatchBar = hasDeskSelection.peek()
   const searchPlaceholder =
     collectionKey === "all"
       ? t("deskFilterAllPlaceholder")

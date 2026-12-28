@@ -1,4 +1,4 @@
-import { computed } from "@preact/signals"
+import { computed, effect } from "@preact/signals"
 import type { JSX, RefObject } from "preact"
 import { memo } from "preact/compat"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
@@ -59,6 +59,7 @@ import {
   clearDeskSelection,
   deskActiveKey,
   enterStudio,
+  extendDeskSelectionRange,
   hasDeskSelection,
   isDeskInspectorVisible,
   openSearchHit,
@@ -71,7 +72,7 @@ import {
 } from "../state"
 import type { LibraryItem, SearchHit } from "../types"
 import { MenuTriggerIconButton } from "./a11y/MenuTriggerButton"
-import { useVirtualizedAriaGrid, type GridEntryDescriptor } from "./a11y/useVirtualizedAriaGrid"
+import { useVirtualizedAriaGrid, type GridEntryDescriptor, type GridPosition } from "./a11y/useVirtualizedAriaGrid"
 import { CheckIcon, ChevronIcon, MoreHorizontalIcon, StarIcon } from "./Icons"
 
 export type DeskGroup = {
@@ -103,18 +104,20 @@ function useGridInstructionsId(prefix: string): string {
 }
 
 function useSelectionCountAnnouncement(): void {
-  const count = visibleSelectedItemKeys.value.length
-  const prevCountRef = useRef<number | null>(null)
   useEffect(() => {
-    if (prevCountRef.current === null) {
-      prevCountRef.current = count
-      return
-    }
-    if (prevCountRef.current !== count) {
-      prevCountRef.current = count
-      announcePolite(count > 0 ? t("selectionCountAnnouncement", count) : t("selectionClearedAnnouncement"))
-    }
-  }, [count])
+    let prevCount: number | null = null
+    return effect(() => {
+      const count = visibleSelectedItemKeys.value.length
+      if (prevCount === null) {
+        prevCount = count
+        return
+      }
+      if (prevCount !== count) {
+        prevCount = count
+        announcePolite(count > 0 ? t("selectionCountAnnouncement", count) : t("selectionClearedAnnouncement"))
+      }
+    })
+  }, [])
 }
 
 function cardHeadingId(itemKey: string): string {
@@ -876,8 +879,17 @@ export function PaperRowList({
     [scrollRef, syncWindow],
   )
 
+  const orderedKeysRef = useRef(orderedKeys)
+  orderedKeysRef.current = orderedKeys
+
   const gridEntries = useMemo<GridEntryDescriptor[]>(
-    () => entries.map((entry) => ({ id: entry.id, groupId: entry.groupId, isHeader: entry.type === "header" })),
+    () =>
+      entries.map((entry) => ({
+        id: entry.id,
+        groupId: entry.groupId,
+        isHeader: entry.type === "header",
+        cellKeys: entry.type === "item" ? [entry.item.key] : undefined,
+      })),
     [entries],
   )
 
@@ -900,6 +912,30 @@ export function PaperRowList({
     }
   }, [])
 
+  const handleListOpenCell = useCallback((row: number) => {
+    const entry = entriesRef.current[row]
+    if (entry && entry.type === "item") {
+      openPaperOrHit(entry.item, hitByKeyRef.current?.get(entry.item.key))
+    }
+  }, [])
+
+  const handleListRangeSelect = useCallback((from: GridPosition, to: GridPosition) => {
+    if (from.row === to.row) return
+    const currentEntries = entriesRef.current
+    const fromEntry = currentEntries[from.row]
+    const toEntry = currentEntries[to.row]
+    const fromKey = fromEntry && fromEntry.type === "item" ? fromEntry.item.key : null
+    const toKey = toEntry && toEntry.type === "item" ? toEntry.item.key : null
+    const keys = orderedKeysRef.current
+    if (toKey) {
+      extendDeskSelectionRange(fromKey, toKey, keys)
+    } else if (to.row === 0 && keys.length > 0) {
+      extendDeskSelectionRange(fromKey, keys[0]!, keys)
+    } else if (fromKey) {
+      extendDeskSelectionRange(fromKey, fromKey, keys)
+    }
+  }, [])
+
   const listPageSize = Math.max(1, Math.floor(viewportHeightRef.current / LIST_ROW_ESTIMATE))
   const {
     activePos,
@@ -916,6 +952,8 @@ export function PaperRowList({
     pageSize: listPageSize,
     onScrollToRow: scrollToIndexNow,
     onActivateRow: handleListActivateRow,
+    onOpenCell: handleListOpenCell,
+    onRangeSelect: handleListRangeSelect,
   })
 
   // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
@@ -1616,8 +1654,19 @@ export function MinimalPaperGrid({
     [scrollRef, syncWindow],
   )
 
+  const orderedKeysRef = useRef(orderedKeys)
+  orderedKeysRef.current = orderedKeys
+  const hitByKeyRef = useRef(hitByKey)
+  hitByKeyRef.current = hitByKey
+
   const gridEntries = useMemo<GridEntryDescriptor[]>(
-    () => entries.map((entry) => ({ id: entry.id, groupId: entry.groupId, isHeader: entry.type === "header" })),
+    () =>
+      entries.map((entry) => ({
+        id: entry.id,
+        groupId: entry.groupId,
+        isHeader: entry.type === "header",
+        cellKeys: entry.type === "card-row" ? entry.items.map((item) => item.key) : undefined,
+      })),
     [entries],
   )
 
@@ -1632,6 +1681,34 @@ export function MinimalPaperGrid({
     if (entry && entry.type === "card-row") {
       const item = entry.items[col] ?? entry.items[0]
       if (item) deskActiveKey.value = item.key
+    }
+  }, [])
+
+  const handleGridOpenCell = useCallback((row: number, col: number) => {
+    const entry = entriesRef.current[row]
+    if (entry && entry.type === "card-row") {
+      const item = entry.items[col] ?? entry.items[0]
+      if (item) {
+        openPaperOrHit(item, hitByKeyRef.current?.get(item.key))
+      }
+    }
+  }, [])
+
+  const handleGridRangeSelect = useCallback((from: GridPosition, to: GridPosition) => {
+    const currentEntries = entriesRef.current
+    const fromEntry = currentEntries[from.row]
+    const toEntry = currentEntries[to.row]
+    const fromKey =
+      fromEntry && fromEntry.type === "card-row" ? (fromEntry.items[from.col]?.key ?? fromEntry.items[0]?.key ?? null) : null
+    const toKey =
+      toEntry && toEntry.type === "card-row" ? (toEntry.items[to.col]?.key ?? toEntry.items[0]?.key ?? null) : null
+    const keys = orderedKeysRef.current
+    if (toKey) {
+      extendDeskSelectionRange(fromKey, toKey, keys)
+    } else if (to.row === 0 && keys.length > 0) {
+      extendDeskSelectionRange(fromKey, keys[0]!, keys)
+    } else if (fromKey) {
+      extendDeskSelectionRange(fromKey, fromKey, keys)
     }
   }, [])
 
@@ -1650,6 +1727,8 @@ export function MinimalPaperGrid({
     pageSize: gridPageSize,
     onScrollToRow: scrollToIndexNow,
     onActivateRow: handleGridActivateRow,
+    onOpenCell: handleGridOpenCell,
+    onRangeSelect: handleGridRangeSelect,
   })
 
   // Imperative scroll-to-key bridge for ArrowDown / ArrowUp navigation.
