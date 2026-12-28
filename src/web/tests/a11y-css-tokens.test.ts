@@ -452,9 +452,12 @@ test("compact interactive controls enforce 24x24 CSS px minimum pointer targets"
   const pdfSwatch = extractBlock(annotationsCss, ".pdf-js-swatch {")
   assert.match(pdfSwatch, /min-width:\s*var\(--target-min,\s*24px\)/)
   assert.match(pdfSwatch, /min-height:\s*var\(--target-min,\s*24px\)/)
+  const pdfSwatchHover = extractBlock(annotationsCss, ".pdf-js-swatch:hover {")
+  assert.match(pdfSwatchHover, /background:\s*var\(--hover\)/)
   const pdfSwatchDot = extractBlock(annotationsCss, ".pdf-js-swatch-dot {")
   assert.match(pdfSwatchDot, /width:\s*14px/)
   assert.match(pdfSwatchDot, /height:\s*14px/)
+  assert.match(pdfSwatchDot, /border:\s*1\.5px solid var\(--control-border\)/)
 
   const pdfOutlineToggle = extractBlock(readerInspectorCss, ".pdf-outline-toggle {")
   assert.match(pdfOutlineToggle, /min-width:\s*var\(--target-min,\s*24px\)/)
@@ -930,6 +933,17 @@ test("forced-colors shared tokens, semantic ARIA/Radix state rules, Settings sty
   assert.match(settingsForced, /var\(--hc-active-border\)/)
   assert.match(settingsForced, /var\(--hc-status-fill\)/)
   assert.match(settingsForced, /var\(--hc-status-border\)/)
+
+  const annotationsForced = extractBlock(annotationsCss, "@media (forced-colors: active)")
+  const forcedSwatch = extractBlock(annotationsForced, ".pdf-js-swatch {")
+  assert.match(forcedSwatch, /border:\s*1px solid var\(--hc-control-border\)/)
+  const forcedSwatchSelected = extractBlock(annotationsForced, ".pdf-js-swatch.is-selected {")
+  assert.match(forcedSwatchSelected, /border-color:\s*var\(--hc-active-border\)/)
+  const forcedSwatchDot = extractBlock(annotationsForced, ".pdf-js-swatch-dot {")
+  assert.match(forcedSwatchDot, /border-color:\s*ButtonText/)
+  const forcedSwatchFocus = extractBlock(annotationsForced, ".pdf-js-swatch:focus-visible {")
+  assert.match(forcedSwatchFocus, /outline:\s*2px solid Highlight/)
+  assert.doesNotMatch(annotationsForced, /forced-color-adjust\s*:\s*none/)
 
   for (const cssFile of walkSrcFiles(WEB_SRC, ".css")) {
     const css = readFileSync(cssFile, "utf8")

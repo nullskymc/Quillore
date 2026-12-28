@@ -1,7 +1,6 @@
 import { Button } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
-import { HIGHLIGHT_COLORS } from "../annotation-geometry"
 import { annotations, type PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { figureUrl } from "../lib/assetUrl"
@@ -29,10 +28,12 @@ import {
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { HighlightColorPicker } from "./a11y/HighlightColorPicker"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
 import { NoteEditorSkeleton } from "./LoadingSkeletons"
 import { compactNoteLabel } from "./note-label"
 import "../markdown/markdown.css"
+import "./annotations.css"
 import "./notion-note.css"
 
 type SlashCommand = {
@@ -960,23 +961,13 @@ export function NotionNoteEditor({
         <div className="notion-header-controls">
           {viewingAnnotations ? (
             allAnnotations.length > 0 ? (
-              <div className="ann-filter-dots" role="group" aria-label={t("filterAnnotationsByColorAria")}>
-                {HIGHLIGHT_COLORS.map((swatch) => {
-                  const selected = annColorFilter === swatch.hex
-                  return (
-                    <button
-                      key={swatch.hex}
-                      type="button"
-                      className={selected ? "ann-filter-dot active" : "ann-filter-dot"}
-                      style={{ background: swatch.hex }}
-                      aria-pressed={selected}
-                      aria-label={t("filterSwatchAria", t(swatch.labelKey))}
-                      title={t("filterSwatchAria", t(swatch.labelKey))}
-                      onClick={() => setAnnColorFilter((current) => (current === swatch.hex ? null : swatch.hex))}
-                    />
-                  )
-                })}
-              </div>
+              <HighlightColorPicker
+                className="pdf-js-swatch-group"
+                label={t("filterAnnotationsByColorAria")}
+                selectedColor={annColorFilter}
+                getSwatchLabel={(colorName) => t("filterSwatchAria", colorName)}
+                onSelect={(hex) => setAnnColorFilter((current) => (current === hex ? null : hex))}
+              />
             ) : null
           ) : (
             <>

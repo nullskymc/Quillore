@@ -276,12 +276,16 @@
   cursor: pointer;
 }
 
+.pdf-js-swatch:hover {
+  background: var(--hover);
+}
+
 .pdf-js-swatch-dot {
   display: block;
   width: 14px;
   height: 14px;
   border-radius: var(--radius-pill);
-  border: 1.5px solid var(--pdf-swatch-border);
+  border: 1.5px solid var(--control-border);
   background-color: var(--swatch-color, transparent);
 }
 
@@ -459,4 +463,22 @@
   opacity: 0.6;
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+@media (forced-colors: active) {
+  .pdf-js-swatch {
+    border: 1px solid var(--hc-control-border);
+  }
+
+  .pdf-js-swatch.is-selected {
+    border-color: var(--hc-active-border);
+  }
+
+  .pdf-js-swatch-dot {
+    border-color: ButtonText;
+  }
+
+  .pdf-js-swatch:focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
