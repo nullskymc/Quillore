@@ -112,10 +112,67 @@ public sealed class OnnxEmbedderFallbackTests : IDisposable
                 return new StubInferenceRunner(_ => new[] { 1f, 0f, 0f, 0f });
             });
 
-        var ex = Assert.Throws<InvalidOperationException>(() => embedder.Embed("hello", EmbeddingPurpose.Query));
+        var ex = Assert.Throws<EmbedderFaultException>(() => embedder.Embed("hello", EmbeddingPurpose.Query));
         Assert.Contains("CPU runtime fault", ex.Message, StringComparison.Ordinal);
+        Assert.IsType<InvalidOperationException>(ex.InnerException);
+        Assert.Equal("CPU runtime fault", ex.InnerException!.Message);
+        Assert.True(embedder.IsPoisoned);
+        Assert.True(failingCpuRunner.IsDisposed);
         Assert.Equal(0, fallbackFactoryCalls);
         Assert.Equal("CPU", embedder.ExecutionProvider);
+        Assert.False(OnnxModelInstaller.IsDirectMlCircuitBroken);
+
+        // Subsequent calls throw EmbedderFaultException (never ObjectDisposedException).
+        Assert.Throws<EmbedderFaultException>(() => embedder.Embed("world", EmbeddingPurpose.Passage));
+    }
+
+    [Fact]
+    public void Embed_RuntimeCpuFailure_SwallowsDisposeExceptionAndPreservesOriginalError()
+    {
+        var failingCpuRunner = new StubInferenceRunner(
+            _ => throw new InvalidOperationException("CPU OOM"),
+            onDispose: () => throw new IOException("dispose failed"));
+
+        using var embedder = new OnnxEmbedder(
+            session: failingCpuRunner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: _tokenizer,
+            executionProvider: "CPU",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>());
+
+        var ex = Assert.Throws<EmbedderFaultException>(() => embedder.Embed("hello", EmbeddingPurpose.Query));
+        Assert.Contains("CPU OOM", ex.Message, StringComparison.Ordinal);
+        Assert.IsType<InvalidOperationException>(ex.InnerException);
+        Assert.Equal("CPU OOM", ex.InnerException!.Message);
+        Assert.True(embedder.IsPoisoned);
+        Assert.True(failingCpuRunner.IsDisposed);
+    }
+
+    [Fact]
+    public void Embed_RuntimeCpuOperationCanceled_DoesNotPoisonOrWrap()
+    {
+        var cancelingCpuRunner = new StubInferenceRunner(_ => throw new OperationCanceledException("cancelled"));
+
+        using var embedder = new OnnxEmbedder(
+            session: cancelingCpuRunner,
+            modelPath: "/fake/model.onnx",
+            tokenizer: _tokenizer,
+            executionProvider: "CPU",
+            dimension: 4,
+            inputsAreInt32: false,
+            fixedSequenceLength: null,
+            hasPositionIds: false,
+            outputName: "last_hidden_state",
+            emptyPastKvInputs: new List<NamedOnnxValue>());
+
+        Assert.Throws<OperationCanceledException>(() => embedder.Embed("hello", EmbeddingPurpose.Query));
+        Assert.False(embedder.IsPoisoned);
+        Assert.False(cancelingCpuRunner.IsDisposed);
     }
 
     [Fact]
@@ -280,7 +337,9 @@ VALUES (last_insert_rowid(), 'c1', $ik, $txt)";
         }
     }
 
-    private sealed class StubInferenceRunner(Func<IReadOnlyCollection<NamedOnnxValue>, float[]> onRun) : IOnnxInferenceRunner
+    private sealed class StubInferenceRunner(
+        Func<IReadOnlyCollection<NamedOnnxValue>, float[]> onRun,
+        Action? onDispose = null) : IOnnxInferenceRunner
     {
         public int RunCount { get; private set; }
         public bool IsDisposed { get; private set; }
@@ -295,6 +354,10 @@ VALUES (last_insert_rowid(), 'c1', $ik, $txt)";
             return onRun(inputs);
         }
 
-        public void Dispose() => IsDisposed = true;
+        public void Dispose()
+        {
+            IsDisposed = true;
+            onDispose?.Invoke();
+        }
     }
 }
