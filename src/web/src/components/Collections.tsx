@@ -82,19 +82,55 @@ export const HOVER_EXPAND_DELAY_MS = 500
 
 export const openCollections = signal<Record<string, boolean>>({})
 
-type AutoExportBibRule = {
+export type AutoExportBibRule = {
   collectionKey: string
   outputPath: string
   enabled: boolean
 }
 
-const autoExportBibRules = signal<AutoExportBibRule[]>([])
+export const autoExportBibRules = signal<AutoExportBibRule[]>([])
+export const pendingAutoExportBibKeys = signal<ReadonlySet<string>>(new Set())
 
-async function toggleAutoExportBib(collectionKey: string, currentlyBound: boolean): Promise<void> {
+export function isAutoExportBibPending(collectionKey: string): boolean {
+  return pendingAutoExportBibKeys.value.has(collectionKey)
+}
+
+function restoreAutoExportBibRule(snapshotRules: AutoExportBibRule[], collectionKey: string): void {
+  const currentByKey = new Map(autoExportBibRules.value.map((rule) => [rule.collectionKey, rule]))
+  const restored: AutoExportBibRule[] = []
+  const seen = new Set<string>()
+  for (const previous of snapshotRules) {
+    const current = currentByKey.get(previous.collectionKey)
+    if (current) {
+      restored.push(current)
+      seen.add(previous.collectionKey)
+    } else if (previous.collectionKey === collectionKey) {
+      restored.push(previous)
+      seen.add(previous.collectionKey)
+    }
+  }
+  for (const current of autoExportBibRules.value) {
+    if (!seen.has(current.collectionKey)) restored.push(current)
+  }
+  autoExportBibRules.value = restored
+}
+
+export async function toggleAutoExportBib(collectionKey: string, currentlyBound: boolean): Promise<void> {
+  if (!collectionKey || pendingAutoExportBibKeys.value.has(collectionKey)) return
   if (!bridgeAvailable()) {
     showEditToast(t("runInApp"))
     return
   }
+  const nextPending = new Set(pendingAutoExportBibKeys.value)
+  nextPending.add(collectionKey)
+  pendingAutoExportBibKeys.value = nextPending
+
+  const snapshotRules = autoExportBibRules.value
+  if (currentlyBound) {
+    autoExportBibRules.value = snapshotRules.filter((rule) => rule.collectionKey !== collectionKey)
+    showEditToast(t("autoExportBibUnbound"))
+  }
+
   try {
     const res = (await callBridge("collections.setAutoExportBib", {
       collectionKey,
@@ -103,9 +139,19 @@ async function toggleAutoExportBib(collectionKey: string, currentlyBound: boolea
     })) as { cancelled?: boolean; rules?: AutoExportBibRule[] }
     if (res?.cancelled) return
     if (Array.isArray(res?.rules)) autoExportBibRules.value = res.rules
-    showEditToast(currentlyBound ? t("autoExportBibUnbound") : t("autoExportBibBound"))
+    if (!currentlyBound) {
+      showEditToast(t("autoExportBibBound"))
+    }
   } catch (error) {
+    if (currentlyBound) {
+      restoreAutoExportBibRule(snapshotRules, collectionKey)
+    }
     showEditToast(error instanceof Error ? error.message : t("operationFailed"))
+  } finally {
+    const remaining = new Set(pendingAutoExportBibKeys.value)
+    if (remaining.delete(collectionKey)) {
+      pendingAutoExportBibKeys.value = remaining
+    }
   }
 }
 
@@ -369,6 +415,7 @@ function NavRow({
         {
           type: "item",
           label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+          disabled: isAutoExportBibPending(collection.key),
           onSelect: () => void toggleAutoExportBib(collection.key, Boolean(bibRule)),
         },
         { type: "separator" },
@@ -380,6 +427,7 @@ function NavRow({
         {
           type: "item",
           label: bibRule ? t("unbindAutoExportBib") : t("bindAutoExportBib"),
+          disabled: isAutoExportBibPending("all"),
           onSelect: () => void toggleAutoExportBib("all", Boolean(bibRule)),
         },
       ]

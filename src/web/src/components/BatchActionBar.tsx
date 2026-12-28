@@ -4,6 +4,7 @@ import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { buildCollectionMenuItems, openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
 import {
   batchOrganizeItems,
+  isPurgePending,
   openBatchTagModal,
   purgeItems,
   restoreItems,
@@ -47,6 +48,7 @@ export function BatchActionBar(): JSX.Element | null {
 
   const { selectedItems, keys, inTrash } = snapshot
   const isClosing = state === "closing"
+  const purgePending = isPurgePending(keys)
 
   function openCollectionsMenu(event: MouseEvent): void {
     const triggerElement = event.currentTarget as HTMLElement
@@ -170,7 +172,13 @@ export function BatchActionBar(): JSX.Element | null {
             <RestoreIcon size={14} />
             <span>{t("restoreFromTrash")}</span>
           </button>
-          <button type="button" className="batch-btn danger" onClick={() => void purgeItems(keys)}>
+          <button
+            type="button"
+            className="batch-btn danger"
+            disabled={purgePending}
+            aria-busy={purgePending ? "true" : undefined}
+            onClick={() => void purgeItems(keys)}
+          >
             <TrashIcon size={14} />
             <span>{t("purgeForever")}</span>
           </button>

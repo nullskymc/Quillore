@@ -5,7 +5,7 @@ import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { getPdfController, invokePdfController } from "../lib/pdfController"
 import { clampCompanionWidth, isCompanionDrawerViewport, useNarrowViewport } from "../lib/viewport"
-import { attachPdfToItem, openEditItemModal, showEditToast } from "../edit-state"
+import { attachPdfToItem, isAttachPdfPending, openEditItemModal, showEditToast } from "../edit-state"
 import { t } from "../i18n"
 import { attachmentKind, authorFull, bibtex, citeKey, kindLabel, primaryPdf, splitPaperTitle } from "../library"
 import {
@@ -61,6 +61,7 @@ const READER_VIEW_PAPER_MENU_ID = "reader-view-paper-menu"
 const READER_CITE_MENU_ID = "reader-cite-menu"
 
 function NoPdfStudioStage({ item }: { item: LibraryItem }) {
+  const attachPdfPending = isAttachPdfPending(item.key)
   return (
     <div className="studio-no-pdf">
       <div className="studio-no-pdf-card">
@@ -73,7 +74,14 @@ function NoPdfStudioStage({ item }: { item: LibraryItem }) {
         <p className="authors">{authorFull(item.authors)}</p>
         {item.abstract.trim() ? <p className="prose">{item.abstract}</p> : <p className="muted">{t("noAbstract")}</p>}
         <div className="studio-no-pdf-actions">
-          <Button type="button" size="2" variant="solid" onClick={() => void attachPdfToItem(item.key)}>
+          <Button
+            type="button"
+            size="2"
+            variant="solid"
+            disabled={attachPdfPending}
+            aria-busy={attachPdfPending ? "true" : undefined}
+            onClick={() => void attachPdfToItem(item.key)}
+          >
             <PaperclipIcon size={13} />
             {t("attachPdf")}
           </Button>

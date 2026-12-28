@@ -6,6 +6,7 @@ import {
   addLinkAttachmentToItem,
   attachFileToItem,
   deleteAttachmentItem,
+  isAttachFilePending,
   openAttachmentItem,
   renameAttachmentItem,
   requestConfirm,
@@ -210,12 +211,12 @@ export function AttachmentList({
   const [linkUrl, setLinkUrl] = useState("")
   const [linkTitle, setLinkTitle] = useState("")
   const [linkError, setLinkError] = useState("")
-  const [submittingLink, setSubmittingLink] = useState(false)
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
   const linkErrorId = useId()
 
   const mainPdf = primaryPdf(item)
+  const attachFilePending = isAttachFilePending(item.key)
   const drag = externalDragActive.value
   const isDropActive = drag?.target === "attachment" && drag.itemKey === item.key
 
@@ -322,29 +323,19 @@ export function AttachmentList({
     }
   }, [item.key, item.attachments.length, addingLink])
 
-  async function submitLink(event: Event): Promise<void> {
+  function submitLink(event: Event): void {
     event.preventDefault()
-    if (submittingLink) return
     const trimmedUrl = linkUrl.trim()
     if (!trimmedUrl) {
       setLinkError(t("attachLinkInvalidUrl"))
       return
     }
+    const titleDraft = linkTitle
+    setLinkUrl("")
+    setLinkTitle("")
     setLinkError("")
-    setSubmittingLink(true)
-    try {
-      const ok = await addLinkAttachmentToItem(item.key, trimmedUrl, linkTitle)
-      if (ok) {
-        setLinkUrl("")
-        setLinkTitle("")
-        setLinkError("")
-        setAddingLink(false)
-      } else {
-        setLinkError(!bridgeAvailable() ? t("runInApp") : t("attachLinkInvalidUrl"))
-      }
-    } finally {
-      setSubmittingLink(false)
-    }
+    setAddingLink(false)
+    void addLinkAttachmentToItem(item.key, trimmedUrl, titleDraft)
   }
 
   async function commitRename(att: Attachment): Promise<void> {
@@ -460,6 +451,8 @@ export function AttachmentList({
             size="1"
             variant="soft"
             color="gray"
+            disabled={attachFilePending}
+            aria-busy={attachFilePending ? "true" : undefined}
             onClick={() => void attachFileToItem(item.key)}
           >
             <PlusIcon size={11} />
@@ -526,7 +519,7 @@ export function AttachmentList({
             >
               {t("cancel")}
             </Button>
-            <Button type="submit" size="1" variant="solid" disabled={submittingLink || !linkUrl.trim()}>
+            <Button type="submit" size="1" variant="solid" disabled={!linkUrl.trim()}>
               {t("add")}
             </Button>
           </div>
