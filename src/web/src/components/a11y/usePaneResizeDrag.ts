@@ -12,6 +12,8 @@ export type PaneResizeMoveContext<TState = void> = {
   state: TState
 }
 
+export const DEFAULT_PANE_RESIZE_DRAG_THRESHOLD = 4
+
 export type UsePaneResizeDragOptions<TState = void> = {
   containerRef: RefObject<HTMLElement>
   cssVar: string
@@ -21,6 +23,8 @@ export type UsePaneResizeDragOptions<TState = void> = {
   computeValue: (moveEvent: PointerEvent, context: PaneResizeMoveContext<TState>) => number
   formatValue: (value: number) => string
   onCommit: (value: number) => void
+  onClickWithoutDrag?: (event: PointerEvent) => void
+  dragThreshold?: number
   resizingClassName?: string
   activeClassName?: string
   cursor?: string
@@ -90,6 +94,11 @@ export function usePaneResizeDrag<TState = void>(
     const resizerEl = event.currentTarget as HTMLElement | null
     const pointerId = typeof event.pointerId === "number" ? event.pointerId : undefined
     const startX = event.clientX
+    const startY = Number.isFinite(event.clientY) ? event.clientY : 0
+    const dragThreshold =
+      typeof opts.dragThreshold === "number" && Number.isFinite(opts.dragThreshold) && opts.dragThreshold >= 0
+        ? opts.dragThreshold
+        : DEFAULT_PANE_RESIZE_DRAG_THRESHOLD
     const resizingClass = opts.resizingClassName ?? "resizing"
     const activeClass = opts.activeClassName ?? "active"
     const cursor = opts.cursor ?? "col-resize"
@@ -158,6 +167,11 @@ export function usePaneResizeDrag<TState = void>(
 
     const onMove = (moveEvent: PointerEvent) => {
       if (!active || !isMatchingPointer(moveEvent)) return
+      if (!moved && dragThreshold > 0) {
+        const moveY = Number.isFinite(moveEvent.clientY) ? moveEvent.clientY : startY
+        const distance = Math.hypot(moveEvent.clientX - startX, moveY - startY)
+        if (distance < dragThreshold) return
+      }
       latestValue = optionsRef.current.computeValue(moveEvent, {
         startX,
         initialValue: session.initialValue,
@@ -179,6 +193,8 @@ export function usePaneResizeDrag<TState = void>(
       if (moved) {
         applyCssValue(latestValue)
         optionsRef.current.onCommit(latestValue)
+      } else {
+        optionsRef.current.onClickWithoutDrag?.(upEvent)
       }
     }
 

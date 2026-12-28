@@ -4,7 +4,11 @@ import { join, relative, resolve } from "node:path"
 import test from "node:test"
 import { h, render, type VNode } from "preact"
 import { resolveCopyableHeadingAttrs } from "../src/components/a11y/copyable-heading.ts"
-import { clampPaneValue, computePaneResizerKeyAction } from "../src/components/a11y/pane-resizer-math.ts"
+import {
+  clampPaneValue,
+  computePaneResizerKeyAction,
+  computePaneResizerStepValue,
+} from "../src/components/a11y/pane-resizer-math.ts"
 
 if (typeof globalThis.window === "undefined") {
   Object.defineProperty(globalThis, "window", {
@@ -1123,4 +1127,67 @@ test("SkipLink renders localized anchor href/labels and focuses #main-content wi
   }
 })
 
+test("computePaneResizerStepValue steps narrower/wider and respects invertHorizontal, largeStep, and bounds", () => {
+  const sidebar = { value: 256, min: 200, max: 380, step: 16, largeStep: 64, invertHorizontal: false }
+  assert.equal(computePaneResizerStepValue({ ...sidebar, direction: "wider" }), 272)
+  assert.equal(computePaneResizerStepValue({ ...sidebar, direction: "narrower" }), 240)
+  assert.equal(computePaneResizerStepValue({ ...sidebar, direction: "wider", large: true }), 320)
+  assert.equal(computePaneResizerStepValue({ ...sidebar, direction: "narrower", large: true }), 200)
+
+  const inspector = { value: 50, min: 28, max: 68, step: 2, largeStep: 8, invertHorizontal: true }
+  assert.equal(computePaneResizerStepValue({ ...inspector, direction: "wider" }), 52)
+  assert.equal(computePaneResizerStepValue({ ...inspector, direction: "narrower" }), 48)
+  assert.equal(computePaneResizerStepValue({ ...inspector, value: 66, direction: "wider", large: true }), 68)
+  assert.equal(computePaneResizerStepValue({ ...inspector, value: 30, direction: "narrower", large: true }), 28)
+})
+
+test("usePaneResizeDrag fires onClickWithoutDrag below threshold and ignores it on drag or cancel", () => {
+  withPaneResizeTestEnv(({ root, win, flushRaf }) => {
+    const container = new FakeTarget()
+    container.style.setProperty("--sidebar-w", "256px")
+    const resizer = new FakeTarget()
+    const committed: number[] = []
+    let clickCount = 0
+    let dragHandler: ((event: PointerEvent) => void) | null = null
+
+    function Harness() {
+      const { onPointerDown } = usePaneResizeDrag({
+        containerRef: { current: container as unknown as HTMLElement },
+        cssVar: "--sidebar-w",
+        initDrag: () => ({ initialValue: 256, state: undefined }),
+        computeValue: (moveEvent, { startX, initialValue }) => initialValue + (moveEvent.clientX - startX),
+        formatValue: (v) => `${v}px`,
+        onCommit: (v) => committed.push(v),
+        onClickWithoutDrag: () => {
+          clickCount += 1
+        },
+      })
+      dragHandler = onPointerDown
+      return h("div", null)
+    }
+
+    render(h(Harness, null), root as unknown as Element)
+
+    // Sub-threshold jitter (3px < 4px default) counts as click, not drag.
+    dragHandler!(makePointerEvent({ button: 0, clientX: 256, pointerId: 1, currentTarget: resizer }))
+    win.dispatch("pointermove", makePointerEvent({ clientX: 259, pointerId: 1 }))
+    win.dispatch("pointerup", makePointerEvent({ clientX: 259, pointerId: 1 }))
+    assert.deepEqual(committed, [])
+    assert.equal(clickCount, 1)
+
+    // Movement >= 4px starts drag and does NOT call onClickWithoutDrag.
+    dragHandler!(makePointerEvent({ button: 0, clientX: 256, pointerId: 2, currentTarget: resizer }))
+    win.dispatch("pointermove", makePointerEvent({ clientX: 264, pointerId: 2 }))
+    flushRaf()
+    win.dispatch("pointerup", makePointerEvent({ clientX: 264, pointerId: 2 }))
+    assert.deepEqual(committed, [264])
+    assert.equal(clickCount, 1)
+
+    // Cancelled gesture does NOT call onClickWithoutDrag.
+    dragHandler!(makePointerEvent({ button: 0, clientX: 264, pointerId: 3, currentTarget: resizer }))
+    win.dispatch("pointercancel", makePointerEvent({ pointerId: 3 }))
+    win.dispatch("pointerup", makePointerEvent({ clientX: 264, pointerId: 3 }))
+    assert.equal(clickCount, 1)
+  })
+})
 
