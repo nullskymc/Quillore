@@ -30,6 +30,7 @@ public sealed class OnnxModelInstaller
     private const int DownloadBufferBytes = 256 * 1024;
     internal const int DefaultMaxZipEntries = 64;
     internal const long DefaultMaxZipUncompressedBytes = 2L * 1024 * 1024 * 1024;
+    internal const long DefaultMaxDownloadBytes = 2L * 1024 * 1024 * 1024;
     private const string BackupDirPrefix = ".qwen3_onnx.old.";
     private const string StagingDirPrefix = ".qwen3_onnx.staging.";
     private const string TempZipPrefix = ".qwen3_onnx.";
@@ -45,6 +46,7 @@ public sealed class OnnxModelInstaller
     private readonly string _expectedTokenizerSha256;
     private readonly int _maxZipEntries;
     private readonly long _maxZipUncompressedBytes;
+    private readonly long _maxDownloadBytes;
     internal Action<string>? OnBeforeDirectoryMutation { get; set; }
 
     public OnnxModelInstaller(HttpClient? httpClient = null)
@@ -53,7 +55,8 @@ public sealed class OnnxModelInstaller
             OnnxEmbeddingContract.ExpectedModelSha256,
             OnnxEmbeddingContract.ExpectedTokenizerSha256,
             DefaultMaxZipEntries,
-            DefaultMaxZipUncompressedBytes)
+            DefaultMaxZipUncompressedBytes,
+            DefaultMaxDownloadBytes)
     {
     }
 
@@ -62,8 +65,10 @@ public sealed class OnnxModelInstaller
         string expectedModelSha256,
         string expectedTokenizerSha256,
         int maxZipEntries = DefaultMaxZipEntries,
-        long maxZipUncompressedBytes = DefaultMaxZipUncompressedBytes)
+        long maxZipUncompressedBytes = DefaultMaxZipUncompressedBytes,
+        long maxDownloadBytes = DefaultMaxDownloadBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDownloadBytes);
         _http = httpClient ?? ProxySettings.CreateHttpClient(TimeSpan.FromHours(1));
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
@@ -73,6 +78,7 @@ public sealed class OnnxModelInstaller
         _expectedTokenizerSha256 = expectedTokenizerSha256;
         _maxZipEntries = maxZipEntries;
         _maxZipUncompressedBytes = maxZipUncompressedBytes;
+        _maxDownloadBytes = maxDownloadBytes;
     }
 
     public static bool IsDirectMlCircuitBroken => Volatile.Read(ref s_directMlCircuitBroken) != 0;
@@ -198,7 +204,7 @@ public sealed class OnnxModelInstaller
                     if (trimmed.Split('?', '#')[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
                         onProgress("downloading", 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes);
-                        await DownloadFileAsync(trimmed, tempZip, 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes, onProgress, ct);
+                        await DownloadFileAsync(trimmed, tempZip, 0, OnnxEmbeddingContract.ExpectedTotalDownloadBytes, _maxDownloadBytes, onProgress, ct);
                         await InstallFromZipFileAsync(tempZip, stagingDir, onProgress, ct);
                     }
                     else if (trimmed.Split('?', '#')[0].EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
@@ -299,8 +305,8 @@ public sealed class OnnxModelInstaller
         var totalExpected = OnnxEmbeddingContract.ExpectedTotalDownloadBytes;
         onProgress("downloading", 0, totalExpected);
 
-        var modelBytes = await DownloadFileAsync(modelUrl, modelDest, 0, totalExpected, onProgress, ct);
-        await DownloadFileAsync(tokenizerUrl, tokDest, modelBytes, totalExpected, onProgress, ct);
+        var modelBytes = await DownloadFileAsync(modelUrl, modelDest, 0, totalExpected, _maxDownloadBytes, onProgress, ct);
+        await DownloadFileAsync(tokenizerUrl, tokDest, modelBytes, totalExpected, _maxDownloadBytes - modelBytes, onProgress, ct);
     }
 
     private async Task DownloadDirectOnnxAsync(
@@ -322,7 +328,8 @@ public sealed class OnnxModelInstaller
 
         var totalExpected = OnnxEmbeddingContract.ExpectedTotalDownloadBytes;
         onProgress("downloading", 0, totalExpected);
-        var modelBytes = await DownloadFileAsync(onnxUrl, modelDest, 0, totalExpected, onProgress, ct);
+        var modelBytes = await DownloadFileAsync(onnxUrl, modelDest, 0, totalExpected, _maxDownloadBytes, onProgress, ct);
+        var remainingBytes = _maxDownloadBytes - modelBytes;
 
         var tokCandidates = new[]
         {
@@ -336,11 +343,15 @@ public sealed class OnnxModelInstaller
         {
             try
             {
-                await DownloadFileAsync(tokUrl, tokDest, modelBytes, modelBytes + OnnxEmbeddingContract.ExpectedTokenizerBytes, onProgress, ct);
+                await DownloadFileAsync(tokUrl, tokDest, modelBytes, modelBytes + OnnxEmbeddingContract.ExpectedTokenizerBytes, remainingBytes, onProgress, ct);
                 fetchedTok = true;
                 break;
             }
             catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (InvalidDataException)
             {
                 throw;
             }
@@ -476,6 +487,7 @@ public sealed class OnnxModelInstaller
         string destPath,
         long baseCompleted,
         long fallbackTotal,
+        long maxBytes,
         Action<string, long, long> onProgress,
         CancellationToken ct)
     {
@@ -483,6 +495,12 @@ public sealed class OnnxModelInstaller
             || !string.Equals(requestUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException($"Insecure or unsupported download URL (HTTPS required): {url}", nameof(url));
+        }
+
+        if (maxBytes < 0)
+        {
+            throw new InvalidDataException(
+                $"Model download exceeds maximum allowed size ({_maxDownloadBytes} bytes).");
         }
 
         using var req = new HttpRequestMessage(HttpMethod.Get, requestUri);
@@ -498,6 +516,12 @@ public sealed class OnnxModelInstaller
         }
 
         var contentLen = resp.Content.Headers.ContentLength;
+        if (contentLen.HasValue && (contentLen.Value < 0 || contentLen.Value > maxBytes))
+        {
+            throw new InvalidDataException(
+                $"Model download exceeds maximum allowed size ({_maxDownloadBytes} bytes).");
+        }
+
         var expectedTotal = contentLen.HasValue && contentLen.Value > 0
             ? Math.Max(fallbackTotal, baseCompleted + contentLen.Value)
             : fallbackTotal;
@@ -514,6 +538,11 @@ public sealed class OnnxModelInstaller
         {
             var read = await input.ReadAsync(buffer, ct);
             if (read == 0) break;
+            if (read > maxBytes - written)
+            {
+                throw new InvalidDataException(
+                    $"Model download exceeds maximum allowed size ({_maxDownloadBytes} bytes).");
+            }
             await output.WriteAsync(buffer.AsMemory(0, read), ct);
             written += read;
 
