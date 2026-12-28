@@ -1,5 +1,6 @@
 import { TextField } from "@radix-ui/themes"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { memo } from "preact/compat"
+import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { hasClosingOccludingOverlay } from "./useAnimatedPresence"
 import {
@@ -50,6 +51,7 @@ import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
 import { DownloadPanel } from "./Annotations"
 import { contextMenuOpen } from "./ContextMenu"
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "./Icons"
+import "./annotations.css"
 import "./reader-inspector.css"
 
 type Phase = "loading" | "ready" | "error" | "downloading" | "download-failed" | "unavailable"
@@ -139,7 +141,39 @@ export function isPdfFindBlocked(): boolean {
   )
 }
 
-export function PdfView({
+function NativePdfOutlinePanel({
+  open,
+  asDrawer,
+  onClose,
+  attachmentKey,
+  items,
+  loading,
+  onGoToPage,
+}: {
+  open: boolean
+  asDrawer: boolean
+  onClose: () => void
+  attachmentKey: string
+  items: PdfOutlineNode[]
+  loading: boolean
+  onGoToPage: (page: number) => void
+}) {
+  const currentPage = studioPdfState.value.currentPage
+  return (
+    <PdfOutlinePanel
+      open={open}
+      asDrawer={asDrawer}
+      onClose={onClose}
+      attachmentKey={attachmentKey}
+      items={items}
+      loading={loading}
+      currentPage={currentPage}
+      onGoToPage={onGoToPage}
+    />
+  )
+}
+
+export const PdfView = memo(function PdfView({
   item,
   initialPage = null,
 }: {
@@ -188,7 +222,6 @@ export function PdfView({
   const [pdfJsLoadError, setPdfJsLoadError] = useState<unknown | null>(null)
   const [pdfJsImportAttempt, setPdfJsImportAttempt] = useState(0)
   const materializedKeysRef = useRef<Set<string>>(new Set())
-  const current = studioPdfState.value.currentPage
 
   useEffect(() => {
     if (!usePdfJs || PdfJsStageMod || pdfJsLoadError) return
@@ -558,12 +591,24 @@ export function PdfView({
     }
   }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, outlineDrawer, attachment?.key, nativePdfActive])
 
-  function goToPage(target: number) {
-    const total = studioPdfState.value.pageCount
+  const goToPage = useCallback((target: number) => {
+    const total = studioPdfState.peek().pageCount
     if (total === 0) return
     const page = Math.min(total, Math.max(1, target))
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(page))
-  }
+  }, [])
+
+  const handleCloseOutline = useCallback(() => {
+    setOutlineSidebarOpen(false)
+  }, [])
+
+  const handlePdfJsStateChange = useCallback((next: PdfStateEvent) => {
+    studioPdfState.value = { ...next, phase: "ready" }
+  }, [])
+
+  const handleRegisterFindStepper = useCallback((stepper: ((direction: "next" | "prev") => void) | null) => {
+    pdfJsFindStepperRef.current = stepper
+  }, [])
 
   if (!attachment) {
     return (
@@ -715,14 +760,13 @@ export function PdfView({
       ) : null}
       <div className="pdf-body">
         {!usePdfJs ? (
-          <PdfOutlinePanel
+          <NativePdfOutlinePanel
             open={phase === "ready" && outlineOpen}
             asDrawer={isNarrowViewport}
-            onClose={() => setOutlineSidebarOpen(false)}
+            onClose={handleCloseOutline}
             attachmentKey={attachment.key}
             items={outline}
             loading={outlineLoading}
-            currentPage={current}
             onGoToPage={goToPage}
           />
         ) : null}
@@ -746,19 +790,15 @@ export function PdfView({
                 attachmentKey={attachment.key}
                 parentItemKey={item.key}
                 initialPage={initialPage ?? readerPage.value ?? 1}
-                scale={studioPdfState.value.scale}
+                scale={studioPdfState.peek().scale}
                 findQuery={findOpen ? findText : ""}
                 annotations={annotations.value}
                 highlightColor={color}
                 outlineOpen={outlineOpen}
                 onOutlineOpenChange={setOutlineSidebarOpen}
-                onStateChange={(next) => {
-                  studioPdfState.value = { ...next, phase: "ready" }
-                }}
+                onStateChange={handlePdfJsStateChange}
                 onFindResult={setFindResult}
-                onRegisterFindStepper={(stepper) => {
-                  pdfJsFindStepperRef.current = stepper
-                }}
+                onRegisterFindStepper={handleRegisterFindStepper}
               />
             </PaneErrorBoundary>
           ) : (
@@ -774,4 +814,4 @@ export function PdfView({
       </div>
     </div>
   )
-}
+})

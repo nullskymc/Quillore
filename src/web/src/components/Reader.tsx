@@ -1,5 +1,5 @@
 import { Button, TextField } from "@radix-ui/themes"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -91,91 +91,22 @@ function EmptyStudio() {
   )
 }
 
-export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
-  const isNarrowViewport = useNarrowViewport()
-  const item = studioItem.value
+function ReaderCenterPdfControls({
+  hasActivePdf,
+  viewAndPaperExpanded,
+  viewAndPaperControls,
+}: {
+  hasActivePdf: boolean
+  viewAndPaperExpanded: boolean
+  viewAndPaperControls: string | undefined
+}) {
   const pdfState = studioPdfState.value
-  const isCompanionDrawer = companionDrawerMode.value
-  const companion = isCompanionDrawer ? companionDrawerOpen.value : companionOpen.value
-  const outlineOpen = outlineSidebarOpen.value
-  const findOpen = studioFindOpen.value
-  const activeCompTab = companionTab.value
-
+  const pdfReady = hasActivePdf && pdfState.phase === "ready"
+  const pdfCapabilities = getPdfController()?.capabilities ?? { autoCrop: false, areaSelect: false }
   const [editingPage, setEditingPage] = useState(false)
   const [pageDraft, setPageDraft] = useState("1")
-  const [containerWidth, setContainerWidth] = useState<number>(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1280,
-  )
   const pageInputRef = useRef<HTMLInputElement>(null)
-  const studioBodyRef = useRef<HTMLDivElement>(null)
-  const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
-  const showCompanionResizer = Boolean(item && companion && !isCompanionDrawer)
-
-  const { onPointerDown: beginCompanionResize } = usePaneResizeDrag({
-    containerRef: studioBodyRef,
-    cssVar: "--companion-w",
-    disabled: !showCompanionResizer,
-    initDrag: (_event, body) => {
-      const rect = body.getBoundingClientRect()
-      const maxAllowed = Math.max(
-        COMPANION_WIDTH_MIN,
-        Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
-      )
-      return {
-        initialValue: effectiveCompanionWidth,
-        state: { right: rect.right, maxAllowed },
-      }
-    },
-    computeValue: (moveEvent, { state }) =>
-      Math.round(Math.min(state.maxAllowed, Math.max(COMPANION_WIDTH_MIN, state.right - moveEvent.clientX))),
-    formatValue: (width) => `${width}px`,
-    onCommit: (width) => setCompanionWidth(width),
-  })
-
-  useEffect(() => {
-    const syncContainer = () => {
-      const next = Math.round(studioBodyRef.current?.getBoundingClientRect().width || window.innerWidth)
-      setContainerWidth(next)
-      setCompanionDrawerMode(isCompanionDrawerViewport(next))
-    }
-    syncContainer()
-    window.addEventListener("resize", syncContainer)
-    const body = studioBodyRef.current
-    const observer =
-      body && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => syncContainer()) : null
-    if (observer && body) observer.observe(body)
-    return () => {
-      window.removeEventListener("resize", syncContainer)
-      observer?.disconnect()
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!standalone) return
-    const nextTitle = item?.title?.trim() || "Quillore"
-    document.title = nextTitle
-    if (bridgeAvailable()) {
-      void callBridge("window.setTitle", { title: nextTitle }).catch(() => {})
-    }
-  }, [standalone, item?.title])
-
-  const pdfAttachments = useMemo(
-    () => (item ? item.attachments.filter((att) => attachmentKind(att) === "pdf") : []),
-    [item?.attachments],
-  )
-  const activePdf = useMemo(() => {
-    if (!item) return null
-    const focused = focusedChildKey.value
-    if (focused) {
-      const matched = pdfAttachments.find((a) => a.key === focused)
-      if (matched) return matched
-    }
-    return primaryPdf(item)
-  }, [item, pdfAttachments, focusedChildKey.value])
-
-  const pdfReady = Boolean(activePdf) && pdfState.phase === "ready"
-  const pdfCapabilities = getPdfController()?.capabilities ?? { autoCrop: false, areaSelect: false }
-  const shortTitle = item ? splitPaperTitle(item.title).shortName || item.title : "Quillore"
+  const zoomPercentLabel = pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"
 
   function beginPageEdit() {
     if (!pdfReady) return
@@ -194,11 +125,6 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     const clamped = pdfState.pageCount > 0 ? Math.min(pdfState.pageCount, num) : num
     void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(clamped))
   }
-
-  const attachmentMenu = useContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
-  const viewAndPaperMenu = useContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
-  const citeMenu = useContextMenuTriggerState(READER_CITE_MENU_ID)
-  const zoomPercentLabel = pdfReady ? `${Math.round(pdfState.scale * 100)}%` : "100%"
 
   function openViewAndPaperMenu(event: MouseEvent) {
     if (!pdfReady) return
@@ -309,6 +235,238 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     )
   }
 
+  return (
+    <div className="studio-top-center">
+      <div className="studio-history-group">
+        <AccessibleIconButton
+          size="1"
+          variant="ghost"
+          color="gray"
+          label={t("jumpBack")}
+          disabled={!pdfReady || !pdfState.canGoBack}
+          onClick={() => void invokePdfController("goBack", (ctrl) => ctrl.goBack())}
+        >
+          <ChevronLeftIcon size={13} />
+        </AccessibleIconButton>
+        <AccessibleIconButton
+          size="1"
+          variant="ghost"
+          color="gray"
+          label={t("jumpForward")}
+          disabled={!pdfReady || !pdfState.canGoForward}
+          onClick={() => void invokePdfController("goForward", (ctrl) => ctrl.goForward())}
+        >
+          <ChevronRightIcon size={13} />
+        </AccessibleIconButton>
+      </div>
+
+      {editingPage ? (
+        <form
+          className="studio-page-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            commitPageEdit()
+          }}
+        >
+          <TextField.Root
+            ref={pageInputRef}
+            size="1"
+            type="text"
+            inputMode="numeric"
+            className="studio-page-input"
+            value={pageDraft}
+            aria-label={t("goToPageLabel")}
+            title={t("pageInputHint")}
+            onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
+            onBlur={commitPageEdit}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault()
+                setEditingPage(false)
+              }
+            }}
+          />
+          <span className="studio-page-total">/ {pdfState.pageCount}</span>
+        </form>
+      ) : (
+        <Button
+          type="button"
+          size="1"
+          variant="ghost"
+          color="gray"
+          className="studio-page-btn"
+          disabled={!pdfReady || pdfState.pageCount === 0}
+          title={t("pageInputHint")}
+          onClick={beginPageEdit}
+        >
+          {pdfReady && pdfState.pageCount > 0 ? `${pdfState.currentPage} / ${pdfState.pageCount}` : "—"}
+        </Button>
+      )}
+
+      <MenuTriggerButton
+        size="1"
+        variant="soft"
+        color="gray"
+        disabled={!pdfReady}
+        title={t("viewAndPaperMenu")}
+        label={t("viewAndPaperMenu")}
+        visibleLabel={zoomPercentLabel}
+        expanded={viewAndPaperExpanded}
+        controls={viewAndPaperControls}
+        onClick={openViewAndPaperMenu}
+      >
+        <span>{zoomPercentLabel}</span>
+        <ChevronIcon open={false} size={10} />
+      </MenuTriggerButton>
+    </div>
+  )
+}
+
+function ReaderRightPdfActions({ hasActivePdf }: { hasActivePdf: boolean }) {
+  const pdfState = studioPdfState.value
+  const pdfReady = hasActivePdf && pdfState.phase === "ready"
+  const outlineOpen = outlineSidebarOpen.value
+  const findOpen = studioFindOpen.value
+  const pdfCapabilities = getPdfController()?.capabilities ?? { autoCrop: false, areaSelect: false }
+
+  return (
+    <>
+      <AccessibleIconButton
+        size="1"
+        variant={outlineOpen ? "soft" : "ghost"}
+        color={outlineOpen ? "indigo" : "gray"}
+        aria-pressed={outlineOpen}
+        title={outlineOpen ? t("hideOutline") : t("showOutline")}
+        label={t("outline")}
+        disabled={!pdfReady}
+        onClick={() => setOutlineSidebarOpen(!outlineOpen)}
+      >
+        <OutlineIcon size={14} />
+      </AccessibleIconButton>
+      <AccessibleIconButton
+        size="1"
+        variant={findOpen ? "soft" : "ghost"}
+        color={findOpen ? "indigo" : "gray"}
+        aria-pressed={findOpen}
+        label={t("findInPdf")}
+        disabled={!pdfReady}
+        onClick={() => {
+          if (findOpen) {
+            studioFindOpen.value = false
+          } else {
+            window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
+          }
+        }}
+      >
+        <SearchIcon size={14} />
+      </AccessibleIconButton>
+      {pdfCapabilities.areaSelect ? (
+        <AccessibleIconButton
+          size="1"
+          variant={pdfState.areaSelectMode ? "soft" : "ghost"}
+          color={pdfState.areaSelectMode ? "indigo" : "gray"}
+          aria-pressed={pdfState.areaSelectMode === true}
+          label={t("areaSelectTool")}
+          disabled={!pdfReady}
+          onClick={() =>
+            void invokePdfController("setViewOptions", (ctrl) =>
+              ctrl.setViewOptions({ areaSelectMode: !pdfState.areaSelectMode }),
+            )
+          }
+        >
+          <CropIcon size={14} />
+        </AccessibleIconButton>
+      ) : null}
+    </>
+  )
+}
+
+export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
+  const isNarrowViewport = useNarrowViewport()
+  const item = studioItem.value
+  const isCompanionDrawer = companionDrawerMode.value
+  const companion = isCompanionDrawer ? companionDrawerOpen.value : companionOpen.value
+  const activeCompTab = companionTab.value
+
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  )
+  const studioBodyRef = useRef<HTMLDivElement>(null)
+  const effectiveCompanionWidth = clampCompanionWidth(companionWidth.value, containerWidth)
+  const maxCompanionWidth = Math.max(
+    COMPANION_WIDTH_MIN,
+    Math.min(COMPANION_WIDTH_MAX, Math.round(containerWidth * 0.68)),
+  )
+  const showCompanionResizer = Boolean(item && companion && !isCompanionDrawer)
+
+  const { onPointerDown: beginCompanionResize } = usePaneResizeDrag({
+    containerRef: studioBodyRef,
+    cssVar: "--companion-w",
+    disabled: !showCompanionResizer,
+    initDrag: (_event, body) => {
+      const rect = body.getBoundingClientRect()
+      const maxAllowed = Math.max(
+        COMPANION_WIDTH_MIN,
+        Math.min(COMPANION_WIDTH_MAX, Math.round(rect.width * 0.68)),
+      )
+      return {
+        initialValue: effectiveCompanionWidth,
+        state: { right: rect.right, maxAllowed },
+      }
+    },
+    computeValue: (moveEvent, { state }) =>
+      Math.round(Math.min(state.maxAllowed, Math.max(COMPANION_WIDTH_MIN, state.right - moveEvent.clientX))),
+    formatValue: (width) => `${width}px`,
+    onCommit: (width) => setCompanionWidth(width),
+  })
+
+  useEffect(() => {
+    const syncContainer = () => {
+      const next = Math.round(studioBodyRef.current?.getBoundingClientRect().width || window.innerWidth)
+      setContainerWidth(next)
+      setCompanionDrawerMode(isCompanionDrawerViewport(next))
+    }
+    syncContainer()
+    window.addEventListener("resize", syncContainer)
+    const body = studioBodyRef.current
+    const observer =
+      body && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => syncContainer()) : null
+    if (observer && body) observer.observe(body)
+    return () => {
+      window.removeEventListener("resize", syncContainer)
+      observer?.disconnect()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!standalone) return
+    const nextTitle = item?.title?.trim() || "Quillore"
+    document.title = nextTitle
+    if (bridgeAvailable()) {
+      void callBridge("window.setTitle", { title: nextTitle }).catch(() => {})
+    }
+  }, [standalone, item?.title])
+
+  const pdfAttachments = useMemo(
+    () => (item ? item.attachments.filter((att) => attachmentKind(att) === "pdf") : []),
+    [item?.attachments],
+  )
+  const activePdf = useMemo(() => {
+    if (!item) return null
+    const focused = focusedChildKey.value
+    if (focused) {
+      const matched = pdfAttachments.find((a) => a.key === focused)
+      if (matched) return matched
+    }
+    return primaryPdf(item)
+  }, [item, pdfAttachments, focusedChildKey.value])
+
+  const shortTitle = item ? splitPaperTitle(item.title).shortName || item.title : "Quillore"
+
+  const attachmentMenu = useContextMenuTriggerState(READER_ATTACHMENT_MENU_ID)
+  const viewAndPaperMenu = useContextMenuTriggerState(READER_VIEW_PAPER_MENU_ID)
+  const citeMenu = useContextMenuTriggerState(READER_CITE_MENU_ID)
+
   function openAttachmentPicker(event: MouseEvent) {
     if (!item || pdfAttachments.length <= 1) return
     const triggerElement = event.currentTarget as HTMLElement
@@ -330,13 +488,17 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
     )
   }
 
-  function jumpPage(page: number) {
-    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(page))
-  }
+  const handleCloseCompanion = useCallback(() => {
+    setCompanionOpen(false)
+  }, [])
 
-  function focusAnnotation(ann: PdfAnnotation) {
+  const jumpPage = useCallback((page: number) => {
+    void invokePdfController("goToPage", (ctrl) => ctrl.goToPage(page))
+  }, [])
+
+  const focusAnnotation = useCallback((ann: PdfAnnotation) => {
     void invokePdfController("focusAnnotation", (ctrl) => ctrl.focusAnnotation(ann.key))
-  }
+  }, [])
 
   function openCiteMenu(event: MouseEvent) {
     if (!item) return
@@ -456,137 +618,14 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
           ) : null}
         </div>
 
-        <div className="studio-top-center">
-          <div className="studio-history-group">
-            <AccessibleIconButton
-              size="1"
-              variant="ghost"
-              color="gray"
-              label={t("jumpBack")}
-              disabled={!pdfReady || !pdfState.canGoBack}
-              onClick={() => void invokePdfController("goBack", (ctrl) => ctrl.goBack())}
-            >
-              <ChevronLeftIcon size={13} />
-            </AccessibleIconButton>
-            <AccessibleIconButton
-              size="1"
-              variant="ghost"
-              color="gray"
-              label={t("jumpForward")}
-              disabled={!pdfReady || !pdfState.canGoForward}
-              onClick={() => void invokePdfController("goForward", (ctrl) => ctrl.goForward())}
-            >
-              <ChevronRightIcon size={13} />
-            </AccessibleIconButton>
-          </div>
-
-          {editingPage ? (
-            <form
-              className="studio-page-form"
-              onSubmit={(event) => {
-                event.preventDefault()
-                commitPageEdit()
-              }}
-            >
-              <TextField.Root
-                ref={pageInputRef}
-                size="1"
-                type="text"
-                inputMode="numeric"
-                className="studio-page-input"
-                value={pageDraft}
-                aria-label={t("goToPageLabel")}
-                title={t("pageInputHint")}
-                onInput={(e) => setPageDraft((e.currentTarget as HTMLInputElement).value)}
-                onBlur={commitPageEdit}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault()
-                    setEditingPage(false)
-                  }
-                }}
-              />
-              <span className="studio-page-total">/ {pdfState.pageCount}</span>
-            </form>
-          ) : (
-            <Button
-              type="button"
-              size="1"
-              variant="ghost"
-              color="gray"
-              className="studio-page-btn"
-              disabled={!pdfReady || pdfState.pageCount === 0}
-              title={t("pageInputHint")}
-              onClick={beginPageEdit}
-            >
-              {pdfReady && pdfState.pageCount > 0 ? `${pdfState.currentPage} / ${pdfState.pageCount}` : "—"}
-            </Button>
-          )}
-
-          <MenuTriggerButton
-            size="1"
-            variant="soft"
-            color="gray"
-            disabled={!pdfReady}
-            title={t("viewAndPaperMenu")}
-            label={t("viewAndPaperMenu")}
-            visibleLabel={zoomPercentLabel}
-            expanded={viewAndPaperMenu.expanded}
-            controls={viewAndPaperMenu.controls}
-            onClick={openViewAndPaperMenu}
-          >
-            <span>{zoomPercentLabel}</span>
-            <ChevronIcon open={false} size={10} />
-          </MenuTriggerButton>
-        </div>
+        <ReaderCenterPdfControls
+          hasActivePdf={Boolean(activePdf)}
+          viewAndPaperExpanded={viewAndPaperMenu.expanded}
+          viewAndPaperControls={viewAndPaperMenu.controls}
+        />
 
         <div className="studio-top-right">
-          <AccessibleIconButton
-            size="1"
-            variant={outlineOpen ? "soft" : "ghost"}
-            color={outlineOpen ? "indigo" : "gray"}
-            aria-pressed={outlineOpen}
-            title={outlineOpen ? t("hideOutline") : t("showOutline")}
-            label={t("outline")}
-            disabled={!pdfReady}
-            onClick={() => setOutlineSidebarOpen(!outlineOpen)}
-          >
-            <OutlineIcon size={14} />
-          </AccessibleIconButton>
-          <AccessibleIconButton
-            size="1"
-            variant={findOpen ? "soft" : "ghost"}
-            color={findOpen ? "indigo" : "gray"}
-            aria-pressed={findOpen}
-            label={t("findInPdf")}
-            disabled={!pdfReady}
-            onClick={() => {
-              if (findOpen) {
-                studioFindOpen.value = false
-              } else {
-                window.dispatchEvent(new CustomEvent("quillore:pdf-find"))
-              }
-            }}
-          >
-            <SearchIcon size={14} />
-          </AccessibleIconButton>
-          {pdfCapabilities.areaSelect ? (
-            <AccessibleIconButton
-              size="1"
-              variant={pdfState.areaSelectMode ? "soft" : "ghost"}
-              color={pdfState.areaSelectMode ? "indigo" : "gray"}
-              aria-pressed={pdfState.areaSelectMode === true}
-              label={t("areaSelectTool")}
-              disabled={!pdfReady}
-              onClick={() =>
-                void invokePdfController("setViewOptions", (ctrl) =>
-                  ctrl.setViewOptions({ areaSelectMode: !pdfState.areaSelectMode }),
-                )
-              }
-            >
-              <CropIcon size={14} />
-            </AccessibleIconButton>
-          ) : null}
+          <ReaderRightPdfActions hasActivePdf={Boolean(activePdf)} />
 
           {item ? (
             <>
@@ -659,14 +698,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             title={t("resizeTitle")}
             value={effectiveCompanionWidth}
             min={COMPANION_WIDTH_MIN}
-            max={
-              studioBodyRef.current
-                ? Math.max(
-                    COMPANION_WIDTH_MIN,
-                    Math.min(COMPANION_WIDTH_MAX, Math.round(studioBodyRef.current.getBoundingClientRect().width * 0.68)),
-                  )
-                : COMPANION_WIDTH_MAX
-            }
+            max={maxCompanionWidth}
             getMax={() => {
               const body = studioBodyRef.current
               if (!body) return COMPANION_WIDTH_MAX
@@ -688,7 +720,7 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             open={companion}
             asDrawer={isCompanionDrawer}
             keepMounted
-            onClose={() => setCompanionOpen(false)}
+            onClose={handleCloseCompanion}
             backdropClassName="companion-drawer-backdrop"
             panelClassName="companion-pane is-drawer"
             inlinePanelClassName="companion-pane"
@@ -702,17 +734,16 @@ export function Reader({ standalone = true }: { standalone?: boolean } = {}) {
             <PaneErrorBoundary
               key={item.key}
               paneName="CompanionPane"
-              onDismiss={isCompanionDrawer ? () => setCompanionOpen(false) : undefined}
+              onDismiss={isCompanionDrawer ? handleCloseCompanion : undefined}
             >
               <CompanionPane
                 item={item}
                 attachmentKey={activePdf?.key ?? null}
-                currentPage={pdfReady ? pdfState.currentPage : null}
                 width={isNarrowViewport ? null : effectiveCompanionWidth}
                 open={companion}
                 isDrawer={isCompanionDrawer}
                 keepMounted
-                onClose={() => setCompanionOpen(false)}
+                onClose={handleCloseCompanion}
                 onJumpPage={jumpPage}
                 onFocusAnnotation={focusAnnotation}
               />

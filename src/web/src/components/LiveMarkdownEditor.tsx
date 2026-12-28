@@ -3,6 +3,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
 import { Compartment, type Extension } from "@codemirror/state"
 import { EditorView, ViewPlugin, keymap, placeholder as cmPlaceholder, type ViewUpdate } from "@codemirror/view"
 import type { Ref } from "preact"
+import { memo } from "preact/compat"
 import { useEffect, useImperativeHandle, useRef } from "preact/hooks"
 import "./live-markdown.css"
 import {
@@ -55,7 +56,7 @@ export function buildEditorContentExtensions(
   return extensions
 }
 
-export function LiveMarkdownEditor({
+export const LiveMarkdownEditor = memo(function LiveMarkdownEditor({
   value,
   ariaLabel,
   comboboxProps,
@@ -217,4 +218,4 @@ export function LiveMarkdownEditor({
   }, [value])
 
   return <div ref={hostRef} className="lm-editor-host" />
-}
+})

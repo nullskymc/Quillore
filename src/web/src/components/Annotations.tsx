@@ -1,7 +1,6 @@
 import { useId } from "preact/hooks"
 import { t } from "../i18n"
 import { SyncIcon } from "./Icons"
-import "./annotations.css"
 
 export async function copyToClipboard(text: string): Promise<void> {
   try {

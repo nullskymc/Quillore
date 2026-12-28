@@ -1,6 +1,6 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
-import { createPortal } from "preact/compat"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { createPortal, memo } from "preact/compat"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
@@ -110,7 +110,7 @@ export function WikiHoverCard({
   return card
 }
 
-export function CompanionPane({
+export const CompanionPane = memo(function CompanionPane({
   item,
   attachmentKey,
   currentPage = null,
@@ -202,6 +202,17 @@ export function CompanionPane({
       dismissWikiTooltip()
     }
   }, [isOpen, activeTab, dismissWikiTooltip])
+
+  const handleWikiTooltip = useCallback(
+    (next: WikiTooltipData | null, anchorEl: HTMLElement | null) => {
+      if (next) {
+        openWikiTooltip(next, anchorEl)
+      } else {
+        scheduleWikiTooltipClose(anchorEl)
+      }
+    },
+    [openWikiTooltip, scheduleWikiTooltipClose],
+  )
 
   if (!isOpen && (!keepMounted || !hasOpenedRef.current)) return null
 
@@ -320,13 +331,7 @@ export function CompanionPane({
               focusedNoteKey={focusedNoteKey}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
-              onWikiTooltip={(next, anchorEl) => {
-                if (next) {
-                  openWikiTooltip(next, anchorEl)
-                } else {
-                  scheduleWikiTooltipClose(anchorEl)
-                }
-              }}
+              onWikiTooltip={handleWikiTooltip}
             />
           ) : (
             <div className="reader-loading">
@@ -453,4 +458,4 @@ export function CompanionPane({
   )
 
   return content
-}
+})

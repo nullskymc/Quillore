@@ -1,3 +1,4 @@
+import { getScrollBehavior } from "./motion"
 import { viewportPxToPdfPointRect, type ViewportBox } from "./pdfMode"
 
 export const MIN_PDF_SCALE = 0.5
@@ -5,6 +6,8 @@ export const MAX_PDF_SCALE = 3.0
 export const PDF_ZOOM_STEP = 0.15
 export const FIT_RESIZE_DEBOUNCE_MS = 150
 export const FIT_SCALE_EPSILON = 0.005
+export const WHEEL_ZOOM_SENSITIVITY = 0.0025
+export const WHEEL_ZOOM_MAX_DELTA = 240
 
 export type PdfPageTextEntry = {
   page: number
@@ -33,6 +36,61 @@ export function clampScale(scale: number): number {
 export function stepScale(scale: number, direction: "in" | "out"): number {
   const delta = direction === "in" ? PDF_ZOOM_STEP : -PDF_ZOOM_STEP
   return clampScale(scale + delta)
+}
+
+export function isZoomWheelEvent(event: { ctrlKey?: boolean; metaKey?: boolean }): boolean {
+  return Boolean(event.ctrlKey || event.metaKey)
+}
+
+export function normalizeWheelDeltaY(deltaY: number, deltaMode = 0): number {
+  if (!Number.isFinite(deltaY)) return 0
+  if (deltaMode === 1) return deltaY * 16
+  if (deltaMode === 2) return deltaY * 240
+  return deltaY
+}
+
+export function computeWheelZoomScale(
+  currentScale: number,
+  deltaY: number,
+  deltaMode = 0,
+): number {
+  const baseScale = clampScale(currentScale)
+  const normalized = normalizeWheelDeltaY(deltaY, deltaMode)
+  if (normalized === 0) return baseScale
+  const clampedDelta = Math.max(-WHEEL_ZOOM_MAX_DELTA, Math.min(WHEEL_ZOOM_MAX_DELTA, normalized))
+  const factor = Math.exp(-clampedDelta * WHEEL_ZOOM_SENSITIVITY)
+  return clampScale(baseScale * factor)
+}
+
+export function computeAnchoredScrollOffset(params: {
+  scrollLeft: number
+  scrollTop: number
+  pointerX: number
+  pointerY: number
+  prevScale: number
+  nextScale: number
+}): { scrollLeft: number; scrollTop: number } {
+  const { scrollLeft, scrollTop, pointerX, pointerY, prevScale, nextScale } = params
+  if (
+    !Number.isFinite(prevScale) ||
+    !Number.isFinite(nextScale) ||
+    prevScale <= 0 ||
+    nextScale <= 0
+  ) {
+    return {
+      scrollLeft: Math.max(0, Number.isFinite(scrollLeft) ? scrollLeft : 0),
+      scrollTop: Math.max(0, Number.isFinite(scrollTop) ? scrollTop : 0),
+    }
+  }
+  const ratio = nextScale / prevScale
+  const safeLeft = Number.isFinite(scrollLeft) ? scrollLeft : 0
+  const safeTop = Number.isFinite(scrollTop) ? scrollTop : 0
+  const safeX = Number.isFinite(pointerX) ? pointerX : 0
+  const safeY = Number.isFinite(pointerY) ? pointerY : 0
+  return {
+    scrollLeft: Math.max(0, (safeLeft + safeX) * ratio - safeX),
+    scrollTop: Math.max(0, (safeTop + safeY) * ratio - safeY),
+  }
 }
 
 export function computeFitWidthScale(
@@ -363,7 +421,11 @@ export function applyTextLayerFindHighlights(
 
   if (result.activeSpanIndices.length > 0) {
     const firstActive = leafSpans[result.activeSpanIndices[0]!]
-    firstActive?.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+    firstActive?.scrollIntoView?.({
+      block: "center",
+      inline: "nearest",
+      behavior: getScrollBehavior("smooth"),
+    })
   }
 
   return result
