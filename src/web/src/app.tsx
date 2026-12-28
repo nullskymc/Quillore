@@ -29,7 +29,6 @@ import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoun
 import type { Reader as ReaderComponent } from "./components/Reader"
 import { SlideOverDrawer } from "./components/SlideOverDrawer"
 import { TopicDesk } from "./components/TopicDesk"
-import { useAnimatedPresence } from "./components/useAnimatedPresence"
 import {
   activeUndoToast,
   addItemModalOpen,
@@ -605,19 +604,7 @@ export function App() {
     }
   }, [ReaderMod, readerLoadError, readerImportAttempt])
 
-  const desktopSidebarOpen = !isNarrowViewport && !focusMode.value
-  const sidebarPresence = useAnimatedPresence(desktopSidebarOpen)
-  const sidebarCollapsed = !isNarrowViewport && focusMode.value && !sidebarPresence.mounted
-  const sidebarClosing = !isNarrowViewport && focusMode.value && sidebarPresence.mounted
-  const sidebarWasCollapsedRef = useRef(sidebarCollapsed)
-  if (sidebarCollapsed) {
-    sidebarWasCollapsedRef.current = true
-  }
-  const sidebarPresenceState = sidebarClosing
-    ? "closing"
-    : !isNarrowViewport && !focusMode.value && sidebarWasCollapsedRef.current
-      ? "open"
-      : undefined
+  const sidebarCollapsed = !isNarrowViewport && focusMode.value
 
   const { onPointerDown: beginResize } = usePaneResizeDrag({
     containerRef: appRef,
@@ -700,7 +687,6 @@ export function App() {
       "app",
       "browse",
       sidebarCollapsed ? "focus" : "",
-      sidebarClosing ? "sidebar-closing" : "",
     ]
       .filter(Boolean)
       .join(" ")
@@ -726,10 +712,7 @@ export function App() {
               <Collections inDrawer onCloseDrawer={() => setSidebarDrawerOpen(false)} />
             </SlideOverDrawer>
           ) : (
-            <Collections
-              presenceState={sidebarPresenceState}
-              onTransitionEnd={sidebarPresence.onTransitionEnd}
-            />
+            <Collections collapsed={sidebarCollapsed} />
           )}
           <PaneErrorBoundary paneName="TopicDesk">
             <TopicDesk />

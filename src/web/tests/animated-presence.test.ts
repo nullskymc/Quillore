@@ -829,14 +829,12 @@ test("workspace pane choreography rules cover sidebar, inline outline/companion 
   const appTsx = fs.readFileSync(path.join(WEB_SRC_DIR, "app.tsx"), "utf8")
   const pdfViewTsx = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfView.tsx"), "utf8")
 
-  // Sidebar presence choreography in app.tsx and styles.css
-  assert.match(appTsx, /useAnimatedPresence\(desktopSidebarOpen\)/)
-  assert.match(stylesCss, /\.app\.sidebar-closing\s+\.sidebar\s*\{[^}]*transform:\s*translateX\(-100%\);[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/s)
-  assert.doesNotMatch(
-    stylesCss.match(/\.app\.sidebar-closing\s+\.sidebar\s*\{[^}]*\}/)?.[0] ?? "",
-    /visibility\s*:\s*hidden/,
-    ".app.sidebar-closing .sidebar must keep visibility visible while animating out",
-  )
+  // Synchronized desktop sidebar push-pull choreography in app.tsx and styles.css
+  assert.match(appTsx, /const sidebarCollapsed = !isNarrowViewport && focusMode\.value/)
+  assert.match(appTsx, /<Collections collapsed=\{sidebarCollapsed\} \/>/)
+  assert.match(stylesCss, /\.app\.browse\s*\{[^}]*transition:\s*grid-template-columns\b/s)
+  assert.match(stylesCss, /\.app\.browse\.focus\s*\{[^}]*grid-template-columns:\s*0px minmax\(0, 1fr\);[^}]*transition:\s*grid-template-columns\b/s)
+  assert.match(stylesCss, /\.app\.browse\s*>\s*\.sidebar\s*>\s*\.sidebar-inner\s*\{[^}]*width:\s*var\(--sidebar-w\);/s)
 
   // Inline outline panel keyframes and reduced-motion block in reader-inspector.css
   assert.match(inspectorCss, /@keyframes\s+outlineInlineEnter\s*\{/)

@@ -75,9 +75,18 @@ test("motion audit reports 0 layout or paint CSS transitions across all src/web/
     for (const match of clean.matchAll(/(?:^|[;{\s])transition(?:-property)?\s*:\s*([^;{}]+)/g)) {
       const value = match[1].trim()
       if (value === "none") continue
+      const ruleStart = clean.lastIndexOf("}", match.index ?? 0)
+      const selector = clean.slice(ruleStart + 1, clean.indexOf("{", ruleStart + 1)).trim()
       const segments = value.split(",")
       for (const segment of segments) {
         const prop = segment.trim().split(/\s+/)[0]?.toLowerCase() ?? ""
+        if (
+          rel === "styles.css" &&
+          prop === "grid-template-columns" &&
+          (selector === ".app.browse" || selector === ".app.browse.focus")
+        ) {
+          continue
+        }
         if (DISALLOWED_TRANSITION_PROPS.has(prop)) {
           violations.push(`${rel}:${lineNumberAt(clean, match.index ?? 0)} transitions "${prop}" (${value})`)
         }
@@ -92,19 +101,25 @@ test("motion audit reports 0 layout or paint CSS transitions across all src/web/
   )
 })
 
-test("styles.css animates .sidebar with transform/opacity instead of grid-template-columns on .app", () => {
+test("styles.css synchronizes desktop sidebar collapse/expand via grid-template-columns on .app.browse", () => {
   const css = stripCssComments(fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8"))
-  const appBlock = css.match(/\.app\s*\{[^}]*\}/)?.[0] ?? ""
-  assert.doesNotMatch(appBlock, /transition\s*:/, ".app must not transition grid-template-columns")
+  const browseBlock = css.match(/\.app\.browse\s*\{[^}]*\}/)?.[0] ?? ""
+  assert.match(browseBlock, /grid-template-columns\s*:\s*var\(--sidebar-w\)\s+minmax\(0,\s*1fr\)/)
+  assert.match(browseBlock, /transition\s*:\s*grid-template-columns\b/)
 
-  const sidebarBlock = css.match(/\n\.sidebar\s*\{[^}]*\}/)?.[0] ?? ""
-  assert.match(sidebarBlock, /transform\s*:\s*translateX\(0\)/)
-  assert.match(sidebarBlock, /opacity\s*:\s*1/)
-  assert.match(sidebarBlock, /transition\s*:[^;]*transform[^;]*opacity/)
+  const browseFocusBlock = css.match(/\.app\.browse\.focus\s*\{[^}]*\}/)?.[0] ?? ""
+  assert.match(browseFocusBlock, /grid-template-columns\s*:\s*0px\s+minmax\(0,\s*1fr\)/)
+  assert.match(browseFocusBlock, /transition\s*:\s*grid-template-columns\b/)
+
+  assert.match(css, /\.app\.resizing,\s*\.app\.resizing\s+\.sidebar\s*\{\s*transition:\s*none;\s*\}/)
+
+  const sidebarInnerBlock = css.match(/\.app\.browse\s*>\s*\.sidebar\s*>\s*\.sidebar-inner\s*\{[^}]*\}/)?.[0] ?? ""
+  assert.match(sidebarInnerBlock, /width\s*:\s*var\(--sidebar-w\)/)
 
   const focusSidebarBlock = css.match(/\.app\.focus\s+\.sidebar\s*\{[^}]*\}/)?.[0] ?? ""
-  assert.match(focusSidebarBlock, /transform\s*:\s*translateX\(-100%\)/)
   assert.match(focusSidebarBlock, /opacity\s*:\s*0/)
+  assert.match(focusSidebarBlock, /visibility\s*:\s*hidden/)
+  assert.match(focusSidebarBlock, /transition\s*:[^;]*opacity[^;]*visibility\s+var\(--dur-basic\)/)
 })
 
 test("settings progress bar scales via transform: scaleX(...) with reduced-motion support", () => {

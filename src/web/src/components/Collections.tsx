@@ -36,7 +36,6 @@ import {
 import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
 import { refreshLibrary } from "../load-library"
 import { AnchoredPopover } from "./AnchoredPopover"
-import type { PresenceState } from "./useAnimatedPresence"
 import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { DisclosureButton, FilterChip } from "./AriaPrimitives"
 import {
@@ -750,13 +749,11 @@ function SidebarTagPanel() {
 export function Collections({
   inDrawer = false,
   onCloseDrawer,
-  presenceState,
-  onTransitionEnd,
+  collapsed = false,
 }: {
   inDrawer?: boolean
   onCloseDrawer?: () => void
-  presenceState?: PresenceState
-  onTransitionEnd?: (event: TransitionEvent) => void
+  collapsed?: boolean
 } = {}) {
   const revision = vaultRevision.value
   void openCollections.value
@@ -816,17 +813,14 @@ export function Collections({
     : t("sidebarSignInBtn")
   const accountInitial = (accountLabel[0] || "G").toUpperCase()
 
-  const isClosing = !inDrawer && presenceState === "closing"
-
   return (
     <nav
       className="pane sidebar"
       aria-label={t("collections")}
-      data-state={!inDrawer ? presenceState : undefined}
-      aria-hidden={isClosing ? "true" : undefined}
-      onTransitionEnd={isClosing ? onTransitionEnd : undefined}
+      aria-hidden={!inDrawer && collapsed ? "true" : undefined}
     >
-      <header className="pane-bar sidebar-bar">
+      <div className="sidebar-inner">
+        <header className="pane-bar sidebar-bar">
         <AccessibleIconButton
           size="1"
           variant="ghost"
@@ -917,6 +911,7 @@ export function Collections({
           <GearIcon size={15} />
         </button>
       </footer>
+      </div>
     </nav>
   )
 }

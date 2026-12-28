@@ -138,8 +138,8 @@ test("styles.css places consolidated reduced-motion overrides after all drawer a
 
   const reducedBlock = stylesCss.slice(reducedIdx)
   for (const selector of [
-    ".sidebar[data-state]",
-    ".app.sidebar-closing .sidebar",
+    ".app.browse",
+    ".app.browse.focus",
     ".drawer-backdrop",
     ".sidebar-drawer-panel",
     ".sidebar-drawer-panel[data-state]",
