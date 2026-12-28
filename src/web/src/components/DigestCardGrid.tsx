@@ -83,8 +83,8 @@ export type DeskGroup = {
 
 const LIST_OVERSCAN = 6
 const GRID_OVERSCAN = 2
-const LIST_ROW_ESTIMATE = 60
-const LIST_ROW_HIT_ESTIMATE = 94
+const LIST_ROW_ESTIMATE = 36
+const LIST_ROW_HIT_ESTIMATE = 70
 const GROUP_HEADER_FIRST_ESTIMATE = 38
 const GROUP_HEADER_SPACED_ESTIMATE = 58
 const GRID_ROW_ESTIMATE = 168
@@ -446,7 +446,7 @@ const PaperRow = memo(function PaperRow({
   const actionCol = 2 + pages.length
   const starCol = actionCol + 1
   const moreCol = isTrashed ? actionCol + 1 : starCol + 1
-  const hasByline = Boolean(firstAuthor || badge || showReadingProgress)
+  const hasMetadata = showReadingProgress || Boolean(badge)
   const menuId = toContextMenuId("paper-menu", item.key)
   const menuTrigger = useContextMenuTriggerState(menuId)
 
@@ -490,6 +490,9 @@ const PaperRow = memo(function PaperRow({
       }}
     >
       <div className="paper-row-slot" role="gridcell" aria-colindex={1}>
+        <span className="paper-row-indicator" aria-hidden="true">
+          {showReadingProgress ? <span className="paper-row-dot" /> : null}
+        </span>
         <button
           type="button"
           className={["digest-select-box", selected ? "checked" : "", anySelected ? "visible" : ""].filter(Boolean).join(" ")}
@@ -533,28 +536,9 @@ const PaperRow = memo(function PaperRow({
             ) : (
               <span className="paper-row-title">{item.title}</span>
             )}
+            <span className="paper-row-author">{firstAuthor}</span>
           </button>
         </div>
-
-        {hasByline ? (
-          <div className="paper-row-byline" role="gridcell" aria-colindex={5}>
-            {firstAuthor ? <span className="paper-row-author">{firstAuthor}</span> : null}
-            {badge ? (
-              <span className="paper-row-venue" title={item.venue || badge}>
-                {badge}
-              </span>
-            ) : null}
-            {showReadingProgress ? (
-              <span className="digest-progress-label">
-                <span className="paper-row-dot" aria-hidden="true" />
-                <span className="digest-progress-bar" aria-hidden="true">
-                  <span style={{ width: `${Math.round(progressRatio * 100)}%` }} />
-                </span>
-                <span>{total > 0 ? `p.${page}/${total}` : `p.${page}`}</span>
-              </span>
-            ) : null}
-          </div>
-        ) : null}
 
         {hasSnippet || pages.length > 0 ? (
           <div className="paper-row-snippet-line" role="gridcell" aria-colindex={3}>
@@ -620,6 +604,25 @@ const PaperRow = memo(function PaperRow({
             </button>
           )}
         </div>
+
+        {hasMetadata ? (
+          <div className="paper-row-cell" role="gridcell" aria-colindex={5}>
+            {showReadingProgress ? (
+              <span className="digest-progress-label">
+                <span className="digest-progress-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.round(progressRatio * 100)}%` }} />
+                </span>
+                <span>{total > 0 ? `p.${page}/${total}` : `p.${page}`}</span>
+              </span>
+            ) : null}
+
+            {badge ? (
+              <span className="digest-venue-pill" title={item.venue || badge}>
+                {badge}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="paper-row-cell paper-row-actions-cell" role="gridcell" aria-colindex={6}>
           {!isTrashed ? (

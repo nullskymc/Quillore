@@ -1,4 +1,4 @@
-import { Button, SegmentedControl } from "@radix-ui/themes"
+import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
 import type { JSX } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { bridgeAvailable, callBridge } from "../bridge"
@@ -223,7 +223,6 @@ export function DeskInspector({
             type="button"
             size="1"
             variant="solid"
-            className="desk-primary-cta"
             onClick={() => void restoreItems([item.key])}
           >
             <RestoreIcon size={13} />
@@ -234,7 +233,6 @@ export function DeskInspector({
             type="button"
             size="1"
             variant="solid"
-            className="desk-primary-cta"
             onClick={() => enterStudio(item.key)}
           >
             <span>{t("openInStudioEnter")}</span>
@@ -337,6 +335,8 @@ export function DeskInspector({
           ) : null}
         </section>
 
+        <Separator size="4" className="desk-insp-sep" />
+
         <section className="desk-insp-org">
           <dl className="facts facts-compact overview-facts">
             <CollectionEditor item={item} />
@@ -344,24 +344,24 @@ export function DeskInspector({
           </dl>
         </section>
 
+        <Separator size="4" className="desk-insp-sep" />
+
         <section className="desk-insp-preview">
-          <div className="desk-insp-tabbar">
-            <SegmentedControl.Root
-              size="1"
-              className="desk-insp-seg"
-              value={activeTab}
-              onValueChange={(value) => setDeskInspectorTab(value as "abstract" | "notes")}
-            >
-              <SegmentedControl.Item value="abstract">
-                {t("companionTabOverview")}
-              </SegmentedControl.Item>
-              <SegmentedControl.Item value="notes">
-                {item.notes.length > 0
-                  ? `${t("inspectorTabNotes")} · ${item.notes.length}`
-                  : t("inspectorTabNotes")}
-              </SegmentedControl.Item>
-            </SegmentedControl.Root>
-          </div>
+          <SegmentedControl.Root
+            size="1"
+            className="desk-insp-seg"
+            value={activeTab}
+            onValueChange={(value) => setDeskInspectorTab(value as "abstract" | "notes")}
+          >
+            <SegmentedControl.Item value="abstract">
+              {t("companionTabOverview")}
+            </SegmentedControl.Item>
+            <SegmentedControl.Item value="notes">
+              {item.notes.length > 0
+                ? `${t("inspectorTabNotes")} · ${item.notes.length}`
+                : t("inspectorTabNotes")}
+            </SegmentedControl.Item>
+          </SegmentedControl.Root>
 
           {activeTab === "abstract" ? (
             <div className="desk-insp-abstract-wrap">

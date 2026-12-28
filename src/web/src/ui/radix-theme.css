@@ -16,16 +16,12 @@
 }
 
 /* Keep SegmentedControl crisp and full-width where used as panel tabs */
+.desk-insp-seg,
 .companion-seg {
   width: 100%;
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-}
-
-.desk-insp-seg {
-  width: fit-content;
-  max-width: 100%;
 }
 
 .desk-insp-seg .rt-SegmentedControlItem,
