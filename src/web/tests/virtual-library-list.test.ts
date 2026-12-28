@@ -160,6 +160,30 @@ test("dynamic height measurement updates prefix offsets and nearest-alignment sc
   assert.equal(aboveTarget, offsets[2])
 })
 
+test("computeScrollTargetForIndex accounts for bottomInset without negative usable height", () => {
+  const sizes = new Float64Array(20).fill(40)
+  const offsets = buildOffsets(sizes)
+
+  // Viewport 400px, paddingTop 14px, bottomInset 0: row 9 (top 374, bottom 414) needs scrollTop 14
+  assert.equal(computeScrollTargetForIndex(offsets, 9, 0, 400, 14, 0), 14)
+  // Row 8 (top 334, bottom 374) is visible with bottomInset 0 -> null
+  assert.equal(computeScrollTargetForIndex(offsets, 8, 0, 400, 14, 0), null)
+
+  // With bottomInset 92px (usableHeight = 308): row 8 (bottom 374) is obscured and scrolls to 374 - 308 = 66
+  assert.equal(computeScrollTargetForIndex(offsets, 8, 0, 400, 14, 92), 66)
+  // Row 7 (top 294, bottom 334) is also obscured by bottomInset 92 -> scrolls to 334 - 308 = 26
+  assert.equal(computeScrollTargetForIndex(offsets, 7, 0, 400, 14, 92), 26)
+  // Row 6 (top 254, bottom 294) is fully above viewBottom (308) -> null
+  assert.equal(computeScrollTargetForIndex(offsets, 6, 0, 400, 14, 92), null)
+
+  // Inset equal to or larger than viewportHeight clamps usableHeight to 1 without NaN or negative results
+  const nearViewportTarget = computeScrollTargetForIndex(offsets, 5, 0, 400, 14, 400)
+  assert.equal(nearViewportTarget, 253)
+  const largerThanViewportTarget = computeScrollTargetForIndex(offsets, 5, 0, 400, 14, 650)
+  assert.equal(largerThanViewportTarget, 253)
+  assert.ok(Number.isFinite(largerThanViewportTarget))
+})
+
 test("resolveNextKeyboardKey uses O(1) index map for ArrowDown/ArrowUp across 5,000 keys", () => {
   const keys = Array.from({ length: 5000 }, (_, i) => `K${i}`)
   const keyIndex = new Map<string, number>(keys.map((k, i) => [k, i]))

@@ -8,6 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { bridgeAvailable } from "../bridge"
 import { openAddItemModal, purgeItems, requestConfirm, restoreItems } from "../edit-state"
 import { formatItemCount, intlLocale, t, type MessageKey } from "../i18n"
+import { scrollDeskToKey } from "../lib/desk-navigation"
 import { formatShortcut } from "../lib/platform"
 import { collectionName, getCollator, includeSubcollections, isVirtualCollection, itemsFor, matchesDeskFilter, sortLibraryItems } from "../library"
 import { useNarrowViewport } from "../lib/viewport"
@@ -414,9 +415,50 @@ export const TopicDesk = memo(function TopicDesk(): JSX.Element {
   }, [orderedKeys, phase])
 
   useEffect(() => {
-    return effect(() => {
-      scrollRef.current?.classList.toggle("has-batch-bar", hasDeskSelection.value)
+    let wasActive = hasDeskSelection.peek()
+    let rafId: number | null = null
+    const cancelPendingRaf = () => {
+      if (rafId === null) return
+      if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId)
+      } else if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
+      }
+      rafId = null
+    }
+    const dispose = effect(() => {
+      const active = hasDeskSelection.value
+      const scrollEl = scrollRef.current
+      scrollEl?.classList.toggle("has-batch-bar", active)
+      if (active && !wasActive && scrollEl) {
+        const activeEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null
+        const focusedKey = activeEl?.closest?.<HTMLElement>("[data-paper-key]")?.dataset.paperKey ?? null
+        const targetKey = focusedKey ?? (activeEl && scrollEl.contains(activeEl) ? deskActiveKey.peek() : null)
+        if (targetKey) {
+          scrollDeskToKey(targetKey, { focus: false })
+          cancelPendingRaf()
+          const scheduleRaf =
+            typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+              ? window.requestAnimationFrame
+              : typeof requestAnimationFrame === "function"
+                ? requestAnimationFrame
+                : null
+          if (scheduleRaf) {
+            rafId = scheduleRaf(() => {
+              rafId = null
+              if (hasDeskSelection.peek()) {
+                scrollDeskToKey(targetKey, { focus: false })
+              }
+            })
+          }
+        }
+      }
+      wasActive = active
     })
+    return () => {
+      cancelPendingRaf()
+      dispose()
+    }
   }, [])
 
   useEffect(

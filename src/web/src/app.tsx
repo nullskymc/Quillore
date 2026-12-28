@@ -27,6 +27,7 @@ import type { Reader as ReaderComponent } from "./components/Reader"
 import { SlideOverDrawer } from "./components/SlideOverDrawer"
 import { TopicDesk } from "./components/TopicDesk"
 import {
+  activeUndoToast,
   addItemModalOpen,
   batchTagModalKeys,
   closeAddItemModal,
@@ -257,7 +258,7 @@ export function onKeyDown(event: KeyboardEvent): void {
     !typingIn(event.target) &&
     !commandPaletteOpen.value &&
     !conflictsModalOpen.value &&
-    editToast.value?.undo
+    activeUndoToast.value?.undo
   ) {
     event.preventDefault()
     triggerEditToastUndo()
@@ -368,16 +369,17 @@ export function onKeyDown(event: KeyboardEvent): void {
       return
     }
   }
+  const topToast = editToast.value
   if (
     event.key === "Escape" &&
     !event.isComposing &&
     !typingIn(event.target) &&
     !commandPaletteOpen.value &&
     !conflictsModalOpen.value &&
-    editToast.value
+    topToast
   ) {
     event.preventDefault()
-    dismissEditToast()
+    dismissEditToast(topToast.id)
     return
   }
   if (mod && !event.altKey && !event.shiftKey && triggerShortcutKey(event.key.toLowerCase())) {

@@ -91,6 +91,38 @@ const GRID_ROW_COVER_ESTIMATE = 278
 const GRID_ROW_HIT_EXTRA = 38
 const DEFAULT_VIEWPORT_HEIGHT = 800
 const PAPER_ROW_COL_COUNT = 6
+const FLOATING_BATCH_BAR_CLEARANCE_GAP_PX = 12
+
+function resolveScrollBottomInset(el: HTMLElement): number {
+  let bottomInset = 0
+  if (typeof getComputedStyle === "function") {
+    const parsed = Number.parseFloat(getComputedStyle(el).scrollPaddingBottom)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      bottomInset = parsed
+    }
+  }
+  const host = el.parentElement
+  const batchBar = host?.querySelector<HTMLElement>(".batch-bar") ?? null
+  if (batchBar && batchBar.dataset.state !== "closing") {
+    const barStyle = typeof getComputedStyle === "function" ? getComputedStyle(batchBar) : null
+    const isFloating = barStyle ? barStyle.position !== "static" : true
+    if (
+      isFloating &&
+      typeof el.getBoundingClientRect === "function" &&
+      typeof batchBar.getBoundingClientRect === "function"
+    ) {
+      const elRect = el.getBoundingClientRect()
+      const barRect = batchBar.getBoundingClientRect()
+      if (barRect.height > 0 && elRect.height > 0) {
+        const overlap = elRect.bottom - barRect.top
+        if (overlap > 0) {
+          bottomInset = Math.max(bottomInset, Math.ceil(overlap) + FLOATING_BATCH_BAR_CLEARANCE_GAP_PX)
+        }
+      }
+    }
+  }
+  return bottomInset
+}
 
 let nextGridInstanceId = 1
 
@@ -861,12 +893,14 @@ export function PaperRowList({
       if (!el) return
       const paddingTop =
         typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+      const bottomInset = resolveScrollBottomInset(el)
       const targetTop = computeScrollTargetForIndex(
         layoutRef.current.offsets,
         entryIndex,
         el.scrollTop,
         el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
         paddingTop,
+        bottomInset,
       )
       if (targetTop !== null) {
         el.scrollTop = targetTop
@@ -1601,12 +1635,14 @@ export function MinimalPaperGrid({
       if (!el) return
       const paddingTop =
         typeof getComputedStyle === "function" ? Number.parseFloat(getComputedStyle(el).paddingTop) || 0 : 0
+      const bottomInset = resolveScrollBottomInset(el)
       const targetTop = computeScrollTargetForIndex(
         layoutRef.current.offsets,
         entryIndex,
         el.scrollTop,
         el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
         paddingTop,
+        bottomInset,
       )
       if (targetTop !== null) {
         el.scrollTop = targetTop

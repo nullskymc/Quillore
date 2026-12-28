@@ -2174,16 +2174,21 @@ button.tag {
   position: relative;
   overflow: hidden;
 }
+:root {
+  --batch-bar-scroll-clearance: 92px;
+}
 .desk-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 14px 12px 48px;
+  scroll-padding-bottom: 56px;
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent 100%);
 }
 .desk-body.has-batch-bar {
-  padding-bottom: 92px;
+  padding-bottom: var(--batch-bar-scroll-clearance);
+  scroll-padding-bottom: var(--batch-bar-scroll-clearance);
 }
 .desk-body-inner {
   width: 100%;
@@ -3109,7 +3114,10 @@ button.tag {
   display: inline-grid;
   opacity: 0.55;
 }
-.paper-row:hover .paper-row-star:hover {
+.paper-row:hover .paper-row-star:hover,
+.paper-row-star:focus-visible,
+.paper-row:is(:hover, :focus-within, .focused, [data-grid-active-row="true"]) .paper-row-star:focus-visible {
+  display: inline-grid;
   opacity: 1;
   background: var(--well);
   color: var(--text);
@@ -3136,9 +3144,8 @@ button.tag {
 .paper-row[data-grid-active-row="true"] .paper-row-more {
   opacity: 0.6;
 }
-.paper-row-more:hover,
-.paper-row-more:focus-visible,
-.paper-row-more[aria-expanded="true"] {
+.paper-row-more:is(:hover, :focus-visible, [aria-expanded="true"]),
+.paper-row:is(:hover, :focus-within, .focused, [data-grid-active-row="true"]) .paper-row-more:is(:hover, :focus-visible, [aria-expanded="true"]) {
   opacity: 1;
   color: var(--text);
 }
@@ -4628,6 +4635,7 @@ html[data-titlebar-overlay="true"] {
   }
   .desk-body.has-batch-bar {
     padding-bottom: 16px;
+    scroll-padding-bottom: 16px;
   }
   .batch-bar {
     position: static;
