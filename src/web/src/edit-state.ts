@@ -1,4 +1,4 @@
-import { batch, computed, signal } from "@preact/signals"
+import { batch, computed, signal, type Signal } from "@preact/signals"
 import { BridgeCallError, bridgeAvailable, callBridge } from "./bridge"
 import { closeContextMenu } from "./components/ContextMenu"
 import { intlLocale, t } from "./i18n"
@@ -8,7 +8,7 @@ import { announcePolite } from "./live-announcer"
 import { applyLibraryDelta, loadNoteBody, notePreviewFromMarkdown } from "./load-library"
 import { createDraftTargetId, noteSaveQueue, type NoteSaveOutcome } from "./lib/noteSaveQueue"
 import { clearDeskSelection, deskActiveKey, focusChild, selectCollection, selectedCollectionKey, selectedTags, studioItemKey } from "./state"
-import type { Collection, LibraryItem, Note, ReadStatus } from "./types"
+import type { Attachment, Collection, LibraryItem, Note, ReadStatus } from "./types"
 
 export const itemDragType = "application/x-quillore-item"
 export const itemsDragType = "application/x-quillore-items"
@@ -54,6 +54,48 @@ export const tagModalState = signal<{ mode: "rename" | "merge"; tag: string } | 
 export const batchTagModalKeys = signal<string[] | null>(null)
 export const confirmDialogState = signal<ConfirmDialogState | null>(null)
 export const lastEditError = signal<string | null>(null)
+
+export const pendingPurgeKeys = signal<ReadonlySet<string>>(new Set())
+export const pendingAttachFileItemKeys = signal<ReadonlySet<string>>(new Set())
+export const pendingAttachPdfItemKeys = signal<ReadonlySet<string>>(new Set())
+
+function addPendingKeys(sig: Signal<ReadonlySet<string>>, keys: Iterable<string>): void {
+  const next = new Set(sig.value)
+  let changed = false
+  for (const key of keys) {
+    if (!next.has(key)) {
+      next.add(key)
+      changed = true
+    }
+  }
+  if (changed) sig.value = next
+}
+
+function removePendingKeys(sig: Signal<ReadonlySet<string>>, keys: Iterable<string>): void {
+  const next = new Set(sig.value)
+  let changed = false
+  for (const key of keys) {
+    if (next.delete(key)) changed = true
+  }
+  if (changed) sig.value = next
+}
+
+export function isPurgePending(itemKeys: Iterable<string>): boolean {
+  const pending = pendingPurgeKeys.value
+  if (pending.size === 0) return false
+  for (const key of itemKeys) {
+    if (pending.has(key)) return true
+  }
+  return false
+}
+
+export function isAttachFilePending(itemKey: string): boolean {
+  return pendingAttachFileItemKeys.value.has(itemKey)
+}
+
+export function isAttachPdfPending(itemKey: string): boolean {
+  return pendingAttachPdfItemKeys.value.has(itemKey)
+}
 
 export const editModalOpen = computed(
   () =>
@@ -218,6 +260,26 @@ function restoreItemsSlice(
     const previous = previousByKey.get(current.key)
     return previous ? merge(current, previous) : current
   })
+}
+
+function restoreDeletedItems(snapshotItems: LibraryItem[], removedKeys: Set<string>): void {
+  const currentByKey = new Map(itemsSignal.value.map((item) => [item.key, item]))
+  const restored: LibraryItem[] = []
+  const seen = new Set<string>()
+  for (const previous of snapshotItems) {
+    const current = currentByKey.get(previous.key)
+    if (current) {
+      restored.push(current)
+      seen.add(previous.key)
+    } else if (removedKeys.has(previous.key)) {
+      restored.push(previous)
+      seen.add(previous.key)
+    }
+  }
+  for (const current of itemsSignal.value) {
+    if (!seen.has(current.key)) restored.push(current)
+  }
+  itemsSignal.value = restored
 }
 
 function restoreDeletedCollections(snapshotCollections: Collection[], removedKeys: Set<string>): void {
@@ -801,54 +863,71 @@ export async function createItem(payload: Record<string, unknown>): Promise<stri
 
 export async function updateItem(itemKey: string, payload: Record<string, unknown>): Promise<boolean> {
   lastEditError.value = null
-  if (!bridgeAvailable()) {
-    const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
-    if (!existing) {
-      const message = t("itemNotFound")
-      lastEditError.value = message
-      showEditToast(message, undefined, 3000)
-      return false
-    }
-    const dateRaw = typeof payload.dateRaw === "string" ? payload.dateRaw.trim() : existing.dateRaw
-    const parsedYear =
-      typeof payload.year === "number" && Number.isFinite(payload.year)
-        ? payload.year
-        : dateRaw
-          ? Number.parseInt(dateRaw, 10)
-          : existing.year
-    replaceItem(itemKey, {
-      ...existing,
-      title: typeof payload.title === "string" ? payload.title.trim() || existing.title : existing.title,
-      kind: typeof payload.itemType === "string" ? payload.itemType.trim() || existing.kind : existing.kind,
-      authors: Array.isArray(payload.authors) ? payload.authors.filter((a): a is string => typeof a === "string") : existing.authors,
-      dateRaw: dateRaw ?? null,
-      year: Number.isFinite(parsedYear) ? parsedYear : existing.year,
-      venue: typeof payload.venue === "string" ? payload.venue.trim() : existing.venue,
-      publisher: typeof payload.publisher === "string" ? payload.publisher.trim() || null : existing.publisher,
-      volume: typeof payload.volume === "string" ? payload.volume.trim() || null : existing.volume,
-      issue: typeof payload.issue === "string" ? payload.issue.trim() || null : existing.issue,
-      pages: typeof payload.pages === "string" ? payload.pages.trim() || null : existing.pages,
-      place: typeof payload.place === "string" ? payload.place.trim() || null : existing.place,
-      doi: typeof payload.doi === "string" ? payload.doi.trim() || null : existing.doi,
-      arxiv: typeof payload.arxiv === "string" ? payload.arxiv.trim() || null : existing.arxiv,
-      url: typeof payload.url === "string" ? payload.url.trim() || null : existing.url,
-      abstract: typeof payload.abstract === "string" ? payload.abstract.trim() : existing.abstract,
-      updatedAt: Date.now(),
-    })
-    showEditToast(t("itemUpdated"))
-    return true
-  }
-  try {
-    const result = (await callBridge("items.update", { itemKey, ...payload }, 20000)) as { delta?: unknown }
-    applyLibraryDelta(result?.delta)
-    showEditToast(t("itemUpdated"))
-    return true
-  } catch (error) {
-    const message = errorText(error)
+  const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!existing) {
+    const message = t("itemNotFound")
     lastEditError.value = message
-    showEditToast(message, undefined, 3600)
+    showEditToast(message, undefined, 3000)
     return false
   }
+  const dateRaw = typeof payload.dateRaw === "string" ? payload.dateRaw.trim() : existing.dateRaw
+  const parsedYear =
+    typeof payload.year === "number" && Number.isFinite(payload.year)
+      ? payload.year
+      : dateRaw
+        ? Number.parseInt(dateRaw, 10)
+        : existing.year
+  const optimisticPatch: Partial<LibraryItem> = {
+    title: typeof payload.title === "string" ? payload.title.trim() || existing.title : existing.title,
+    kind: typeof payload.itemType === "string" ? payload.itemType.trim() || existing.kind : existing.kind,
+    authors: Array.isArray(payload.authors) ? payload.authors.filter((a): a is string => typeof a === "string") : existing.authors,
+    dateRaw: dateRaw ?? null,
+    year: Number.isFinite(parsedYear) ? parsedYear : existing.year,
+    venue: typeof payload.venue === "string" ? payload.venue.trim() : existing.venue,
+    publisher: typeof payload.publisher === "string" ? payload.publisher.trim() || null : existing.publisher,
+    volume: typeof payload.volume === "string" ? payload.volume.trim() || null : existing.volume,
+    issue: typeof payload.issue === "string" ? payload.issue.trim() || null : existing.issue,
+    pages: typeof payload.pages === "string" ? payload.pages.trim() || null : existing.pages,
+    place: typeof payload.place === "string" ? payload.place.trim() || null : existing.place,
+    doi: typeof payload.doi === "string" ? payload.doi.trim() || null : existing.doi,
+    arxiv: typeof payload.arxiv === "string" ? payload.arxiv.trim() || null : existing.arxiv,
+    url: typeof payload.url === "string" ? payload.url.trim() || null : existing.url,
+    abstract: typeof payload.abstract === "string" ? payload.abstract.trim() : existing.abstract,
+    updatedAt: Date.now(),
+  }
+
+  return runOptimisticMutation<{ delta?: unknown }, boolean>({
+    recordLastEditError: true,
+    offlineValue: true,
+    onErrorValue: false,
+    applyOptimistic: () => {
+      const current = itemsSignal.value.find((entry) => entry.key === itemKey) ?? existing
+      replaceItem(itemKey, { ...current, ...optimisticPatch })
+      showEditToast(t("itemUpdated"))
+    },
+    runBridge: async () => (await callBridge("items.update", { itemKey, ...payload }, 20000)) as { delta?: unknown },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current, previous) => ({
+        ...current,
+        title: previous.title,
+        kind: previous.kind,
+        authors: previous.authors,
+        dateRaw: previous.dateRaw,
+        year: previous.year,
+        venue: previous.venue,
+        publisher: previous.publisher,
+        volume: previous.volume,
+        issue: previous.issue,
+        pages: previous.pages,
+        place: previous.place,
+        doi: previous.doi,
+        arxiv: previous.arxiv,
+        url: previous.url,
+        abstract: previous.abstract,
+        updatedAt: previous.updatedAt,
+      }))
+    },
+  })
 }
 
 export async function updateItemState(
@@ -946,35 +1025,37 @@ export async function restoreItems(itemKeys: string[]): Promise<void> {
 }
 
 export async function purgeItems(itemKeys: string[], skipConfirm = false): Promise<void> {
-  const keySet = new Set(itemKeys.filter(Boolean))
-  if (keySet.size === 0) return
-  const keys = [...keySet]
+  const initialKeys = [...new Set(itemKeys.filter(Boolean))].filter((key) => !pendingPurgeKeys.value.has(key))
+  if (initialKeys.length === 0) return
   if (
     !skipConfirm &&
     !(await requestConfirm({
       title: t("purgeForever"),
-      message: t("confirmPurgeItems", keys.length),
+      message: t("confirmPurgeItems", initialKeys.length),
       confirmLabel: t("purgeForever"),
       danger: true,
     }))
   ) {
     return
   }
-  if (!bridgeAvailable()) {
-    itemsSignal.value = itemsSignal.value.filter((entry) => !keySet.has(entry.key))
-    clearDeskSelection()
-    showEditToast(t("purgedCount", keys.length))
-    return
-  }
+  const activeKeys = initialKeys.filter((key) => !pendingPurgeKeys.value.has(key))
+  if (activeKeys.length === 0) return
+  const removedKeySet = new Set(activeKeys)
+  addPendingKeys(pendingPurgeKeys, activeKeys)
   try {
-    const result = (await callBridge("items.purge", { itemKeys: keys }, 30000)) as { delta?: unknown }
-    clearDeskSelection()
-    if (!applyLibraryDelta(result?.delta)) {
-      itemsSignal.value = itemsSignal.value.filter((entry) => !keySet.has(entry.key))
-    }
-    showEditToast(t("purgedCount", keys.length))
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
+    await runOptimisticMutation<{ delta?: unknown }>({
+      applyOptimistic: () => {
+        itemsSignal.value = itemsSignal.value.filter((entry) => !removedKeySet.has(entry.key))
+        clearDeskSelection()
+        showEditToast(t("purgedCount", activeKeys.length))
+      },
+      runBridge: async () => (await callBridge("items.purge", { itemKeys: activeKeys }, 30000)) as { delta?: unknown },
+      rollback: (snapshot) => {
+        restoreDeletedItems(snapshot.items, removedKeySet)
+      },
+    })
+  } finally {
+    removePendingKeys(pendingPurgeKeys, activeKeys)
   }
 }
 
@@ -1157,10 +1238,12 @@ export async function importLocalPdf(collectionKeys: string[] = [], tags: string
 }
 
 export async function attachPdfToItem(itemKey: string): Promise<void> {
+  if (!itemKey || pendingAttachPdfItemKeys.value.has(itemKey)) return
   if (!bridgeAvailable()) {
     showEditToast(t("attachPdfNeedsApp"), undefined, 3200)
     return
   }
+  addPendingKeys(pendingAttachPdfItemKeys, [itemKey])
   try {
     const result = (await callBridge("attachments.attachPDF", { itemKey }, 0)) as {
       cancelled?: unknown
@@ -1175,14 +1258,18 @@ export async function attachPdfToItem(itemKey: string): Promise<void> {
     showEditToast(t("attachedPdf"))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
+  } finally {
+    removePendingKeys(pendingAttachPdfItemKeys, [itemKey])
   }
 }
 
 export async function attachFileToItem(itemKey: string): Promise<void> {
+  if (!itemKey || pendingAttachFileItemKeys.value.has(itemKey)) return
   if (!bridgeAvailable()) {
     showEditToast(t("runInApp"), undefined, 3200)
     return
   }
+  addPendingKeys(pendingAttachFileItemKeys, [itemKey])
   try {
     const result = (await callBridge("attachments.addFile", { itemKey }, 0)) as {
       cancelled?: unknown
@@ -1196,6 +1283,8 @@ export async function attachFileToItem(itemKey: string): Promise<void> {
     showEditToast(t("attachedFilesCount", count))
   } catch (error) {
     showEditToast(errorText(error), undefined, 3600)
+  } finally {
+    removePendingKeys(pendingAttachFileItemKeys, [itemKey])
   }
 }
 
@@ -1205,23 +1294,63 @@ export async function addLinkAttachmentToItem(itemKey: string, url: string, titl
     showEditToast(t("attachLinkInvalidUrl"), undefined, 3000)
     return false
   }
-  if (!bridgeAvailable()) {
-    showEditToast(t("runInApp"), undefined, 3200)
+  const existing = itemsSignal.value.find((entry) => entry.key === itemKey)
+  if (!existing) {
+    showEditToast(t("itemNotFound"), undefined, 3000)
     return false
   }
-  try {
-    const result = (await callBridge("attachments.addLink", {
-      itemKey,
-      url: trimmedUrl,
-      title: title?.trim() || undefined,
-    })) as { delta?: unknown }
-    applyLibraryDelta(result?.delta)
-    showEditToast(t("attachLinkAdded"))
-    return true
-  } catch (error) {
-    showEditToast(errorText(error), undefined, 3600)
-    return false
+  const trimmedTitle = title?.trim() || ""
+  const tempKey = localNoteKey()
+  const optimisticAttachment: Attachment = {
+    key: tempKey,
+    title: trimmedTitle || trimmedUrl,
+    filename: null,
+    contentType: "text/html",
+    linkMode: "linked_url",
+    localState: "present",
+    remoteBackend: null,
+    url: trimmedUrl,
+    sizeBytes: null,
+    pageCount: null,
+    annotationCount: 0,
   }
+
+  return runOptimisticMutation<{ attachmentKey?: unknown; delta?: unknown }, boolean>({
+    offlineValue: true,
+    onErrorValue: false,
+    applyOptimistic: () => {
+      const current = itemsSignal.value.find((entry) => entry.key === itemKey) ?? existing
+      replaceItem(itemKey, { ...current, attachments: [...current.attachments, optimisticAttachment] })
+      showEditToast(t("attachLinkAdded"))
+    },
+    runBridge: async () =>
+      (await callBridge("attachments.addLink", {
+        itemKey,
+        url: trimmedUrl,
+        title: trimmedTitle || undefined,
+      })) as { attachmentKey?: unknown; delta?: unknown },
+    onSuccess: (result) => {
+      const serverKey =
+        typeof result?.attachmentKey === "string" && result.attachmentKey ? result.attachmentKey : null
+      if (serverKey) {
+        const current = itemsSignal.value.find((entry) => entry.key === itemKey)
+        if (current && current.attachments.some((att) => att.key === tempKey)) {
+          const hasServer = current.attachments.some((att) => att.key === serverKey)
+          const nextAttachments = hasServer
+            ? current.attachments.filter((att) => att.key !== tempKey)
+            : current.attachments.map((att) => (att.key === tempKey ? { ...att, key: serverKey } : att))
+          replaceItem(itemKey, { ...current, attachments: nextAttachments })
+        }
+      }
+      return true
+    },
+    rollback: (snapshot) => {
+      restoreItemsSlice(snapshot.items, [itemKey], (current) => ({
+        ...current,
+        attachments: current.attachments.filter((att) => att.key !== tempKey),
+      }))
+    },
+  })
 }
 
 export async function renameAttachmentItem(attachmentKey: string, title: string): Promise<boolean> {
@@ -1352,38 +1481,65 @@ export async function createCollection(name: string, parentKey: string | null): 
     return null
   }
   const normalizedParent = realCollectionOrNull(parentKey)
-  if (!bridgeAvailable()) {
-    const key = localNoteKey()
-    collectionsSignal.value = [...collectionsSignal.value, { key, name: trimmed, parentKey: normalizedParent }]
-    selectCollection(key)
-    showEditToast(t("collectionCreated", trimmed))
-    return key
-  }
-  try {
-    const result = (await callBridge(
-      "collections.create",
-      { name: trimmed, parentKey: normalizedParent },
-      20000,
-    )) as { key?: unknown; collectionKey?: unknown; delta?: unknown }
-    const key =
-      typeof result?.key === "string" && result.key
-        ? result.key
-        : typeof result?.collectionKey === "string" && result.collectionKey
-          ? result.collectionKey
-          : null
-    if (!key) throw new BridgeCallError(t("collectionMissingKey"))
-    if (!applyLibraryDelta(result?.delta)) {
-      applyLibraryDelta({ upsertCollections: [{ key, name: trimmed, parentKey: normalizedParent }] })
-    }
-    selectCollection(key)
-    showEditToast(t("collectionCreated", trimmed))
-    return key
-  } catch (error) {
-    const message = errorText(error)
-    lastEditError.value = message
-    showEditToast(message, undefined, 3600)
-    return null
-  }
+  const tempKey = localNoteKey()
+
+  return runOptimisticMutation<{ key: string; delta?: unknown }, string | null>({
+    recordLastEditError: true,
+    offlineValue: tempKey,
+    onErrorValue: null,
+    applyOptimistic: () => {
+      const optimisticCollection: Collection = { key: tempKey, name: trimmed, parentKey: normalizedParent }
+      collectionsSignal.value = [...collectionsSignal.value, optimisticCollection].sort(
+        (left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key),
+      )
+      selectCollection(tempKey)
+      showEditToast(t("collectionCreated", trimmed))
+    },
+    runBridge: async () => {
+      const result = (await callBridge(
+        "collections.create",
+        { name: trimmed, parentKey: normalizedParent },
+        20000,
+      )) as { key?: unknown; collectionKey?: unknown; delta?: unknown }
+      const key =
+        typeof result?.key === "string" && result.key
+          ? result.key
+          : typeof result?.collectionKey === "string" && result.collectionKey
+            ? result.collectionKey
+            : null
+      if (!key) throw new BridgeCallError(t("collectionMissingKey"))
+      return { key, delta: result?.delta }
+    },
+    onSuccess: ({ key }) => {
+      batch(() => {
+        const hasServerKey = collectionsSignal.value.some((entry) => entry.key === key)
+        if (hasServerKey) {
+          collectionsSignal.value = collectionsSignal.value.filter((entry) => entry.key !== tempKey)
+        } else {
+          const hasTemp = collectionsSignal.value.some((entry) => entry.key === tempKey)
+          const next = hasTemp
+            ? collectionsSignal.value.map((entry) => (entry.key === tempKey ? { ...entry, key } : entry))
+            : [...collectionsSignal.value, { key, name: trimmed, parentKey: normalizedParent }]
+          collectionsSignal.value = next.sort(
+            (left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key),
+          )
+        }
+        if (selectedCollectionKey.value === tempKey) {
+          selectedCollectionKey.value = key
+        }
+      })
+      return key
+    },
+    rollback: (snapshot) => {
+      collectionsSignal.value = collectionsSignal.value.filter((entry) => entry.key !== tempKey)
+      if (selectedCollectionKey.value === tempKey) {
+        const previousStillValid =
+          isVirtualCollection(snapshot.selectedCollectionKey) ||
+          collectionsSignal.value.some((entry) => entry.key === snapshot.selectedCollectionKey)
+        selectedCollectionKey.value = previousStillValid ? snapshot.selectedCollectionKey : "all"
+      }
+    },
+  })
 }
 
 export async function renameCollection(collectionKey: string, name: string): Promise<boolean> {

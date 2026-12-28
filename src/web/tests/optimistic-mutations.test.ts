@@ -36,12 +36,22 @@ if (typeof (globalThis as Record<string, unknown>).localStorage === "undefined")
 const { MockTransport, setBridgeTransport } = await import("../src/lib/transport.ts")
 const { collectionsSignal, itemsSignal } = await import("../src/library-data.ts")
 const { languagePref } = await import("../src/i18n.ts")
-const { selectedCollectionKey, selectedTags } = await import("../src/state.ts")
+const {
+  deskOrderedKeys,
+  selectedCollectionKey,
+  selectedTags,
+  toggleDeskSelection,
+  visibleSelectedItemKeys,
+} = await import("../src/state.ts")
 const {
   addItemTag,
+  addLinkAttachmentToItem,
   appendExcerptToNote,
+  attachFileToItem,
+  attachPdfToItem,
   batchOrganizeItems,
   confirmDialogState,
+  createCollection,
   deleteAttachmentItem,
   deleteCollection,
   deleteNote,
@@ -49,7 +59,13 @@ const {
   dismissEditToast,
   dropItemOnCollection,
   editToast,
+  isAttachFilePending,
+  isAttachPdfPending,
+  isPurgePending,
   lastEditError,
+  pendingAttachFileItemKeys,
+  pendingAttachPdfItemKeys,
+  pendingPurgeKeys,
   purgeItems,
   renameAttachmentItem,
   renameCollection,
@@ -58,8 +74,15 @@ const {
   restoreItems,
   setPrimaryAttachmentItem,
   trashItems,
+  updateItem,
   updateItemState,
 } = await import("../src/edit-state.ts")
+const {
+  autoExportBibRules,
+  isAutoExportBibPending,
+  pendingAutoExportBibKeys,
+  toggleAutoExportBib,
+} = await import("../src/components/Collections.tsx")
 const { annotations, createAnnotation, loadAnnotations } = await import("../src/annotations-state.ts")
 const { executeCreateHighlight } = await import("../src/components/PdfJsStage.tsx")
 
@@ -563,6 +586,329 @@ test("createAnnotation inserts temp highlight immediately, preserves it across l
     assert.equal(editToast.value?.message, "Specific RPC failure")
   } finally {
     await loadAnnotations("")
+    mock.cleanup()
+  }
+})
+
+test("purgeItems removes rows and clears selection immediately after confirm, suppresses duplicate calls, and rolls back without clobbering concurrent edits", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+    itemsSignal.value = [
+      makeItem({ key: "ITEM0001", title: "First Trashed", trashedAt: 1700000000000 }),
+      makeItem({ key: "ITEM0002", title: "Kept Item", trashedAt: null }),
+      makeItem({ key: "ITEM0003", title: "Third Trashed", trashedAt: 1700000000001 }),
+    ]
+    deskOrderedKeys.value = ["ITEM0001", "ITEM0002", "ITEM0003"]
+    toggleDeskSelection("ITEM0001")
+    toggleDeskSelection("ITEM0003")
+    assert.deepEqual(visibleSelectedItemKeys.value, ["ITEM0001", "ITEM0003"])
+
+    const purgePromise = purgeItems(["ITEM0001", "ITEM0003"])
+    assert.ok(confirmDialogState.value, "Expected confirm dialog before optimistic purge")
+    assert.equal(itemsSignal.value.length, 3, "Must not purge before confirm resolves")
+    assert.equal(mock.pending.length, 0)
+
+    resolveConfirm(true)
+    await new Promise((r) => setTimeout(r, 5))
+
+    // Optimistic removal + cleared selection + pending guard active before IPC resolves
+    assert.deepEqual(itemsSignal.value.map((i) => i.key), ["ITEM0002"])
+    assert.deepEqual(visibleSelectedItemKeys.value, [])
+    assert.equal(isPurgePending(["ITEM0001"]), true)
+    assert.equal(isPurgePending(["ITEM0003"]), true)
+    assert.equal(isPurgePending(["ITEM0002"]), false)
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "items.purge")
+
+    // Duplicate call for already-pending keys is suppressed (no second IPC call or confirm dialog)
+    await purgeItems(["ITEM0001", "ITEM0003"], true)
+    assert.equal(mock.pending.length, 1, "Duplicate purge must not fire a second IPC call")
+
+    // Concurrent edit on remaining item while purge is in flight
+    itemsSignal.value = itemsSignal.value.map((i) => (i.key === "ITEM0002" ? { ...i, starred: true, title: "Edited Concurrently" } : i))
+
+    // Reject -> restores purged items at snapshot positions while preserving concurrent edit on ITEM0002
+    mock.transport.fail(mock.pending[0]!.id, { message: "Purge disk failure" })
+    await purgePromise
+    assert.deepEqual(itemsSignal.value.map((i) => i.key), ["ITEM0001", "ITEM0002", "ITEM0003"])
+    assert.equal(itemsSignal.value[1]!.starred, true, "Concurrent edit on remaining item must survive rollback")
+    assert.equal(itemsSignal.value[1]!.title, "Edited Concurrently")
+    assert.equal(editToast.value?.message, "Purge disk failure")
+    assert.equal(pendingPurgeKeys.value.size, 0, "Pending purge keys must clear in finally")
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("updateItem applies metadata optimistically and rolls back metadata slice without clobbering concurrent edits", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+
+    const updatePromise = updateItem("ITEM0001", {
+      title: "Revised Title",
+      venue: "ICML",
+      year: 2026,
+      authors: ["Grace Hopper"],
+    })
+
+    // Immediate optimistic update before IPC resolves
+    assert.equal(itemsSignal.value[0]!.title, "Revised Title")
+    assert.equal(itemsSignal.value[0]!.venue, "ICML")
+    assert.equal(itemsSignal.value[0]!.year, 2026)
+    assert.deepEqual(itemsSignal.value[0]!.authors, ["Grace Hopper"])
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "items.update")
+
+    // Concurrent unrelated edit on same item (star + tag)
+    itemsSignal.value = itemsSignal.value.map((i) =>
+      i.key === "ITEM0001" ? { ...i, starred: true, tags: [...i.tags, "concurrent"] } : i,
+    )
+
+    // Reject -> rolls back metadata fields only, preserves concurrent starred & tags
+    mock.transport.fail(mock.pending[0]!.id, { message: "Update failed" })
+    const ok = await updatePromise
+    assert.equal(ok, false)
+    assert.equal(itemsSignal.value[0]!.title, "Optimistic Paper")
+    assert.equal(itemsSignal.value[0]!.venue, "NeurIPS")
+    assert.equal(itemsSignal.value[0]!.year, 2025)
+    assert.deepEqual(itemsSignal.value[0]!.authors, ["Ada Lovelace"])
+    assert.equal(itemsSignal.value[0]!.starred, true, "Concurrent starred edit must survive rollback")
+    assert.ok(itemsSignal.value[0]!.tags.includes("concurrent"), "Concurrent tag edit must survive rollback")
+    assert.equal(lastEditError.value, "Update failed")
+    assert.equal(editToast.value?.message, "Update failed")
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("createCollection inserts and selects immediately, reconciles temp key with backend key, preserves user navigation, and rolls back on failure", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+    selectedCollectionKey.value = "COL00001"
+
+    // 1. Synchronous validation for blank name
+    const blankRes = await createCollection("   ", null)
+    assert.equal(blankRes, null)
+    assert.equal(mock.pending.length, 0)
+    assert.ok(lastEditError.value)
+
+    // 2. Optimistic create + delta reconciliation while still selected on temp key
+    const createPromise = createCollection("Transformers", null)
+    assert.equal(collectionsSignal.value.length, 4)
+    const tempCol = collectionsSignal.value.find((c) => c.name === "Transformers")
+    assert.ok(tempCol, "Expected optimistic collection immediately")
+    assert.equal(selectedCollectionKey.value, tempCol.key)
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "collections.create")
+
+    mock.transport.respond(mock.pending[0]!.id, {
+      key: "COL-SRV-10",
+      delta: {
+        upsertCollections: [{ key: "COL-SRV-10", name: "Transformers", parentKey: null }],
+      },
+    })
+    const createdKey = await createPromise
+    assert.equal(createdKey, "COL-SRV-10")
+    assert.equal(collectionsSignal.value.filter((c) => c.name === "Transformers").length, 1, "No duplicate collection after reconciliation")
+    assert.equal(collectionsSignal.value.some((c) => c.key === tempCol.key), false, "Temporary key must be removed")
+    assert.equal(collectionsSignal.value.some((c) => c.key === "COL-SRV-10"), true)
+    assert.equal(selectedCollectionKey.value, "COL-SRV-10", "Selection must reconcile from temp key to backend key")
+
+    // 3. Key reconciliation without delta AND user navigated away before resolve
+    const createPromise2 = createCollection("Vision", null)
+    const tempCol2 = collectionsSignal.value.find((c) => c.name === "Vision")!
+    assert.equal(selectedCollectionKey.value, tempCol2.key)
+    // User navigates to Archive while IPC is in flight
+    selectedCollectionKey.value = "COL00003"
+    mock.transport.respond(mock.pending[1]!.id, { key: "COL-SRV-11" })
+    const createdKey2 = await createPromise2
+    assert.equal(createdKey2, "COL-SRV-11")
+    assert.equal(collectionsSignal.value.some((c) => c.key === "COL-SRV-11"), true)
+    assert.equal(collectionsSignal.value.some((c) => c.key === tempCol2.key), false)
+    assert.equal(selectedCollectionKey.value, "COL00003", "Must not hijack selection if user navigated away")
+
+    // 4. Failure rollback removes temp collection, restores selection, and preserves concurrent collection edits
+    selectedCollectionKey.value = "COL00001"
+    const failPromise = createCollection("Will Fail", null)
+    const failTemp = collectionsSignal.value.find((c) => c.name === "Will Fail")!
+    assert.equal(selectedCollectionKey.value, failTemp.key)
+    // Concurrent edit to Archive while create is in flight
+    collectionsSignal.value = collectionsSignal.value.map((c) =>
+      c.key === "COL00003" ? { ...c, name: "Archive Renamed" } : c,
+    )
+    mock.transport.fail(mock.pending[2]!.id, { message: "Collection create failed" })
+    const failKey = await failPromise
+    assert.equal(failKey, null)
+    assert.equal(collectionsSignal.value.some((c) => c.key === failTemp.key), false)
+    assert.equal(selectedCollectionKey.value, "COL00001")
+    assert.equal(
+      collectionsSignal.value.find((c) => c.key === "COL00003")?.name,
+      "Archive Renamed",
+      "Concurrent collection edit must survive rollback",
+    )
+    assert.equal(lastEditError.value, "Collection create failed")
+    assert.equal(editToast.value?.message, "Collection create failed")
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("addLinkAttachmentToItem adds link optimistically, reconciles backend key/delta, and rolls back without clobbering concurrent edits", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+
+    // 1. Synchronous validation for blank URL
+    const blankOk = await addLinkAttachmentToItem("ITEM0001", "   ", "Ignored")
+    assert.equal(blankOk, false)
+    assert.equal(mock.pending.length, 0)
+
+    // 2. Optimistic add + key reconciliation via attachmentKey response (without delta)
+    const addPromise = addLinkAttachmentToItem("ITEM0001", "https://example.org/paper", "Project Page")
+    assert.equal(itemsSignal.value[0]!.attachments.length, 3)
+    const tempLink = itemsSignal.value[0]!.attachments[2]!
+    assert.equal(tempLink.linkMode, "linked_url")
+    assert.equal(tempLink.url, "https://example.org/paper")
+    assert.equal(tempLink.title, "Project Page")
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "attachments.addLink")
+
+    mock.transport.respond(mock.pending[0]!.id, { attachmentKey: "ATT-LINK-1" })
+    const ok1 = await addPromise
+    assert.equal(ok1, true)
+    assert.equal(itemsSignal.value[0]!.attachments.length, 3)
+    assert.equal(itemsSignal.value[0]!.attachments[2]!.key, "ATT-LINK-1")
+
+    // 3. Failure rollback removes temp link while preserving concurrent edit on the same item
+    const failPromise = addLinkAttachmentToItem("ITEM0001", "https://bad.example/link", "Broken")
+    assert.equal(itemsSignal.value[0]!.attachments.length, 4)
+    const failTempKey = itemsSignal.value[0]!.attachments[3]!.key
+    // Concurrent edit on ITEM0001
+    itemsSignal.value = itemsSignal.value.map((i) => (i.key === "ITEM0001" ? { ...i, starred: true } : i))
+
+    mock.transport.fail(mock.pending[1]!.id, { message: "Invalid link protocol" })
+    const failOk = await failPromise
+    assert.equal(failOk, false)
+    assert.equal(itemsSignal.value[0]!.attachments.some((a) => a.key === failTempKey), false)
+    assert.equal(itemsSignal.value[0]!.attachments.length, 3)
+    assert.equal(itemsSignal.value[0]!.starred, true, "Concurrent item edit must survive link rollback")
+    assert.equal(editToast.value?.message, "Invalid link protocol")
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("attachFileToItem and attachPdfToItem track pending state, suppress duplicate triggers, and clear guards on resolve, cancel, and error", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+
+    // attachFileToItem: sets pending, suppresses duplicate click, clears on cancel
+    const fileP1 = attachFileToItem("ITEM0001")
+    assert.equal(isAttachFilePending("ITEM0001"), true)
+    assert.equal(isAttachFilePending("ITEM0002"), false)
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "attachments.addFile")
+
+    await attachFileToItem("ITEM0001")
+    assert.equal(mock.pending.length, 1, "Duplicate attachFileToItem must be ignored while in flight")
+
+    mock.transport.respond(mock.pending[0]!.id, { cancelled: true })
+    await fileP1
+    assert.equal(isAttachFilePending("ITEM0001"), false)
+    assert.equal(pendingAttachFileItemKeys.value.size, 0)
+
+    // attachFileToItem: clears pending on error
+    const fileP2 = attachFileToItem("ITEM0001")
+    assert.equal(isAttachFilePending("ITEM0001"), true)
+    mock.transport.fail(mock.pending[1]!.id, { message: "File copy failed" })
+    await fileP2
+    assert.equal(isAttachFilePending("ITEM0001"), false)
+    assert.equal(editToast.value?.message, "File copy failed")
+
+    // attachPdfToItem: sets pending, suppresses duplicate click, clears on resolve and error
+    const pdfP1 = attachPdfToItem("ITEM0001")
+    assert.equal(isAttachPdfPending("ITEM0001"), true)
+    assert.equal(mock.pending.length, 3)
+    assert.equal(mock.pending[2]!.method, "attachments.attachPDF")
+
+    await attachPdfToItem("ITEM0001")
+    assert.equal(mock.pending.length, 3, "Duplicate attachPdfToItem must be ignored while in flight")
+
+    mock.transport.respond(mock.pending[2]!.id, { cancelled: false, attachmentKey: "ATT-PDF-NEW" })
+    await pdfP1
+    assert.equal(isAttachPdfPending("ITEM0001"), false)
+    assert.equal(pendingAttachPdfItemKeys.value.size, 0)
+
+    const pdfP2 = attachPdfToItem("ITEM0001")
+    assert.equal(isAttachPdfPending("ITEM0001"), true)
+    mock.transport.fail(mock.pending[3]!.id, { message: "PDF attach failed" })
+    await pdfP2
+    assert.equal(isAttachPdfPending("ITEM0001"), false)
+    assert.equal(editToast.value?.message, "PDF attach failed")
+  } finally {
+    mock.cleanup()
+  }
+})
+
+test("toggleAutoExportBib optimistically unbinds, blocks duplicate triggers per collection, and rolls back without clobbering concurrent rules", async () => {
+  const mock = setupDeferredBridge()
+  try {
+    resetLibraryState()
+    autoExportBibRules.value = [
+      { collectionKey: "COL00001", outputPath: "/tmp/col1.bib", enabled: true },
+      { collectionKey: "COL00002", outputPath: "/tmp/col2.bib", enabled: true },
+    ]
+
+    // 1. Unbind removes rule optimistically before IPC resolves and blocks duplicate trigger
+    const unbindPromise = toggleAutoExportBib("COL00001", true)
+    assert.deepEqual(
+      autoExportBibRules.value.map((r) => r.collectionKey),
+      ["COL00002"],
+      "Unbind must remove rule optimistically",
+    )
+    assert.equal(isAutoExportBibPending("COL00001"), true)
+    assert.equal(mock.pending.length, 1)
+    assert.equal(mock.pending[0]!.method, "collections.setAutoExportBib")
+
+    await toggleAutoExportBib("COL00001", true)
+    assert.equal(mock.pending.length, 1, "Duplicate toggle for same collection must be ignored while pending")
+
+    // Concurrent change to another collection rule while COL00001 unbind is in flight
+    autoExportBibRules.value = [
+      ...autoExportBibRules.value,
+      { collectionKey: "COL00003", outputPath: "/tmp/col3.bib", enabled: true },
+    ]
+
+    // Reject -> restores COL00001 at snapshot position while keeping COL00003
+    mock.transport.fail(mock.pending[0]!.id, { message: "Unbind failed" })
+    await unbindPromise
+    assert.deepEqual(
+      autoExportBibRules.value.map((r) => r.collectionKey),
+      ["COL00001", "COL00002", "COL00003"],
+    )
+    assert.equal(isAutoExportBibPending("COL00001"), false)
+    assert.equal(editToast.value?.message, "Unbind failed")
+
+    // 2. Bind does not mutate before file picker resolves, blocks duplicate triggers, and clears pending on cancel
+    const bindPromise = toggleAutoExportBib("all", false)
+    assert.equal(isAutoExportBibPending("all"), true)
+    assert.equal(autoExportBibRules.value.some((r) => r.collectionKey === "all"), false)
+    assert.equal(mock.pending.length, 2)
+
+    await toggleAutoExportBib("all", false)
+    assert.equal(mock.pending.length, 2, "Duplicate bind for same collection must be ignored while pending")
+
+    mock.transport.respond(mock.pending[1]!.id, { cancelled: true })
+    await bindPromise
+    assert.equal(isAutoExportBibPending("all"), false)
+    assert.equal(pendingAutoExportBibKeys.value.size, 0)
+    assert.equal(autoExportBibRules.value.some((r) => r.collectionKey === "all"), false)
+  } finally {
+    autoExportBibRules.value = []
     mock.cleanup()
   }
 })

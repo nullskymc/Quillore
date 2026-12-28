@@ -619,7 +619,7 @@ export function EditItemModal(): JSX.Element | null {
   }
   const displayError = localError || lastEditError.value || ""
 
-  async function handleSave(event: Event): Promise<void> {
+  function handleSave(event: Event): void {
     event.preventDefault()
     if (!target || busy) return
     const trimmedTitle = title.trim()
@@ -628,31 +628,28 @@ export function EditItemModal(): JSX.Element | null {
       return
     }
     setLocalError("")
-    setBusy(true)
-    try {
-      const trimmedDate = dateRaw.trim()
-      const parsedYear = trimmedDate ? parseYearFromDate(trimmedDate) : 0
-      const payload: Record<string, unknown> = {
-        title: trimmedTitle,
-        itemType,
-        authors: parseAuthors(authorsText),
-        dateRaw: trimmedDate,
-        venue: venue.trim(),
-        publisher: publisher.trim(),
-        volume: volume.trim(),
-        issue: issue.trim(),
-        pages: pages.trim(),
-        place: place.trim(),
-        doi: doi.trim(),
-        arxiv: arxiv.trim(),
-        url: url.trim(),
-        abstract: abstractText.trim(),
-      }
-      if (parsedYear !== undefined) payload.year = parsedYear
-      const ok = await updateItem(target.key, payload)
-      if (ok) closeEditItemModal()
-    } finally {
-      setBusy(false)
+    const trimmedDate = dateRaw.trim()
+    const parsedYear = trimmedDate ? parseYearFromDate(trimmedDate) : 0
+    const payload: Record<string, unknown> = {
+      title: trimmedTitle,
+      itemType,
+      authors: parseAuthors(authorsText),
+      dateRaw: trimmedDate,
+      venue: venue.trim(),
+      publisher: publisher.trim(),
+      volume: volume.trim(),
+      issue: issue.trim(),
+      pages: pages.trim(),
+      place: place.trim(),
+      doi: doi.trim(),
+      arxiv: arxiv.trim(),
+      url: url.trim(),
+      abstract: abstractText.trim(),
+    }
+    if (parsedYear !== undefined) payload.year = parsedYear
+    void updateItem(target.key, payload)
+    if (!lastEditError.value) {
+      closeEditItemModal()
     }
   }
 
@@ -892,7 +889,7 @@ export function CollectionModal(): JSX.Element | null {
   const title = snapshot.mode === "rename" ? t("renameCollection") : parentLabel ? t("newSubcollection") : t("newCollection")
   const displayError = localError || lastEditError.value || ""
 
-  async function handleSubmit(event: Event): Promise<void> {
+  function handleSubmit(event: Event): void {
     event.preventDefault()
     if (!state || busy) return
     const trimmed = name.trim()
@@ -901,17 +898,13 @@ export function CollectionModal(): JSX.Element | null {
       return
     }
     setLocalError("")
-    setBusy(true)
-    try {
-      if (state.mode === "create") {
-        const key = await createCollection(trimmed, state.parentKey)
-        if (key) closeCollectionModal()
-      } else {
-        const ok = await renameCollection(state.collection.key, trimmed)
-        if (ok) closeCollectionModal()
-      }
-    } finally {
-      setBusy(false)
+    if (state.mode === "create") {
+      void createCollection(trimmed, state.parentKey)
+    } else {
+      void renameCollection(state.collection.key, trimmed)
+    }
+    if (!lastEditError.value) {
+      closeCollectionModal()
     }
   }
 
