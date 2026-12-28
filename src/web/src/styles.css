@@ -416,6 +416,12 @@ button.disclosure:hover { color: var(--text); }
   pointer-events: none;
   animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
+.pr-pop { display: grid; gap: 6px; padding: 8px; border-radius: var(--radius-4); background: var(--raised-strong); box-shadow: var(--shadow-popover); font-size: 11px; }
+.pr-pop > div { display: flex; justify-content: space-between; gap: 6px; }
+.pr-pop output { font: 600 11px var(--mono); }
+.pr-pop button { min-width: var(--target-min); min-height: var(--target-min); padding: 6px 10px; border-radius: var(--radius-2); border: 1px solid var(--hairline-strong); background: var(--raised); color: var(--text); font: 500 12px/1.2 inherit; cursor: pointer; }
+.pr-pop button:hover:not(:disabled) { background: var(--hover); }
+.pr-pop button:disabled { opacity: 0.45; cursor: not-allowed; }
 .tag-popover {
   position: fixed;
   z-index: var(--z-popover);
@@ -2198,6 +2204,7 @@ button.tag {
   margin-right: calc(var(--target-min) / -2);
   z-index: var(--z-base);
   cursor: col-resize;
+  touch-action: none;
   background: transparent;
 }
 .desk-inspector-resizer::after {
@@ -4755,6 +4762,7 @@ html[data-titlebar-overlay="true"] {
   .tag-search,
   .desk-search,
   .desk-pill-btn,
+  .pr-pop button,
   .edit-field {
     border-color: ButtonBorder;
   }
@@ -4766,6 +4774,7 @@ html[data-titlebar-overlay="true"] {
   }
 
   .tag-popover,
+  .pr-pop,
   .ctx-menu,
   .ingest-drawer,
   .wiki-hover-card {

@@ -152,6 +152,8 @@ export interface UseAnchoredPositionOptions {
   align?: AnchoredAlign
   offset?: number
   padding?: number
+  /** Changing this key triggers re-measurement when the anchor moves without resizing. */
+  repositionKey?: unknown
 }
 
 export function useAnchoredPosition({
@@ -163,6 +165,7 @@ export function useAnchoredPosition({
   align = "start",
   offset = 6,
   padding = 8,
+  repositionKey,
 }: UseAnchoredPositionOptions): AnchoredPositionResult | null {
   const [position, setPosition] = useState<AnchoredPositionResult | null>(null)
   const getAnchorRectRef = useRef(getAnchorRect)
@@ -248,10 +251,17 @@ export function useAnchoredPosition({
   }, [open, anchorRef, popoverRef, side, align, offset, padding])
 
   useLayoutEffect(() => {
-    if (open && getAnchorRect) {
+    if (!open) return
+    if (getAnchorRect || repositionKey !== undefined) {
       updateRef.current?.()
     }
-  }, [open, getAnchorRect])
+    if (repositionKey !== undefined && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      const rafId = window.requestAnimationFrame(() => {
+        updateRef.current?.()
+      })
+      return () => window.cancelAnimationFrame(rafId)
+    }
+  }, [open, getAnchorRect, repositionKey])
 
   return position
 }

@@ -35,6 +35,8 @@ export interface AnchoredPopoverProps {
   align?: AnchoredAlign
   offset?: number
   padding?: number
+  /** Changing this key re-measures the anchor position (e.g. when a split-pane divider moves). */
+  repositionKey?: unknown
   id?: string
   className?: string
   role?: JSX.AriaRole
@@ -133,6 +135,7 @@ export function AnchoredPopover({
   align = "start",
   offset = 6,
   padding = 8,
+  repositionKey,
   id,
   className,
   role = "dialog",
@@ -168,6 +171,7 @@ export function AnchoredPopover({
     align,
     offset,
     padding,
+    repositionKey,
   })
   const closingPosition = usePresenceSnapshot(position, mounted)
   const activePosition = open ? position : closingPosition

@@ -491,6 +491,19 @@ test("Radix Theme uses 100% scaling and ghost buttons + custom controls enforce 
   const paneResizer = extractBlock(stylesCss, "\n.pane-resizer {")
   assert.match(paneResizer, /min-width:\s*var\(--target-min\)/)
   assert.match(paneResizer, /min-height:\s*var\(--target-min\)/)
+  assert.match(paneResizer, /touch-action:\s*none/)
+
+  const deskInspectorResizer = extractBlock(stylesCss, "\n.desk-inspector-resizer {")
+  assert.match(deskInspectorResizer, /min-width:\s*var\(--target-min\)/)
+  assert.match(deskInspectorResizer, /min-height:\s*var\(--target-min\)/)
+  assert.match(deskInspectorResizer, /touch-action:\s*none/)
+
+  const companionResizer = extractBlock(stylesCss, "\n.companion-resizer {")
+  assert.match(companionResizer, /touch-action:\s*none/)
+
+  const paneResizerPopoverBtn = extractBlock(stylesCss, "\n.pr-pop button {")
+  assert.match(paneResizerPopoverBtn, /min-width:\s*var\(--target-min\)/)
+  assert.match(paneResizerPopoverBtn, /min-height:\s*var\(--target-min\)/)
 
   const digestSelectBox = extractBlock(stylesCss, ".digest-select-box {")
   assert.match(digestSelectBox, /min-width:\s*var\(--target-min\)/)

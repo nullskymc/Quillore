@@ -14,6 +14,19 @@ export type PaneResizerKeyAction =
   | { kind: "reset" }
   | null
 
+export type PaneResizerStepDirection = "narrower" | "wider"
+
+export type PaneResizerStepInput = {
+  direction: PaneResizerStepDirection
+  large?: boolean
+  value: number
+  min: number
+  max: number
+  step: number
+  largeStep?: number
+  invertHorizontal?: boolean
+}
+
 export function clampPaneValue(value: number, min: number, max: number): number {
   const effectiveMax = Math.max(min, max)
   if (!Number.isFinite(value)) return min
@@ -46,4 +59,32 @@ export function computePaneResizerKeyAction(input: PaneResizerKeyInput): PaneRes
     default:
       return null
   }
+}
+
+export function computePaneResizerStepValue(input: PaneResizerStepInput): number {
+  const key =
+    input.direction === "wider"
+      ? input.invertHorizontal
+        ? "ArrowLeft"
+        : "ArrowRight"
+      : input.invertHorizontal
+        ? "ArrowRight"
+        : "ArrowLeft"
+
+  const action = computePaneResizerKeyAction({
+    key,
+    shiftKey: input.large,
+    value: input.value,
+    min: input.min,
+    max: input.max,
+    step: input.step,
+    largeStep: input.largeStep,
+    invertHorizontal: input.invertHorizontal,
+  })
+
+  if (action && action.kind === "change") {
+    return action.value
+  }
+
+  return clampPaneValue(input.value, input.min, input.max)
 }
