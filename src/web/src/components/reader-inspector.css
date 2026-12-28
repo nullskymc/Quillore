@@ -12,6 +12,37 @@
   background: var(--reader);
 }
 
+@keyframes outlineInlineEnter {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes outlineInlineExit {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+.pdf-outline-sidebar:not(.is-drawer)[data-state="open"] {
+  animation: outlineInlineEnter var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+
+.pdf-outline-sidebar:not(.is-drawer)[data-state="closing"] {
+  pointer-events: none;
+  animation: outlineInlineExit var(--dur-basic) var(--ease-exit-snappy) both;
+}
+
 .pdf-outline-sidebar.is-drawer {
   position: absolute;
   top: 0;
@@ -147,4 +178,14 @@
 
 .pdf-outline-btn.active .pdf-outline-page {
   color: var(--accent-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-outline-sidebar,
+  .pdf-outline-sidebar[data-state],
+  .pdf-outline-sidebar.is-drawer,
+  .pdf-outline-sidebar.is-drawer[data-state] {
+    transition: none;
+    animation: none;
+  }
 }

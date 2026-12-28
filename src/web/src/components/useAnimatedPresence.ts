@@ -17,6 +17,7 @@ export interface AnimatedPresenceResult {
   mounted: boolean
   state: PresenceState
   onAnimationEnd: (event: AnimationEvent) => void
+  onTransitionEnd: (event: TransitionEvent) => void
 }
 
 const DEFAULT_EXIT_TIMEOUT_MS = 300
@@ -34,6 +35,7 @@ export function prefersReducedMotion(): boolean {
 }
 
 function noopAnimationEnd(_event: AnimationEvent): void {}
+function noopTransitionEnd(_event: TransitionEvent): void {}
 
 function isInsidePreactRender(): boolean {
   try {
@@ -53,6 +55,7 @@ export function useAnimatedPresence(
       mounted: open,
       state: open ? "open" : "closing",
       onAnimationEnd: noopAnimationEnd,
+      onTransitionEnd: noopTransitionEnd,
     }
   }
 
@@ -116,7 +119,17 @@ export function useAnimatedPresence(
     [clearFallbackTimer],
   )
 
-  return { mounted, state, onAnimationEnd }
+  const onTransitionEnd = useCallback(
+    (event: TransitionEvent) => {
+      if (openRef.current) return
+      if (event.target !== event.currentTarget) return
+      clearFallbackTimer()
+      setStayMounted(false)
+    },
+    [clearFallbackTimer],
+  )
+
+  return { mounted, state, onAnimationEnd, onTransitionEnd }
 }
 
 /**

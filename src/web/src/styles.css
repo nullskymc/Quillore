@@ -148,6 +148,13 @@ kbd {
   grid-template-columns: minmax(0, 1fr);
 }
 .app.resizing .sidebar { transition: none; }
+.app.sidebar-closing .sidebar {
+  transform: translateX(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--dur-basic) var(--ease-exit-snappy), opacity var(--dur-basic) var(--ease-exit-snappy);
+}
+.app.sidebar-closing .pane-resizer { display: none; }
 .app.focus .sidebar {
   transform: translateX(-100%);
   opacity: 0;
@@ -230,6 +237,17 @@ kbd {
 
 /* ---------- sidebar ---------- */
 
+@keyframes sidebarInlineEnter {
+  from {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .sidebar {
   background: var(--sidebar);
   -webkit-backdrop-filter: blur(30px) saturate(1.6);
@@ -238,6 +256,9 @@ kbd {
   transform: translateX(0);
   opacity: 1;
   transition: transform var(--dur-moderate) var(--ease-enter-snappy), opacity var(--dur-moderate) var(--ease-enter-snappy);
+}
+.app.browse:not(.focus):not(.sidebar-closing) .sidebar[data-state="open"] {
+  animation: sidebarInlineEnter var(--dur-moderate) var(--ease-enter-snappy) both;
 }
 /* Leaves the traffic-light lane free. */
 .sidebar-bar { justify-content: flex-end; padding-left: var(--titlebar-inset-start); padding-right: 10px; }
@@ -1434,7 +1455,7 @@ button.tag {
 }
 .library-gate .settings-primary { margin-top: 8px; }
 
-.pdf-view { min-height: 100%; height: 100%; }
+.pdf-view { position: relative; min-height: 100%; height: 100%; }
 
 .pdf-tool-btn {
   height: 24px;
@@ -1480,6 +1501,28 @@ button.tag {
    Native-Feel PDF In-Page Find Bar (⌘F)
    ========================================================================== */
 
+@keyframes pdfFindBarIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pdfFindBarOut {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
 .pdf-find-bar {
   display: flex;
   align-items: center;
@@ -1490,6 +1533,26 @@ button.tag {
   background: var(--reader);
   color: var(--text-2);
   flex-shrink: 0;
+}
+
+.pdf-find-bar[data-state="open"] {
+  animation: pdfFindBarIn var(--dur-basic) var(--ease-enter-snappy) both;
+}
+
+.pdf-find-bar[data-state="closing"] {
+  pointer-events: none;
+  animation: pdfFindBarOut var(--dur-fast) var(--ease-exit-snappy) both;
+}
+
+.pdf-find-bar.is-floating {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: var(--z-popover);
+  border: 0.5px solid var(--hairline-strong);
+  border-radius: var(--radius-3);
+  background: var(--raised);
+  box-shadow: var(--shadow-popover);
 }
 
 .pdf-find-count {
@@ -3609,6 +3672,26 @@ button.tag {
   box-shadow: 0 0 0 2px var(--reader);
   border-radius: var(--radius-1);
 }
+@keyframes companionInlineEnter {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes companionInlineExit {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
 .companion-pane {
   flex: none;
   width: var(--companion-w, 480px);
@@ -3619,6 +3702,13 @@ button.tag {
   border-left: 0.5px solid var(--hairline);
   background: var(--bg);
   overflow: hidden;
+}
+.companion-pane:not(.is-drawer)[data-state="open"] {
+  animation: companionInlineEnter var(--dur-moderate) var(--ease-enter-snappy) both;
+}
+.companion-pane:not(.is-drawer)[data-state="closing"] {
+  pointer-events: none;
+  animation: companionInlineExit var(--dur-basic) var(--ease-exit-snappy) both;
 }
 .companion-pane.is-drawer {
   position: absolute;
@@ -4883,6 +4973,8 @@ html[data-titlebar-overlay="true"] {
 @media (prefers-reduced-motion: reduce) {
   .app,
   .sidebar,
+  .sidebar[data-state],
+  .app.sidebar-closing .sidebar,
   .chev,
   .segment,
   .segment::after,
@@ -4895,10 +4987,16 @@ html[data-titlebar-overlay="true"] {
   .minimal-card::after,
   .desk-inspector.is-drawer,
   .desk-inspector.is-drawer[data-state],
+  .companion-pane,
+  .companion-pane[data-state],
   .companion-pane.is-drawer,
   .companion-pane.is-drawer[data-state],
+  .pdf-outline-sidebar,
+  .pdf-outline-sidebar[data-state],
   .pdf-outline-sidebar.is-drawer,
   .pdf-outline-sidebar.is-drawer[data-state],
+  .pdf-find-bar,
+  .pdf-find-bar[data-state],
   .sidebar-drawer-panel,
   .sidebar-drawer-panel[data-state],
   .drawer-backdrop,

@@ -69,7 +69,7 @@ function SlideOverDrawerSurface({
       : "drawer-backdrop"
     : "drawer-inline-host"
   const activePanelClassName = asDrawer ? panelClassName : (inlinePanelClassName ?? panelClassName)
-  const isClosing = asDrawer && presenceState === "closing"
+  const isClosing = !hidden && presenceState === "closing"
   const activePanelStyle: JSX.CSSProperties | undefined = isClosing
     ? { ...panelStyle, pointerEvents: "none" }
     : panelStyle
@@ -78,7 +78,7 @@ function SlideOverDrawerSurface({
     <div
       ref={backdropRef}
       className={rootClassName}
-      style={isClosing ? { pointerEvents: "none" } : undefined}
+      style={asDrawer && isClosing ? { pointerEvents: "none" } : undefined}
       hidden={hidden}
       data-state={asDrawer && !hidden ? presenceState : undefined}
       aria-hidden={isClosing ? "true" : undefined}
@@ -96,13 +96,15 @@ function SlideOverDrawerSurface({
         ref={activePanelRef}
         className={activePanelClassName}
         style={activePanelStyle}
-        data-state={asDrawer && !hidden ? presenceState : undefined}
+        data-state={!hidden ? presenceState : undefined}
+        aria-hidden={!asDrawer && isClosing ? "true" : undefined}
         role={asDrawer ? "dialog" : undefined}
         aria-modal={asDrawer ? "true" : undefined}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         aria-describedby={ariaDescribedBy}
         tabIndex={asDrawer ? -1 : undefined}
+        onAnimationEnd={!asDrawer ? onAnimationEnd : undefined}
         onKeyDown={onPanelKeyDown}
       >
         {children}
@@ -132,18 +134,18 @@ export function SlideOverDrawer({
   if (open) {
     hasOpenedRef.current = true
   }
-  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open && asDrawer, {
+  const { mounted, state, onAnimationEnd } = useAnimatedPresence(open, {
     trackOcclusion: asDrawer,
   })
-  const isVisible = asDrawer ? mounted : open
+  const isVisible = mounted
   if (!isVisible && (!keepMounted || !hasOpenedRef.current)) return null
   return (
     <SlideOverDrawerSurface
       open={open}
       asDrawer={asDrawer}
       hidden={!isVisible}
-      presenceState={asDrawer ? state : undefined}
-      onAnimationEnd={asDrawer ? onAnimationEnd : undefined}
+      presenceState={state}
+      onAnimationEnd={onAnimationEnd}
       {...rest}
     />
   )
