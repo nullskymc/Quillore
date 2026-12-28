@@ -1,6 +1,8 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.Data.Sqlite;
@@ -73,12 +75,91 @@ public sealed record ItemDetailDto(
     List<object> attachments,
     string sync_state);
 
+public sealed class IngestSyncResultDto
+{
+    [JsonPropertyName("ran")]
+    public bool Ran { get; init; }
+
+    [JsonPropertyName("pushed")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Pushed { get; init; }
+
+    [JsonPropertyName("message")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Message { get; init; }
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; init; } = new();
+}
+
+public sealed class IngestResultDto
+{
+    [JsonPropertyName("item_key")]
+    public string item_key { get; init; } = "";
+
+    [JsonPropertyName("attachment_key")]
+    public string? attachment_key { get; init; }
+
+    [JsonPropertyName("title")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? title { get; init; }
+
+    [JsonPropertyName("deduplicated")]
+    public bool deduplicated { get; init; }
+
+    [JsonPropertyName("arxiv_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? arxiv_id { get; init; }
+
+    [JsonPropertyName("doi")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? doi { get; init; }
+
+    [JsonPropertyName("url")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? url { get; init; }
+
+    [JsonPropertyName("warning")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? warning => warnings.Count > 0 ? warnings[0] : null;
+
+    [JsonPropertyName("indexed_chunks")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? indexed_chunks { get; set; }
+
+    [JsonPropertyName("sync")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestSyncResultDto? sync { get; set; }
+
+    [JsonPropertyName("warnings")]
+    public List<string> warnings { get; init; } = new();
+}
+
 /// <summary>
 /// High-level library operations backing the Windows <c>quillore.exe</c> CLI,
 /// matching the JSON schemas and exit codes defined in <c>skills/quillore/SKILL.md</c>.
 /// </summary>
 public static class LibraryCliService
 {
+    public const long MaxIngestPdfBytes = 300L * 1024 * 1024;
+    public const long MaxIngestHtmlBytes = 5L * 1024 * 1024;
+    private const int MaxIngestRedirects = 5;
+
+    private static readonly Regex HtmlTitleRegex = new(
+        @"<title\b[^>]*>(.*?)</title>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    private static readonly Regex HtmlMetaTagRegex = new(
+        @"<meta\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    private static readonly Regex HtmlAttrRegex = new(
+        @"([:\w.-]+)\s*=\s*(?:""([^""]*)""|'([^']*)'|([^\s""'=<>`]+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex YearRegex = new(
+        @"\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b",
+        RegexOptions.Compiled);
     private static readonly Regex ArxivIdRegex = new(
         @"^(\d{4}\.\d{4,5})(?:v\d+)?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -1421,6 +1502,17 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         return entries;
     }
 
+    public static Task<object> IngestAsync(
+        VaultDatabase db,
+        string source,
+        List<string> cols,
+        List<string> tags,
+        bool offline,
+        bool dryRun,
+        HttpClient http,
+        CancellationToken ct) =>
+        IngestAsync(db, source, cols, tags, offline, dryRun, http, hostValidator: null, maxPdfBytes: MaxIngestPdfBytes, ct: ct);
+
     public static async Task<object> IngestAsync(
         VaultDatabase db,
         string source,
@@ -1429,7 +1521,9 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         bool offline,
         bool dryRun,
         HttpClient http,
-        CancellationToken ct)
+        IngestPublicHostValidator? hostValidator,
+        long maxPdfBytes = MaxIngestPdfBytes,
+        CancellationToken ct = default)
     {
         var trimmed = (source ?? "").Trim();
         if (trimmed.Length == 0) throw new CliErrorException(2, "Ingest source is required.");
@@ -1440,13 +1534,24 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
         var expanded = VaultConfigStore.ExpandHome(trimmed);
         if (File.Exists(expanded) && expanded.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
         {
+            var fullPath = Path.GetFullPath(expanded);
+            if (!VaultDatabase.HasPdfMagicHeader(fullPath))
+            {
+                throw new CliErrorException(2, $"Not a valid PDF file (missing %PDF- header): {fullPath}");
+            }
             var title = Path.GetFileNameWithoutExtension(expanded).Replace('_', ' ').Trim();
-            if (dryRun) return new { dry_run = true, source = trimmed, title, pdf = Path.GetFullPath(expanded) };
+            if (dryRun) return new { dry_run = true, source = trimmed, title, pdf = fullPath };
 
             var created = CreateItemFull(db, title, "journalArticle", new(), null, null, null, null, null, null, null, cols, tags);
             var itemKey = created.item_key;
-            var attKey = db.ImportLocalPdf(itemKey, Path.GetFullPath(expanded));
-            return new { item_key = itemKey, attachment_key = attKey, title, deduplicated = false };
+            var attKey = db.ImportLocalPdf(itemKey, fullPath);
+            return new IngestResultDto
+            {
+                item_key = itemKey,
+                attachment_key = attKey,
+                title = title,
+                deduplicated = false,
+            };
         }
 
         if (offline)
@@ -1454,69 +1559,756 @@ FROM items WHERE trashed_at IS NULL ORDER BY cite_key, zotero_key";
             throw new CliErrorException(5, "Cannot fetch remote metadata in --offline mode.");
         }
 
+        var validator = hostValidator ?? IngestPublicHostValidator.Live;
         var doi = NormalizeDoi(trimmed);
         var arxivId = NormalizeArxivId(trimmed);
 
         if (doi is not null && arxivId is null)
         {
-            var existing = FindItemByDoi(db, doi);
-            if (existing is not null)
-            {
-                return new { item_key = existing, doi, deduplicated = true };
-            }
-
-            var meta = await FetchCrossrefMetadataAsync(http, doi, ct);
-            if (dryRun)
-            {
-                return new { dry_run = true, source = trimmed, doi, meta.Title, meta.Year, meta.Venue, meta.Authors };
-            }
-
-            var created = CreateItemFull(db, meta.Title, meta.ItemType, meta.Authors, meta.Year, meta.Venue, doi, null, meta.Url ?? $"https://doi.org/{doi}", meta.Abstract, null, cols, tags);
-            var itemKey = created.item_key;
-            return new { item_key = itemKey, doi, title = meta.Title, deduplicated = false };
+            return await IngestDoiAsync(db, trimmed, doi, pdfHint: null, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
         }
 
         if (arxivId is not null)
         {
-            var existing = FindItemByArxiv(db, arxivId);
-            if (existing is not null)
-            {
-                return new { item_key = existing, arxiv_id = arxivId, deduplicated = true };
-            }
+            return await IngestArxivAsync(db, trimmed, arxivId, pdfHint: null, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+        }
 
-            var meta = await FetchArxivMetadataAsync(http, arxivId, ct);
+        if (TryParseHttpUri(trimmed, out var remoteUri))
+        {
+            return await IngestGenericUrlAsync(db, trimmed, remoteUri, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+        }
+
+        throw new CliErrorException(2, $"Unrecognized ingest source (expected arXiv ID, DOI, URL, or local .pdf path): {trimmed}");
+    }
+
+    private static async Task<object> IngestDoiAsync(
+        VaultDatabase db,
+        string rawSource,
+        string doi,
+        Uri? pdfHint,
+        List<string> cols,
+        List<string> tags,
+        bool dryRun,
+        HttpClient http,
+        IngestPublicHostValidator validator,
+        long maxPdfBytes,
+        CancellationToken ct)
+    {
+        var existing = FindItemByDoi(db, doi);
+        if (existing is not null)
+        {
+            return new IngestResultDto
+            {
+                item_key = existing,
+                doi = doi,
+                deduplicated = true,
+            };
+        }
+
+        var meta = await FetchCrossrefMetadataAsync(http, doi, ct);
+        if (dryRun)
+        {
+            return new { dry_run = true, source = rawSource, doi, meta.Title, meta.Year, meta.Venue, meta.Authors };
+        }
+
+        var created = CreateItemFull(db, meta.Title, meta.ItemType, meta.Authors, meta.Year, meta.Venue, doi, null, meta.Url ?? $"https://doi.org/{doi}", meta.Abstract, null, cols, tags);
+        var itemKey = created.item_key;
+        string? attKey = null;
+        var warnings = new List<string>();
+        if (pdfHint is not null)
+        {
+            var (importedKey, pdfWarning) = await TryDownloadAndImportPdfAsync(
+                db, itemKey, pdfHint, $"doi:{doi}", http, validator, maxPdfBytes, ct);
+            attKey = importedKey;
+            if (pdfWarning is not null) warnings.Add(pdfWarning);
+        }
+
+        return new IngestResultDto
+        {
+            item_key = itemKey,
+            attachment_key = attKey,
+            doi = doi,
+            title = meta.Title,
+            deduplicated = false,
+            warnings = warnings,
+        };
+    }
+
+    private static async Task<object> IngestArxivAsync(
+        VaultDatabase db,
+        string rawSource,
+        string arxivId,
+        Uri? pdfHint,
+        List<string> cols,
+        List<string> tags,
+        bool dryRun,
+        HttpClient http,
+        IngestPublicHostValidator validator,
+        long maxPdfBytes,
+        CancellationToken ct)
+    {
+        var existing = FindItemByArxiv(db, arxivId);
+        if (existing is not null)
+        {
+            return new IngestResultDto
+            {
+                item_key = existing,
+                arxiv_id = arxivId,
+                deduplicated = true,
+            };
+        }
+
+        var meta = await FetchArxivMetadataAsync(http, arxivId, ct);
+        if (dryRun)
+        {
+            return new { dry_run = true, source = rawSource, arxiv_id = arxivId, meta.Title, meta.Year, meta.Authors };
+        }
+
+        var created = CreateItemFull(db, meta.Title, "preprint", meta.Authors, meta.Year, "arXiv", null, arxivId, $"https://arxiv.org/abs/{arxivId}", meta.Abstract, null, cols, tags);
+        var itemKey = created.item_key;
+        var pdfUri = pdfHint ?? new Uri($"https://arxiv.org/pdf/{arxivId}.pdf");
+        var (attKey, warning) = await TryDownloadAndImportPdfAsync(
+            db, itemKey, pdfUri, $"arXiv:{arxivId}", http, validator, maxPdfBytes, ct);
+
+        var warnings = new List<string>();
+        if (warning is not null) warnings.Add(warning);
+
+        return new IngestResultDto
+        {
+            item_key = itemKey,
+            attachment_key = attKey,
+            arxiv_id = arxivId,
+            title = meta.Title,
+            deduplicated = false,
+            warnings = warnings,
+        };
+    }
+
+    private static async Task<object> IngestGenericUrlAsync(
+        VaultDatabase db,
+        string rawSource,
+        Uri initialUri,
+        List<string> cols,
+        List<string> tags,
+        bool dryRun,
+        HttpClient http,
+        IngestPublicHostValidator validator,
+        long maxPdfBytes,
+        CancellationToken ct)
+    {
+        validator.Validate(initialUri);
+
+        using var fetched = await SendValidatedAsync(
+            http,
+            initialUri,
+            accept: "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8",
+            validator: validator,
+            ct: ct);
+
+        var finalUri = fetched.FinalUri;
+        var response = fetched.Response;
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new CliErrorException(5, $"HTTP {(int)response.StatusCode} from {finalUri.AbsoluteUri}");
+        }
+
+        // Check if redirect landed on a canonical arXiv or DOI URL
+        var redirectedArxiv = NormalizeArxivId(finalUri.AbsoluteUri);
+        if (redirectedArxiv is not null)
+        {
+            return await IngestArxivAsync(db, rawSource, redirectedArxiv, pdfHint: null, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+        }
+        var redirectedDoi = NormalizeDoi(finalUri.AbsoluteUri);
+        if (redirectedDoi is not null)
+        {
+            return await IngestDoiAsync(db, rawSource, redirectedDoi, pdfHint: null, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+        }
+
+        var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
+        bool isPdfContentType = mediaType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase)
+            || mediaType.Equals("application/x-pdf", StringComparison.OrdinalIgnoreCase);
+
+        if (isPdfContentType)
+        {
+            var title = InferTitleFromUri(finalUri);
             if (dryRun)
             {
-                return new { dry_run = true, source = trimmed, arxiv_id = arxivId, meta.Title, meta.Year, meta.Authors };
+                return new { dry_run = true, source = rawSource, url = finalUri.AbsoluteUri, Title = title, pdf_url = finalUri.AbsoluteUri };
             }
 
-            var created = CreateItemFull(db, meta.Title, "preprint", meta.Authors, meta.Year, "arXiv", null, arxivId, $"https://arxiv.org/abs/{arxivId}", meta.Abstract, null, cols, tags);
+            var created = CreateItemFull(db, title, "document", new(), null, null, null, null, finalUri.AbsoluteUri, null, null, cols, tags);
             var itemKey = created.item_key;
+            var warnings = new List<string>();
             string? attKey = null;
-            string? warning = null;
-            var tmpPdf = Path.Combine(Path.GetTempPath(), $"quillore-{arxivId.Replace('/', '_')}-{Guid.NewGuid():N}.pdf");
+            var tmpPdf = CreateTempPdfPath("url");
             try
             {
-                var pdfBytes = await http.GetByteArrayAsync($"https://arxiv.org/pdf/{arxivId}.pdf", ct);
-                await File.WriteAllBytesAsync(tmpPdf, pdfBytes, ct);
+                await StreamResponseToValidatedPdfFileAsync(response, finalUri, tmpPdf, maxPdfBytes, ct);
                 attKey = db.ImportLocalPdf(itemKey, tmpPdf);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                warning = $"PDF download/import failed for arXiv:{arxivId}: {ex.Message}";
+                warnings.Add($"PDF download/import failed for {finalUri.AbsoluteUri}: {ex.Message}");
             }
             finally
             {
-                try
-                {
-                    if (File.Exists(tmpPdf)) File.Delete(tmpPdf);
-                }
-                catch { }
+                TryDeleteFile(tmpPdf);
             }
-            return new { item_key = itemKey, attachment_key = attKey, arxiv_id = arxivId, title = meta.Title, deduplicated = false, warning };
+
+            return new IngestResultDto
+            {
+                item_key = itemKey,
+                attachment_key = attKey,
+                url = finalUri.AbsoluteUri,
+                title = title,
+                deduplicated = false,
+                warnings = warnings,
+            };
         }
 
-        throw new CliErrorException(2, $"Unrecognized ingest source (expected arXiv ID, DOI, or local .pdf path): {trimmed}");
+        // Non-PDF response: read bounded HTML (up to 5 MiB) and sniff for %PDF- magic bytes
+        var rawBytes = await ReadBoundedBytesAsync(response, MaxIngestHtmlBytes, ct);
+        if (StartsWithPdfMagic(rawBytes))
+        {
+            var title = InferTitleFromUri(finalUri);
+            if (dryRun)
+            {
+                return new { dry_run = true, source = rawSource, url = finalUri.AbsoluteUri, Title = title, pdf_url = finalUri.AbsoluteUri };
+            }
+
+            var created = CreateItemFull(db, title, "document", new(), null, null, null, null, finalUri.AbsoluteUri, null, null, cols, tags);
+            var itemKey = created.item_key;
+            var tmpPdf = CreateTempPdfPath("url");
+            try
+            {
+                await File.WriteAllBytesAsync(tmpPdf, rawBytes, ct);
+                var attKey = db.ImportLocalPdf(itemKey, tmpPdf);
+                return new IngestResultDto
+                {
+                    item_key = itemKey,
+                    attachment_key = attKey,
+                    url = finalUri.AbsoluteUri,
+                    title = title,
+                    deduplicated = false,
+                };
+            }
+            finally
+            {
+                TryDeleteFile(tmpPdf);
+            }
+        }
+
+        var html = Encoding.UTF8.GetString(rawBytes);
+        var page = ParseHtmlMetadata(html, finalUri);
+
+        // Handoff to embedded arXiv ID or DOI if present in HTML metadata
+        if (page.ArxivId is not null)
+        {
+            try
+            {
+                return await IngestArxivAsync(db, rawSource, page.ArxivId, page.PdfUri, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+            }
+            catch (CliErrorException)
+            {
+                // Fall back to HTML metadata if upstream arXiv lookup fails
+            }
+        }
+
+        if (page.Doi is not null)
+        {
+            try
+            {
+                return await IngestDoiAsync(db, rawSource, page.Doi, page.PdfUri, cols, tags, dryRun, http, validator, maxPdfBytes, ct);
+            }
+            catch (CliErrorException)
+            {
+                // Fall back to HTML metadata if upstream Crossref lookup fails
+            }
+        }
+
+        var resolvedTitle = page.Title ?? InferTitleFromUri(finalUri);
+        if (dryRun)
+        {
+            return new
+            {
+                dry_run = true,
+                source = rawSource,
+                url = finalUri.AbsoluteUri,
+                Title = resolvedTitle,
+                page.Year,
+                page.Venue,
+                page.Authors,
+                pdf_url = page.PdfUri?.AbsoluteUri,
+            };
+        }
+
+        var itemType = !string.IsNullOrWhiteSpace(page.Venue) ? "journalArticle" : "webpage";
+        var itemCreated = CreateItemFull(
+            db,
+            resolvedTitle,
+            itemType,
+            page.Authors,
+            page.Year,
+            page.Venue,
+            page.Doi,
+            page.ArxivId,
+            finalUri.AbsoluteUri,
+            page.Abstract,
+            null,
+            cols,
+            tags);
+
+        string? attachedKey = null;
+        var pageWarnings = new List<string>();
+        if (page.PdfUri is not null)
+        {
+            var (importedKey, pdfWarning) = await TryDownloadAndImportPdfAsync(
+                db, itemCreated.item_key, page.PdfUri, finalUri.AbsoluteUri, http, validator, maxPdfBytes, ct);
+            attachedKey = importedKey;
+            if (pdfWarning is not null) pageWarnings.Add(pdfWarning);
+        }
+
+        return new IngestResultDto
+        {
+            item_key = itemCreated.item_key,
+            attachment_key = attachedKey,
+            url = finalUri.AbsoluteUri,
+            title = resolvedTitle,
+            deduplicated = false,
+            warnings = pageWarnings,
+        };
+    }
+
+    private sealed class ValidatedHttpResult : IDisposable
+    {
+        public HttpResponseMessage Response { get; }
+        public Uri FinalUri { get; }
+
+        public ValidatedHttpResult(HttpResponseMessage response, Uri finalUri)
+        {
+            Response = response;
+            FinalUri = finalUri;
+        }
+
+        public void Dispose() => Response.Dispose();
+    }
+
+    private static async Task<ValidatedHttpResult> SendValidatedAsync(
+        HttpClient http,
+        Uri initialUri,
+        string accept,
+        IngestPublicHostValidator validator,
+        CancellationToken ct)
+    {
+        var currentUri = initialUri;
+        for (int hop = 0; hop <= MaxIngestRedirects; hop++)
+        {
+            validator.Validate(currentUri);
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+            request.Headers.TryAddWithoutValidation("Accept", accept);
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                throw new CliErrorException(5, $"Failed to reach {currentUri.AbsoluteUri}: {ex.Message}", ex);
+            }
+
+            if (IsRedirectStatus(response.StatusCode))
+            {
+                var location = response.Headers.Location;
+                if (location is null && response.Headers.TryGetValues("Location", out var values))
+                {
+                    var rawLoc = values.FirstOrDefault()?.Trim();
+                    if (!string.IsNullOrEmpty(rawLoc))
+                    {
+                        Uri.TryCreate(rawLoc, UriKind.RelativeOrAbsolute, out location);
+                    }
+                }
+                response.Dispose();
+
+                if (location is null)
+                {
+                    throw new CliErrorException(5, $"Redirect response without Location header from {currentUri.AbsoluteUri}");
+                }
+
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                validator.Validate(nextUri);
+
+                if (hop == MaxIngestRedirects)
+                {
+                    throw new CliErrorException(5, $"Too many redirects requesting {initialUri.AbsoluteUri}");
+                }
+
+                currentUri = nextUri;
+                continue;
+            }
+
+            return new ValidatedHttpResult(response, currentUri);
+        }
+
+        throw new CliErrorException(5, $"Too many redirects requesting {initialUri.AbsoluteUri}");
+    }
+
+    private static bool IsRedirectStatus(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Found
+            or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+
+    private static async Task<(string? AttachmentKey, string? Warning)> TryDownloadAndImportPdfAsync(
+        VaultDatabase db,
+        string itemKey,
+        Uri pdfUri,
+        string label,
+        HttpClient http,
+        IngestPublicHostValidator validator,
+        long maxPdfBytes,
+        CancellationToken ct)
+    {
+        var tmpPdf = CreateTempPdfPath(label);
+        try
+        {
+            await DownloadValidatedPdfToTempFileAsync(http, pdfUri, tmpPdf, maxPdfBytes, validator, ct);
+            var attKey = db.ImportLocalPdf(itemKey, tmpPdf);
+            return (attKey, null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return (null, $"PDF download/import failed for {label}: {ex.Message}");
+        }
+        finally
+        {
+            TryDeleteFile(tmpPdf);
+        }
+    }
+
+    internal static async Task DownloadValidatedPdfToTempFileAsync(
+        HttpClient http,
+        Uri pdfUri,
+        string destinationTempPath,
+        long maxPdfBytes,
+        IngestPublicHostValidator validator,
+        CancellationToken ct)
+    {
+        using var fetched = await SendValidatedAsync(
+            http,
+            pdfUri,
+            accept: "application/pdf,*/*;q=0.8",
+            validator: validator,
+            ct: ct);
+
+        if (!fetched.Response.IsSuccessStatusCode)
+        {
+            throw new CliErrorException(5, $"HTTP {(int)fetched.Response.StatusCode} from {fetched.FinalUri.AbsoluteUri}");
+        }
+
+        await StreamResponseToValidatedPdfFileAsync(fetched.Response, fetched.FinalUri, destinationTempPath, maxPdfBytes, ct);
+    }
+
+    private static async Task StreamResponseToValidatedPdfFileAsync(
+        HttpResponseMessage response,
+        Uri sourceUri,
+        string destinationTempPath,
+        long maxPdfBytes,
+        CancellationToken ct)
+    {
+        var contentLength = response.Content.Headers.ContentLength;
+        if (contentLength.HasValue && contentLength.Value > maxPdfBytes)
+        {
+            throw new CliErrorException(5, $"PDF response is {contentLength.Value} bytes, exceeding the {maxPdfBytes} byte limit.");
+        }
+
+        try
+        {
+            await using var networkStream = await response.Content.ReadAsStreamAsync(ct);
+            await using (var fileStream = new FileStream(
+                destinationTempPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 81920,
+                useAsync: true))
+            {
+                var buffer = new byte[81920];
+                long totalBytes = 0;
+                var header = new byte[5];
+                int headerBytesRead = 0;
+
+                while (true)
+                {
+                    int read = await networkStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+                    if (read == 0) break;
+
+                    if (headerBytesRead < header.Length)
+                    {
+                        int toCopy = Math.Min(header.Length - headerBytesRead, read);
+                        Buffer.BlockCopy(buffer, 0, header, headerBytesRead, toCopy);
+                        headerBytesRead += toCopy;
+                        if (headerBytesRead == header.Length && !StartsWithPdfMagic(header))
+                        {
+                            throw new CliErrorException(5, $"Downloaded content from {sourceUri.AbsoluteUri} is not a valid PDF (missing %PDF- header).");
+                        }
+                    }
+
+                    totalBytes += read;
+                    if (totalBytes > maxPdfBytes)
+                    {
+                        throw new CliErrorException(5, $"PDF response exceeded the {maxPdfBytes} byte limit.");
+                    }
+
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                }
+
+                if (headerBytesRead < header.Length || !StartsWithPdfMagic(header))
+                {
+                    throw new CliErrorException(5, $"Downloaded content from {sourceUri.AbsoluteUri} is not a valid PDF (missing %PDF- header).");
+                }
+            }
+        }
+        catch
+        {
+            TryDeleteFile(destinationTempPath);
+            throw;
+        }
+    }
+
+    private static async Task<byte[]> ReadBoundedBytesAsync(HttpResponseMessage response, long maxBytes, CancellationToken ct)
+    {
+        var contentLength = response.Content.Headers.ContentLength;
+        if (contentLength.HasValue && contentLength.Value > maxBytes)
+        {
+            throw new CliErrorException(5, $"Response is {contentLength.Value} bytes, exceeding the {maxBytes} byte limit.");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var ms = new MemoryStream();
+        var buffer = new byte[16384];
+        long total = 0;
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new CliErrorException(5, $"Response exceeded the {maxBytes} byte limit.");
+            }
+            ms.Write(buffer, 0, read);
+        }
+        return ms.ToArray();
+    }
+
+    private static bool StartsWithPdfMagic(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 5
+        && bytes[0] == (byte)'%'
+        && bytes[1] == (byte)'P'
+        && bytes[2] == (byte)'D'
+        && bytes[3] == (byte)'F'
+        && bytes[4] == (byte)'-';
+
+    private static bool TryParseHttpUri(string raw, out Uri uri)
+    {
+        if (Uri.TryCreate(raw, UriKind.Absolute, out var parsed)
+            && (parsed.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || parsed.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            uri = parsed;
+            return true;
+        }
+        uri = null!;
+        return false;
+    }
+
+    private static string InferTitleFromUri(Uri uri)
+    {
+        var lastSegment = uri.Segments.Length > 0 ? uri.Segments[^1].Trim('/') : "";
+        if (!string.IsNullOrWhiteSpace(lastSegment))
+        {
+            var decoded = Uri.UnescapeDataString(lastSegment);
+            var stem = Path.GetFileNameWithoutExtension(decoded).Replace('_', ' ').Replace('-', ' ').Trim();
+            if (!string.IsNullOrWhiteSpace(stem)) return stem;
+        }
+        return uri.AbsoluteUri;
+    }
+
+    private static string CreateTempPdfPath(string label)
+    {
+        var safeLabel = new string(label.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' ? c : '_').ToArray());
+        if (safeLabel.Length > 40) safeLabel = safeLabel[..40];
+        return Path.Combine(Path.GetTempPath(), $"quillore-{safeLabel}-{Guid.NewGuid():N}.pdf");
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    private sealed record HtmlPageMeta(
+        string? Title,
+        List<string> Authors,
+        int? Year,
+        string? Venue,
+        string? Abstract,
+        string? Doi,
+        string? ArxivId,
+        Uri? PdfUri);
+
+    private static HtmlPageMeta ParseHtmlMetadata(string html, Uri baseUri)
+    {
+        string? htmlTitle = null;
+        var titleMatch = HtmlTitleRegex.Match(html);
+        if (titleMatch.Success)
+        {
+            htmlTitle = NullIfBlank(CollapseWs(WebUtility.HtmlDecode(titleMatch.Groups[1].Value)));
+        }
+
+        string? citationTitle = null;
+        string? dcTitle = null;
+        string? ogTitle = null;
+        var citationAuthors = new List<string>();
+        var dcCreators = new List<string>();
+        string? pubDate = null;
+        string? citDate = null;
+        string? dcDate = null;
+        string? rawDoi = null;
+        string? rawArxiv = null;
+        string? dcIdentifier = null;
+        string? rawPdfUrl = null;
+        string? journalTitle = null;
+        string? conferenceTitle = null;
+        string? citAbstract = null;
+        string? dcDescription = null;
+
+        foreach (Match tagMatch in HtmlMetaTagRegex.Matches(html))
+        {
+            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match attrMatch in HtmlAttrRegex.Matches(tagMatch.Value))
+            {
+                var k = attrMatch.Groups[1].Value;
+                var v = attrMatch.Groups[2].Success ? attrMatch.Groups[2].Value
+                    : attrMatch.Groups[3].Success ? attrMatch.Groups[3].Value
+                    : attrMatch.Groups[4].Value;
+                attrs[k] = v;
+            }
+
+            var key = (attrs.TryGetValue("name", out var n) ? n
+                : attrs.TryGetValue("property", out var p) ? p
+                : attrs.TryGetValue("itemprop", out var ip) ? ip
+                : "").Trim().ToLowerInvariant();
+            if (key.Length == 0 || !attrs.TryGetValue("content", out var rawContent)) continue;
+
+            var decoded = CollapseWs(WebUtility.HtmlDecode(rawContent));
+            if (decoded.Length == 0) continue;
+
+            switch (key)
+            {
+                case "citation_title":
+                    citationTitle ??= decoded;
+                    break;
+                case "citation_author":
+                case "citation_authors":
+                    citationAuthors.Add(decoded);
+                    break;
+                case "citation_publication_date":
+                    pubDate ??= decoded;
+                    break;
+                case "citation_date":
+                    citDate ??= decoded;
+                    break;
+                case "citation_doi":
+                    rawDoi ??= decoded;
+                    break;
+                case "citation_arxiv_id":
+                    rawArxiv ??= decoded;
+                    break;
+                case "citation_pdf_url":
+                    rawPdfUrl ??= WebUtility.HtmlDecode(rawContent).Trim();
+                    break;
+                case "citation_journal_title":
+                    journalTitle ??= decoded;
+                    break;
+                case "citation_conference_title":
+                    conferenceTitle ??= decoded;
+                    break;
+                case "citation_abstract":
+                    citAbstract ??= decoded;
+                    break;
+                case "dc.title":
+                case "dcterms.title":
+                    dcTitle ??= decoded;
+                    break;
+                case "dc.creator":
+                case "dcterms.creator":
+                    dcCreators.Add(decoded);
+                    break;
+                case "dc.date":
+                case "dcterms.date":
+                case "dc.date.issued":
+                    dcDate ??= decoded;
+                    break;
+                case "dc.identifier":
+                case "dcterms.identifier":
+                    dcIdentifier ??= decoded;
+                    break;
+                case "dc.description":
+                case "dcterms.description":
+                case "dcterms.abstract":
+                    dcDescription ??= decoded;
+                    break;
+                case "og:title":
+                    ogTitle ??= decoded;
+                    break;
+            }
+        }
+
+        string? resolvedArxiv = NormalizeArxivId(rawArxiv)
+            ?? NormalizeArxivId(rawDoi)
+            ?? NormalizeArxivId(dcIdentifier);
+
+        string? resolvedDoi = null;
+        if (resolvedArxiv is null)
+        {
+            resolvedDoi = NormalizeDoi(rawDoi) ?? NormalizeDoi(dcIdentifier);
+        }
+
+        int? year = null;
+        var rawDate = pubDate ?? citDate ?? dcDate;
+        if (!string.IsNullOrWhiteSpace(rawDate))
+        {
+            var ym = YearRegex.Match(rawDate);
+            if (ym.Success && int.TryParse(ym.Groups[1].Value, out var parsedYear))
+            {
+                year = parsedYear;
+            }
+        }
+
+        Uri? pdfUri = null;
+        if (!string.IsNullOrWhiteSpace(rawPdfUrl))
+        {
+            if (Uri.TryCreate(baseUri, rawPdfUrl, out var candidatePdf)
+                && (candidatePdf.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                    || candidatePdf.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+            {
+                pdfUri = candidatePdf;
+            }
+        }
+
+        var title = citationTitle ?? dcTitle ?? ogTitle ?? htmlTitle;
+        var authors = citationAuthors.Count > 0 ? citationAuthors : dcCreators;
+        var venue = journalTitle ?? conferenceTitle;
+        var abs = citAbstract ?? dcDescription;
+
+        return new HtmlPageMeta(title, authors, year, venue, abs, resolvedDoi, resolvedArxiv, pdfUri);
     }
 
     public static DoctorReportDto Doctor(VaultDatabase db, OnnxSearchService searchService)

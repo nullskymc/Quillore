@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using Quillore.Cli;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
+using Quillore.Windows.Core.Search;
 using Xunit;
 
 namespace Quillore.Cli.Tests;
@@ -1011,6 +1013,173 @@ SELECT
         Assert.Contains("Quiet note body", Encoding.UTF8.GetString(noteOut));
     }
 
+    [Fact]
+    public async Task Ingest_DefaultRunsIndexingAndSync_AndNoIndexNoSyncSkipThem()
+    {
+        using (var db = new VaultDatabase(_vaultRoot)) { }
+
+        var pdf1 = Path.Combine(_vaultRoot, "paper-one.pdf");
+        var pdf2 = Path.Combine(_vaultRoot, "paper-two.pdf");
+        CreateSamplePdf(pdf1, "First paper about neural search.");
+        CreateSamplePdf(pdf2, "Second paper about retrieval.");
+
+        var creds = new InMemoryCredentialStore();
+        PostgresSyncSettings.SetEndpoint(creds, "https://sync.example.test");
+        PostgresSyncSettings.SetStaticToken(creds, "https://sync.example.test", "jwt-secret");
+
+        var rpcCalls = new List<string>();
+        Func<VaultDatabase, PostgresSyncClient> pgFactory = db =>
+            new PostgresSyncClient(db, new HttpClient(new FakeSyncHttpHandler(rpcCalls)));
+
+        int indexCalls = 0;
+        Func<VaultDatabase, OnnxSearchService, CancellationToken, Task<IndexSummary>> fakeIndexer = (_, _, _) =>
+        {
+            indexCalls++;
+            return Task.FromResult(new IndexSummary(
+                indexed: 1,
+                skipped: 0,
+                failed: 0,
+                total: 1,
+                cancelled: false,
+                stats: new IndexStats(1, 1, 1, totalChunks: 4, staleAttachments: 0, indexing: false, embedderId: "fake")));
+        };
+
+        // Default ingest: invokes both indexing and sync
+        var (exitDefault, stdoutDefault) = await RunInProcessWithStdoutAsync(() =>
+            Program.RunAsync(
+                new[] { "ingest", pdf1, "--vault", _vaultRoot, "--json" },
+                credentialStore: creds,
+                pgClientFactory: pgFactory,
+                indexRunner: fakeIndexer));
+
+        Assert.Equal(0, exitDefault);
+        Assert.Equal(1, indexCalls);
+        Assert.Contains("rpc/sync_push", rpcCalls);
+
+        using (var doc = JsonDocument.Parse(stdoutDefault))
+        {
+            Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("item_key").GetString()));
+            Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("attachment_key").GetString()));
+            Assert.Equal("paper-one", doc.RootElement.GetProperty("title").GetString());
+            Assert.False(doc.RootElement.GetProperty("deduplicated").GetBoolean());
+            Assert.Equal(4, doc.RootElement.GetProperty("indexed_chunks").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("sync").GetProperty("ran").GetBoolean());
+        }
+
+        // Flags before positional source: --no-sync --no-index skip both
+        indexCalls = 0;
+        rpcCalls.Clear();
+        var (exitSkipped, stdoutSkipped) = await RunInProcessWithStdoutAsync(() =>
+            Program.RunAsync(
+                new[] { "ingest", "--no-sync", "--no-index", pdf2, "--vault", _vaultRoot, "--json" },
+                credentialStore: creds,
+                pgClientFactory: pgFactory,
+                indexRunner: fakeIndexer));
+
+        Assert.Equal(0, exitSkipped);
+        Assert.Equal(0, indexCalls);
+        Assert.Empty(rpcCalls);
+
+        using (var doc = JsonDocument.Parse(stdoutSkipped))
+        {
+            Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("item_key").GetString()));
+            Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("attachment_key").GetString()));
+            Assert.Equal(0, doc.RootElement.GetProperty("indexed_chunks").GetInt32());
+            Assert.False(doc.RootElement.TryGetProperty("sync", out _));
+        }
+
+        // Unknown flag on ingest -> exit 2
+        var badFlagExit = await Program.RunAsync(
+            new[] { "ingest", "--bogus-flag", pdf2, "--vault", _vaultRoot, "--json" },
+            credentialStore: creds);
+        Assert.Equal(2, badFlagExit);
+    }
+
+    [Fact]
+    public async Task Ingest_WhenModelAndSyncBackendAreAbsent_ReturnsWarningsWithoutCrashing()
+    {
+        using (var db = new VaultDatabase(_vaultRoot)) { }
+
+        var pdfPath = Path.Combine(_vaultRoot, "offline-friendly.pdf");
+        CreateSamplePdf(pdfPath, "Sample text for absent model test.");
+
+        var emptyCreds = new InMemoryCredentialStore();
+
+        var (exitCode, stdout) = await RunInProcessWithStdoutAsync(() =>
+            Program.RunAsync(
+                new[] { "ingest", pdfPath, "--vault", _vaultRoot, "--json" },
+                credentialStore: emptyCreds,
+                indexRunner: (_, _, _) => throw new InvalidOperationException("ONNX model not installed")));
+
+        Assert.Equal(0, exitCode);
+
+        using var doc = JsonDocument.Parse(stdout);
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("item_key").GetString()));
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("attachment_key").GetString()));
+        Assert.Equal(0, doc.RootElement.GetProperty("indexed_chunks").GetInt32());
+
+        var syncObj = doc.RootElement.GetProperty("sync");
+        Assert.False(syncObj.GetProperty("ran").GetBoolean());
+        Assert.Contains("outbox", syncObj.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+
+        var warnings = doc.RootElement.GetProperty("warnings")
+            .EnumerateArray()
+            .Select(e => e.GetString() ?? "")
+            .ToList();
+        Assert.Contains(warnings, w => w.Contains("Skipped indexing", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(warnings, w => w.Contains("outbox", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Ingest_DryRun_PerformsNoWritesIndexingOrSync()
+    {
+        using (var db = new VaultDatabase(_vaultRoot)) { }
+
+        var pdfPath = Path.Combine(_vaultRoot, "dryrun-paper.pdf");
+        CreateSamplePdf(pdfPath, "Dry run paper content.");
+
+        var creds = new InMemoryCredentialStore();
+        PostgresSyncSettings.SetEndpoint(creds, "https://sync.example.test");
+        PostgresSyncSettings.SetStaticToken(creds, "https://sync.example.test", "jwt-secret");
+        var rpcCalls = new List<string>();
+        int indexCalls = 0;
+
+        var (exitCode, stdout) = await RunInProcessWithStdoutAsync(() =>
+            Program.RunAsync(
+                new[] { "ingest", "--dry-run", pdfPath, "--vault", _vaultRoot, "--json" },
+                credentialStore: creds,
+                pgClientFactory: db => new PostgresSyncClient(db, new HttpClient(new FakeSyncHttpHandler(rpcCalls))),
+                indexRunner: (_, _, _) => { indexCalls++; throw new InvalidOperationException("Should not run"); }));
+
+        Assert.Equal(0, exitCode);
+        Assert.Equal(0, indexCalls);
+        Assert.Empty(rpcCalls);
+
+        using var doc = JsonDocument.Parse(stdout);
+        Assert.True(doc.RootElement.GetProperty("dry_run").GetBoolean());
+
+        using var checkDb = new VaultDatabase(_vaultRoot);
+        using var listDoc = JsonDocument.Parse(JsonSerializer.Serialize(
+            LibraryCliService.ListItems(checkDb, col: null, unfiled: false, tag: null, recent: 10)));
+        Assert.Equal(0, listDoc.RootElement.GetProperty("count").GetInt32());
+    }
+
+    private static async Task<(int ExitCode, string Stdout)> RunInProcessWithStdoutAsync(Func<Task<int>> action)
+    {
+        var originalOut = Console.Out;
+        var sw = new StringWriter();
+        Console.SetOut(sw);
+        try
+        {
+            var code = await action();
+            return (code, sw.ToString());
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
+    }
+
     private static void CreateSamplePdf(string path, string text)
     {
         var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
@@ -1033,6 +1202,15 @@ SELECT
             if (path.EndsWith("rpc/sync_status", StringComparison.Ordinal))
             {
                 const string json = """{"userId":"user-1","schemaVersion":1,"latestSeq":42,"serverTimeMs":1700000000000}""";
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (path.EndsWith("rpc/sync_pull", StringComparison.Ordinal))
+            {
+                const string json = """{"nextSeq":42,"hasMore":false,"changes":[]}""";
                 return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
                 {
                     Content = new StringContent(json, Encoding.UTF8, "application/json"),

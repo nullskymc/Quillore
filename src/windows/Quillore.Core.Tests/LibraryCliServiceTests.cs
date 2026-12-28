@@ -626,6 +626,441 @@ VALUES ('ATTESC02', $ik, 'secret.pdf', 'application/pdf', $rel, 'present', 'impo
         Assert.Contains("PDF not found", ex.Message);
     }
 
+    [Fact]
+    public async Task IngestAsync_ArxivHtmlCaptchaResponse_RejectsNonPdfAndLeavesNoAttachmentRow()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string atomXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Rate Limited Paper</title>
+    <summary>Abstract text.</summary>
+    <published>2024-05-01T00:00:00Z</published>
+    <author><name>Jane Researcher</name></author>
+  </entry>
+</feed>
+""";
+
+        var validator = new IngestPublicHostValidator(_ => new[] { IPAddress.Parse("93.184.216.34") });
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html><body>CAPTCHA rate limit</body></html>", Encoding.UTF8, "text/html"),
+            };
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "2405.00002",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            hostValidator: validator,
+            ct: CancellationToken.None);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        var itemKey = doc.RootElement.GetProperty("item_key").GetString()!;
+        Assert.False(string.IsNullOrWhiteSpace(itemKey));
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("attachment_key").ValueKind);
+        Assert.Contains("%PDF-", doc.RootElement.GetProperty("warning").GetString(), StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(0, CountAttachmentRows(db, itemKey));
+        Assert.Empty(Directory.GetFiles(Path.GetTempPath(), "quillore-arXiv_2405.00002-*.pdf"));
+    }
+
+    [Fact]
+    public async Task IngestAsync_MissingPdfHeaderBytes_RejectsAndLeavesNoAttachmentRow()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string atomXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Binary Garbage Paper</title>
+    <summary>Abstract text.</summary>
+    <published>2024-05-01T00:00:00Z</published>
+    <author><name>Jane Researcher</name></author>
+  </entry>
+</feed>
+""";
+
+        var validator = new IngestPublicHostValidator(_ => new[] { IPAddress.Parse("93.184.216.34") });
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(Encoding.ASCII.GetBytes("NOTPDF-1.7\nbody")),
+            };
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "2405.00003",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            hostValidator: validator,
+            ct: CancellationToken.None);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        var itemKey = doc.RootElement.GetProperty("item_key").GetString()!;
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("attachment_key").ValueKind);
+        Assert.Contains("%PDF-", doc.RootElement.GetProperty("warning").GetString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, CountAttachmentRows(db, itemKey));
+    }
+
+    [Fact]
+    public async Task IngestAsync_OversizedPdfResponse_RejectsByContentLengthAndStreamedBytesWithNoAttachmentRow()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string atomXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Huge Paper</title>
+    <summary>Abstract text.</summary>
+    <published>2024-05-01T00:00:00Z</published>
+    <author><name>Jane Researcher</name></author>
+  </entry>
+</feed>
+""";
+
+        var validator = new IngestPublicHostValidator(_ => new[] { IPAddress.Parse("93.184.216.34") });
+
+        // Case 1: Advertised Content-Length > 300 MiB
+        using (var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            var content = new ByteArrayContent(Encoding.ASCII.GetBytes("%PDF-1.7\n"));
+            content.Headers.ContentLength = LibraryCliService.MaxIngestPdfBytes + 1;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }))
+        using (var http = new HttpClient(handler))
+        {
+            var result = await LibraryCliService.IngestAsync(
+                db,
+                source: "2405.00004",
+                cols: new List<string>(),
+                tags: new List<string>(),
+                offline: false,
+                dryRun: false,
+                http: http,
+                hostValidator: validator,
+                ct: CancellationToken.None);
+
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+            var itemKey = doc.RootElement.GetProperty("item_key").GetString()!;
+            Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("attachment_key").ValueKind);
+            Assert.Contains("limit", doc.RootElement.GetProperty("warning").GetString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(0, CountAttachmentRows(db, itemKey));
+        }
+
+        // Case 2: Streamed payload exceeds cap without Content-Length header
+        using (var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("export.arxiv.org/api/query", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atomXml, Encoding.UTF8, "application/atom+xml"),
+                };
+            }
+
+            var payload = new byte[2048];
+            Encoding.ASCII.GetBytes("%PDF-1.7\n").CopyTo(payload, 0);
+            var streamContent = new StreamContent(new MemoryStream(payload));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = streamContent };
+        }))
+        using (var http = new HttpClient(handler))
+        {
+            var result = await LibraryCliService.IngestAsync(
+                db,
+                source: "2405.00005",
+                cols: new List<string>(),
+                tags: new List<string>(),
+                offline: false,
+                dryRun: false,
+                http: http,
+                hostValidator: validator,
+                maxPdfBytes: 1024,
+                ct: CancellationToken.None);
+
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+            var itemKey = doc.RootElement.GetProperty("item_key").GetString()!;
+            Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("attachment_key").ValueKind);
+            Assert.Contains("limit", doc.RootElement.GetProperty("warning").GetString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(0, CountAttachmentRows(db, itemKey));
+        }
+    }
+
+    [Fact]
+    public void ImportLocalPdf_RejectsNonPdfFileBeforeCopyingIntoVault()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var created = LibraryCliService.CreateItemFull(
+            db, "Non PDF Test", "journalArticle", new List<string> { "Ada Lovelace" },
+            2024, "Journal", null, null, null, null, null, new List<string>(), new List<string>());
+
+        var fakePdf = Path.Combine(_vaultRoot, "fake.pdf");
+        File.WriteAllText(fakePdf, "<html><body>Not a PDF</body></html>");
+
+        var ex = Assert.Throws<Quillore.Windows.Bridge.RpcException>(() =>
+            db.ImportLocalPdf(created.item_key, fakePdf));
+        Assert.Equal("invalidFormat", ex.Category);
+        Assert.Contains("%PDF-", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(0, CountAttachmentRows(db, created.item_key));
+        var itemLibDir = Path.Combine(_vaultRoot, "library", created.item_key);
+        Assert.False(Directory.Exists(itemLibDir));
+    }
+
+    [Fact]
+    public async Task IngestAsync_GenericPublicPaperUrl_ResolvesHtmlMetadataAndDownloadsPdf()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string paperHtml = """
+<!doctype html>
+<html>
+<head>
+  <title>Ignored HTML Title</title>
+  <meta name="citation_title" content="Efficient Attention via Sparse Kernels">
+  <meta name="citation_author" content="Grace Hopper">
+  <meta name="citation_author" content="Alan Turing">
+  <meta name="citation_publication_date" content="2025/03/15">
+  <meta name="citation_journal_title" content="Journal of Systems">
+  <meta name="citation_abstract" content="A concise paper abstract.">
+  <meta name="citation_pdf_url" content="/papers/sparse-kernels.pdf">
+</head>
+<body>Paper page</body>
+</html>
+""";
+        var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.7\n%Fake valid PDF header\n");
+        var validator = new IngestPublicHostValidator(_ => new[] { IPAddress.Parse("93.184.216.34") });
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri!.AbsoluteUri;
+            if (uri == "https://papers.example.org/papers/sparse-kernels")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(paperHtml, Encoding.UTF8, "text/html"),
+                };
+            }
+            if (uri == "https://papers.example.org/papers/sparse-kernels.pdf")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(pdfBytes),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "https://papers.example.org/papers/sparse-kernels",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            hostValidator: validator,
+            ct: CancellationToken.None);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        var itemKey = doc.RootElement.GetProperty("item_key").GetString()!;
+        var attKey = doc.RootElement.GetProperty("attachment_key").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(itemKey));
+        Assert.False(string.IsNullOrWhiteSpace(attKey));
+        Assert.Equal("Efficient Attention via Sparse Kernels", doc.RootElement.GetProperty("title").GetString());
+        Assert.False(doc.RootElement.GetProperty("deduplicated").GetBoolean());
+
+        var shown = LibraryCliService.ShowItem(db, itemKey);
+        Assert.Equal(2025, shown.year);
+        Assert.Equal("Journal of Systems", shown.venue);
+        Assert.Equal(1, CountAttachmentRows(db, itemKey));
+    }
+
+    [Fact]
+    public async Task IngestAsync_GenericPaperUrlWithEmbeddedDoi_ResolvesViaCrossref()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        const string html = """
+<html><head>
+  <meta name="citation_doi" content="10.1145/3544548.3580919">
+</head><body></body></html>
+""";
+        var crossrefJson = JsonSerializer.Serialize(new
+        {
+            message = new
+            {
+                title = new[] { "Embedded DOI Paper" },
+                author = new[] { new { given = "Ada", family = "Lovelace" } },
+                published = new Dictionary<string, object> { ["date-parts"] = new[] { new[] { 2024 } } },
+                URL = "https://doi.org/10.1145/3544548.3580919",
+                type = "journal-article",
+            },
+        });
+        var validator = new IngestPublicHostValidator(_ => new[] { IPAddress.Parse("93.184.216.34") });
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri!.AbsoluteUri;
+            if (uri == "https://publisher.example.org/article/1")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(html, Encoding.UTF8, "text/html"),
+                };
+            }
+            if (uri.StartsWith("https://api.crossref.org/works/", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(crossrefJson, Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await LibraryCliService.IngestAsync(
+            db,
+            source: "https://publisher.example.org/article/1",
+            cols: new List<string>(),
+            tags: new List<string>(),
+            offline: false,
+            dryRun: false,
+            http: http,
+            hostValidator: validator,
+            ct: CancellationToken.None);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result));
+        Assert.Equal("10.1145/3544548.3580919", doc.RootElement.GetProperty("doi").GetString());
+        Assert.Equal("Embedded DOI Paper", doc.RootElement.GetProperty("title").GetString());
+    }
+
+    [Theory]
+    [InlineData("http://localhost/paper")]
+    [InlineData("http://sub.localhost/paper")]
+    [InlineData("http://127.0.0.1/paper")]
+    [InlineData("http://10.0.0.1/paper")]
+    [InlineData("http://172.16.0.1/paper")]
+    [InlineData("http://192.168.1.1/paper")]
+    [InlineData("http://169.254.169.254/latest/meta-data/")]
+    [InlineData("http://[::1]/paper")]
+    [InlineData("http://[fc00::1]/paper")]
+    [InlineData("http://[fe80::1]/paper")]
+    [InlineData("http://[::ffff:127.0.0.1]/paper")]
+    public async Task IngestAsync_DisallowedLocalOrPrivateUrls_FailBeforeNetworkRequest(string blockedUrl)
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        int requestCount = 0;
+        using var handler = new StubHttpMessageHandler(_ =>
+        {
+            requestCount++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        using var http = new HttpClient(handler);
+
+        var ex = await Assert.ThrowsAsync<CliErrorException>(() =>
+            LibraryCliService.IngestAsync(
+                db,
+                source: blockedUrl,
+                cols: new List<string>(),
+                tags: new List<string>(),
+                offline: false,
+                dryRun: false,
+                http: http,
+                hostValidator: IngestPublicHostValidator.Live,
+                ct: CancellationToken.None));
+
+        Assert.Equal(5, ex.ExitCode);
+        Assert.Contains("Disallowed ingest URL", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, requestCount);
+    }
+
+    [Fact]
+    public async Task IngestAsync_RedirectToPrivateHost_IsBlocked()
+    {
+        using var db = new VaultDatabase(_vaultRoot);
+        var requested = new List<string>();
+        var validator = new IngestPublicHostValidator(host =>
+            host.Equals("public.example.org", StringComparison.OrdinalIgnoreCase)
+                ? new[] { IPAddress.Parse("93.184.216.34") }
+                : new[] { IPAddress.Parse("127.0.0.1") });
+
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            requested.Add(req.RequestUri!.AbsoluteUri);
+            var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+            redirect.Headers.Location = new Uri("http://127.0.0.1:8080/internal");
+            return redirect;
+        });
+        using var http = new HttpClient(handler);
+
+        var ex = await Assert.ThrowsAsync<CliErrorException>(() =>
+            LibraryCliService.IngestAsync(
+                db,
+                source: "https://public.example.org/redirect",
+                cols: new List<string>(),
+                tags: new List<string>(),
+                offline: false,
+                dryRun: false,
+                http: http,
+                hostValidator: validator,
+                ct: CancellationToken.None));
+
+        Assert.Equal(5, ex.ExitCode);
+        Assert.Contains("Disallowed ingest URL", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(requested);
+        Assert.Equal("https://public.example.org/redirect", requested[0]);
+    }
+
+    private static int CountAttachmentRows(VaultDatabase db, string itemKey)
+    {
+        lock (db.SyncRoot)
+        {
+            using var cmd = db.Connection.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM attachments WHERE parent_item_key = $k";
+            cmd.Parameters.AddWithValue("$k", itemKey);
+            return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+        }
+    }
+
     private sealed class StubHttpMessageHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
