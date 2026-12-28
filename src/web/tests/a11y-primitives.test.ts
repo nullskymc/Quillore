@@ -240,6 +240,79 @@ test("HighlightColorPicker renders distinct localized swatch labels and aria-pre
   }
 })
 
+test("HighlightColorPicker supports custom filterSwatchAria labels and selectedColor=null toggle", () => {
+  const prevLang = languagePref.value
+  try {
+    languagePref.value = "en"
+    let activeColor: string | null = null
+    const handleSelect = (hex: string) => {
+      activeColor = activeColor === hex ? null : hex
+    }
+
+    const initialTree = HighlightColorPicker({
+      className: "pdf-js-swatch-group",
+      label: t("filterAnnotationsByColorAria"),
+      selectedColor: activeColor,
+      getSwatchLabel: (colorName) => t("filterSwatchAria", colorName),
+      onSelect: handleSelect,
+    }) as AnyVNode
+
+    assert.equal(initialTree.props.className, "pdf-js-swatch-group")
+    assert.equal(initialTree.props.role, "group")
+    assert.equal(initialTree.props["aria-label"], t("filterAnnotationsByColorAria"))
+
+    const initialButtons = collectVNodes(initialTree).filter((n) => n.type === "button")
+    assert.equal(initialButtons.length, 5)
+    assert.deepEqual(
+      initialButtons.map((b) => b.props["aria-pressed"]),
+      [false, false, false, false, false],
+    )
+    assert.deepEqual(
+      initialButtons.map((b) => b.props["aria-label"]),
+      HIGHLIGHT_COLORS.map((c) => t("filterSwatchAria", t(c.labelKey))),
+    )
+
+    // Clicking a swatch selects it; clicking the active swatch toggles back to null
+    ;(initialButtons[2].props.onClick as () => void)()
+    assert.equal(activeColor, "#5fb236")
+
+    const activeTree = HighlightColorPicker({
+      className: "pdf-js-swatch-group",
+      label: t("filterAnnotationsByColorAria"),
+      selectedColor: activeColor,
+      getSwatchLabel: (colorName) => t("filterSwatchAria", colorName),
+      onSelect: handleSelect,
+    }) as AnyVNode
+    const activeButtons = collectVNodes(activeTree).filter((n) => n.type === "button")
+    assert.deepEqual(
+      activeButtons.map((b) => b.props["aria-pressed"]),
+      [false, false, true, false, false],
+    )
+    assert.equal(activeButtons[2].props.className, "pdf-js-swatch is-selected")
+
+    ;(activeButtons[2].props.onClick as () => void)()
+    assert.equal(activeColor, null)
+  } finally {
+    languagePref.value = prevLang
+  }
+})
+
+test("NotionNoteEditor renders HighlightColorPicker instead of unstyled .ann-filter-dot buttons", () => {
+  const source = readFileSync(new URL("../src/components/NotionNoteEditor.tsx", import.meta.url), "utf8")
+
+  assert.match(source, /import\s+\{\s*HighlightColorPicker\s*\}\s+from\s+"\.\/a11y\/HighlightColorPicker"/)
+  assert.match(source, /import\s+"\.\/annotations\.css"/)
+  assert.doesNotMatch(source, /\bHIGHLIGHT_COLORS\b/)
+  assert.doesNotMatch(source, /\bann-filter-dots?\b/)
+
+  const pickerMatch = source.match(/<HighlightColorPicker[\s\S]*?\/>/)
+  assert.ok(pickerMatch, "Expected NotionNoteEditor to render <HighlightColorPicker />")
+  assert.match(pickerMatch[0], /\bclassName="pdf-js-swatch-group"/)
+  assert.match(pickerMatch[0], /\blabel=\{t\("filterAnnotationsByColorAria"\)\}/)
+  assert.match(pickerMatch[0], /\bselectedColor=\{annColorFilter\}/)
+  assert.match(pickerMatch[0], /\bgetSwatchLabel=\{\(colorName\)\s*=>\s*t\("filterSwatchAria",\s*colorName\)\}/)
+})
+
 test("SettingRow renders <label htmlFor> when htmlFor is provided and <div> otherwise", () => {
   const withLabel = SettingRow({
     title: "Max Cache Limit",
