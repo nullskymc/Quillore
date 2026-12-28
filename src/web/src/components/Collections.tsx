@@ -35,6 +35,7 @@ import {
 import { libraryError, libraryPhase, vaultName, type LibraryPhase } from "../library-data"
 import { refreshLibrary } from "../load-library"
 import { AnchoredPopover } from "./AnchoredPopover"
+import type { PresenceState } from "./useAnimatedPresence"
 import { announceAssertive, announcePolite, type AnnouncePoliteness } from "../live-announcer"
 import { DisclosureButton, FilterChip } from "./AriaPrimitives"
 import {
@@ -700,9 +701,13 @@ function SidebarTagPanel() {
 export function Collections({
   inDrawer = false,
   onCloseDrawer,
+  presenceState,
+  onTransitionEnd,
 }: {
   inDrawer?: boolean
   onCloseDrawer?: () => void
+  presenceState?: PresenceState
+  onTransitionEnd?: (event: TransitionEvent) => void
 } = {}) {
   const revision = vaultRevision.value
   void openCollections.value
@@ -762,8 +767,16 @@ export function Collections({
     : t("sidebarSignInBtn")
   const accountInitial = (accountLabel[0] || "G").toUpperCase()
 
+  const isClosing = !inDrawer && presenceState === "closing"
+
   return (
-    <nav className="pane sidebar" aria-label={t("collections")}>
+    <nav
+      className="pane sidebar"
+      aria-label={t("collections")}
+      data-state={!inDrawer ? presenceState : undefined}
+      aria-hidden={isClosing ? "true" : undefined}
+      onTransitionEnd={isClosing ? onTransitionEnd : undefined}
+    >
       <header className="pane-bar sidebar-bar">
         <AccessibleIconButton
           size="1"

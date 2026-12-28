@@ -1,7 +1,7 @@
 import { TextField } from "@radix-ui/themes"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
-import { hasClosingOccludingOverlay } from "./useAnimatedPresence"
+import { hasClosingOccludingOverlay, useAnimatedPresence } from "./useAnimatedPresence"
 import {
   highlightColor,
   highlightMode,
@@ -522,6 +522,12 @@ export function PdfView({
     void callBridge("pdf.setHighlightStyle", { enabled: selecting, color }).catch(() => undefined)
   }, [selecting, color, phase, nativePdfActive])
 
+  const {
+    mounted: findMounted,
+    state: findPresenceState,
+    onAnimationEnd: onFindAnimationEnd,
+  } = useAnimatedPresence(findOpen)
+
   useEffect(() => {
     if (!nativePdfActive) return
     function syncLayout() {
@@ -556,7 +562,7 @@ export function PdfView({
       window.removeEventListener("resize", syncLayout)
       observer?.disconnect()
     }
-  }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, outlineDrawer, attachment?.key, nativePdfActive])
+  }, [phase, occluded, outlineOpen, findOpen, companion, companionDrawer, outlineDrawer, attachment?.key, nativePdfActive, findMounted])
 
   function goToPage(target: number) {
     const total = studioPdfState.value.pageCount
@@ -649,8 +655,15 @@ export function PdfView({
           </AccessibleIconButton>
         </div>
       ) : null}
-      {findOpen ? (
-        <div className="pdf-find-bar" role="search">
+      {findMounted ? (
+        <div
+          className={usePdfJs ? "pdf-find-bar is-floating" : "pdf-find-bar"}
+          role="search"
+          data-state={findPresenceState}
+          aria-hidden={findPresenceState === "closing" ? "true" : undefined}
+          style={findPresenceState === "closing" ? { pointerEvents: "none" } : undefined}
+          onAnimationEnd={onFindAnimationEnd}
+        >
           <TextField.Root
             ref={findInputRef}
             size="1"

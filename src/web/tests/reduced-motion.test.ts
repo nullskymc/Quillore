@@ -138,11 +138,19 @@ test("styles.css places consolidated reduced-motion overrides after all drawer a
 
   const reducedBlock = stylesCss.slice(reducedIdx)
   for (const selector of [
+    ".sidebar[data-state]",
+    ".app.sidebar-closing .sidebar",
     ".drawer-backdrop",
     ".sidebar-drawer-panel",
     ".sidebar-drawer-panel[data-state]",
     ".desk-inspector.is-drawer",
+    ".companion-pane",
+    ".companion-pane[data-state]",
     ".companion-pane.is-drawer",
+    ".pdf-outline-sidebar",
+    ".pdf-outline-sidebar[data-state]",
+    ".pdf-find-bar",
+    ".pdf-find-bar[data-state]",
     ".anchored-popover[data-state]",
     ".palette-backdrop",
     ".palette-sheet",
@@ -153,6 +161,22 @@ test("styles.css places consolidated reduced-motion overrides after all drawer a
     ".settings-primary",
   ]) {
     assert.ok(reducedBlock.includes(selector), `reduced-motion block in styles.css must cover ${selector}`)
+  }
+
+  const inspectorCss = fs.readFileSync(path.join(WEB_SRC_DIR, "components/reader-inspector.css"), "utf8")
+  const inspectorReducedIdx = inspectorCss.indexOf("@media (prefers-reduced-motion: reduce)")
+  assert.notEqual(inspectorReducedIdx, -1, "reader-inspector.css must define @media (prefers-reduced-motion: reduce)")
+  const inspectorReducedBlock = inspectorCss.slice(inspectorReducedIdx)
+  for (const selector of [
+    ".pdf-outline-sidebar",
+    ".pdf-outline-sidebar[data-state]",
+    ".pdf-outline-sidebar.is-drawer",
+    ".pdf-outline-sidebar.is-drawer[data-state]",
+  ]) {
+    assert.ok(
+      inspectorReducedBlock.includes(selector),
+      `reduced-motion block in reader-inspector.css must cover ${selector}`,
+    )
   }
 })
 

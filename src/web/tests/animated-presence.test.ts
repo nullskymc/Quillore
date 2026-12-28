@@ -654,3 +654,205 @@ test("styles.css and NotionNoteEditor enforce shared popover defaults, sidebar d
   assert.match(noteEditorTsx, /usePresenceSnapshot\(slashOpen\s*\?\s*filteredSlash\s*:\s*null/)
   assert.match(noteEditorTsx, /usePresenceSnapshot\(wikiOpen\s*\?\s*filteredWikiItems\s*:\s*null/)
 })
+
+test("useAnimatedPresence onTransitionEnd ignores child events and finishes exit on root transitionend", async () => {
+  const host = createHost()
+  try {
+    function Demo({ open }: { open: boolean }) {
+      const { mounted, state, onTransitionEnd } = useAnimatedPresence(open, { timeoutMs: 500 })
+      if (!mounted) return null
+      return h(
+        "nav",
+        { className: "pane sidebar", "data-state": state, onTransitionEnd },
+        h("div", { className: "sidebar-child" }, "Collections"),
+      )
+    }
+
+    render(h(Demo, { open: true }), host as unknown as Element)
+    await flush()
+    const nav = host.children[0]!
+    assert.equal(nav.getAttribute("data-state"), "open")
+
+    render(h(Demo, { open: false }), host as unknown as Element)
+    await flush()
+    assert.equal(host.children.length, 1)
+    assert.equal(nav.getAttribute("data-state"), "closing")
+
+    // Child transitionend must be ignored
+    const child = nav.children[0]!
+    nav.dispatchEvent("transitionend", { target: child, currentTarget: nav })
+    await flush()
+    assert.equal(host.children.length, 1)
+
+    // Root transitionend finishes exit cleanly
+    nav.dispatchEvent("transitionend", { target: nav, currentTarget: nav })
+    await flush()
+    assert.equal(host.children.length, 0)
+  } finally {
+    cleanupHost(host)
+  }
+})
+
+test("SlideOverDrawer in desktop inline mode animates open/closing without occluding native PDF and unmounts on panel animationend", async () => {
+  const host = createHost()
+  try {
+    assert.equal(hasClosingOccludingOverlay.value, false)
+
+    const renderInline = (open: boolean) => {
+      render(
+        h(
+          SlideOverDrawer,
+          {
+            open,
+            asDrawer: false,
+            onClose: () => {},
+            panelClassName: "pdf-outline-sidebar is-drawer",
+            inlinePanelClassName: "pdf-outline-sidebar",
+            ariaLabel: "Document outline",
+          },
+          h("button", { type: "button" }, "Section 1"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    renderInline(true)
+    await flush()
+    assert.equal(host.children.length, 1)
+    const inlineHost = host.children[0]!
+    assert.equal(inlineHost.className, "drawer-inline-host")
+    const panel = inlineHost.children[0]!
+    assert.equal(panel.className, "pdf-outline-sidebar")
+    assert.equal(panel.getAttribute("data-state"), "open")
+    assert.equal(panel.getAttribute("aria-hidden"), null)
+    assert.notEqual(panel.style.pointerEvents, "none")
+
+    // Close -> panel stays visible in closing state, disables interaction, does NOT occlude native PDF
+    renderInline(false)
+    await flush()
+    assert.equal(host.children.length, 1)
+    assert.equal(inlineHost.hidden, false)
+    assert.equal(panel.getAttribute("data-state"), "closing")
+    assert.equal(panel.getAttribute("aria-hidden"), "true")
+    assert.equal(panel.style.pointerEvents, "none")
+    assert.equal(hasClosingOccludingOverlay.value, false)
+
+    // Child animationend must not unmount prematurely
+    const btn = panel.children[0]!
+    panel.dispatchEvent("animationend", { target: btn, currentTarget: panel })
+    await flush()
+    assert.equal(host.children.length, 1)
+
+    // Panel animationend unmounts cleanly
+    panel.dispatchEvent("animationend", { target: panel, currentTarget: panel })
+    await flush()
+    assert.equal(host.children.length, 0)
+    assert.equal(hasClosingOccludingOverlay.value, false)
+  } finally {
+    cleanupHost(host)
+  }
+})
+
+test("SlideOverDrawer in desktop inline mode with keepMounted hides after animationend and short-circuits under reduced motion", async () => {
+  const host = createHost()
+  try {
+    const renderCompanion = (open: boolean) => {
+      render(
+        h(
+          SlideOverDrawer,
+          {
+            open,
+            asDrawer: false,
+            keepMounted: true,
+            onClose: () => {},
+            panelClassName: "companion-pane is-drawer",
+            inlinePanelClassName: "companion-pane",
+            ariaLabel: "Companion pane",
+          },
+          h("div", { className: "companion-content" }, "Notes"),
+        ),
+        host as unknown as Element,
+      )
+    }
+
+    // Initially closed and never opened -> not mounted
+    renderCompanion(false)
+    assert.equal(host.children.length, 0)
+
+    // Open -> mounted and visible with data-state="open"
+    renderCompanion(true)
+    await flush()
+    assert.equal(host.children.length, 1)
+    const inlineHost = host.children[0]!
+    const panel = inlineHost.children[0]!
+    assert.equal(inlineHost.hidden, false)
+    assert.equal(panel.getAttribute("data-state"), "open")
+
+    // Close -> stays visible with data-state="closing", pointerEvents none, aria-hidden true
+    renderCompanion(false)
+    await flush()
+    assert.equal(inlineHost.hidden, false)
+    assert.equal(panel.getAttribute("data-state"), "closing")
+    assert.equal(panel.getAttribute("aria-hidden"), "true")
+    assert.equal(panel.style.pointerEvents, "none")
+
+    // Panel animationend -> keeps DOM mounted with hidden=true and clears data-state
+    panel.dispatchEvent("animationend", { target: panel, currentTarget: panel })
+    await flush()
+    assert.equal(host.children.length, 1)
+    assert.equal(inlineHost.hidden, true)
+    assert.equal(panel.getAttribute("data-state"), null)
+
+    // Reopen -> becomes visible again with data-state="open"
+    renderCompanion(true)
+    await flush()
+    assert.equal(inlineHost.hidden, false)
+    assert.equal(panel.getAttribute("data-state"), "open")
+
+    // Under prefers-reduced-motion: reduce, close hides synchronously without waiting for animationend
+    reducedMotionMatches = true
+    renderCompanion(false)
+    assert.equal(inlineHost.hidden, true)
+    assert.equal(panel.getAttribute("data-state"), null)
+  } finally {
+    cleanupHost(host)
+  }
+})
+
+test("workspace pane choreography rules cover sidebar, inline outline/companion panes, and floating/native PDF find bar", () => {
+  const stylesCss = fs.readFileSync(path.join(WEB_SRC_DIR, "styles.css"), "utf8")
+  const inspectorCss = fs.readFileSync(path.join(WEB_SRC_DIR, "components/reader-inspector.css"), "utf8")
+  const annotationsCss = fs.readFileSync(path.join(WEB_SRC_DIR, "components/annotations.css"), "utf8")
+  const appTsx = fs.readFileSync(path.join(WEB_SRC_DIR, "app.tsx"), "utf8")
+  const pdfViewTsx = fs.readFileSync(path.join(WEB_SRC_DIR, "components/PdfView.tsx"), "utf8")
+
+  // Sidebar presence choreography in app.tsx and styles.css
+  assert.match(appTsx, /useAnimatedPresence\(desktopSidebarOpen\)/)
+  assert.match(stylesCss, /\.app\.sidebar-closing\s+\.sidebar\s*\{[^}]*transform:\s*translateX\(-100%\);[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/s)
+  assert.doesNotMatch(
+    stylesCss.match(/\.app\.sidebar-closing\s+\.sidebar\s*\{[^}]*\}/)?.[0] ?? "",
+    /visibility\s*:\s*hidden/,
+    ".app.sidebar-closing .sidebar must keep visibility visible while animating out",
+  )
+
+  // Inline outline panel keyframes and reduced-motion block in reader-inspector.css
+  assert.match(inspectorCss, /@keyframes\s+outlineInlineEnter\s*\{/)
+  assert.match(inspectorCss, /@keyframes\s+outlineInlineExit\s*\{/)
+  assert.match(inspectorCss, /\.pdf-outline-sidebar:not\(\.is-drawer\)\[data-state="open"\]/)
+  assert.match(inspectorCss, /\.pdf-outline-sidebar:not\(\.is-drawer\)\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;/s)
+  assert.match(inspectorCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/)
+
+  // Inline companion pane keyframes in styles.css
+  assert.match(stylesCss, /@keyframes\s+companionInlineEnter\s*\{/)
+  assert.match(stylesCss, /@keyframes\s+companionInlineExit\s*\{/)
+  assert.match(stylesCss, /\.companion-pane:not\(\.is-drawer\)\[data-state="open"\]/)
+  assert.match(stylesCss, /\.companion-pane:not\(\.is-drawer\)\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;/s)
+
+  // PDF find bar presence choreography and PDF.js floating overlay mode
+  assert.match(pdfViewTsx, /useAnimatedPresence\(findOpen\)/)
+  assert.match(pdfViewTsx, /usePdfJs\s*\?\s*"pdf-find-bar is-floating"\s*:\s*"pdf-find-bar"/)
+  assert.match(annotationsCss, /\.pdf-view\s*\{[^}]*position:\s*relative;/s)
+  assert.match(stylesCss, /\.pdf-find-bar\.is-floating\s*\{[^}]*position:\s*absolute;/s)
+  assert.match(stylesCss, /\.pdf-find-bar\[data-state="open"\]\s*\{[^}]*animation:\s*pdfFindBarIn/s)
+  assert.match(stylesCss, /\.pdf-find-bar\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;[^}]*animation:\s*pdfFindBarOut/s)
+})
