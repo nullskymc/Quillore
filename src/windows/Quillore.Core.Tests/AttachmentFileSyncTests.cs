@@ -1552,4 +1552,129 @@ VALUES ('ATTDEL01', 'local', 'delete_canary.txt', $t);";
             BlobFileHelper.SetFileHashObserver(null);
         }
     }
+
+    [Fact]
+    public async Task LocalBlobSettings_AndRpcDispatcher_RejectMixedSlashUncAndUnreadableAncestor()
+    {
+        using var vault = new VaultSessionCoordinator(_vaultDir);
+        var credentials = new InMemoryCredentialStore();
+        using var http = new HttpClient(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var blobs = new S3BlobClient(http);
+        var search = new OnnxSearchService();
+        var google = new GoogleDriveClient(credentials, http);
+        var host = new FakeRpcHostAdapter(Path.Combine(_tempRoot, "default-vault"));
+        var rpc = new RpcDispatcher(vault, credentials, blobs, search, google, host, http);
+
+        foreach (var mixedUnc in new[] { @"\/attacker.example/share", @"/\attacker.example\share", @"\/?\C:\Windows\System32", @"/\.\pipe\quillore" })
+        {
+            Assert.Throws<ArgumentException>(() => LocalBlobSettings.SetPath(credentials, _vaultDir, mixedUnc));
+
+            var reply = await rpc.HandleMessageAsync(JsonSerializer.Serialize(new
+            {
+                id = "mixed-unc",
+                method = "settings.saveBlobConfig",
+                @params = new { activeBlobBackend = "local", localBlobPath = mixedUnc },
+            }));
+            Assert.False(reply.response.ok);
+            Assert.Equal("invalidFormat", reply.response.error?.category);
+        }
+
+        // Save a valid local blob root, then simulate UnauthorizedAccessException on an ancestor directory.
+        // LocalBlobSettings.GetPath must fail closed by returning null.
+        var parentDir = Path.Combine(_tempRoot, "locked-ancestor");
+        var blobRoot = Path.Combine(parentDir, "blobs");
+        Directory.CreateDirectory(blobRoot);
+
+        var saved = LocalBlobSettings.SetPath(credentials, _vaultDir, blobRoot);
+        Assert.Equal(Path.GetFullPath(blobRoot), saved);
+        Assert.Equal(Path.GetFullPath(blobRoot), LocalBlobSettings.GetPath(credentials, _vaultDir));
+
+        var normalizedParent = Path.GetFullPath(parentDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        using (FileSystemSafety.UseTestProbe(
+            getAttributes: p => string.Equals(
+                Path.GetFullPath(p).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                normalizedParent,
+                comparison)
+                ? throw new UnauthorizedAccessException("Simulated ancestor access denied")
+                : null))
+        {
+            Assert.Null(LocalBlobSettings.GetPath(credentials, _vaultDir));
+            Assert.Throws<ArgumentException>(() => LocalBlobSettings.SetPath(credentials, _vaultDir, blobRoot));
+        }
+    }
+
+    [Fact]
+    public async Task LocalBlobStoreAdapter_RejectsInteriorSymlinkAndSimulatedJunction()
+    {
+        var blobRoot = Path.Combine(_tempRoot, "adapter-blobs");
+        var libraryDir = Path.Combine(blobRoot, "library");
+        var junctionDir = Path.Combine(libraryDir, "JUNCTION");
+        var itemDir = Path.Combine(libraryDir, "ITEM1");
+        Directory.CreateDirectory(junctionDir);
+        Directory.CreateDirectory(itemDir);
+
+        var outsideDir = Path.Combine(_tempRoot, "adapter-outside");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "canary.pdf");
+        await File.WriteAllTextAsync(outsideFile, "DO_NOT_TOUCH");
+
+        var symlinkDir = Path.Combine(libraryDir, "LINKDIR");
+        Directory.CreateSymbolicLink(symlinkDir, outsideDir);
+
+        var symlinkLeaf = Path.Combine(itemDir, "leaf-link.pdf");
+        File.CreateSymbolicLink(symlinkLeaf, outsideFile);
+
+        var junctionFile = Path.Combine(junctionDir, "paper.pdf");
+        await File.WriteAllTextAsync(junctionFile, "junction-file");
+
+        var srcFile = Path.Combine(_tempRoot, "adapter-src.pdf");
+        var payload = Encoding.UTF8.GetBytes("adapter-payload");
+        await File.WriteAllBytesAsync(srcFile, payload);
+        var sha = BlobFileHelper.ComputeBytesSha256Hex(payload);
+        var downloadDest = Path.Combine(_tempRoot, "adapter-dl.pdf");
+
+        using var http = new HttpClient(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var adapter = new LocalBlobStoreAdapter(new S3BlobClient(http), blobRoot);
+
+        // Interior symlink directory
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.StatAsync("library/LINKDIR/canary.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.GetToFileAsync("library/LINKDIR/canary.pdf", null, downloadDest));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.PutAsync(srcFile, "library/LINKDIR/new.pdf", "application/pdf", sha));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.DeleteAsync("library/LINKDIR/canary.pdf"));
+
+        // Symlink leaf file
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.StatAsync("library/ITEM1/leaf-link.pdf"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.GetToFileAsync("library/ITEM1/leaf-link.pdf", null, downloadDest));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.PutAsync(srcFile, "library/ITEM1/leaf-link.pdf", "application/pdf", sha));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.DeleteAsync("library/ITEM1/leaf-link.pdf"));
+
+        // Simulated NTFS mount point / junction
+        var normalizedJunction = Path.GetFullPath(junctionDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        using (FileSystemSafety.UseTestProbe(
+            getAttributes: p => string.Equals(
+                Path.GetFullPath(p).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                normalizedJunction,
+                comparison)
+                ? FileAttributes.Directory | FileAttributes.ReparsePoint
+                : null,
+            readReparseTag: p => string.Equals(
+                Path.GetFullPath(p).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                normalizedJunction,
+                comparison)
+                ? FileSystemSafety.ReparseTagLookupResult.FromTag(FileSystemSafety.IoReparseTagMountPoint)
+                : null))
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.StatAsync("library/JUNCTION/paper.pdf"));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.GetToFileAsync("library/JUNCTION/paper.pdf", null, downloadDest));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.PutAsync(srcFile, "library/JUNCTION/new.pdf", "application/pdf", sha));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.DeleteAsync("library/JUNCTION/paper.pdf"));
+        }
+
+        Assert.Equal("DO_NOT_TOUCH", await File.ReadAllTextAsync(outsideFile));
+        Assert.False(File.Exists(downloadDest));
+    }
 }

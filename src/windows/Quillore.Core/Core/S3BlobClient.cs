@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
+using Quillore.Windows.Bridge;
 
 namespace Quillore.Windows.Core;
 
@@ -154,9 +155,9 @@ public sealed class S3BlobClient : IDisposable
 
         var trimmed = localRoot.Trim();
 
-        // Reject UNC shares (\\server\share, //server/share) and Windows device paths (\\?\, \\.\, //?/, //./)
-        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
-            || trimmed.StartsWith("//", StringComparison.Ordinal))
+        // Reject UNC shares (\\server\share, //server/share, \/server/share, /\server\share)
+        // and Windows device paths (\\?\, \\.\, //?/, //./, \/?\, /\.\)
+        if (trimmed.Length >= 2 && IsDirectorySeparator(trimmed[0]) && IsDirectorySeparator(trimmed[1]))
         {
             throw new ArgumentException("Local blob directory cannot be a UNC or device path.", nameof(localRoot));
         }
@@ -173,6 +174,8 @@ public sealed class S3BlobClient : IDisposable
         RejectSymlinkPath(normalized, nameof(localRoot));
         return normalized;
     }
+
+    private static bool IsDirectorySeparator(char c) => c is '\\' or '/';
 
     private static string TrimTrailingSeparatorsPreservingRoot(string fullPath)
     {
@@ -212,10 +215,9 @@ public sealed class S3BlobClient : IDisposable
                 {
                     // Non-existent intermediate directory; continue checking existing ancestors.
                 }
-                catch (UnauthorizedAccessException)
+                catch (UnauthorizedAccessException ex)
                 {
-                    // Unreadable ancestor directory; stop walking up.
-                    break;
+                    throw new ArgumentException("Local blob directory ancestor could not be verified due to access restrictions.", paramName, ex);
                 }
             }
 
@@ -231,14 +233,8 @@ public sealed class S3BlobClient : IDisposable
         var normalizedRoot = ValidateLocalRoot(localRoot);
         ValidateObjectKey(objectKey);
 
-        var rootSep = Path.EndsInDirectorySeparator(normalizedRoot)
-            ? normalizedRoot
-            : normalizedRoot + Path.DirectorySeparatorChar;
-        var full = Path.GetFullPath(Path.Combine(normalizedRoot, objectKey.Replace('/', Path.DirectorySeparatorChar)));
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!full.StartsWith(rootSep, comparison))
-            throw new UnauthorizedAccessException($"Blob key escapes local root: {objectKey}");
-        return full;
+        var relativeKey = objectKey.Replace('/', Path.DirectorySeparatorChar);
+        return WebViewAssetPolicy.ResolveConfinedSubpath(normalizedRoot, relativeKey, objectKey);
     }
 
     // ── S3 / R2 SigV4 backend ───────────────────────────────────────────────────
