@@ -1,6 +1,10 @@
 import type { ComponentChildren, ComponentType } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
+import { t } from "../i18n"
+import { StatusRegion } from "./a11y/StatusRegion"
 import { PaneErrorBoundary, PaneErrorFallback, type PaneErrorBoundaryVariant } from "./PaneErrorBoundary"
+
+export const DEFAULT_LAZY_OVERLAY_LOADING_DELAY_MS = 150
 
 export type LazyOverlayProps<P extends object = Record<string, never>> = {
   /** Whether the overlay is currently active/open. Dynamic import starts on first true. */
@@ -15,6 +19,8 @@ export type LazyOverlayProps<P extends object = Record<string, never>> = {
   onDismiss?: () => void
   /** Optional fallback rendered while the chunk is loading for the first time. */
   loadingFallback?: ComponentChildren
+  /** Delay before announcing the default visually hidden loading status when loadingFallback is omitted. */
+  loadingDelayMs?: number
   /** Optional props forwarded to the loaded component. */
   componentProps?: P
 }
@@ -30,20 +36,40 @@ export function LazyOverlay<P extends object = Record<string, never>>({
   paneName,
   variant = "modal",
   onDismiss,
-  loadingFallback = null,
+  loadingFallback,
+  loadingDelayMs = DEFAULT_LAZY_OVERLAY_LOADING_DELAY_MS,
   componentProps,
 }: LazyOverlayProps<P>) {
   const [LoadedComponent, setLoadedComponent] = useState<ComponentType<P> | null>(null)
   const [loadError, setLoadError] = useState<unknown | null>(null)
   const [attempt, setAttempt] = useState(0)
+  const [showDefaultLoadingStatus, setShowDefaultLoadingStatus] = useState(false)
   const loadRef = useRef(load)
   loadRef.current = load
+
+  const useDefaultLoadingStatus = loadingFallback === undefined
+  const isWaitingForDefaultLoadingStatus =
+    useDefaultLoadingStatus && active && !LoadedComponent && loadError === null
 
   useEffect(() => {
     if (!active && loadError !== null) {
       setLoadError(null)
     }
   }, [active, loadError])
+
+  useEffect(() => {
+    if (!isWaitingForDefaultLoadingStatus) {
+      setShowDefaultLoadingStatus(false)
+      return
+    }
+    setShowDefaultLoadingStatus(false)
+    const timer = globalThis.setTimeout(() => {
+      setShowDefaultLoadingStatus(true)
+    }, Math.max(0, loadingDelayMs))
+    return () => {
+      globalThis.clearTimeout(timer)
+    }
+  }, [isWaitingForDefaultLoadingStatus, loadingDelayMs, attempt])
 
   useEffect(() => {
     if (!active || LoadedComponent || loadError !== null) return
@@ -98,6 +124,14 @@ export function LazyOverlay<P extends object = Record<string, never>>({
             : undefined
         }
       />
+    )
+  }
+
+  if (useDefaultLoadingStatus) {
+    return (
+      <StatusRegion visuallyHidden>
+        {showDefaultLoadingStatus ? t("loadingStatus") : ""}
+      </StatusRegion>
     )
   }
 

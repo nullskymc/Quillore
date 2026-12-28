@@ -21,6 +21,7 @@ import { LazyOverlay } from "./components/LazyOverlay"
 import { LibraryBootSkeleton, StandaloneReaderSkeleton } from "./components/LoadingSkeletons"
 import { LiveAnnouncer } from "./components/a11y/LiveAnnouncer"
 import { PaneResizer } from "./components/a11y/PaneResizer"
+import { StatusRegion } from "./components/a11y/StatusRegion"
 import { usePaneResizeDrag } from "./components/a11y/usePaneResizeDrag"
 import { PaneErrorBoundary, PaneErrorFallback } from "./components/PaneErrorBoundary"
 import type { Reader as ReaderComponent } from "./components/Reader"
@@ -605,7 +606,9 @@ export function App() {
         variant="root"
         loadingFallback={
           <div className="library-gate">
-            <p className="reader-empty-title">{t("loadingStatus")}</p>
+            <StatusRegion as="p" className="reader-empty-title">
+              {t("loadingStatus")}
+            </StatusRegion>
           </div>
         }
         componentProps={{ preview, onDone: () => setGate("main") }}

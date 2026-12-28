@@ -29,6 +29,7 @@ import {
   type LiveMarkdownEditorHandle,
 } from "./LiveMarkdownEditor"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
+import { StatusRegion } from "./a11y/StatusRegion"
 import { ToolbarActionButton } from "./a11y/ToolbarActionButton"
 import { NoteEditorSkeleton } from "./LoadingSkeletons"
 import { compactNoteLabel } from "./note-label"
@@ -1265,17 +1266,17 @@ export function NotionNoteEditor({
 
       <footer className="notion-footer">
         <div className="notion-footer-left">
+          <StatusRegion as="span" className={viewingAnnotations ? "notion-stat" : "sr-only"}>
+            {viewingAnnotations
+              ? annColorFilter
+                ? t("noteAnnotationsCountFiltered", filteredAnnotations.length, allAnnotations.length)
+                : t("noteAnnotationsCount", allAnnotations.length)
+              : ""}
+          </StatusRegion>
           {viewingAnnotations ? (
-            <>
-              <span className="notion-stat">
-                {annColorFilter
-                  ? t("noteAnnotationsCountFiltered", filteredAnnotations.length, allAnnotations.length)
-                  : t("noteAnnotationsCount", allAnnotations.length)}
-              </span>
-              <span className="notion-hint">
-                {t("noteAnnotationsFooterHint")}
-              </span>
-            </>
+            <span className="notion-hint">
+              {t("noteAnnotationsFooterHint")}
+            </span>
           ) : (
             <>
               <span className="notion-stat">
@@ -1290,9 +1291,13 @@ export function NotionNoteEditor({
         <div className="notion-footer-right">
           {!viewingAnnotations && autoSaveState === "saving" ? (
             <span className="notion-save-state">{t("saving")}</span>
-          ) : !viewingAnnotations && autoSaveState === "saved" ? (
-            <span className="notion-save-state saved">{t("autoSaved")}</span>
           ) : null}
+          <StatusRegion
+            as="span"
+            className={!viewingAnnotations && autoSaveState === "saved" ? "notion-save-state saved" : "notion-save-state sr-only"}
+          >
+            {!viewingAnnotations && autoSaveState === "saved" ? t("autoSaved") : ""}
+          </StatusRegion>
           <button
             type="button"
             className={copiedAll ? "notion-copy-btn copied" : "notion-copy-btn"}
