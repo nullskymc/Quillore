@@ -3,13 +3,14 @@
 
   /* Surfaces */
   --window: #ececef;
-  --sidebar: rgba(232, 232, 237, 0.78);
+  --sidebar: #e8e8ed;
   --list: #f7f7f9;
   --reader: #ffffff;
   --bg: var(--reader);
   --chrome: color-mix(in srgb, var(--reader) 88%, transparent);
   --raised: #ffffff;
   --raised-strong: #ffffff;
+  --floating-surface: rgba(255, 255, 255, 0.96);
   --well: rgba(0, 0, 0, 0.038);
   --skeleton-base: rgba(0, 0, 0, 0.065);
   --skeleton-sheen: rgba(255, 255, 255, 0.55);
@@ -142,11 +143,12 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --window: #101012;
-    --sidebar: rgba(16, 16, 18, 0.78);
+    --sidebar: #101012;
     --list: #151517;
     --reader: #1b1b1e;
     --raised: #242428;
     --raised-strong: #323238;
+    --floating-surface: rgba(50, 50, 56, 0.96);
     --well: rgba(255, 255, 255, 0.05);
     --skeleton-base: rgba(255, 255, 255, 0.075);
     --skeleton-sheen: rgba(255, 255, 255, 0.12);

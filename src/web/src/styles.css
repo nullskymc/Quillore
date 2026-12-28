@@ -232,8 +232,6 @@ kbd {
 
 .sidebar {
   background: var(--sidebar);
-  -webkit-backdrop-filter: blur(30px) saturate(1.6);
-  backdrop-filter: blur(30px) saturate(1.6);
   border-right: 0.5px solid var(--hairline-strong);
   transform: translateX(0);
   opacity: 1;
@@ -1548,9 +1546,7 @@ button.tag {
   flex-direction: column;
   overflow: hidden;
   border-radius: var(--radius-5);
-  background: color-mix(in srgb, var(--raised) 96%, transparent);
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  background: var(--raised);
   border: 1px solid var(--hairline-strong);
   box-shadow: var(--shadow-modal);
   animation: palettePopIn var(--dur-basic) var(--ease-enter-snappy) both;
@@ -1559,12 +1555,6 @@ button.tag {
 .palette-sheet[data-state="closing"] {
   pointer-events: none;
   animation: palettePopOut var(--dur-fast) var(--ease-exit-snappy) both;
-}
-
-@media (prefers-color-scheme: dark) {
-  .palette-sheet {
-    background: color-mix(in srgb, var(--raised) 95%, transparent);
-  }
 }
 
 @keyframes palettePopIn {
@@ -2820,7 +2810,6 @@ button.tag {
   top: 0;
   left: 0;
   right: 0;
-  will-change: transform;
 }
 .virtual-group-header-row {
   position: absolute;
@@ -2830,7 +2819,6 @@ button.tag {
   display: flex;
   align-items: center;
   padding-bottom: 10px;
-  will-change: transform;
 }
 .virtual-group-header-row.spaced {
   padding-top: 20px;
@@ -2846,7 +2834,6 @@ button.tag {
   left: 0;
   right: 0;
   padding-bottom: 14px;
-  will-change: transform;
 }
 .virtual-grid-row.last-in-group {
   padding-bottom: 0;
@@ -3344,9 +3331,7 @@ button.tag {
   box-sizing: border-box;
   padding: 6px 8px 6px 12px;
   border-radius: var(--radius-5);
-  background: color-mix(in srgb, var(--raised-strong) 88%, transparent);
-  -webkit-backdrop-filter: blur(22px) saturate(1.5);
-  backdrop-filter: blur(22px) saturate(1.5);
+  background: var(--floating-surface);
   box-shadow: var(--shadow-popover);
 }
 .batch-bar[data-state="open"] {
