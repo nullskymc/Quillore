@@ -1,39 +1,64 @@
 import { Fragment, type TargetedEvent } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
-import { bridgeAvailable, callBridge } from "../bridge"
-import { openAddItemModal, showEditToast } from "../edit-state"
-import { t, type MessageKey } from "../i18n"
-import { formatShortcut } from "../lib/platform"
-import { authorShort, escapeRegExp, findItem, isVirtualCollection, itemsFor, primaryPdf } from "../library"
+import { locale, t, type MessageKey } from "../i18n"
+import {
+  buildCommandContext,
+  getAvailableCommands,
+  matchCommands,
+  parsePaletteDirectives,
+  type CommandIcon,
+  type ResolvedCommand,
+} from "../lib/commandRegistry"
+import { activePdfController } from "../lib/pdfController"
+import { authorShort, escapeRegExp, findItem, itemsFor, primaryPdf } from "../library"
 import { queryLibrarySearch } from "../search"
 import {
   commandPaletteOpen,
   enterStudio,
-  focusMode,
   openItemInNewWindow,
   openSearchHit,
-  openSettings,
   searchMode,
   selectedCollectionKey,
   standaloneMode,
+  studioItem,
+  studioPdfState,
 } from "../state"
 import type { LibraryItem, SearchHit, SearchMode } from "../types"
 import { RadioGroup } from "./AriaPrimitives"
-import { DocIcon, GearIcon, PlusIcon, SearchIcon, SidebarIcon, SyncIcon } from "./Icons"
+import {
+  BookOpenIcon,
+  BooksIcon,
+  CopyIcon,
+  CropIcon,
+  DocIcon,
+  EyeIcon,
+  GearIcon,
+  GridIcon,
+  InfoIcon,
+  ListCompactIcon,
+  NoteIcon,
+  OutlineIcon,
+  PanelRightIcon,
+  PenIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  SidebarIcon,
+  SlidersIcon,
+  SyncIcon,
+  TrayIcon,
+} from "./Icons"
 import { CommandPaletteSearchSkeleton } from "./LoadingSkeletons"
 import { ModalAlert, ModalDialog } from "./ModalDialog"
 
-type QuickAction = {
-  id: string
-  label: string
-  shortcut?: string
-  icon: "plus" | "sync" | "focus" | "settings"
-  run: () => void
-}
-
 type PaletteEntry =
-  | { kind: "action"; action: QuickAction }
+  | { kind: "action"; action: ResolvedCommand }
   | { kind: "paper"; item: LibraryItem; hit?: SearchHit }
+
+const UNIFIED_COMMAND_MIN_SCORE_WITH_PAPERS = 60
+const UNIFIED_COMMAND_MIN_SCORE_ONLY = 40
+const UNIFIED_COMMAND_LIMIT_WITH_PAPERS = 4
+const UNIFIED_COMMAND_LIMIT_ONLY = 8
 
 const modes: { id: SearchMode; labelKey: MessageKey }[] = [
   { id: "hybrid", labelKey: "modeHybrid" },
@@ -52,7 +77,7 @@ function renderSnippet(snippet: string, queryText: string) {
   return parts.map((part, index) => (lookup.has(part.toLowerCase()) ? <mark key={index} className="snippet-hit">{part}</mark> : part))
 }
 
-function ActionGlyph({ kind }: { kind: QuickAction["icon"] }) {
+function ActionGlyph({ kind }: { kind: CommandIcon }) {
   switch (kind) {
     case "plus":
       return <PlusIcon size={14} />
@@ -62,24 +87,42 @@ function ActionGlyph({ kind }: { kind: QuickAction["icon"] }) {
       return <SidebarIcon size={14} />
     case "settings":
       return <GearIcon size={14} />
+    case "search":
+      return <SearchIcon size={14} />
+    case "outline":
+      return <OutlineIcon size={14} />
+    case "companion":
+    case "inspector":
+      return <PanelRightIcon size={14} />
+    case "info":
+      return <InfoIcon size={14} />
+    case "note":
+      return <NoteIcon size={14} />
+    case "zoom":
+      return <SlidersIcon size={14} />
+    case "display":
+      return <BookOpenIcon size={14} />
+    case "crop":
+      return <CropIcon size={14} />
+    case "tone":
+      return <EyeIcon size={14} />
+    case "rotate":
+      return <RefreshIcon size={14} />
+    case "copy":
+      return <CopyIcon size={14} />
+    case "edit":
+      return <PenIcon size={14} />
+    case "list":
+      return <ListCompactIcon size={14} />
+    case "cards":
+      return <GridIcon size={14} />
+    case "books":
+      return <BooksIcon size={14} />
+    case "book-open":
+      return <BookOpenIcon size={14} />
+    case "tray":
+      return <TrayIcon size={14} />
   }
-}
-
-function parsePaletteDirectives(raw: string): {
-  queryText: string
-  yearSpec?: string
-} {
-  let yearSpec: string | undefined
-  const remaining: string[] = []
-  for (const token of raw.split(/\s+/)) {
-    const yearMatch = /^year:(\d{4}(?:-\d{4})?)$/i.exec(token)
-    if (yearMatch) {
-      yearSpec = yearMatch[1]
-      continue
-    }
-    if (token) remaining.push(token)
-  }
-  return { queryText: remaining.join(" "), yearSpec }
 }
 
 function paletteOptionId(entry: PaletteEntry): string {
@@ -93,6 +136,11 @@ const PALETTE_RESULTS_ID = "command-palette-results"
 export function CommandPalette() {
   const open = commandPaletteOpen.value
   const isStandalone = standaloneMode.value
+  const currentCollection = selectedCollectionKey.value
+  const currentStudioItem = studioItem.value
+  const pdfPhase = studioPdfState.value.phase
+  const controller = activePdfController.value
+  const currentLocale = locale.value
   const [input, setInput] = useState("")
   const [mode, setMode] = useState<SearchMode>(searchMode.value)
   const [hitsState, setHitsState] = useState<{ key: string; results: SearchHit[] } | null>(null)
@@ -121,7 +169,7 @@ export function CommandPalette() {
 
   const trimmed = input.trim()
   const isCommandOnly = trimmed.startsWith(">")
-  const commandFilter = isCommandOnly ? trimmed.slice(1).trim().toLowerCase() : ""
+  const commandFilter = isCommandOnly ? trimmed.slice(1).trim() : ""
   const parsedQuery = useMemo(() => parsePaletteDirectives(trimmed), [trimmed])
   const queryKey = `${parsedQuery.queryText}\u0000${mode}\u0000${parsedQuery.yearSpec ?? ""}`
   const activeHits = hitsState && hitsState.key === queryKey ? hitsState.results : null
@@ -162,67 +210,30 @@ export function CommandPalette() {
     return () => window.clearTimeout(timer)
   }, [open, queryKey, parsedQuery.queryText, parsedQuery.yearSpec, mode, isCommandOnly])
 
-  const quickActions = useMemo<QuickAction[]>(() => {
-    const realCol = isVirtualCollection(selectedCollectionKey.value) ? null : selectedCollectionKey.value
-    const actions: QuickAction[] = []
-    if (!isStandalone) {
-      actions.push({
-        id: "new-item",
-        label: t("commandPaletteActionNewItem"),
-        shortcut: formatShortcut(["mod", "N"]),
-        icon: "plus",
-        run: () => openAddItemModal(realCol),
-      })
-    }
-    actions.push({
-      id: "sync-now",
-      label: t("commandPaletteActionSync"),
-      icon: "sync",
-      run: () => {
-        if (bridgeAvailable()) {
-          void callBridge("sync.runNow", {}, 60_000).catch((err) => {
-            showEditToast(err instanceof Error ? err.message : t("operationFailed"))
-          })
-        }
-      },
+  const availableCommands = useMemo<ResolvedCommand[]>(() => {
+    const ctx = buildCommandContext({
+      isStandalone,
+      selectedCollectionKey: currentCollection,
+      studioItem: currentStudioItem,
+      pdfReady: pdfPhase === "ready",
     })
-    if (!isStandalone) {
-      actions.push({
-        id: "toggle-focus",
-        label: t("commandPaletteActionFocus"),
-        shortcut: formatShortcut(["mod", "\\"]),
-        icon: "focus",
-        run: () => {
-          focusMode.value = !focusMode.value
-        },
-      })
-      actions.push({
-        id: "open-settings",
-        label: t("commandPaletteActionSettings"),
-        shortcut: formatShortcut(["mod", ","]),
-        icon: "settings",
-        run: () => openSettings(),
-      })
-    }
-    return actions
-  }, [isStandalone, selectedCollectionKey.value])
+    return getAvailableCommands(ctx)
+  }, [isStandalone, currentCollection, currentStudioItem, pdfPhase, controller, currentLocale])
 
   const entries = useMemo<PaletteEntry[]>(() => {
     if (isCommandOnly) {
-      const filtered = commandFilter
-        ? quickActions.filter((action) => action.label.toLowerCase().includes(commandFilter))
-        : quickActions
-      return filtered.map((action) => ({ kind: "action", action }))
+      const matched = matchCommands(availableCommands, commandFilter)
+      return matched.map(({ command }) => ({ kind: "action", action: command }))
     }
     if (!trimmed) {
       const recentPapers = itemsFor("recent", "", { limit: 6 })
       const fallbackPapers = recentPapers.length > 0 ? recentPapers : itemsFor("all", "", { limit: 6 })
-      return [
-        ...fallbackPapers.map((item): PaletteEntry => ({ kind: "paper", item })),
-        ...quickActions.map((action): PaletteEntry => ({ kind: "action", action })),
-      ]
+      const paperEntries = fallbackPapers.map((item): PaletteEntry => ({ kind: "paper", item }))
+      const actionEntries = availableCommands.map((action): PaletteEntry => ({ kind: "action", action }))
+      return isStandalone ? [...actionEntries, ...paperEntries] : [...paperEntries, ...actionEntries]
     }
-    const result: PaletteEntry[] = []
+
+    const paperEntries: PaletteEntry[] = []
     const seen = new Set<string>()
     const passesFilters = (item: LibraryItem) => {
       if (item.trashedAt != null) return false
@@ -238,7 +249,7 @@ export function CommandPalette() {
         const item = findItem(hit.itemKey)
         if (!item || seen.has(item.key) || !passesFilters(item)) continue
         seen.add(item.key)
-        result.push({ kind: "paper", item, hit })
+        paperEntries.push({ kind: "paper", item, hit })
       }
     } else {
       const matched = itemsFor("all", parsedQuery.queryText, {
@@ -248,11 +259,27 @@ export function CommandPalette() {
       for (const item of matched) {
         if (seen.has(item.key)) continue
         seen.add(item.key)
-        result.push({ kind: "paper", item })
+        paperEntries.push({ kind: "paper", item })
       }
     }
-    return result
-  }, [isCommandOnly, commandFilter, trimmed, parsedQuery, activeHits, quickActions])
+
+    // Keep year: directives scoped to paper search; skip commands when only year: is specified.
+    if (!parsedQuery.queryText) {
+      return paperEntries
+    }
+
+    const hasPapers = paperEntries.length > 0
+    const matchedCommands = matchCommands(availableCommands, parsedQuery.queryText, {
+      minScore: hasPapers ? UNIFIED_COMMAND_MIN_SCORE_WITH_PAPERS : UNIFIED_COMMAND_MIN_SCORE_ONLY,
+      limit: hasPapers ? UNIFIED_COMMAND_LIMIT_WITH_PAPERS : UNIFIED_COMMAND_LIMIT_ONLY,
+    })
+    const actionEntries = matchedCommands.map(({ command }): PaletteEntry => ({ kind: "action", action: command }))
+    return [...actionEntries, ...paperEntries]
+  }, [isCommandOnly, commandFilter, trimmed, parsedQuery, activeHits, availableCommands, isStandalone])
+
+  const hasActions = entries.some((entry) => entry.kind === "action")
+  const hasPapers = entries.some((entry) => entry.kind === "paper")
+  const showSectionHeaders = !trimmed || (hasActions && hasPapers)
 
   const safeActiveIndex = Math.min(activeIndex, Math.max(0, entries.length - 1))
   const activeEntry = entries[safeActiveIndex]
@@ -261,7 +288,7 @@ export function CommandPalette() {
 
   useEffect(() => {
     setActiveIndex(0)
-  }, [trimmed, mode, activeHits])
+  }, [trimmed, mode])
 
   useEffect(() => {
     if (!open) return
@@ -395,10 +422,10 @@ export function CommandPalette() {
                 const rowId = paletteOptionId(entry)
                 const prevKind = index > 0 ? entries[index - 1]?.kind : null
                 const showSection =
-                  !trimmed && entry.kind !== prevKind
+                  showSectionHeaders && entry.kind !== prevKind
                     ? entry.kind === "paper"
                       ? t("commandPalettePapers")
-                      : t("commandPaletteQuickActions")
+                      : t("commandPaletteCommands")
                     : null
 
                 if (entry.kind === "action") {
