@@ -600,6 +600,366 @@ struct SearchServiceTests {
         #expect(afterCascade.results.map(\.itemKey) == ["ITEM0001"])
         #expect(await matrixLoads.count == 4)
     }
+
+    @Test func batchedHydrationUsesConstantSQLQueriesAndPreservesPriorityAndPrecedence() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-batched-hydration-\(UUID().uuidString)", isDirectory: true)
+        let dbURL = root.appendingPathComponent(".quillore/library.sqlite")
+        let recorder = SearchSQLRecorder()
+        defer {
+            DatabaseStore.unregisterSQLObserver(for: dbURL)
+            LibraryStore.evictCached(vaultRoot: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        DatabaseStore.registerSQLObserver(for: dbURL) { recorder.record($0) }
+        LibraryStore.evictCached(vaultRoot: root)
+
+        let store = try LibraryStore.shared(vaultRoot: root)
+        let padding = String(repeating: "background literature review paragraph ", count: 320) // ~12 KB per note
+
+        try store.database.write { db in
+            // Legacy metadata-only vault without fts_chunks so fallback chunk loading is also exercised.
+            try db.execute(sql: "DROP TRIGGER IF EXISTS trg_chunks_after_delete")
+            try db.execute(sql: "DROP TABLE IF EXISTS fts_chunks")
+
+            for i in 1...50 {
+                let itemKey = String(format: "ITEM%04d", i)
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES (?, 'preprint', ?, ?, '{}', ?, ?)
+                    """,
+                    arguments: [itemKey, "Spectrum Paper \(i)", "library/\(itemKey)", i, i]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags)
+                    VALUES (?, ?, '', 'spectrum analysis', '', '')
+                    """,
+                    arguments: [itemKey, "Spectrum Paper \(i)"]
+                )
+
+                // Attachments: exercise present > dirty > missing > tie-break zotero_key and non-PDF exclusion.
+                if i == 1 {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                        VALUES
+                            ('A001_TXT', ?, 'readme.txt', 'text/plain', 'library/ITEM0001/readme.txt', 'present', 1),
+                            ('A001_MISS', ?, 'm.pdf', 'application/pdf', 'library/ITEM0001/m.pdf', 'missing', 1),
+                            ('A001_DIRTY', ?, 'd.pdf', 'application/pdf', 'library/ITEM0001/d.pdf', 'dirty', 1),
+                            ('A001_PRES_B', ?, 'b.pdf', 'application/pdf', 'library/ITEM0001/b.pdf', 'present', 1),
+                            ('A001_PRES_A', ?, 'a.pdf', 'application/pdf', 'library/ITEM0001/a.pdf', 'present', 1)
+                        """,
+                        arguments: [itemKey, itemKey, itemKey, itemKey, itemKey]
+                    )
+                } else if i == 2 {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                        VALUES
+                            ('A002_MISS', ?, 'm.pdf', 'application/pdf', 'library/ITEM0002/m.pdf', 'missing', 1),
+                            ('A002_DIRTY_B', ?, 'b.pdf', 'application/pdf', 'library/ITEM0002/b.pdf', 'dirty', 1),
+                            ('A002_DIRTY_A', ?, 'a.pdf', 'application/pdf', 'library/ITEM0002/a.pdf', 'dirty', 1)
+                        """,
+                        arguments: [itemKey, itemKey, itemKey]
+                    )
+                } else if i == 3 {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                        VALUES
+                            ('A003_MISS_B', ?, 'b.pdf', 'application/pdf', 'library/ITEM0003/b.pdf', 'missing', 1),
+                            ('A003_MISS_A', ?, 'a.pdf', 'application/pdf', 'library/ITEM0003/a.pdf', 'missing', 1)
+                        """,
+                        arguments: [itemKey, itemKey]
+                    )
+                } else if i == 4 {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                        VALUES ('A004_HTML', ?, 'snap.html', 'text/html', 'library/ITEM0004/snap.html', 'present', 1)
+                        """,
+                        arguments: [itemKey]
+                    )
+                } else {
+                    let attKey = String(format: "ATT%05d", i)
+                    try db.execute(
+                        sql: """
+                        INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                        VALUES (?, ?, 'paper.pdf', 'application/pdf', ?, 'present', 1)
+                        """,
+                        arguments: [attKey, itemKey, "library/\(itemKey)/paper.pdf"]
+                    )
+                }
+
+                // 1..15: PDF fallback chunks (even though no fts_chunks) -> source = "pdf"
+                if i <= 15 && i != 4 {
+                    let attKey: String
+                    switch i {
+                    case 1: attKey = "A001_PRES_A"
+                    case 2: attKey = "A002_DIRTY_A"
+                    case 3: attKey = "A003_MISS_A"
+                    default: attKey = String(format: "ATT%05d", i)
+                    }
+                    try db.execute(
+                        sql: """
+                        INSERT INTO chunks (
+                            chunk_id, item_key, attachment_key, attachment_sha256, page_num, chunk_index, text_content, embedding
+                        ) VALUES (?, ?, ?, 'sha', 2, 0, 'Fallback passage mentioning spectrum findings in detail.', X'00')
+                        """,
+                        arguments: ["chunk-\(i)", itemKey, attKey]
+                    )
+                }
+
+                // 16..30: matching annotation + matching note -> source = "annotation" (precedence over note)
+                if i >= 16 && i <= 30 {
+                    let attKey = String(format: "ATT%05d", i)
+                    let text: String? = i % 2 == 0 ? "Highlighted SPECTRUM result" : nil
+                    let comment: String? = i % 2 == 0 ? nil : "Reviewer comment on SPECTRUM"
+                    try db.execute(
+                        sql: """
+                        INSERT INTO annotations (
+                            zotero_key, attachment_key, parent_item_key, annotation_type, page_index, text, comment, position_json, updated_at
+                        ) VALUES (?, ?, ?, 'highlight', 1, ?, ?, '{}', 1)
+                        """,
+                        arguments: [String(format: "ANN%05d", i), attKey, itemKey, text, comment]
+                    )
+                    try db.execute(
+                        sql: """
+                        INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                        VALUES (?, ?, 'Large Note', ?, 1)
+                        """,
+                        arguments: [String(format: "NOTE%04d", i), itemKey, padding + " spectrum note body"]
+                    )
+                }
+
+                // 31..45: non-matching annotation + matching multi-KB note -> source = "note"
+                if i >= 31 && i <= 45 {
+                    let attKey = String(format: "ATT%05d", i)
+                    try db.execute(
+                        sql: """
+                        INSERT INTO annotations (
+                            zotero_key, attachment_key, parent_item_key, annotation_type, page_index, text, comment, position_json, updated_at
+                        ) VALUES (?, ?, ?, 'highlight', 1, 'unrelated quote', 'unrelated remark', '{}', 1)
+                        """,
+                        arguments: [String(format: "ANN%05d", i), attKey, itemKey]
+                    )
+                    try db.execute(
+                        sql: """
+                        INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                        VALUES (?, ?, 'Large Note', ?, 1)
+                        """,
+                        arguments: [String(format: "NOTE%04d", i), itemKey, padding + " SPECTRUM observation"]
+                    )
+                }
+
+                // 46..50: non-matching annotation + non-matching note -> source = "meta"
+                if i >= 46 {
+                    let attKey = String(format: "ATT%05d", i)
+                    try db.execute(
+                        sql: """
+                        INSERT INTO annotations (
+                            zotero_key, attachment_key, parent_item_key, annotation_type, page_index, text, comment, position_json, updated_at
+                        ) VALUES (?, ?, ?, 'highlight', 1, 'other text', NULL, '{}', 1)
+                        """,
+                        arguments: [String(format: "ANN%05d", i), attKey, itemKey]
+                    )
+                    try db.execute(
+                        sql: """
+                        INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                        VALUES (?, ?, 'Large Note', ?, 1)
+                        """,
+                        arguments: [String(format: "NOTE%04d", i), itemKey, padding]
+                    )
+                }
+            }
+        }
+
+        let service = QuilloreSearchService(loadEmbedder: {
+            throw EmbedderError.modelNotFound("/missing")
+        })
+
+        recorder.reset()
+        let response = try await service.query(vaultRoot: root, query: "spectrum", mode: .lexical, top: 50)
+        let executedSQL = recorder.snapshot()
+
+        #expect(response.results.count == 50)
+        let byKey = Dictionary(uniqueKeysWithValues: response.results.map { ($0.itemKey, $0) })
+
+        // Verify attachment priority rules
+        #expect(byKey["ITEM0001"]?.attachmentKey == "A001_PRES_A")
+        #expect(byKey["ITEM0002"]?.attachmentKey == "A002_DIRTY_A")
+        #expect(byKey["ITEM0003"]?.attachmentKey == "A003_MISS_A")
+        #expect(byKey["ITEM0004"]?.attachmentKey == nil)
+
+        // Verify source precedence and fallback passages
+        #expect(byKey["ITEM0001"]?.source == "pdf")
+        #expect(byKey["ITEM0001"]?.passages.count == 1)
+        #expect(byKey["ITEM0004"]?.source == "meta")
+        for i in 5...15 {
+            let key = String(format: "ITEM%04d", i)
+            #expect(byKey[key]?.source == "pdf")
+            #expect(byKey[key]?.passages.count == 1)
+        }
+        for i in 16...30 {
+            let key = String(format: "ITEM%04d", i)
+            #expect(byKey[key]?.source == "annotation")
+        }
+        for i in 31...45 {
+            let key = String(format: "ITEM%04d", i)
+            #expect(byKey[key]?.source == "note")
+        }
+        for i in 46...50 {
+            let key = String(format: "ITEM%04d", i)
+            #expect(byKey[key]?.source == "meta")
+        }
+
+        // Verify constant-count SQL statements (at most 1 per table = 4 total) and zero full-body note/annotation reads.
+        let chunkQueries = executedSQL.filter { $0.contains("FROM chunks") }.count
+        let attachmentQueries = executedSQL.filter { $0.contains("FROM attachments") }.count
+        let annotationQueries = executedSQL.filter { $0.contains("FROM annotations") }.count
+        let noteQueries = executedSQL.filter { $0.contains("FROM notes") }.count
+
+        #expect(chunkQueries == 1, "Expected 1 batched fallback chunks query, got \(chunkQueries)")
+        #expect(attachmentQueries == 1, "Expected 1 batched attachments query, got \(attachmentQueries)")
+        #expect(annotationQueries == 1, "Expected 1 batched annotations query, got \(annotationQueries)")
+        #expect(noteQueries == 1, "Expected 1 batched notes query, got \(noteQueries)")
+        #expect(chunkQueries + attachmentQueries + annotationQueries + noteQueries <= 4)
+
+        let rawNoteBodyReads = executedSQL.filter { $0.contains("SELECT markdown FROM notes") }.count
+        let rawAnnotationBodyReads = executedSQL.filter { $0.contains("SELECT text, comment FROM annotations") }.count
+        #expect(rawNoteBodyReads == 0)
+        #expect(rawAnnotationBodyReads == 0)
+    }
+
+    @Test func inferHitSourcesHandlesUnicodeAccentedLatinCJKAndWildcards() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-unicode-sources-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            LibraryStore.evictCached(vaultRoot: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let store = try LibraryStore.shared(vaultRoot: root)
+        try store.database.write { db in
+            // 1. Accented Latin: uppercase ÉCLAIR in annotation, ÜBER in note, neither in meta
+            for (key, title) in [
+                ("ACC_ANN", "Éclair paper"),
+                ("ACC_NOTE", "Über paper"),
+                ("ACC_META", "Éclair über meta"),
+                ("CJK_ANN", "神经网络标注"),
+                ("CJK_NOTE", "神经网络笔记"),
+                ("CJK_META", "神经网络元数据"),
+                ("WILD_EXACT", "alpha_beta exact"),
+                ("WILD_OTHER", "alpha_beta mismatch"),
+            ] {
+                try db.execute(
+                    sql: """
+                    INSERT INTO items (
+                        zotero_key, item_type, title, folder_rel_path, raw_zotero_json, created_at, updated_at
+                    ) VALUES (?, 'preprint', ?, ?, '{}', 1, 1)
+                    """,
+                    arguments: [key, title, "library/\(key)"]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO attachments (zotero_key, parent_item_key, filename, content_type, rel_path, local_state, updated_at)
+                    VALUES (?, ?, 'paper.pdf', 'application/pdf', ?, 'present', 1)
+                    """,
+                    arguments: ["ATT_\(key)", key, "library/\(key)/paper.pdf"]
+                )
+                try db.execute(
+                    sql: "INSERT INTO fts_items (item_key, title, creators, abstract, notes, tags) VALUES (?, ?, '', '', '', '')",
+                    arguments: [key, SearchTextTokenizer.tokenizeForIndex(title)]
+                )
+            }
+
+            try db.execute(
+                sql: """
+                INSERT INTO annotations (
+                    zotero_key, attachment_key, parent_item_key, annotation_type, page_index, text, comment, position_json, updated_at
+                ) VALUES ('ANN1', 'ATT_ACC_ANN', 'ACC_ANN', 'highlight', 1, 'Studied ÉCLAIR dynamics', NULL, '{}', 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                VALUES ('NOTE1', 'ACC_NOTE', 'Note', 'Discusses ÜBER scaling laws', 1)
+                """
+            )
+
+            try db.execute(
+                sql: """
+                INSERT INTO annotations (
+                    zotero_key, attachment_key, parent_item_key, annotation_type, page_index, text, comment, position_json, updated_at
+                ) VALUES ('ANN2', 'ATT_CJK_ANN', 'CJK_ANN', 'highlight', 1, '关于神经网络的重要批注', NULL, '{}', 1)
+                """
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                VALUES ('NOTE2', 'CJK_NOTE', 'Note', '这是一篇关于神经网络的阅读笔记', 1)
+                """
+            )
+
+            // Wildcard safety: '_' must match literal '_' only, NOT any single character like 'X'.
+            try db.execute(
+                sql: """
+                INSERT INTO notes (zotero_key, parent_item_key, title, markdown, updated_at)
+                VALUES
+                    ('NOTE3', 'WILD_EXACT', 'Note', 'uses ALPHA_BETA identifier', 1),
+                    ('NOTE4', 'WILD_OTHER', 'Note', 'uses ALPHAXBETA identifier', 1)
+                """
+            )
+        }
+
+        let service = QuilloreSearchService(loadEmbedder: {
+            throw EmbedderError.modelNotFound("/missing")
+        })
+
+        let accented = try await service.query(vaultRoot: root, query: "éclair über", mode: .lexical, top: 10)
+        let accentedSources = Dictionary(uniqueKeysWithValues: accented.results.map { ($0.itemKey, $0.source) })
+        #expect(accentedSources["ACC_ANN"] == "annotation")
+        #expect(accentedSources["ACC_NOTE"] == "note")
+        #expect(accentedSources["ACC_META"] == "meta")
+
+        let cjk = try await service.query(vaultRoot: root, query: "神经网络", mode: .lexical, top: 10)
+        let cjkSources = Dictionary(uniqueKeysWithValues: cjk.results.map { ($0.itemKey, $0.source) })
+        #expect(cjkSources["CJK_ANN"] == "annotation")
+        #expect(cjkSources["CJK_NOTE"] == "note")
+        #expect(cjkSources["CJK_META"] == "meta")
+
+        let wildcard = try await service.query(vaultRoot: root, query: "alpha_beta", mode: .lexical, top: 10)
+        let wildcardSources = Dictionary(uniqueKeysWithValues: wildcard.results.map { ($0.itemKey, $0.source) })
+        #expect(wildcardSources["WILD_EXACT"] == "note")
+        #expect(wildcardSources["WILD_OTHER"] == "meta")
+    }
+}
+
+private final class SearchSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.withLock {
+            statements.append(sql)
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            statements.removeAll()
+        }
+    }
+
+    func snapshot() -> [String] {
+        lock.withLock {
+            statements
+        }
+    }
 }
 
 private final class ReleasableTestEmbedder: TextEmbedder, @unchecked Sendable {

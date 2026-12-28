@@ -882,40 +882,66 @@ public struct VaultSearch: Sendable {
         keywords: [String]
     ) throws -> [String: HydratedChunk] {
         guard !itemKeys.isEmpty else { return [:] }
+        let uniqueKeys = Array(Set(itemKeys)).sorted()
         var result: [String: HydratedChunk] = [:]
-        for itemKey in itemKeys {
+        result.reserveCapacity(uniqueKeys.count)
+        let batchSize = 500
+        var index = 0
+        while index < uniqueKeys.count {
+            let end = min(index + batchSize, uniqueKeys.count)
+            let batch = Array(uniqueKeys[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
             let rows = try Row.fetchAll(
                 database,
                 sql: """
-                SELECT chunk_id, page_num, chunk_index, text_content
-                FROM chunks
-                WHERE item_key = ?
-                ORDER BY page_num, chunk_index, chunk_id
-                LIMIT 20
+                SELECT item_key, chunk_id, page_num, chunk_index, text_content
+                FROM (
+                    SELECT
+                        item_key,
+                        chunk_id,
+                        page_num,
+                        chunk_index,
+                        text_content,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY item_key
+                            ORDER BY page_num, chunk_index, chunk_id
+                        ) AS rn
+                    FROM chunks
+                    WHERE item_key IN (\(placeholders))
+                )
+                WHERE rn <= 20
+                ORDER BY item_key, rn
                 """,
-                arguments: [itemKey]
+                arguments: StatementArguments(batch)
             )
-            guard !rows.isEmpty else { continue }
-            let chunks = rows.map { row in
-                HydratedChunk(
-                    chunkID: row["chunk_id"],
-                    pageNumber: row["page_num"],
-                    chunkIndex: row["chunk_index"],
-                    text: row["text_content"]
+            var candidatesByItem: [String: [HydratedChunk]] = [:]
+            candidatesByItem.reserveCapacity(batch.count)
+            for row in rows {
+                let itemKey: String = row["item_key"]
+                candidatesByItem[itemKey, default: []].append(
+                    HydratedChunk(
+                        chunkID: row["chunk_id"],
+                        pageNumber: row["page_num"],
+                        chunkIndex: row["chunk_index"],
+                        text: row["text_content"]
+                    )
                 )
             }
-            let best = chunks.max { lhs, rhs in
-                let lHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: lhs.text)
-                let rHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: rhs.text)
-                if lHits != rHits { return lHits < rHits }
-                let lQuality = Self.passageQualityMultiplier(text: lhs.text, pageNumber: lhs.pageNumber)
-                let rQuality = Self.passageQualityMultiplier(text: rhs.text, pageNumber: rhs.pageNumber)
-                if lQuality != rQuality { return lQuality < rQuality }
-                if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
-                if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
-                return lhs.chunkID > rhs.chunkID
+            for (itemKey, chunks) in candidatesByItem where !chunks.isEmpty {
+                let best = chunks.max { lhs, rhs in
+                    let lHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: lhs.text)
+                    let rHits = keywords.isEmpty ? 0 : Self.keywordHits(keywords, in: rhs.text)
+                    if lHits != rHits { return lHits < rHits }
+                    let lQuality = Self.passageQualityMultiplier(text: lhs.text, pageNumber: lhs.pageNumber)
+                    let rQuality = Self.passageQualityMultiplier(text: rhs.text, pageNumber: rhs.pageNumber)
+                    if lQuality != rQuality { return lQuality < rQuality }
+                    if lhs.pageNumber != rhs.pageNumber { return lhs.pageNumber > rhs.pageNumber }
+                    if lhs.chunkIndex != rhs.chunkIndex { return lhs.chunkIndex > rhs.chunkIndex }
+                    return lhs.chunkID > rhs.chunkID
+                }
+                result[itemKey] = best ?? chunks[0]
             }
-            result[itemKey] = best ?? chunks[0]
+            index = end
         }
         return result
     }

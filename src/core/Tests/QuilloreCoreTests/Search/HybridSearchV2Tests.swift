@@ -837,6 +837,112 @@ struct HybridSearchV2Tests {
         #expect(semantic.results.map(\.itemKey) == ["STRONG"])
     }
 
+    @Test func fallbackChunkHydrationBatchesIntoSingleQueryAndRespectsLimitAndTieBreaking() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quillore-fallback-batch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let dbURL = root.appendingPathComponent(".quillore/library.sqlite")
+        let recorder = FallbackSQLRecorder()
+        defer {
+            DatabaseStore.unregisterSQLObserver(for: dbURL)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        DatabaseStore.registerSQLObserver(for: dbURL) { recorder.record($0) }
+        let store = try LibraryStore(vaultRoot: root)
+        try store.database.write { db in
+            try db.execute(sql: "DROP TRIGGER IF EXISTS trg_chunks_after_delete")
+            try db.execute(sql: "DROP TABLE IF EXISTS fts_chunks")
+
+            let vec = VectorMath.l2Normalize([1, 0, 0, 0])
+            for i in 1...12 {
+                let itemKey = String(format: "FB%04d", i)
+                let attKey = String(format: "FA%04d", i)
+                try insertItem(db, key: itemKey, title: "Quantum Lattice Paper \(i)", abstract: "quantum lattice")
+                try insertAttachment(db, key: attKey, item: itemKey)
+                try insertFTSItem(db, itemKey: itemKey, title: "Quantum Lattice Paper \(i)", abstract: "quantum lattice")
+
+                if i == 1 {
+                    // Insert 25 chunks: chunks 1..20 have no keyword hit except chunk 5 (page 2, idx 0),
+                    // while chunk 25 (beyond rn <= 20) has 2 keyword hits and must NOT be selected.
+                    for c in 0..<25 {
+                        let page = (c / 5) + 1
+                        let idx = c % 5
+                        let text: String
+                        if c == 5 {
+                            text = "Section 2 discusses quantum lattice calibration across layers in detail."
+                        } else if c == 24 {
+                            text = "quantum lattice quantum lattice beyond row limit twenty."
+                        } else {
+                            text = "Standard background paragraph \(c) describing baseline experimental setup."
+                        }
+                        try insertChunk(
+                            db,
+                            id: String(format: "fb1-c%02d", c),
+                            item: itemKey,
+                            attachment: attKey,
+                            page: page,
+                            index: idx,
+                            text: text,
+                            vector: vec,
+                            insertFTS: false
+                        )
+                    }
+                } else {
+                    // Two chunks with equal keyword hits and quality -> tie-break by lowest (page_num, chunk_index, chunk_id).
+                    try insertChunk(
+                        db,
+                        id: "fb\(i)-b",
+                        item: itemKey,
+                        attachment: attKey,
+                        page: 3,
+                        index: 1,
+                        text: "Quantum lattice measurements on benchmark datasets.",
+                        vector: vec,
+                        insertFTS: false
+                    )
+                    try insertChunk(
+                        db,
+                        id: "fb\(i)-a",
+                        item: itemKey,
+                        attachment: attKey,
+                        page: 3,
+                        index: 0,
+                        text: "Quantum lattice measurements on benchmark datasets.",
+                        vector: vec,
+                        insertFTS: false
+                    )
+                }
+            }
+        }
+
+        recorder.reset()
+        let response = try VaultSearch(store: store).search(
+            query: "quantum lattice",
+            embedder: FailingEmbedder(),
+            mode: .lexical,
+            top: 20,
+            collection: nil,
+            tag: nil,
+            year: nil
+        )
+        let executedSQL = recorder.snapshot()
+
+        #expect(response.results.count == 12)
+        let byKey = Dictionary(uniqueKeysWithValues: response.results.map { ($0.itemKey, $0) })
+        let hit1 = try #require(byKey["FB0001"])
+        #expect(hit1.pageNum == 2)
+        #expect(hit1.text.contains("calibration"))
+        #expect(!hit1.text.contains("beyond row limit twenty"))
+
+        let hit2 = try #require(byKey["FB0002"])
+        #expect(hit2.pageNum == 3)
+        #expect(hit2.passages.count == 1)
+
+        let chunkQueries = executedSQL.filter { $0.contains("FROM chunks") }.count
+        #expect(chunkQueries == 1, "Expected 1 batched fallback chunks query for 12 hits, got \(chunkQueries)")
+    }
+
     // MARK: - Test Helpers
 
     private struct VaultFixture {
@@ -942,5 +1048,28 @@ private struct MockEmbedder: TextEmbedder {
 private struct FailingEmbedder: TextEmbedder {
     func embed(text: String, purpose: EmbeddingPurpose) throws -> [Float] {
         throw EmbedderError.predictionFailed("should not be called")
+    }
+}
+
+private final class FallbackSQLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        lock.withLock {
+            statements.append(sql)
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            statements.removeAll()
+        }
+    }
+
+    func snapshot() -> [String] {
+        lock.withLock {
+            statements
+        }
     }
 }

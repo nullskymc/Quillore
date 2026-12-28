@@ -40,6 +40,7 @@ public final class DatabaseStore: Sendable {
             try database.execute(sql: "PRAGMA journal_mode = WAL")
             try database.execute(sql: "PRAGMA foreign_keys = ON")
             try database.execute(sql: "PRAGMA busy_timeout = 5000")
+            database.add(function: Self.unicodeLowerFunction)
             if let effectiveSQLObserver {
                 database.trace { event in
                     effectiveSQLObserver(event.description)
@@ -47,6 +48,17 @@ public final class DatabaseStore: Sendable {
             }
         }
         databaseQueue = try DatabaseQueue(path: path.storagePath, configuration: configuration)
+    }
+
+    private static let unicodeLowerFunction = DatabaseFunction(
+        "quillore_lower",
+        argumentCount: 1,
+        pure: true
+    ) { dbValues -> (any DatabaseValueConvertible)? in
+        guard let text = String.fromDatabaseValue(dbValues[0]) else {
+            return nil
+        }
+        return text.lowercased()
     }
 
     /// Creates the documented schema if it is missing. Existing tables are left in place.
