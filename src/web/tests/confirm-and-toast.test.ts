@@ -198,15 +198,16 @@ test("showEditToast persists undoable toasts, runs triggerEditToastUndo once, an
     assert.equal(scheduled[1].delay, 1400)
     assert.equal(scheduled[1].cleared, false)
 
-    // Replacing a timed toast with an undoable toast clears the prior timer and schedules none
+    // Adding an undoable toast stacks alongside existing timed toast without scheduling a timer for the undo toast
     let undoCalls = 0
-    let toastWasClearedBeforeUndo = false
+    let undoToastWasClearedBeforeUndo = false
     editState.showEditToast("Moved 2 items to Trash", () => {
       undoCalls += 1
-      toastWasClearedBeforeUndo = editState.editToast.value === null
+      undoToastWasClearedBeforeUndo = editState.activeUndoToast.value === null
     })
-    assert.equal(scheduled[1].cleared, true)
+    assert.equal(scheduled[1].cleared, false)
     assert.equal(scheduled.length, 2, "undoable toast must not schedule an auto-dismiss timer")
+    assert.equal(editState.editToasts.value.length, 2)
     assert.equal(editState.editToast.value?.message, "Moved 2 items to Trash")
     assert.equal(liveAnnouncer.politeAnnouncement.value, "Moved 2 items to Trash — Undo (⌘Z)")
 
@@ -216,33 +217,50 @@ test("showEditToast persists undoable toasts, runs triggerEditToastUndo once, an
     assert.equal(scheduled.length, 2)
     assert.notEqual(editState.editToast.value, null)
 
-    // triggerEditToastUndo clears toast before invoking undo and only runs once
+    // triggerEditToastUndo clears only the undo toast before invoking undo and only runs once
     assert.equal(editState.triggerEditToastUndo(), true)
     assert.equal(undoCalls, 1)
-    assert.equal(toastWasClearedBeforeUndo, true)
-    assert.equal(editState.editToast.value, null)
+    assert.equal(undoToastWasClearedBeforeUndo, true)
+    assert.equal(editState.activeUndoToast.value, null)
+    assert.equal(editState.editToasts.value.length, 1)
+    assert.equal(editState.editToast.value?.message, "Saved")
     assert.equal(editState.triggerEditToastUndo(), false)
     assert.equal(undoCalls, 1)
 
-    // A newly triggered toast cleanly replaces a persistent undo toast
+    // Dismiss remaining timed toast to test undo preservation cleanly
+    editState.dismissEditToast()
+    assert.equal(editState.editToast.value, null)
+
+    // A timed informational toast preserves an active persistent undo toast in the stack
     editState.showEditToast("Persistent undo", () => {
       undoCalls += 1
     })
     assert.equal(scheduled.length, 2)
     editState.showEditToast("Copied")
+    assert.equal(editState.editToasts.value.length, 2)
     assert.equal(editState.editToast.value?.message, "Copied")
     assert.equal(editState.editToast.value?.undo, undefined)
+    assert.equal(editState.activeUndoToast.value?.message, "Persistent undo")
     assert.equal(scheduled.length, 3)
     assert.equal(scheduled[2].delay, 2000)
 
-    // triggerEditToastUndo is a no-op on non-undo toasts
-    assert.equal(editState.triggerEditToastUndo(), false)
-    assert.equal(editState.editToast.value?.message, "Copied")
-
-    // Fire timer -> dismisses informational toast
+    // Fire timer -> dismisses informational toast while keeping persistent undo toast visible
     scheduled[2].fn()
-    assert.equal(editState.editToast.value, null)
+    assert.equal(editState.editToasts.value.length, 1)
+    assert.equal(editState.editToast.value?.message, "Persistent undo")
     assert.equal(undoCalls, 1)
+
+    // triggerEditToastUndo still works on the preserved undo toast
+    assert.equal(editState.triggerEditToastUndo(), true)
+    assert.equal(undoCalls, 2)
+    assert.equal(editState.editToast.value, null)
+
+    // triggerEditToastUndo is a no-op when only non-undo toasts exist
+    editState.showEditToast("Only info")
+    assert.equal(editState.triggerEditToastUndo(), false)
+    assert.equal(editState.editToast.value?.message, "Only info")
+    scheduled[3].fn()
+    assert.equal(editState.editToast.value, null)
   } finally {
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
@@ -393,6 +411,32 @@ test("onKeyDown handles Mod+Z for active undo toast and Escape for toast dismiss
       assert.equal(wasPrevented(), true)
       assert.equal(editState.editToast.value, null)
     }
+
+    // Stacked undo + informational toast: Mod+Z triggers undo beneath info toast; Escape dismisses only topmost toast
+    let stackedUndoCount = 0
+    editState.showEditToast("Trashed 3 items", () => {
+      stackedUndoCount += 1
+    })
+    editState.showEditToast("Copied citation")
+    assert.equal(editState.editToasts.value.length, 2)
+    {
+      const { ev, wasPrevented } = makeEvent({ key: "Escape" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      assert.equal(editState.editToasts.value.length, 1)
+      assert.equal(editState.editToast.value?.message, "Trashed 3 items")
+    }
+    editState.showEditToast("Copied bibtex")
+    assert.equal(editState.editToasts.value.length, 2)
+    {
+      const { ev, wasPrevented } = makeEvent({ metaKey: true, key: "z" })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      assert.equal(stackedUndoCount, 1)
+      assert.equal(editState.activeUndoToast.value, null)
+      assert.equal(editState.editToasts.value.length, 1)
+      assert.equal(editState.editToast.value?.message, "Copied bibtex")
+    }
   } finally {
     state.settingsOpen.value = false
     state.commandPaletteOpen.value = false
@@ -462,5 +506,92 @@ test("batch toast and confirmation i18n keys are distinct and accurate in Englis
     assert.notEqual(i18n.t("batchTagRemoved", "大模型"), i18n.t("tagDeleted"))
   } finally {
     i18n.languagePref.value = prevLang
+  }
+})
+
+test("editToasts enforces 3-item cap, evicts oldest non-undo toast, replaces older undo only on newer undo, and isolates per-toast pause/resume", () => {
+  const scheduled: Array<{ fn: () => void; delay: number; cleared: boolean }> = []
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const origDateNow = Date.now
+
+  let now = 5000
+  Date.now = () => now
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const entry = { fn, delay: delay ?? 0, cleared: false }
+    scheduled.push(entry)
+    return entry as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((handle: unknown) => {
+    const entry = handle as { cleared?: boolean } | undefined
+    if (entry) entry.cleared = true
+  }) as typeof clearTimeout
+
+  try {
+    editState.dismissEditToast()
+    let undo1Calls = 0
+    let undo2Calls = 0
+
+    editState.showEditToast("Moved 1 item to Trash", () => {
+      undo1Calls += 1
+    })
+    editState.showEditToast("Copied 1")
+    editState.showEditToast("Copied 2")
+    assert.equal(editState.editToasts.value.length, 3)
+    const idsBeforeEvict = editState.editToasts.value.map((item) => item.id)
+    assert.equal(new Set(idsBeforeEvict).size, 3, "each toast must have a unique monotonic id")
+    assert.ok(idsBeforeEvict[0]! < idsBeforeEvict[1]! && idsBeforeEvict[1]! < idsBeforeEvict[2]!)
+
+    // Enqueueing a 4th toast evicts the oldest non-undo toast ("Copied 1") and keeps the undo toast
+    editState.showEditToast("Copied 3")
+    assert.equal(editState.editToasts.value.length, editState.MAX_VISIBLE_TOASTS)
+    assert.deepEqual(
+      editState.editToasts.value.map((item) => item.message),
+      ["Moved 1 item to Trash", "Copied 2", "Copied 3"],
+    )
+    assert.equal(scheduled[0]!.cleared, true, "evicted toast timer must be cleared")
+
+    // Pausing "Copied 2" does not pause "Copied 3"
+    const copied2 = editState.editToasts.value[1]!
+    const copied3 = editState.editToasts.value[2]!
+    now += 500
+    editState.pauseEditToast(copied2.id)
+    assert.equal(scheduled[1]!.cleared, true)
+    assert.equal(scheduled[2]!.cleared, false)
+
+    // Firing "Copied 3" timer dismisses only "Copied 3"
+    scheduled[2]!.fn()
+    assert.deepEqual(
+      editState.editToasts.value.map((item) => item.message),
+      ["Moved 1 item to Trash", "Copied 2"],
+    )
+
+    // Resuming "Copied 2" schedules its remaining 1500ms
+    now += 3000
+    editState.resumeEditToast(copied2.id)
+    assert.equal(scheduled.length, 4)
+    assert.equal(scheduled[3]!.delay, 1500)
+
+    // A newer undo toast replaces the older undo toast without dropping sibling non-undo toasts
+    editState.showEditToast("Removed from collection", () => {
+      undo2Calls += 1
+    })
+    assert.deepEqual(
+      editState.editToasts.value.map((item) => item.message),
+      ["Copied 2", "Removed from collection"],
+    )
+    assert.equal(editState.triggerEditToastUndo(), true)
+    assert.equal(undo1Calls, 0)
+    assert.equal(undo2Calls, 1)
+    assert.deepEqual(
+      editState.editToasts.value.map((item) => item.message),
+      ["Copied 2"],
+    )
+    assert.equal(copied3.id > copied2.id, true)
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    Date.now = origDateNow
+    editState.dismissEditToast()
   }
 })

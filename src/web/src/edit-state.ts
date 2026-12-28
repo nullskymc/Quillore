@@ -13,12 +13,26 @@ import type { Attachment, Collection, LibraryItem, Note, ReadStatus } from "./ty
 export const itemDragType = "application/x-quillore-item"
 export const itemsDragType = "application/x-quillore-items"
 
-type EditToastState = {
+export type EditToastState = {
+  id: number
   message: string
   undo?: () => void
 }
 
-export const editToast = signal<EditToastState | null>(null)
+export const MAX_VISIBLE_TOASTS = 3
+
+export const editToasts = signal<EditToastState[]>([])
+export const editToast = computed<EditToastState | null>(() => {
+  const list = editToasts.value
+  return list.length > 0 ? (list[list.length - 1] ?? null) : null
+})
+export const activeUndoToast = computed<EditToastState | null>(() => {
+  const list = editToasts.value
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.undo) return list[i]!
+  }
+  return null
+})
 
 type CollectionDrop = {
   key: string
@@ -306,12 +320,15 @@ export async function runOptimisticMutation<TResult, TValue = void>(
   options: OptimisticMutationOptions<TResult, TValue>,
 ): Promise<TValue> {
   const snapshot = captureOptimisticSnapshot()
+  const undoIdBefore = activeUndoToast.peek()?.id ?? null
   batch(() => {
     if (options.recordLastEditError) {
       lastEditError.value = null
     }
     options.applyOptimistic(snapshot)
   })
+  const undoIdAfter = activeUndoToast.peek()?.id ?? null
+  const mutationUndoToastId = undoIdAfter !== null && undoIdAfter !== undoIdBefore ? undoIdAfter : null
   if (!bridgeAvailable()) {
     return options.offlineValue as TValue
   }
@@ -340,6 +357,9 @@ export async function runOptimisticMutation<TResult, TValue = void>(
       }
       lastEditError.value = options.recordLastEditError ? message : snapshot.lastEditError
     })
+    if (mutationUndoToastId !== null) {
+      dismissEditToast(mutationUndoToastId)
+    }
     showEditToast(message, undefined, 3600)
     return options.onErrorValue as TValue
   }
@@ -475,80 +495,136 @@ export async function appendExcerptToNote(
 
 export const DEFAULT_TOAST_DURATION_MS = 2000
 
-let toastTimer: ReturnType<typeof globalThis.setTimeout> | undefined
-let toastRemainingMs = 0
-let toastStartedAt = 0
-let toastPaused = false
+type ToastTimerEntry = {
+  timer?: ReturnType<typeof globalThis.setTimeout>
+  remainingMs: number
+  startedAt: number
+  paused: boolean
+}
 
-function clearToastTimer(): void {
-  if (toastTimer !== undefined) {
-    globalThis.clearTimeout(toastTimer)
-    toastTimer = undefined
+let nextToastId = 0
+const toastTimers = new Map<number, ToastTimerEntry>()
+
+function clearToastTimerById(id: number): void {
+  const entry = toastTimers.get(id)
+  if (entry?.timer !== undefined) {
+    globalThis.clearTimeout(entry.timer)
+    entry.timer = undefined
+  }
+  toastTimers.delete(id)
+}
+
+function clearAllToastTimers(): void {
+  for (const entry of toastTimers.values()) {
+    if (entry.timer !== undefined) {
+      globalThis.clearTimeout(entry.timer)
+    }
+  }
+  toastTimers.clear()
+}
+
+function startToastTimerById(id: number, remainingMs: number): void {
+  const existing = toastTimers.get(id)
+  if (existing?.timer !== undefined) {
+    globalThis.clearTimeout(existing.timer)
+  }
+  const delay = Math.max(0, remainingMs)
+  const entry: ToastTimerEntry = {
+    remainingMs: delay,
+    startedAt: Date.now(),
+    paused: false,
+  }
+  entry.timer = globalThis.setTimeout(() => {
+    toastTimers.delete(id)
+    editToasts.value = editToasts.value.filter((item) => item.id !== id)
+  }, delay)
+  toastTimers.set(id, entry)
+}
+
+export function dismissEditToast(id?: number): void {
+  if (id === undefined) {
+    clearAllToastTimers()
+    if (editToasts.value.length > 0) {
+      editToasts.value = []
+    }
+    return
+  }
+  clearToastTimerById(id)
+  const current = editToasts.value
+  if (current.some((item) => item.id === id)) {
+    editToasts.value = current.filter((item) => item.id !== id)
   }
 }
 
-function startToastTimer(): void {
-  clearToastTimer()
-  if (!editToast.value || toastPaused) return
-  const delay = Math.max(0, toastRemainingMs)
-  toastStartedAt = Date.now()
-  toastTimer = globalThis.setTimeout(() => {
-    toastTimer = undefined
-    toastRemainingMs = 0
-    toastStartedAt = 0
-    toastPaused = false
-    editToast.value = null
-  }, delay)
-}
-
-export function dismissEditToast(): void {
-  clearToastTimer()
-  toastRemainingMs = 0
-  toastStartedAt = 0
-  toastPaused = false
-  editToast.value = null
-}
-
-export function triggerEditToastUndo(): boolean {
-  const undo = editToast.value?.undo
-  if (!undo) return false
-  dismissEditToast()
+export function triggerEditToastUndo(id?: number): boolean {
+  const target =
+    id !== undefined
+      ? editToasts.value.find((item) => item.id === id && Boolean(item.undo)) ?? null
+      : activeUndoToast.value
+  if (!target?.undo) return false
+  const undo = target.undo
+  dismissEditToast(target.id)
   undo()
   return true
 }
 
-export function pauseEditToast(): void {
-  if (!editToast.value || toastPaused || toastTimer === undefined) return
-  clearToastTimer()
-  const elapsed = Date.now() - toastStartedAt
-  toastRemainingMs = Math.max(0, toastRemainingMs - elapsed)
-  toastPaused = true
+export function pauseEditToast(id?: number): void {
+  const targetId = id ?? editToast.value?.id
+  if (targetId === undefined) return
+  const entry = toastTimers.get(targetId)
+  if (!entry || entry.paused || entry.timer === undefined) return
+  globalThis.clearTimeout(entry.timer)
+  entry.timer = undefined
+  const elapsed = Date.now() - entry.startedAt
+  entry.remainingMs = Math.max(0, entry.remainingMs - elapsed)
+  entry.paused = true
 }
 
-export function resumeEditToast(): void {
-  if (!editToast.value || !toastPaused) return
-  toastPaused = false
-  if (toastRemainingMs <= 0) {
-    dismissEditToast()
+export function resumeEditToast(id?: number): void {
+  const targetId = id ?? editToast.value?.id
+  if (targetId === undefined) return
+  const entry = toastTimers.get(targetId)
+  if (!entry || !entry.paused) return
+  entry.paused = false
+  if (entry.remainingMs <= 0) {
+    dismissEditToast(targetId)
     return
   }
-  startToastTimer()
+  startToastTimerById(targetId, entry.remainingMs)
 }
 
 export function showEditToast(message: string, undo?: () => void, duration?: number): void {
-  clearToastTimer()
-  editToast.value = undo ? { message, undo } : { message }
-  announcePolite(undo ? `${message} — ${t("undoShortcut")}` : message)
+  nextToastId += 1
+  const nextToast: EditToastState = undo ? { id: nextToastId, message, undo } : { id: nextToastId, message }
+  let nextList = [...editToasts.value]
+
   if (undo) {
-    toastRemainingMs = 0
-    toastStartedAt = 0
-    toastPaused = false
-    return
+    for (const existing of nextList) {
+      if (existing.undo) {
+        clearToastTimerById(existing.id)
+      }
+    }
+    nextList = nextList.filter((item) => !item.undo)
   }
-  const effectiveDuration = duration ?? DEFAULT_TOAST_DURATION_MS
-  toastRemainingMs = effectiveDuration
-  toastPaused = false
-  startToastTimer()
+
+  nextList.push(nextToast)
+
+  while (nextList.length > MAX_VISIBLE_TOASTS) {
+    const evictIdx = nextList.findIndex((item) => !item.undo)
+    const idx = evictIdx >= 0 ? evictIdx : 0
+    const [evicted] = nextList.splice(idx, 1)
+    if (evicted) {
+      clearToastTimerById(evicted.id)
+    }
+  }
+
+  editToasts.value = nextList
+  announcePolite(undo ? `${message} — ${t("undoShortcut")}` : message)
+
+  if (!undo) {
+    const effectiveDuration = duration ?? DEFAULT_TOAST_DURATION_MS
+    startToastTimerById(nextToast.id, effectiveDuration)
+  }
 }
 
 export function knownTags(): string[] {

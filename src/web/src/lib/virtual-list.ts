@@ -271,12 +271,15 @@ export function computeScrollTargetForIndex(
   currentScrollTop: number,
   viewportHeight: number,
   paddingTop = 0,
+  bottomInset = 0,
 ): number | null {
   if (index < 0 || index + 1 >= offsets.length) return null
+  const safeBottomInset = Number.isFinite(bottomInset) ? Math.max(0, bottomInset) : 0
+  const usableHeight = Math.max(1, viewportHeight - safeBottomInset)
   const itemTop = (offsets[index] ?? 0) + paddingTop
   const itemBottom = (offsets[index + 1] ?? itemTop) + paddingTop
   const viewTop = currentScrollTop
-  const viewBottom = currentScrollTop + Math.max(1, viewportHeight)
+  const viewBottom = currentScrollTop + usableHeight
 
   if (itemTop >= viewTop && itemBottom <= viewBottom) {
     return null
@@ -284,7 +287,7 @@ export function computeScrollTargetForIndex(
   if (itemTop < viewTop) {
     return Math.max(0, itemTop - paddingTop)
   }
-  return Math.max(0, itemBottom - viewportHeight)
+  return Math.max(0, itemBottom - usableHeight)
 }
 
 /**

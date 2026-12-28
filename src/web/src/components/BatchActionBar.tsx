@@ -1,4 +1,5 @@
 import type { JSX } from "preact"
+import { useLayoutEffect, useRef } from "preact/hooks"
 import { copyToClipboard } from "./Annotations"
 import { MenuTriggerButton } from "./a11y/MenuTriggerButton"
 import { buildCollectionMenuItems, openContextMenuAt, useContextMenuTriggerState } from "./ContextMenu"
@@ -23,8 +24,29 @@ import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 const BATCH_COLLECTIONS_MENU_ID = "batch-collections-menu"
 const BATCH_TAGS_MENU_ID = "batch-tags-menu"
 const BATCH_MORE_MENU_ID = "batch-more-menu"
+const TOAST_BATCH_GAP_PX = 14
+const DESK_BATCH_GAP_PX = 20
+const DEFAULT_TOAST_BOTTOM_PX = 18
+const DEFAULT_DESK_BATCH_CLEARANCE_PX = 92
+
+function isInsidePreactRender(): boolean {
+  try {
+    useRef<null>(null)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function clearBatchBarLayoutVars(): void {
+  if (typeof document === "undefined" || !document.documentElement?.style) return
+  document.documentElement.style.removeProperty("--toast-bottom-offset")
+  document.documentElement.style.removeProperty("--batch-bar-scroll-clearance")
+}
 
 export function BatchActionBar(): JSX.Element | null {
+  const inPreactRender = isInsidePreactRender()
+  const barRef = inPreactRender ? useRef<HTMLDivElement>(null) : null
   const isNarrowViewport = useNarrowViewport()
   const visibleKeys = visibleSelectedItemKeys.value
   const currentPayload = (() => {
@@ -45,9 +67,62 @@ export function BatchActionBar(): JSX.Element | null {
   const { mounted, state, onAnimationEnd } = useAnimatedPresence(Boolean(currentPayload))
   const snapshot = usePresenceSnapshot(currentPayload, mounted)
   const isVisible = Boolean(mounted && snapshot)
+  const isActiveBar = isVisible && state !== "closing"
   const collectionsMenu = useContextMenuTriggerState(isVisible ? BATCH_COLLECTIONS_MENU_ID : null)
   const tagsMenu = useContextMenuTriggerState(isVisible ? BATCH_TAGS_MENU_ID : null)
   const moreMenu = useContextMenuTriggerState(isVisible ? BATCH_MORE_MENU_ID : null)
+
+  if (inPreactRender) {
+    useLayoutEffect(() => {
+      if (!isActiveBar || typeof document === "undefined" || typeof window === "undefined") {
+        clearBatchBarLayoutVars()
+        return
+      }
+      const el = barRef?.current
+      if (!el || typeof el.getBoundingClientRect !== "function") {
+        clearBatchBarLayoutVars()
+        return
+      }
+      const rootStyle = document.documentElement?.style
+      if (!rootStyle || typeof rootStyle.setProperty !== "function") return
+
+      const syncOffsets = () => {
+        const rect = el.getBoundingClientRect()
+        const height = Math.max(el.offsetHeight, rect.height)
+        if (height <= 0) return
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null
+        const isFloating = style ? style.position !== "static" : !isNarrowViewport
+        const bottomOffset = isFloating
+          ? Number.parseFloat(style?.bottom ?? String(DEFAULT_TOAST_BOTTOM_PX)) || DEFAULT_TOAST_BOTTOM_PX
+          : 0
+        const measuredViewportBottomGap = Math.max(0, window.innerHeight - rect.top)
+        const restingBottomGap = Math.max(measuredViewportBottomGap, height + bottomOffset)
+        const toastBottomPx = Math.max(DEFAULT_TOAST_BOTTOM_PX, Math.ceil(restingBottomGap) + TOAST_BATCH_GAP_PX)
+        rootStyle.setProperty("--toast-bottom-offset", `${toastBottomPx}px`)
+
+        if (isFloating) {
+          const deskClearancePx = Math.max(
+            DEFAULT_DESK_BATCH_CLEARANCE_PX,
+            Math.ceil(height + bottomOffset + DESK_BATCH_GAP_PX),
+          )
+          rootStyle.setProperty("--batch-bar-scroll-clearance", `${deskClearancePx}px`)
+        } else {
+          rootStyle.removeProperty("--batch-bar-scroll-clearance")
+        }
+      }
+
+      syncOffsets()
+      const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOffsets) : null
+      observer?.observe(el)
+      window.addEventListener("resize", syncOffsets)
+      return () => {
+        observer?.disconnect()
+        window.removeEventListener("resize", syncOffsets)
+        clearBatchBarLayoutVars()
+      }
+    }, [isActiveBar, isNarrowViewport, snapshot?.keys.length, snapshot?.inTrash])
+  }
+
   if (!mounted || !snapshot) return null
 
   const { selectedItems, keys, inTrash } = snapshot
@@ -161,6 +236,7 @@ export function BatchActionBar(): JSX.Element | null {
 
   return (
     <div
+      ref={barRef ?? undefined}
       className="batch-bar"
       role="region"
       aria-label={t("batchSelectedCount", keys.length)}

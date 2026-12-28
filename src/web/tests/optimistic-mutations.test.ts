@@ -44,6 +44,7 @@ const {
   visibleSelectedItemKeys,
 } = await import("../src/state.ts")
 const {
+  activeUndoToast,
   addItemTag,
   addLinkAttachmentToItem,
   appendExcerptToNote,
@@ -192,12 +193,13 @@ test("trashItems and restoreItems update itemsSignal immediately, show undo toas
     assert.equal(mock.pending.length, 1)
     assert.equal(mock.pending[0]!.method, "items.trash")
 
-    // Reject -> restores trashedAt and shows error toast
+    // Reject -> restores trashedAt, clears invalid undo toast, and shows error toast
     mock.transport.fail(mock.pending[0]!.id, { message: "Trash failed" })
     await trashPromise
     assert.equal(itemsSignal.value.find((i) => i.key === "ITEM0001")?.trashedAt, null)
     assert.equal(editToast.value?.message, "Trash failed")
     assert.equal(editToast.value?.undo, undefined)
+    assert.equal(activeUndoToast.value, null)
 
     // restoreItems: optimistic update before IPC resolves, rollback on rejection
     itemsSignal.value = itemsSignal.value.map((i) => (i.key === "ITEM0001" ? { ...i, trashedAt: 1700000000000 } : i))

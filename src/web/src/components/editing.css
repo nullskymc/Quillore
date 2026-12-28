@@ -163,25 +163,29 @@
 .edit-tree button[disabled]:hover { background: none; }
 .edit-empty { margin: 8px 4px 2px; color: var(--text-3); font-size: 12px; }
 
+:root {
+  --toast-bottom-offset: 18px;
+}
+
 @keyframes editToastIn {
   from {
     opacity: 0;
-    transform: translate(-50%, 8px) scale(0.98);
+    transform: translateY(8px) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translateY(0) scale(1);
   }
 }
 
 @keyframes editToastOut {
   from {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translateY(0) scale(1);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, 8px) scale(0.98);
+    transform: translateY(8px) scale(0.98);
   }
 }
 
@@ -190,14 +194,19 @@
   inset: 0;
   z-index: var(--z-toast);
   pointer-events: none;
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 18px 16px var(--toast-bottom-offset);
+  box-sizing: border-box;
 }
 
 .edit-toast {
-  position: fixed;
+  position: relative;
   z-index: var(--z-toast);
-  left: 50%;
-  bottom: 18px;
-  transform: translateX(-50%);
+  flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
