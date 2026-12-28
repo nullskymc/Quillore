@@ -2,7 +2,7 @@ import { batch, computed, signal } from "@preact/signals"
 import { bridgeAvailable, callBridge, setSyncStatusListener } from "./bridge"
 import { attachmentKind, findItem, includeSubcollections, toggleIncludeSubcollections } from "./library"
 import type { SortBy, SortDir } from "./library"
-import { itemsSignal, libraryPhase } from "./library-data"
+import { libraryPhase } from "./library-data"
 import type { DeepLinkPayload, GoogleDriveStatus, IngestJob, LibraryItem, PdfStateEvent, SearchHit, SearchMode, SyncStatus } from "./types"
 import {
   COMPANION_WIDTH_DEFAULT,
@@ -268,13 +268,12 @@ const lastClickedItemKey = signal<string | null>(null)
 export const visibleSelectedItemKeys = computed<string[]>(() => {
   const selected = selectedItemKeys.value
   if (selected.length === 0) return []
-  const visibleSet = new Set(deskOrderedKeys.value)
-  if (visibleSet.size === 0) return []
-  const existingSet = new Set(itemsSignal.value.map((item) => item.key))
+  const visibleIndex = deskOrderedKeyIndex.value
+  if (visibleIndex.size === 0) return []
   const seen = new Set<string>()
   const result: string[] = []
   for (const key of selected) {
-    if (!seen.has(key) && visibleSet.has(key) && existingSet.has(key)) {
+    if (!seen.has(key) && visibleIndex.has(key) && findItem(key) !== null) {
       seen.add(key)
       result.push(key)
     }
@@ -394,6 +393,35 @@ export function rangeSelectDesk(itemKey: string, orderedKeys: string[]): void {
   const slice = orderedKeys.slice(start, end + 1)
   const merged = new Set([...selectedItemKeys.value, ...slice])
   selectedItemKeys.value = orderedKeys.filter((k) => merged.has(k))
+}
+
+export function extendDeskSelectionRange(
+  fromKey: string | null,
+  toKey: string,
+  orderedKeys: string[],
+): void {
+  const indexMap = orderedKeys === deskOrderedKeys.value ? deskOrderedKeyIndex.value : null
+  const indexOfKey = (key: string) => (indexMap ? (indexMap.get(key) ?? -1) : orderedKeys.indexOf(key))
+
+  let anchor = lastClickedItemKey.value
+  if (!anchor || indexOfKey(anchor) < 0) {
+    if (fromKey && indexOfKey(fromKey) >= 0) {
+      anchor = fromKey
+      lastClickedItemKey.value = fromKey
+    } else {
+      setSingleDeskSelection(toKey)
+      return
+    }
+  }
+
+  const a = indexOfKey(anchor)
+  const b = indexOfKey(toKey)
+  if (a < 0 || b < 0) {
+    setSingleDeskSelection(toKey)
+    return
+  }
+  const [start, end] = a <= b ? [a, b] : [b, a]
+  selectedItemKeys.value = orderedKeys.slice(start, end + 1)
 }
 
 export const selectedCollectionKey = signal("all")

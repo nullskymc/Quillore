@@ -280,12 +280,31 @@ export function onKeyDown(event: KeyboardEvent): void {
     if (
       (event.key === "Backspace" || event.key === "Delete") &&
       !mod &&
-      visibleSelectedItemKeys.value.length > 0 &&
       selectedCollectionKey.value !== "trash"
     ) {
-      event.preventDefault()
-      void trashItems(visibleSelectedItemKeys.value)
-      return
+      const selected = visibleSelectedItemKeys.value
+      if (selected.length > 0) {
+        event.preventDefault()
+        void trashItems(selected)
+        return
+      }
+      const activeKey = deskActiveKey.value
+      const target = event.target as HTMLElement | null
+      const inGridPaperCell = Boolean(
+        target &&
+          typeof target.closest === "function" &&
+          target.closest('[role="grid"]') &&
+          !target.closest('[role="rowheader"]') &&
+          target.closest("[data-paper-key]"),
+      )
+      if (activeKey && inGridPaperCell) {
+        const activeItem = findItem(activeKey)
+        if (activeItem && activeItem.trashedAt == null) {
+          event.preventDefault()
+          void trashItems([activeKey])
+          return
+        }
+      }
     }
     if (event.key === "Escape" && visibleSelectedItemKeys.value.length > 0) {
       event.preventDefault()

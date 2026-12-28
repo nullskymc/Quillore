@@ -552,3 +552,125 @@ test("trashItems is a no-op for already-trashed items and only trashes active it
     resetAllOverlayAndLibraryState()
   }
 })
+
+test("Delete and Backspace trash focused deskActiveKey when no multi-selection is active inside a non-header grid paper cell", async () => {
+  resetAllOverlayAndLibraryState()
+  const requests: Array<{ method: string; params: unknown }> = []
+  const transport = new MockTransport()
+  transport.onRequest = (req) => {
+    requests.push({ method: req.method, params: req.params })
+    transport.respond(req.id, { ok: true })
+  }
+  setBridgeTransport(transport)
+
+  const makeGridTarget = (selectors: string[]) => ({
+    tagName: "BUTTON",
+    isContentEditable: false,
+    closest(sel: string) {
+      return selectors.includes(sel) ? this : null
+    },
+  })
+
+  try {
+    itemsSignal.value = [
+      makeItem({ key: "PAPER001", trashedAt: null }),
+      makeItem({ key: "PAPER002", trashedAt: null }),
+    ]
+    state.deskOrderedKeys.value = ["PAPER001", "PAPER002"]
+    state.selectedItemKeys.value = []
+    state.deskActiveKey.value = "PAPER001"
+
+    // 1. Focus outside [role="grid"] -> ignored
+    {
+      const { ev, wasPrevented } = makeKeyEvent({ key: "Delete", target: makeGridTarget([]) })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(requests.length, 0)
+    }
+
+    // 2. Focus on group header ([role="rowheader"]) -> ignored
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Delete",
+        target: makeGridTarget(['[role="grid"]', '[role="rowheader"]']),
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(requests.length, 0)
+    }
+
+    // 3. Focus in an input -> ignored
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Backspace",
+        target: {
+          tagName: "INPUT",
+          isContentEditable: false,
+          closest: () => ({}),
+        },
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(requests.length, 0)
+    }
+
+    // 4. Blocking modal open -> ignored
+    state.settingsOpen.value = true
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Delete",
+        target: makeGridTarget(['[role="grid"]', "[data-paper-key]"]),
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(requests.length, 0)
+    }
+    state.settingsOpen.value = false
+
+    // 5. Non-header paper cell inside [role="grid"] with Delete -> trashes focused paper & shows undo toast
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Delete",
+        target: makeGridTarget(['[role="grid"]', "[data-paper-key]"]),
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0]!.method, "items.trash")
+      assert.deepEqual(requests[0]!.params, { itemKeys: ["PAPER001"] })
+      assert.notEqual(itemsSignal.value.find((i) => i.key === "PAPER001")?.trashedAt, null)
+      assert.ok(editState.editToast.value?.undo, "Expected undo toast after trashing focused paper")
+    }
+
+    // 6. Non-header paper cell inside [role="grid"] with Backspace -> trashes PAPER002
+    state.deskActiveKey.value = "PAPER002"
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Backspace",
+        target: makeGridTarget(['[role="grid"]', "[data-paper-key]"]),
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), true)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.equal(requests.length, 2)
+      assert.deepEqual(requests[1]!.params, { itemKeys: ["PAPER002"] })
+    }
+
+    // 7. In Trash collection -> never re-trashes even on grid paper cell
+    state.selectedCollectionKey.value = "trash"
+    state.deskActiveKey.value = "PAPER001"
+    {
+      const { ev, wasPrevented } = makeKeyEvent({
+        key: "Delete",
+        target: makeGridTarget(['[role="grid"]', "[data-paper-key]"]),
+      })
+      onKeyDown(ev)
+      assert.equal(wasPrevented(), false)
+      assert.equal(requests.length, 2)
+    }
+  } finally {
+    setBridgeTransport(null)
+    resetAllOverlayAndLibraryState()
+  }
+})

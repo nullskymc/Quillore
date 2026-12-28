@@ -11,10 +11,11 @@ import {
   trashItems,
 } from "../edit-state"
 import { t } from "../i18n"
-import { bibtex, citeKey } from "../library"
-import { collectionsSignal, itemsSignal } from "../library-data"
+import { bibtex, citeKey, findItem } from "../library"
+import { collectionsSignal } from "../library-data"
 import { useNarrowViewport } from "../lib/viewport"
 import { clearDeskSelection, selectedCollectionKey, visibleSelectedItemKeys } from "../state"
+import type { LibraryItem } from "../types"
 import { CloseIcon, CopyIcon, FolderIcon, MoreHorizontalIcon, RestoreIcon, TrashIcon } from "./Icons"
 import { useAnimatedPresence, usePresenceSnapshot } from "./useAnimatedPresence"
 
@@ -27,8 +28,11 @@ export function BatchActionBar(): JSX.Element | null {
   const visibleKeys = visibleSelectedItemKeys.value
   const currentPayload = (() => {
     if (visibleKeys.length === 0) return null
-    const selectedSet = new Set(visibleKeys)
-    const selectedItems = itemsSignal.value.filter((item) => selectedSet.has(item.key))
+    const selectedItems: LibraryItem[] = []
+    for (const key of visibleKeys) {
+      const item = findItem(key)
+      if (item) selectedItems.push(item)
+    }
     if (selectedItems.length === 0) return null
     const keys = selectedItems.map((item) => item.key)
     const inTrash =

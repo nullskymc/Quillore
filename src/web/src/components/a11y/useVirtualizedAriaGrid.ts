@@ -11,6 +11,7 @@ export interface GridEntryDescriptor {
   id: string
   groupId: string
   isHeader: boolean
+  cellKeys?: ReadonlyArray<string>
 }
 
 export interface GridNavigationOptions {
@@ -130,6 +131,44 @@ function findGridCellElement(container: HTMLElement | null, row: number, col: nu
   return container.querySelector<HTMLElement>(`[data-grid-row="${row}"]`)
 }
 
+const RANGE_SELECT_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"])
+
+function getEntryCellKey(entry: GridEntryDescriptor | undefined, col: number): string | null {
+  if (!entry || entry.isHeader || !entry.cellKeys || entry.cellKeys.length === 0) return null
+  if (col >= 0 && col < entry.cellKeys.length) return entry.cellKeys[col] ?? null
+  return entry.cellKeys.length === 1 ? (entry.cellKeys[0] ?? null) : null
+}
+
+function findEntryPositionByCellKey(
+  entries: ReadonlyArray<GridEntryDescriptor>,
+  cellKey: string,
+  prevCol: number,
+  getColCount: (row: number) => number,
+): GridPosition | null {
+  for (let r = 0; r < entries.length; r += 1) {
+    const entry = entries[r]
+    if (!entry || entry.isHeader || !entry.cellKeys) continue
+    const colIdx = entry.cellKeys.indexOf(cellKey)
+    if (colIdx >= 0) {
+      const colCount = Math.max(1, getColCount(r))
+      const col =
+        entry.cellKeys.length === 1 && colCount > 1
+          ? Math.max(0, Math.min(colCount - 1, prevCol))
+          : Math.max(0, Math.min(colCount - 1, colIdx))
+      return { row: r, col }
+    }
+  }
+  return null
+}
+
+function isDomFocusLost(gridEl: HTMLElement | null): boolean {
+  if (!gridEl || typeof gridEl.contains !== "function") return false
+  if (typeof document === "undefined") return false
+  const activeEl = document.activeElement as Node | null | undefined
+  if (activeEl === undefined) return false
+  return activeEl === null || !gridEl.contains(activeEl)
+}
+
 export interface UseVirtualizedAriaGridOptions {
   gridRef: RefObject<HTMLDivElement>
   entries: ReadonlyArray<GridEntryDescriptor>
@@ -138,6 +177,8 @@ export interface UseVirtualizedAriaGridOptions {
   pageSize: number
   onScrollToRow: (rowIndex: number) => void
   onActivateRow?: (rowIndex: number, colIndex: number) => void
+  onOpenCell?: (rowIndex: number, colIndex: number) => void
+  onRangeSelect?: (from: GridPosition, to: GridPosition) => void
 }
 
 export interface UseVirtualizedAriaGridResult {
@@ -158,6 +199,8 @@ export function useVirtualizedAriaGrid({
   pageSize,
   onScrollToRow,
   onActivateRow,
+  onOpenCell,
+  onRangeSelect,
 }: UseVirtualizedAriaGridOptions): UseVirtualizedAriaGridResult {
   const initialCol = entries.length > 0 && getDefaultCol ? getDefaultCol(0) : 0
   const [activePos, setActivePosState] = useState<GridPosition>({ row: 0, col: initialCol })
@@ -169,7 +212,13 @@ export function useVirtualizedAriaGrid({
   const entriesRef = useRef(entries)
   entriesRef.current = entries
 
-  const focusedMetaRef = useRef<{ row: number; col: number; id: string; groupId: string } | null>(null)
+  const focusedMetaRef = useRef<{
+    row: number
+    col: number
+    id: string
+    groupId: string
+    cellKey: string | null
+  } | null>(null)
   const pendingFocusRef = useRef<GridPosition | null>(null)
   const hasFocusInsideRef = useRef(false)
 
@@ -198,6 +247,7 @@ export function useVirtualizedAriaGrid({
           col: clampedCol,
           id: entry.id,
           groupId: entry.groupId,
+          cellKey: getEntryCellKey(entry, clampedCol),
         }
       }
       onScrollToRow(clampedRow)
@@ -215,7 +265,7 @@ export function useVirtualizedAriaGrid({
   )
 
   // Flush pending focus once the scrolled/pinned row mounts, and recover focus if
-  // filtering or group collapse removes the currently focused entry.
+  // deletion, filtering, reflow, or group collapse removes or moves the currently focused cell.
   useLayoutEffect(() => {
     const pending = pendingFocusRef.current
     if (pending) {
@@ -234,14 +284,110 @@ export function useVirtualizedAriaGrid({
 
     const meta = focusedMetaRef.current
     if (hasFocusInsideRef.current && meta) {
+      const gridEl = gridRef.current
+      const focusLost = isDomFocusLost(gridEl)
+
+      if (meta.cellKey) {
+        const relocated = findEntryPositionByCellKey(entries, meta.cellKey, meta.col, getColCount)
+        if (relocated) {
+          const entry = entries[relocated.row]!
+          const moved = relocated.row !== meta.row || relocated.col !== meta.col || entry.id !== meta.id
+          if (moved || focusLost) {
+            focusedMetaRef.current = {
+              row: relocated.row,
+              col: relocated.col,
+              id: entry.id,
+              groupId: entry.groupId,
+              cellKey: meta.cellKey,
+            }
+            setPinnedRowIndex(relocated.row)
+            setActivePos(relocated)
+            if (focusLost) {
+              onScrollToRow(relocated.row)
+              onActivateRow?.(relocated.row, relocated.col)
+              const targetEl = findGridCellElement(gridEl, relocated.row, relocated.col)
+              if (targetEl) {
+                pendingFocusRef.current = null
+                targetEl.focus({ preventScroll: true })
+              } else {
+                pendingFocusRef.current = relocated
+              }
+            }
+          }
+          return
+        }
+
+        // Tracked item key disappeared: recover to nearest surviving card in same row,
+        // previous row in same group, or group header / clamped row.
+        let fallbackRow: number | null = null
+        let fallbackCol = 0
+        const sameRowEntry = meta.row >= 0 && meta.row < entries.length ? entries[meta.row] : undefined
+        if (sameRowEntry && !sameRowEntry.isHeader && sameRowEntry.groupId === meta.groupId) {
+          fallbackRow = meta.row
+          const maxCol = Math.max(1, getColCount(fallbackRow)) - 1
+          const desiredCol = getDefaultCol ? getDefaultCol(fallbackRow) : meta.col
+          fallbackCol = Math.max(0, Math.min(maxCol, desiredCol))
+        } else {
+          const prevRowEntry = meta.row - 1 >= 0 && meta.row - 1 < entries.length ? entries[meta.row - 1] : undefined
+          if (prevRowEntry && !prevRowEntry.isHeader && prevRowEntry.groupId === meta.groupId) {
+            fallbackRow = meta.row - 1
+            const maxCol = Math.max(1, getColCount(fallbackRow)) - 1
+            const desiredCol = getDefaultCol ? getDefaultCol(fallbackRow) : maxCol
+            fallbackCol = Math.max(0, Math.min(maxCol, desiredCol))
+          } else {
+            fallbackRow = resolveFallbackRowIndex(entries, meta.row, null, meta.groupId)
+            if (fallbackRow !== null) {
+              const fallbackEntry = entries[fallbackRow]!
+              const maxCol = Math.max(1, getColCount(fallbackRow)) - 1
+              const desiredCol = fallbackEntry.isHeader ? 0 : (getDefaultCol ? getDefaultCol(fallbackRow) : meta.col)
+              fallbackCol = Math.max(0, Math.min(maxCol, desiredCol))
+            }
+          }
+        }
+
+        if (fallbackRow !== null) {
+          const fallbackEntry = entries[fallbackRow]!
+          focusedMetaRef.current = {
+            row: fallbackRow,
+            col: fallbackCol,
+            id: fallbackEntry.id,
+            groupId: fallbackEntry.groupId,
+            cellKey: getEntryCellKey(fallbackEntry, fallbackCol),
+          }
+          setPinnedRowIndex(fallbackRow)
+          setActivePos({ row: fallbackRow, col: fallbackCol })
+          onScrollToRow(fallbackRow)
+          onActivateRow?.(fallbackRow, fallbackCol)
+          const targetEl = findGridCellElement(gridEl, fallbackRow, fallbackCol)
+          if (targetEl) {
+            pendingFocusRef.current = null
+            targetEl.focus({ preventScroll: true })
+          } else {
+            pendingFocusRef.current = { row: fallbackRow, col: fallbackCol }
+          }
+        }
+        return
+      }
+
       const stillAt = entries.findIndex((e) => e.id === meta.id)
       if (stillAt >= 0) {
-        if (stillAt !== meta.row) {
+        if (stillAt !== meta.row || focusLost) {
           const maxCol = Math.max(1, getColCount(stillAt)) - 1
           const nextCol = Math.max(0, Math.min(maxCol, meta.col))
           focusedMetaRef.current = { ...meta, row: stillAt, col: nextCol }
           setPinnedRowIndex(stillAt)
           setActivePos({ row: stillAt, col: nextCol })
+          if (focusLost) {
+            onScrollToRow(stillAt)
+            onActivateRow?.(stillAt, nextCol)
+            const targetEl = findGridCellElement(gridEl, stillAt, nextCol)
+            if (targetEl) {
+              pendingFocusRef.current = null
+              targetEl.focus({ preventScroll: true })
+            } else {
+              pendingFocusRef.current = { row: stillAt, col: nextCol }
+            }
+          }
         }
       } else {
         const fallbackRow = resolveFallbackRowIndex(entries, meta.row, meta.id, meta.groupId)
@@ -255,12 +401,13 @@ export function useVirtualizedAriaGrid({
             col: nextCol,
             id: fallbackEntry.id,
             groupId: fallbackEntry.groupId,
+            cellKey: getEntryCellKey(fallbackEntry, nextCol),
           }
           setPinnedRowIndex(fallbackRow)
           setActivePos({ row: fallbackRow, col: nextCol })
           onScrollToRow(fallbackRow)
           onActivateRow?.(fallbackRow, nextCol)
-          const targetEl = findGridCellElement(gridRef.current, fallbackRow, nextCol)
+          const targetEl = findGridCellElement(gridEl, fallbackRow, nextCol)
           if (targetEl) {
             pendingFocusRef.current = null
             targetEl.focus({ preventScroll: true })
@@ -308,6 +455,7 @@ export function useVirtualizedAriaGrid({
           col: safeCol,
           id: entry.id,
           groupId: entry.groupId,
+          cellKey: getEntryCellKey(entry, safeCol),
         }
       }
       onActivateRow?.(row, safeCol)
@@ -352,6 +500,22 @@ export function useVirtualizedAriaGrid({
         col: Number.isFinite(colFromDom) ? colFromDom : activePosRef.current.col,
       }
 
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        onOpenCell &&
+        target?.closest?.('[data-grid-primary="true"]')
+      ) {
+        const entry = currentEntries[current.row]
+        if (entry && !entry.isHeader) {
+          event.preventDefault()
+          event.stopPropagation()
+          onOpenCell(current.row, current.col)
+          return
+        }
+      }
+
       const next = computeGridCellTarget(current, event.key, {
         rowCount: currentEntries.length,
         getColCount,
@@ -364,8 +528,16 @@ export function useVirtualizedAriaGrid({
       event.preventDefault()
       event.stopPropagation()
       focusCell(next.row, next.col)
+      if (
+        event.shiftKey &&
+        onRangeSelect &&
+        RANGE_SELECT_KEYS.has(event.key) &&
+        (next.row !== current.row || next.col !== current.col)
+      ) {
+        onRangeSelect(current, next)
+      }
     },
-    [focusCell, getColCount, getDefaultCol, pageSize],
+    [focusCell, getColCount, getDefaultCol, onOpenCell, onRangeSelect, pageSize],
   )
 
   return {
