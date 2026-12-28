@@ -770,7 +770,9 @@ test("AnchoredPopover falls back to focusing popover container with tabIndex=-1 
     )
     await flushEffects()
 
-    const popoverEl = env.body.children.find((el) => el.className.split(/\s+/).includes("empty-popover"))
+    const popoverEl = env.body.children.find((el) =>
+      el.children.some((child) => child.className.split(/\s+/).includes("empty-popover")),
+    )
     assert.ok(popoverEl)
     assert.equal(popoverEl.tabIndex, -1)
     assert.equal(popoverEl.focusCount, 1)
@@ -1086,11 +1088,14 @@ test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hid
     renderPopover()
     await flushEffects()
 
-    const popoverEl = env.body.children.find((el) => el.className.split(/\s+/).includes("virtual-caret-popover"))
+    const popoverEl = env.body.children.find((el) =>
+      el.children.some((child) => child.className.split(/\s+/).includes("virtual-caret-popover")),
+    )
     assert.ok(popoverEl)
-    // Positioned below the virtual caret rect (200 + 6 = 206)
-    assert.equal(popoverEl.style.left, "240px")
-    assert.equal(popoverEl.style.top, "206px")
+    // Positioned below the virtual caret rect via compositor translate3d (200 + 6 = 206)
+    assert.equal(popoverEl.style.left, "0px")
+    assert.equal(popoverEl.style.top, "0px")
+    assert.equal(popoverEl.style.transform, "translate3d(240px, 206px, 0)")
     assert.equal(popoverEl.getAttribute("data-side"), "bottom")
     // Does not steal focus from the editor when autoFocusOnOpen is false
     assert.equal(env.doc.activeElement, editorEl)
@@ -1101,7 +1106,7 @@ test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hid
     ;(globalThis.window as unknown as { dispatchEvent: (t: string) => void }).dispatchEvent("scroll")
     await flushEffects()
     assert.equal(popoverEl.getAttribute("data-side"), "top")
-    assert.equal(popoverEl.style.top, "709px") // 745 - 6 - 30 (MiniElement default height=30)
+    assert.equal(popoverEl.style.transform, "translate3d(240px, 709px, 0)") // 745 - 6 - 30 (MiniElement default height=30)
 
     // Scrolling anchor outside visible container returns null -> hides popover without pointer interception
     virtualRect = null
@@ -1114,8 +1119,9 @@ test("AnchoredPopover supports virtual getAnchorRect, repositions on scroll, hid
     virtualRect = { left: 300, top: 120, right: 302, bottom: 140, width: 2, height: 20 }
     ;(globalThis.window as unknown as { dispatchEvent: (t: string) => void }).dispatchEvent("scroll")
     await flushEffects()
-    assert.equal(popoverEl.style.left, "300px")
-    assert.equal(popoverEl.style.top, "146px")
+    assert.equal(popoverEl.style.left, "0px")
+    assert.equal(popoverEl.style.top, "0px")
+    assert.equal(popoverEl.style.transform, "translate3d(300px, 146px, 0)")
     assert.notEqual(popoverEl.style.visibility, "hidden")
 
     // Closing with restoreFocusOnClose=false does not call focus() again on editor
@@ -1158,14 +1164,21 @@ test("AnchoredPopover applies shared base class, blocks pointer events while clo
     await flushEffects()
 
     const popoverEl = env.body.children.find((el) =>
-      el.className.split(/\s+/).includes("pdf-js-highlight-bar-portal"),
+      el.children.some((child) => child.className.split(/\s+/).includes("pdf-js-highlight-bar-portal")),
     )
     assert.ok(popoverEl, "popover should mount in portal")
     assert.ok(
       popoverEl.className.split(/\s+/).includes("anchored-popover"),
       "AnchoredPopover must apply shared anchored-popover base class",
     )
+    const surfaceEl = popoverEl.children[0]!
+    assert.ok(
+      surfaceEl.className.split(/\s+/).includes("anchored-popover-surface"),
+      "AnchoredPopover must render inner anchored-popover-surface element for enter/exit animations",
+    )
+    assert.ok(surfaceEl.className.split(/\s+/).includes("pdf-js-highlight-bar-portal"))
     assert.equal(popoverEl.getAttribute("data-state"), "open")
+    assert.equal(surfaceEl.getAttribute("data-state"), "open")
     assert.equal(popoverEl.getAttribute("aria-hidden"), null)
     assert.notEqual(popoverEl.style.pointerEvents, "none")
 
@@ -1173,23 +1186,133 @@ test("AnchoredPopover applies shared base class, blocks pointer events while clo
     renderPopover(false)
     await flushEffects()
     assert.equal(popoverEl.getAttribute("data-state"), "closing")
+    assert.equal(surfaceEl.getAttribute("data-state"), "closing")
     assert.equal(popoverEl.getAttribute("aria-hidden"), "true")
     assert.equal(popoverEl.style.pointerEvents, "none")
 
     // Bubbled animationend from child must not unmount
-    const innerBtn = popoverEl.children[0]!
-    for (const fn of [...(popoverEl.listeners.get("animationend") ?? [])]) {
-      fn.call(popoverEl, { type: "animationend", target: innerBtn, currentTarget: popoverEl })
+    const innerBtn = surfaceEl.children[0]!
+    for (const fn of [...(surfaceEl.listeners.get("animationend") ?? [])]) {
+      fn.call(surfaceEl, { type: "animationend", target: innerBtn, currentTarget: surfaceEl })
     }
     await flushEffects()
     assert.ok(env.body.children.includes(popoverEl))
 
-    // Root animationend unmounts immediately without waiting for 300ms fallback
-    for (const fn of [...(popoverEl.listeners.get("animationend") ?? [])]) {
-      fn.call(popoverEl, { type: "animationend", target: popoverEl, currentTarget: popoverEl })
+    // Surface animationend unmounts immediately without waiting for 300ms fallback
+    for (const fn of [...(surfaceEl.listeners.get("animationend") ?? [])]) {
+      fn.call(surfaceEl, { type: "animationend", target: surfaceEl, currentTarget: surfaceEl })
     }
     await flushEffects()
     assert.ok(!env.body.children.includes(popoverEl))
+  })
+})
+
+test("useAnchoredPosition registers passive capture scroll listener, coalesces scroll/resize into one rAF per frame, and cancels pending rAF on close", async () => {
+  await withMiniDom(async (env) => {
+    const win = globalThis.window as unknown as {
+      addEventListener: (type: string, fn: (ev: unknown) => void, options?: unknown) => void
+      removeEventListener: (type: string, fn: (ev: unknown) => void, options?: unknown) => void
+      dispatchEvent: (type: string, ev?: unknown) => void
+      requestAnimationFrame?: (cb: () => void) => number
+      cancelAnimationFrame?: (id: number) => void
+    }
+
+    const origAdd = win.addEventListener.bind(win)
+    const origRemove = win.removeEventListener.bind(win)
+    let scrollAddOptions: unknown = null
+    let scrollRemoveOptions: unknown = null
+    win.addEventListener = (type, fn, options) => {
+      if (type === "scroll") scrollAddOptions = options
+      origAdd(type, fn)
+    }
+    win.removeEventListener = (type, fn, options) => {
+      if (type === "scroll") scrollRemoveOptions = options
+      origRemove(type, fn)
+    }
+
+    const rafQueue = new Map<number, () => void>()
+    const cancelledIds: number[] = []
+    let nextRafId = 1
+    win.requestAnimationFrame = (cb: () => void) => {
+      const id = nextRafId++
+      rafQueue.set(id, cb)
+      return id
+    }
+    win.cancelAnimationFrame = (id: number) => {
+      cancelledIds.push(id)
+      rafQueue.delete(id)
+    }
+
+    let readCount = 0
+    let rectTop = 180
+    const getAnchorRect = () => {
+      readCount += 1
+      return { left: 200, top: rectTop, right: 260, bottom: rectTop + 20, width: 60, height: 20 }
+    }
+
+    const renderPopover = (open: boolean) => {
+      render(
+        h(
+          AnchoredPopover,
+          {
+            open,
+            onClose: () => {},
+            getAnchorRect,
+            side: "bottom",
+            align: "start",
+            offset: 6,
+            padding: 8,
+            className: "raf-coalesce-popover",
+            autoFocusOnOpen: false,
+            restoreFocusOnClose: false,
+          },
+          h("div", null, "Popover"),
+        ),
+        env.root as unknown as Element,
+      )
+    }
+
+    renderPopover(true)
+    await flushEffects()
+
+    assert.deepEqual(scrollAddOptions, { capture: true, passive: true })
+    const initialReads = readCount
+    assert.ok(initialReads >= 1, "initial open should read geometry synchronously")
+    assert.equal(rafQueue.size, 0)
+
+    // Burst of 5 scroll events + 2 resize events within a single frame -> only 1 pending rAF, 0 sync reads
+    rectTop = 260
+    for (let i = 0; i < 5; i += 1) {
+      win.dispatchEvent("scroll")
+    }
+    win.dispatchEvent("resize")
+    win.dispatchEvent("resize")
+    assert.equal(readCount, initialReads, "scroll/resize must not synchronously read geometry")
+    assert.equal(rafQueue.size, 1, "multiple scroll/resize events must coalesce into a single rAF")
+
+    // Flushing the single animation frame performs exactly one geometry read and updates transform
+    const [firstId, firstCb] = [...rafQueue.entries()][0]!
+    rafQueue.delete(firstId)
+    firstCb()
+    await flushEffects()
+    assert.equal(readCount, initialReads + 1)
+
+    const popoverEl = env.body.children.find((el) =>
+      el.children.some((child) => child.className.split(/\s+/).includes("raf-coalesce-popover")),
+    )!
+    assert.equal(popoverEl.style.transform, "translate3d(200px, 286px, 0)")
+
+    // Queue another scroll frame and close before it fires -> pending rAF must be cancelled
+    rectTop = 320
+    win.dispatchEvent("scroll")
+    assert.equal(rafQueue.size, 1)
+    const [pendingId] = [...rafQueue.keys()]
+    renderPopover(false)
+    await flushEffects()
+    assert.ok(cancelledIds.includes(pendingId!), "closing popover must cancel pending rAF")
+    assert.equal(rafQueue.size, 0)
+    assert.deepEqual(scrollRemoveOptions, { capture: true })
+    assert.equal(readCount, initialReads + 1, "cancelled rAF must not execute geometry read")
   })
 })
 

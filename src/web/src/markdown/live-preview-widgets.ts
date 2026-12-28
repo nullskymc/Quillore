@@ -4,7 +4,8 @@ import { resolveFigureSrc } from "../lib/assetUrl"
 import { renderInlineMarkdown } from "./render"
 
 export type LinkHandler = (href: string, wikiKey: string | null, anchorEl: HTMLElement, event: MouseEvent) => void
-export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement) => void
+export type WikiHoverTrigger = "pointer" | "focus"
+export type WikiHoverHandler = (wikiKey: string | null, anchorEl: HTMLElement, trigger?: WikiHoverTrigger) => void
 
 function clampDocPos(view: EditorView, pos: number): number {
   return Math.max(0, Math.min(view.state.doc.length, pos))
@@ -284,16 +285,16 @@ export class LinkWidget extends WidgetType {
     if (this.wikiKey) {
       a.setAttribute("data-cite-key", this.wikiKey)
       a.addEventListener("mouseenter", () => {
-        this.onHover()(this.wikiKey, a)
+        this.onHover()(this.wikiKey, a, "pointer")
       })
       a.addEventListener("mouseleave", () => {
-        this.onHover()(null, a)
+        this.onHover()(null, a, "pointer")
       })
       a.addEventListener("focus", () => {
-        this.onHover()(this.wikiKey, a)
+        this.onHover()(this.wikiKey, a, "focus")
       })
       a.addEventListener("blur", () => {
-        this.onHover()(null, a)
+        this.onHover()(null, a, "focus")
       })
     }
     a.addEventListener("click", (e) => {
@@ -359,16 +360,16 @@ export class TableWidget extends WidgetType {
           linkEl.classList.add(wikiKey ? "cm-md-wiki" : "cm-md-link")
           if (wikiKey) {
             linkEl.addEventListener("mouseenter", () => {
-              this.onHover()(wikiKey, linkEl)
+              this.onHover()(wikiKey, linkEl, "pointer")
             })
             linkEl.addEventListener("mouseleave", () => {
-              this.onHover()(null, linkEl)
+              this.onHover()(null, linkEl, "pointer")
             })
             linkEl.addEventListener("focus", () => {
-              this.onHover()(wikiKey, linkEl)
+              this.onHover()(wikiKey, linkEl, "focus")
             })
             linkEl.addEventListener("blur", () => {
-              this.onHover()(null, linkEl)
+              this.onHover()(null, linkEl, "focus")
             })
           }
           linkEl.addEventListener("mousedown", (e) => {

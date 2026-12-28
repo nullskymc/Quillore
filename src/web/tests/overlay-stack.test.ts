@@ -665,7 +665,7 @@ test("AnchoredPopover inside SlideOverDrawer supports inner Escape, Escape dismi
     const themeRoot = getThemeRoot()
     const appEl = themeRoot.children.find((el) => el.className === "app")!
     const drawerBackdrop = themeRoot.children.find((el) => el.className.includes("drawer-backdrop"))!
-    const popoverEl = themeRoot.children.find((el) => el.className.split(/\s+/).includes("edit-pop"))!
+    const popoverEl = themeRoot.children.find((el) => el.querySelector(".edit-pop") !== null)!
     const triggerEl = popoverTriggerRef.current as unknown as FakeElement
     const nextDrawerBtn = nextDrawerBtnRef.current as unknown as FakeElement
     const inputEl = popoverInputRef.current as unknown as FakeElement
@@ -960,7 +960,7 @@ test("EditToast stays non-inert and interactive above open ModalDialog and modal
     const appEl = themeRoot.children.find((el) => el.className === "app")!
     const toastLayer = themeRoot.children.find((el) => el.hasAttribute("data-toast-layer"))!
     const toastEl = toastLayer.querySelector(".edit-toast")!
-    const modalPopover = themeRoot.children.find((el) => el.className.split(/\s+/).includes("modal-popover"))!
+    const modalPopover = themeRoot.children.find((el) => el.querySelector(".modal-popover") !== null)!
 
     assert.equal(appEl.inert, true)
     assert.equal(toastLayer.inert, false)
@@ -1276,7 +1276,7 @@ test("WikiHoverCard portals to .radix-themes with data-inert-exempt and stays in
     const appEl = themeRoot.children.find((el) => el.className === "app")!
     const drawerBackdrop = themeRoot.children.find((el) => el.className.includes("companion-drawer-backdrop"))!
     const drawerPanel = drawerBackdrop.querySelector(".companion-pane")!
-    const hoverCard = themeRoot.children.find((el) => el.className === "wiki-hover-card")
+    const hoverCard = themeRoot.children.find((el) => el.querySelector(".wiki-hover-card") !== null)
 
     // Drawer panel receives forwarded --companion-w style across the portal
     assert.equal(drawerPanel.style["--companion-w"], "360px")
@@ -1287,6 +1287,7 @@ test("WikiHoverCard portals to .radix-themes with data-inert-exempt and stays in
     assert.equal(drawerBackdrop.contains(hoverCard), false)
     assert.equal(hoverCard.hasAttribute("data-inert-exempt"), true)
     assert.equal(hoverCard.getAttribute("role"), "tooltip")
+    assert.ok(hoverCard.style.transform?.startsWith("translate3d("), "WikiHoverCard must position via translate3d")
 
     // Outer app is inert, but drawer and data-inert-exempt hover card remain interactive
     assert.equal(appEl.inert, true)
@@ -1308,6 +1309,136 @@ test("WikiHoverCard portals to .radix-themes with data-inert-exempt and stays in
     await flush()
     assert.equal(modalStack.getStackSize(), 0)
   } finally {
+    cleanup()
+  }
+})
+
+test("WikiHoverCard tracks live anchor across scroll frames, hides outside scroll container or on disconnect, and unmounts immediately under reduced motion", async () => {
+  const { getThemeRoot, renderInTheme, cleanup } = createThemeMount()
+  const win = globalThis.window as unknown as {
+    matchMedia?: (query: string) => { matches: boolean }
+  }
+  const prevMatchMedia = win.matchMedia
+  let reducedMotion = false
+  win.matchMedia = (query: string) => ({
+    matches: query.includes("prefers-reduced-motion: reduce") ? reducedMotion : false,
+  })
+  const dispatchWindowScroll = () => {
+    const ev = new FakeEvent("scroll")
+    for (const fn of [...(fakeWindow.captureListeners.get("scroll") ?? [])]) {
+      fn(ev)
+    }
+    for (const fn of [...(fakeWindow.bubbleListeners.get("scroll") ?? [])]) {
+      fn(ev)
+    }
+  }
+
+  try {
+    const scrollContainer = new FakeElement("div")
+    let containerRect = { left: 400, top: 100, right: 800, bottom: 500, width: 400, height: 400 }
+    scrollContainer.getBoundingClientRect = () => ({ ...containerRect })
+    const linkEl = new FakeElement("a")
+    let linkRect = { left: 440, top: 260, right: 560, bottom: 280, width: 120, height: 20 }
+    linkEl.getBoundingClientRect = () => ({ ...linkRect })
+    scrollContainer.appendChild(linkEl)
+
+    let closeCalls = 0
+    let activeTooltip: {
+      key: string
+      title: string
+      excerpt: string
+      anchorEl: HTMLElement
+      scrollContainerEl: HTMLElement
+    } | null = null
+
+    const renderCard = () => {
+      renderInTheme([
+        h(WikiHoverCard, {
+          tooltip: activeTooltip,
+          id: "wiki-hover-tooltip",
+          onClose: () => {
+            closeCalls += 1
+            activeTooltip = null
+          },
+        }),
+      ])
+    }
+
+    // Mount .radix-themes first, then attach scrollContainer and open WikiHoverCard
+    renderCard()
+    await flush()
+
+    const themeRoot = getThemeRoot()
+    themeRoot.appendChild(scrollContainer)
+
+    activeTooltip = {
+      key: "Vaswani2017",
+      title: "Attention Is All You Need",
+      excerpt: "The dominant sequence transduction models...",
+      anchorEl: linkEl as unknown as HTMLElement,
+      scrollContainerEl: scrollContainer as unknown as HTMLElement,
+    }
+    renderCard()
+    await flush()
+
+    const hoverCard = themeRoot.children.find((el) => el.querySelector(".wiki-hover-card") !== null)
+    assert.ok(hoverCard, "WikiHoverCard should mount when tooltip is active")
+    assert.equal(hoverCard.getAttribute("data-state"), "open")
+    assert.equal(hoverCard.style.left, "0px")
+    assert.equal(hoverCard.style.top, "0px")
+    const initialTransform = hoverCard.style.transform
+    assert.ok(initialTransform && initialTransform.startsWith("translate3d("))
+
+    // Scrolling updates live anchor rect -> transform tracks the link
+    linkRect = { left: 440, top: 320, right: 560, bottom: 340, width: 120, height: 20 }
+    dispatchWindowScroll()
+    await flush()
+    assert.notEqual(hoverCard.style.transform, initialTransform)
+    assert.notEqual(hoverCard.style.visibility, "hidden")
+
+    // Scrolling link outside scrollContainerEl hides the card cleanly
+    linkRect = { left: 440, top: 40, right: 560, bottom: 60, width: 120, height: 20 }
+    dispatchWindowScroll()
+    await flush()
+    assert.equal(hoverCard.style.visibility, "hidden")
+    assert.equal(hoverCard.style.pointerEvents, "none")
+
+    // Scrolling back into container restores visibility
+    linkRect = { left: 440, top: 260, right: 560, bottom: 280, width: 120, height: 20 }
+    dispatchWindowScroll()
+    await flush()
+    assert.notEqual(hoverCard.style.visibility, "hidden")
+
+    // Disconnecting anchorEl hides immediately and calls onClose
+    scrollContainer.removeChild(linkEl)
+    dispatchWindowScroll()
+    await flush()
+    assert.equal(closeCalls, 1)
+
+    // Re-open with a connected anchor, then close under prefers-reduced-motion: reduce -> unmounts immediately
+    scrollContainer.appendChild(linkEl)
+    activeTooltip = {
+      key: "Vaswani2017",
+      title: "Attention Is All You Need",
+      excerpt: "Reduced motion test",
+      anchorEl: linkEl as unknown as HTMLElement,
+      scrollContainerEl: scrollContainer as unknown as HTMLElement,
+    }
+    renderCard()
+    await flush()
+    assert.ok(themeRoot.children.find((el) => el.querySelector(".wiki-hover-card") !== null))
+
+    reducedMotion = true
+    activeTooltip = null
+    renderCard()
+    await flush()
+    assert.equal(
+      themeRoot.children.find((el) => el.querySelector(".wiki-hover-card") !== null),
+      undefined,
+      "WikiHoverCard must unmount immediately under prefers-reduced-motion: reduce",
+    )
+  } finally {
+    win.matchMedia = prevMatchMedia
     cleanup()
   }
 })

@@ -409,15 +409,21 @@ button.disclosure:hover { color: var(--text); }
     transform: translateY(4px) scale(0.98);
   }
 }
-.anchored-popover[data-state="open"] {
+.anchored-popover-surface {
+  position: relative;
+}
+.anchored-popover[data-state="open"] > .anchored-popover-surface {
   animation: popoverIn var(--dur-fast) var(--ease-enter-snappy) both;
 }
 .anchored-popover[data-state="closing"] {
   pointer-events: none;
+}
+.anchored-popover[data-state="closing"] > .anchored-popover-surface {
+  pointer-events: none;
   animation: popoverOut var(--dur-fast) var(--ease-exit-snappy) both;
 }
 .tag-popover {
-  position: fixed;
+  position: relative;
   z-index: var(--z-popover);
   width: 300px;
   max-width: calc(100vw - 24px);
@@ -3994,7 +4000,7 @@ a.wiki-link:hover {
   text-decoration: underline;
 }
 .wiki-hover-card {
-  position: fixed;
+  position: relative;
   z-index: var(--z-popover);
   width: 280px;
   max-width: calc(100vw - 24px);
@@ -4937,6 +4943,8 @@ html[data-titlebar-overlay="true"] {
   .palette-sheet[data-state],
   .batch-bar[data-state],
   .anchored-popover[data-state],
+  .anchored-popover[data-state] > .anchored-popover-surface,
+  .anchored-popover-surface[data-state],
   .ingest-drawer[data-state],
   .tag-popover[data-state],
   .sync-dot.syncing,

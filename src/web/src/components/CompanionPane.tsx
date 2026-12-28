@@ -1,6 +1,5 @@
 import { Button, SegmentedControl, Separator } from "@radix-ui/themes"
-import { createPortal } from "preact/compat"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import type { PdfAnnotation } from "../annotations-state"
 import { bridgeAvailable, callBridge } from "../bridge"
 import { openEditItemModal, showEditToast, updateItemState } from "../edit-state"
@@ -24,9 +23,11 @@ import { CollectionEditor, TagEditor } from "./MetaEditors"
 import { AttachmentList } from "./AttachmentList"
 import { AccessibleIconButton } from "./a11y/AccessibleIconButton"
 import { useHoverFocusTooltip } from "./a11y/useHoverFocusTooltip"
-import { computeAnchoredPosition, type AnchoredPositionResult } from "./anchored-position"
+import { isRectVisibleInContainer, type AnchorRectLike } from "./anchored-position"
+import { AnchoredPopover } from "./AnchoredPopover"
 import type { NotionNoteEditor as NotionNoteEditorComponent, WikiTooltipData } from "./NotionNoteEditor"
 import { PaneErrorBoundary, PaneErrorFallback } from "./PaneErrorBoundary"
+import { usePresenceSnapshot } from "./useAnimatedPresence"
 
 type MetadataDiff = {
   field: string
@@ -39,75 +40,100 @@ type RefreshPreview = {
   changes: MetadataDiff[]
 }
 
+function noop() {}
+
 export function WikiHoverCard({
   tooltip,
   id,
+  onClose,
   onMouseEnter,
   onMouseLeave,
 }: {
-  tooltip: WikiTooltipData
+  tooltip: WikiTooltipData | null
   id?: string
+  onClose?: () => void
   onMouseEnter?: () => void
   onMouseLeave?: () => void
 }) {
-  const cardRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<AnchoredPositionResult | null>(null)
+  const open = Boolean(tooltip)
+  const displayedTooltip = usePresenceSnapshot(tooltip, true)
+  const tooltipRef = useRef(tooltip)
+  tooltipRef.current = tooltip
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
-  useLayoutEffect(() => {
-    const update = () => {
-      const el = cardRef.current
-      if (!el || typeof window === "undefined") return
-      const rect = el.getBoundingClientRect()
-      const width = rect.width || el.offsetWidth || 280
-      const height = rect.height || el.offsetHeight || 80
-      setPos(
-        computeAnchoredPosition({
-          anchor: tooltip.anchorRect,
-          overlay: { width, height },
-          viewport: { width: window.innerWidth, height: window.innerHeight },
-          side: "top",
-          align: "start",
-          offset: 8,
-          padding: 12,
-        }),
-      )
+  const getAnchorRect = useCallback((): AnchorRectLike | null => {
+    const active = tooltipRef.current
+    if (!active) return null
+    const anchorEl = active.anchorEl
+    if (anchorEl) {
+      if (anchorEl.isConnected === false) {
+        if (onCloseRef.current) {
+          queueMicrotask(() => {
+            if (tooltipRef.current === active && active.anchorEl?.isConnected === false) {
+              onCloseRef.current?.()
+            }
+          })
+        }
+        return null
+      }
+      const rect = anchorEl.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return null
+      const anchorRect: AnchorRectLike = {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+      }
+      const scrollContainer = active.scrollContainerEl
+      if (scrollContainer && scrollContainer.isConnected !== false) {
+        const containerDomRect = scrollContainer.getBoundingClientRect()
+        const containerRect: AnchorRectLike = {
+          left: containerDomRect.left,
+          top: containerDomRect.top,
+          right: containerDomRect.right,
+          bottom: containerDomRect.bottom,
+          width: containerDomRect.width,
+          height: containerDomRect.height,
+        }
+        if (!isRectVisibleInContainer(anchorRect, containerRect)) {
+          return null
+        }
+      }
+      return anchorRect
     }
-    update()
-    window.addEventListener("resize", update)
-    return () => window.removeEventListener("resize", update)
+    return active.anchorRect ?? null
   }, [tooltip])
 
-  const card = (
-    <div
-      ref={cardRef}
+  return (
+    <AnchoredPopover
+      open={open}
+      onClose={onClose ?? noop}
+      getAnchorRect={getAnchorRect}
+      side="top"
+      align="start"
+      offset={8}
+      padding={12}
       id={id}
       className="wiki-hover-card"
-      data-side={pos?.side ?? "top"}
-      data-inert-exempt=""
-      style={
-        pos
-          ? { left: `${pos.left}px`, top: `${pos.top}px` }
-          : { left: "0px", top: "0px", visibility: "hidden" }
-      }
       role="tooltip"
+      autoFocusOnOpen={false}
+      restoreFocusOnClose={false}
+      registerInModalStack={false}
+      inertExempt={true}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
-      <div className="wiki-hover-title">{tooltip.title}</div>
-      {tooltip.excerpt ? <div className="wiki-hover-insight">{tooltip.excerpt}</div> : null}
-    </div>
+      {displayedTooltip ? (
+        <>
+          <div className="wiki-hover-title">{displayedTooltip.title}</div>
+          {displayedTooltip.excerpt ? <div className="wiki-hover-insight">{displayedTooltip.excerpt}</div> : null}
+        </>
+      ) : null}
+    </AnchoredPopover>
   )
-
-  const portalTarget =
-    typeof document !== "undefined"
-      ? (typeof document.querySelector === "function" ? document.querySelector(".radix-themes") : null) ?? document.body
-      : null
-
-  if (portalTarget) {
-    return createPortal(card, portalTarget)
-  }
-
-  return card
 }
 
 export function CompanionPane({
@@ -154,6 +180,7 @@ export function CompanionPane({
     dismiss: dismissWikiTooltip,
   } = useHoverFocusTooltip<WikiTooltipData>({
     id: "wiki-hover-tooltip",
+    openDelayMs: 220,
     closeDelayMs: 160,
   })
 
@@ -320,9 +347,9 @@ export function CompanionPane({
               focusedNoteKey={focusedNoteKey}
               onJumpPage={onJumpPage}
               onFocusAnnotation={onFocusAnnotation}
-              onWikiTooltip={(next, anchorEl) => {
+              onWikiTooltip={(next, anchorEl, trigger) => {
                 if (next) {
-                  openWikiTooltip(next, anchorEl)
+                  openWikiTooltip(next, anchorEl, { immediate: trigger === "focus" })
                 } else {
                   scheduleWikiTooltipClose(anchorEl)
                 }
@@ -441,14 +468,13 @@ export function CompanionPane({
         </div>
       )}
 
-      {wikiTooltip ? (
-        <WikiHoverCard
-          tooltip={wikiTooltip}
-          id={wikiTooltipId}
-          onMouseEnter={cancelWikiTooltipClose}
-          onMouseLeave={() => scheduleWikiTooltipClose()}
-        />
-      ) : null}
+      <WikiHoverCard
+        tooltip={wikiTooltip}
+        id={wikiTooltipId}
+        onClose={dismissWikiTooltip}
+        onMouseEnter={cancelWikiTooltipClose}
+        onMouseLeave={() => scheduleWikiTooltipClose()}
+      />
     </>
   )
 

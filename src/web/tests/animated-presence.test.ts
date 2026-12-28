@@ -634,7 +634,10 @@ test("styles.css and NotionNoteEditor enforce shared popover defaults, sidebar d
   assert.ok(anchoredOpenIdx < tagPopoverIdx, ".anchored-popover defaults must precede consumer popover rules")
   assert.ok(anchoredClosingIdx < tagPopoverIdx, ".anchored-popover closing rule must precede consumer popover rules")
   assert.match(stylesCss, /\.anchored-popover\[data-state="closing"\]\s*\{[^}]*pointer-events:\s*none;/s)
-  assert.match(stylesCss, /\.anchored-popover\[data-state="closing"\]\s*\{[^}]*animation:\s*popoverOut\s+var\(--dur-fast\)\s+var\(--ease-exit-snappy\)\s+both;/s)
+  assert.match(
+    stylesCss,
+    /\.anchored-popover\[data-state="closing"\]\s*>\s*\.anchored-popover-surface\s*\{[^}]*animation:\s*popoverOut\s+var\(--dur-fast\)\s+var\(--ease-exit-snappy\)\s+both;/s,
+  )
 
   // Shared closing drawer pointer blocking and sidebar drawer left-edge exit motion
   assert.match(stylesCss, /\.drawer-backdrop\[data-state="closing"\]\s*>\s*\*\s*\{[^}]*pointer-events:\s*none;/s)

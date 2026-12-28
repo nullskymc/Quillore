@@ -12,6 +12,7 @@ import { locale, t } from "../i18n"
 import { citeKey, splitPaperTitle } from "../library"
 import { itemsSignal } from "../library-data"
 import { MarkdownNoteDocument, type OutlineHeading } from "../markdown/note-document"
+import type { WikiHoverTrigger } from "../markdown/live-preview-widgets"
 import {
   enterStudio,
 } from "../state"
@@ -53,7 +54,9 @@ export interface WikiTooltipData {
   key: string
   title: string
   excerpt: string
-  anchorRect: AnchorRectLike
+  anchorEl?: HTMLElement | null
+  scrollContainerEl?: HTMLElement | null
+  anchorRect?: AnchorRectLike | null
 }
 
 export function NotionNoteEditor({
@@ -73,7 +76,7 @@ export function NotionNoteEditor({
   focusedNoteKey?: string | null
   onJumpPage: (page: number) => void
   onFocusAnnotation: (ann: PdfAnnotation) => void
-  onWikiTooltip: (tooltip: WikiTooltipData | null, anchorEl: HTMLElement | null) => void
+  onWikiTooltip: (tooltip: WikiTooltipData | null, anchorEl: HTMLElement | null, trigger?: WikiHoverTrigger) => void
 }) {
   const isZh = locale.value === "zh"
 
@@ -568,32 +571,26 @@ export function NotionNoteEditor({
     }
   }
 
-  function handleLiveWikiHover(rawKey: string | null, anchorEl: HTMLElement) {
+  function handleLiveWikiHover(rawKey: string | null, anchorEl: HTMLElement, trigger?: WikiHoverTrigger) {
     if (!rawKey) {
-      onWikiTooltip(null, anchorEl)
+      onWikiTooltip(null, anchorEl, trigger)
       return
     }
     const target = itemsSignal.value.find((c) => citeKey(c).toLowerCase() === rawKey.toLowerCase() && !c.trashedAt)
     if (!target) {
-      onWikiTooltip(null, anchorEl)
+      onWikiTooltip(null, anchorEl, trigger)
       return
     }
-    const rect = anchorEl.getBoundingClientRect()
     onWikiTooltip(
       {
         key: rawKey,
         title: target.title,
         excerpt: target.abstract.slice(0, 140),
-        anchorRect: {
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-          width: rect.width,
-          height: rect.height,
-        },
+        anchorEl,
+        scrollContainerEl: bodyWrapRef.current,
       },
       anchorEl,
+      trigger,
     )
   }
 
@@ -710,7 +707,7 @@ export function NotionNoteEditor({
             window.setTimeout(() => setTrigger(null), 160)
           }}
           onLinkClick={(href, wikiKey) => handleLiveLinkClick(href, wikiKey)}
-          onWikiHover={(key, el) => handleLiveWikiHover(key, el)}
+          onWikiHover={(key, el, trigger) => handleLiveWikiHover(key, el, trigger)}
         />
 
         <AnchoredPopover
