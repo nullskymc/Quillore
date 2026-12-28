@@ -81,19 +81,27 @@ public struct VaultProjector: Sendable {
                 report.trashed.append(moved)
             }
         }
-        let keys = try itemKeys ?? allItemKeys(store)
+        let batch = try loadProjectionBatch(itemKeys: itemKeys, store: store)
+        let noteConflictsByItem = Dictionary(grouping: noteConflicts, by: \.itemKey)
         var itemDirectories: [String: URL]? = nil
-        for key in keys.sorted() {
-            try projectItem(
-                key,
-                store: store,
-                itemDirectories: &itemDirectories,
-                noteConflicts: noteConflicts.filter { $0.itemKey == key },
-                report: &report
-            )
+        var pendingPathUpdates: [PendingFolderPathUpdate] = []
+        do {
+            for snapshot in batch.snapshots {
+                try projectItem(
+                    snapshot,
+                    itemDirectories: &itemDirectories,
+                    noteConflicts: noteConflictsByItem[snapshot.key] ?? [],
+                    pendingPathUpdates: &pendingPathUpdates,
+                    report: &report
+                )
+            }
+        } catch {
+            try? flushPendingFolderPathUpdates(pendingPathUpdates, store: store)
+            throw error
         }
+        try flushPendingFolderPathUpdates(pendingPathUpdates, store: store)
         if reconcileSymlinks {
-            let links = try reconcileCollectionSymlinks(store)
+            let links = try reconcileCollectionSymlinks(store, collectionsByKey: batch.collectionsByKey)
             report.symlinksAdded = links.added
             report.symlinksRemoved = links.removed
         }
@@ -102,20 +110,14 @@ public struct VaultProjector: Sendable {
 
     private var layout: VaultLayout { VaultLayout(root: vaultRoot) }
 
-    private func allItemKeys(_ store: LibraryStore) throws -> Set<String> {
-        try store.database.read { db in
-            Set(try String.fetchAll(db, sql: "SELECT zotero_key FROM items"))
-        }
-    }
-
     private func projectItem(
-        _ key: String,
-        store: LibraryStore,
+        _ snapshot: ProjectedItemSnapshot,
         itemDirectories: inout [String: URL]?,
         noteConflicts: [VaultNoteConflictFile],
+        pendingPathUpdates: inout [PendingFolderPathUpdate],
         report: inout VaultProjectionReport
     ) throws {
-        guard let snapshot = try loadItemSnapshot(key, store: store) else { return }
+        let key = snapshot.key
         let item = snapshot.head
         let desiredRelative = VaultPath.libraryFolderRelativePath(
             year: item.year,
@@ -130,15 +132,18 @@ public struct VaultProjector: Sendable {
             desiredURL: desiredURL,
             itemDirectories: &itemDirectories
         )
-        var pathsUpdated = false
+        var attachments = snapshot.attachments
+        var needsFolderPathUpdate = false
         if let disk, disk.standardizedFileURL.storagePath != desiredURL.standardizedFileURL.storagePath {
             try ensureDirectory(desiredURL.deletingLastPathComponent())
             if !fileManager.fileExists(atPath: desiredURL.storagePath) {
                 try fileManager.moveItem(at: disk, to: desiredURL)
                 itemDirectories?[key] = desiredURL
                 let from = "library/" + disk.lastPathComponent
-                try updateFolderPaths(store: store, itemKey: key, from: from, to: desiredRelative)
-                pathsUpdated = true
+                if from != desiredRelative {
+                    Self.rewriteAttachmentPaths(&attachments, from: from, to: desiredRelative)
+                    needsFolderPathUpdate = true
+                }
                 report.renamed.append("\(from) -> \(desiredRelative)")
             }
         } else if disk == nil {
@@ -146,25 +151,40 @@ public struct VaultProjector: Sendable {
             itemDirectories?[key] = desiredURL
         }
         if item.folderRelativePath != desiredRelative {
-            try updateFolderPaths(store: store, itemKey: key, from: item.folderRelativePath, to: desiredRelative)
-            pathsUpdated = true
+            Self.rewriteAttachmentPaths(&attachments, from: item.folderRelativePath, to: desiredRelative)
+            needsFolderPathUpdate = true
+        }
+        if needsFolderPathUpdate {
+            let changedAttachments = zip(snapshot.attachments, attachments).compactMap { original, updated -> (key: String, relPath: String)? in
+                guard original.relPath != updated.relPath else { return nil }
+                return (key: updated.key, relPath: updated.relPath)
+            }
+            pendingPathUpdates.append(PendingFolderPathUpdate(
+                itemKey: key,
+                newFolderRelativePath: desiredRelative,
+                attachmentUpdates: changedAttachments
+            ))
         }
 
-        let meta: Data
-        if pathsUpdated {
-            meta = try store.database.read { db in
-                try StableJSON.data(from: LibraryStore.metaObject(db, itemKey: key), pretty: true)
-            }
-        } else {
-            meta = snapshot.meta
-        }
+        let metaObject = LibraryStore.buildMetaObject(
+            citeKey: snapshot.citeKey,
+            rawZoteroJSON: snapshot.rawZoteroJSON,
+            collections: snapshot.collections,
+            tags: snapshot.tags,
+            attachments: attachments
+        )
+        let meta = try StableJSON.data(from: metaObject, pretty: true)
+        let notesText = NoteText.notesFile(notes: snapshot.notes.map { ($0.key, $0.markdown) })
+        let notes = Data(notesText.utf8)
+        let annotations = try Self.annotationData(from: snapshot.annotations)
+
         if try writeIfChanged(meta, to: desiredURL.appendingPathComponent("meta.json")) {
             report.filesWritten.append(desiredRelative + "/meta.json")
         }
-        if try writeIfChanged(snapshot.notes, to: desiredURL.appendingPathComponent("notes.md")) {
+        if try writeIfChanged(notes, to: desiredURL.appendingPathComponent("notes.md")) {
             report.filesWritten.append(desiredRelative + "/notes.md")
         }
-        if try writeIfChanged(snapshot.annotations, to: desiredURL.appendingPathComponent("annotations.json")) {
+        if try writeIfChanged(annotations, to: desiredURL.appendingPathComponent("annotations.json")) {
             report.filesWritten.append(desiredRelative + "/annotations.json")
         }
         for conflict in noteConflicts {
@@ -183,41 +203,135 @@ public struct VaultProjector: Sendable {
     }
 
     private struct ProjectedItemSnapshot: Sendable {
+        var key: String
         var head: ItemHead
-        var meta: Data
-        var notes: Data
-        var annotations: Data
+        var citeKey: String?
+        var rawZoteroJSON: String
+        var collections: [String]
+        var tags: [String]
+        var attachments: [StoredMetaAttachment]
+        var notes: [StoredNote]
+        var annotations: [StoredProjectionAnnotation]
     }
 
-    private func loadItemSnapshot(_ key: String, store: LibraryStore) throws -> ProjectedItemSnapshot? {
-        try store.database.read { db in
-            guard let row = try Row.fetchOne(
-                db,
-                sql: "SELECT title, year, creators_json, folder_rel_path FROM items WHERE zotero_key = ?",
-                arguments: [key]
-            ) else {
-                return nil
+    private struct ProjectionBatch: Sendable {
+        var snapshots: [ProjectedItemSnapshot]
+        var collectionsByKey: [String: StoredCollection]?
+    }
+
+    private struct PendingFolderPathUpdate: Sendable {
+        var itemKey: String
+        var newFolderRelativePath: String
+        var attachmentUpdates: [(key: String, relPath: String)]
+    }
+
+    private struct ItemRowData {
+        var key: String
+        var head: ItemHead
+        var citeKey: String?
+        var rawZoteroJSON: String
+    }
+
+    private func loadProjectionBatch(itemKeys: Set<String>?, store: LibraryStore) throws -> ProjectionBatch {
+        if let itemKeys, itemKeys.isEmpty {
+            return ProjectionBatch(snapshots: [], collectionsByKey: nil)
+        }
+        return try store.database.read { db in
+            var itemRows: [ItemRowData] = []
+            func appendItemRows(_ rows: [Row]) {
+                for row in rows {
+                    let creatorsJSON: String = row["creators_json"]
+                    let creators = LibraryCreator.parse(creatorsJSON)
+                    let author = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
+                    let year: Int? = row["year"]
+                    let head = ItemHead(
+                        title: row["title"],
+                        year: year,
+                        author: author,
+                        folderRelativePath: row["folder_rel_path"]
+                    )
+                    itemRows.append(ItemRowData(
+                        key: row["zotero_key"],
+                        head: head,
+                        citeKey: row["cite_key"],
+                        rawZoteroJSON: row["raw_zotero_json"]
+                    ))
+                }
             }
-            let creators = LibraryCreator.parse(row["creators_json"])
-            let author = (creators.first { $0.creatorType == "author" } ?? creators.first)?.familyName
-            let year: Int? = row["year"]
-            let head = ItemHead(
-                title: row["title"],
-                year: year,
-                author: author,
-                folderRelativePath: row["folder_rel_path"]
-            )
-            let meta = try StableJSON.data(from: LibraryStore.metaObject(db, itemKey: key), pretty: true)
-            let stored = try LibraryStore.storedNotes(db, itemKey: key)
-            let notesText = NoteText.notesFile(notes: stored.map { ($0.key, $0.markdown) })
-            let notes = Data(notesText.utf8)
-            let annotations = try Self.annotationData(db, itemKey: key)
-            return ProjectedItemSnapshot(
-                head: head,
-                meta: meta,
-                notes: notes,
-                annotations: annotations
-            )
+
+            if let itemKeys {
+                let sortedRequested = itemKeys.sorted()
+                try LibraryStore.forEachKeyChunk(sortedRequested) { placeholders, args in
+                    let rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                        SELECT zotero_key, title, year, creators_json, folder_rel_path, cite_key, raw_zotero_json
+                        FROM items
+                        WHERE zotero_key IN (\(placeholders))
+                        ORDER BY zotero_key
+                        """,
+                        arguments: args
+                    )
+                    appendItemRows(rows)
+                }
+            } else {
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT zotero_key, title, year, creators_json, folder_rel_path, cite_key, raw_zotero_json
+                    FROM items
+                    ORDER BY zotero_key
+                    """
+                )
+                appendItemRows(rows)
+            }
+
+            guard !itemRows.isEmpty else {
+                return ProjectionBatch(snapshots: [], collectionsByKey: nil)
+            }
+
+            itemRows.sort { $0.key < $1.key }
+            let filterKeys: [String]? = itemKeys == nil ? nil : itemRows.map(\.key)
+
+            let collectionsByKey = try LibraryStore.collectionsByKey(db)
+            let collectionKeysByItem = try LibraryStore.collectionKeysByItemKey(db, itemKeys: filterKeys)
+            let tagsByItem = try LibraryStore.tagNamesByItemKey(db, itemKeys: filterKeys)
+            let attachmentsByItem = try LibraryStore.metaAttachmentsByItemKey(db, itemKeys: filterKeys)
+            let notesByItem = try LibraryStore.storedNotesByItemKey(db, itemKeys: filterKeys)
+            let annotationsByItem = try LibraryStore.projectionAnnotationsByItemKey(db, itemKeys: filterKeys)
+
+            var snapshots: [ProjectedItemSnapshot] = []
+            snapshots.reserveCapacity(itemRows.count)
+            for item in itemRows {
+                let colKeys = collectionKeysByItem[item.key] ?? []
+                let colPaths = colKeys.map { LibraryStore.sanitizedPath(of: $0, in: collectionsByKey) }.sorted()
+                snapshots.append(ProjectedItemSnapshot(
+                    key: item.key,
+                    head: item.head,
+                    citeKey: item.citeKey,
+                    rawZoteroJSON: item.rawZoteroJSON,
+                    collections: colPaths,
+                    tags: tagsByItem[item.key] ?? [],
+                    attachments: attachmentsByItem[item.key] ?? [],
+                    notes: notesByItem[item.key] ?? [],
+                    annotations: annotationsByItem[item.key] ?? []
+                ))
+            }
+            return ProjectionBatch(snapshots: snapshots, collectionsByKey: collectionsByKey)
+        }
+    }
+
+    private static func rewriteAttachmentPaths(
+        _ attachments: inout [StoredMetaAttachment],
+        from oldPath: String,
+        to newPath: String
+    ) {
+        guard oldPath != newPath else { return }
+        let prefix = oldPath + "/"
+        for index in attachments.indices {
+            let rel = attachments[index].relPath
+            guard rel.hasPrefix(prefix) else { continue }
+            attachments[index].relPath = newPath + String(rel.dropFirst(oldPath.count))
         }
     }
 
@@ -273,61 +387,44 @@ public struct VaultProjector: Sendable {
         return key
     }
 
-    private func updateFolderPaths(store: LibraryStore, itemKey: String, from oldPath: String, to newPath: String) throws {
-        guard oldPath != newPath else { return }
+    private func flushPendingFolderPathUpdates(
+        _ updates: [PendingFolderPathUpdate],
+        store: LibraryStore
+    ) throws {
+        guard !updates.isEmpty else { return }
         try store.database.write { db in
-            try db.execute(
-                sql: "UPDATE items SET folder_rel_path = ? WHERE zotero_key = ?",
-                arguments: [newPath, itemKey]
+            let itemStatement = try db.makeStatement(
+                sql: "UPDATE items SET folder_rel_path = ? WHERE zotero_key = ?"
             )
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT zotero_key, rel_path FROM attachments WHERE parent_item_key = ?",
-                arguments: [itemKey]
+            let attachmentStatement = try db.makeStatement(
+                sql: "UPDATE attachments SET rel_path = ? WHERE zotero_key = ?"
             )
-            for row in rows {
-                let key: String = row["zotero_key"]
-                let rel: String = row["rel_path"]
-                guard rel.hasPrefix(oldPath + "/") else { continue }
-                let updated = newPath + rel.dropFirst(oldPath.count)
-                try db.execute(
-                    sql: "UPDATE attachments SET rel_path = ? WHERE zotero_key = ?",
-                    arguments: [String(updated), key]
-                )
+            for update in updates {
+                try itemStatement.execute(arguments: [update.newFolderRelativePath, update.itemKey])
+                for attachment in update.attachmentUpdates {
+                    try attachmentStatement.execute(arguments: [attachment.relPath, attachment.key])
+                }
             }
         }
     }
 
-    private static func annotationData(_ db: Database, itemKey: String) throws -> Data {
-        let rows = try Row.fetchAll(
-            db,
-            sql: """
-            SELECT zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index
-            FROM annotations WHERE parent_item_key = ? ORDER BY zotero_key
-            """,
-            arguments: [itemKey]
-        )
-        let objects: [[String: Any]] = rows.map { row in
-            let positionText: String = row["position_json"]
-            var position: Any = (try? StableJSON.object(from: positionText)) ?? positionText
+    private static func annotationData(from annotations: [StoredProjectionAnnotation]) throws -> Data {
+        let objects: [[String: Any]] = annotations.map { annotation in
+            var position: Any = (try? StableJSON.object(from: annotation.positionJSON)) ?? annotation.positionJSON
             var pageLabel: String?
             if var object = position as? [String: Any], let label = object.removeValue(forKey: "pageLabel") as? String {
                 pageLabel = label
                 position = object
             }
-            let text: String? = row["text"]
-            let comment: String? = row["comment"]
-            let sort: String? = row["sort_index"]
-            let page: Int = row["page_index"]
             var record: [String: Any] = [
-                "color": row["color"] as String,
-                "comment": StableJSON.value(comment),
-                "key": row["zotero_key"] as String,
-                "pageIndex": page,
+                "color": annotation.color,
+                "comment": StableJSON.value(annotation.comment),
+                "key": annotation.key,
+                "pageIndex": annotation.pageIndex,
                 "position": position,
-                "sortIndex": StableJSON.value(sort),
-                "text": StableJSON.value(text),
-                "type": row["annotation_type"] as String,
+                "sortIndex": StableJSON.value(annotation.sortIndex),
+                "text": StableJSON.value(annotation.text),
+                "type": annotation.annotationType,
             ]
             if let pageLabel, !pageLabel.isEmpty {
                 record["pageLabel"] = pageLabel
@@ -354,21 +451,34 @@ public struct VaultProjector: Sendable {
         return ".quillore/trash/" + destination.lastPathComponent
     }
 
-    private func reconcileCollectionSymlinks(_ store: LibraryStore) throws -> VaultLayout.SymlinkDiffResult {
-        let desired = try desiredSymlinks(store)
+    private func reconcileCollectionSymlinks(
+        _ store: LibraryStore,
+        collectionsByKey: [String: StoredCollection]? = nil
+    ) throws -> VaultLayout.SymlinkDiffResult {
+        let desired = try desiredSymlinks(store, collectionsByKey: collectionsByKey)
         return try layout.reconcileCollectionSymlinks(desired: desired)
     }
 
     /// Vault-relative link path → relative symlink target.
-    private func desiredSymlinks(_ store: LibraryStore) throws -> [String: String] {
+    private func desiredSymlinks(
+        _ store: LibraryStore,
+        collectionsByKey: [String: StoredCollection]? = nil
+    ) throws -> [String: String] {
         try store.database.read { db in
-            try collectionLinks(db)
+            try collectionLinks(db, collectionsByKey: collectionsByKey)
         }
     }
 
-    func collectionLinks(_ db: Database) throws -> [String: String] {
-            let collections = try LibraryStore.fetchCollections(db)
-            let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
+    func collectionLinks(
+        _ db: Database,
+        collectionsByKey: [String: StoredCollection]? = nil
+    ) throws -> [String: String] {
+            let byKey: [String: StoredCollection]
+            if let collectionsByKey {
+                byKey = collectionsByKey
+            } else {
+                byKey = try LibraryStore.collectionsByKey(db)
+            }
             let itemColumns = Set(try db.columns(in: "items").map(\.name))
             let primaryAttSQL = itemColumns.contains("primary_attachment_key") ? "primary_attachment_key" : "NULL"
             let items = try Row.fetchAll(db, sql: "SELECT zotero_key, folder_rel_path, \(primaryAttSQL) AS primary_attachment_key FROM items WHERE trashed_at IS NULL ORDER BY zotero_key")

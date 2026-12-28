@@ -20,6 +20,38 @@ struct StoredNote: Sendable {
     var sortTime: Int64
 }
 
+struct StoredMetaAttachment: Sendable, Equatable {
+    var key: String
+    var filename: String
+    var relPath: String
+    var sha256: String?
+    var sizeBytes: Int64?
+    var localState: String
+
+    func metaDictionary() -> [String: Any] {
+        [
+            "filename": filename,
+            "key": key,
+            "local_state": localState,
+            "rel_path": relPath,
+            "sha256": StableJSON.value(sha256),
+            "size_bytes": StableJSON.value(sizeBytes),
+        ]
+    }
+}
+
+struct StoredProjectionAnnotation: Sendable, Equatable {
+    var key: String
+    var parentItemKey: String
+    var annotationType: String
+    var color: String
+    var pageIndex: Int
+    var text: String?
+    var comment: String?
+    var positionJSON: String
+    var sortIndex: String?
+}
+
 /// Reads and writes `.quillore/library.sqlite`, including FTS5 and the in-database outbox.
 public final class LibraryStore: Sendable {
     public let database: DatabaseStore
@@ -317,6 +349,11 @@ public final class LibraryStore: Sendable {
         }
     }
 
+    static func collectionsByKey(_ db: Database) throws -> [String: StoredCollection] {
+        let collections = try fetchCollections(db)
+        return Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
+    }
+
     static func ancestorNames(of key: String, in collections: [String: StoredCollection]) -> [String] {
         var names: [String] = []
         var current: String? = key
@@ -374,6 +411,23 @@ public final class LibraryStore: Sendable {
         return filename.lowercased().hasSuffix(".pdf")
     }
 
+    static func buildMetaObject(
+        citeKey: String?,
+        rawZoteroJSON: String,
+        collections: [String],
+        tags: [String],
+        attachments: [StoredMetaAttachment]
+    ) -> [String: Any] {
+        let zotero = (try? StableJSON.object(from: rawZoteroJSON)) ?? [:]
+        return [
+            "attachments": attachments.map { $0.metaDictionary() },
+            "cite_key": citeKey ?? "",
+            "collections": collections,
+            "tags": tags,
+            "zotero": zotero,
+        ]
+    }
+
     static func metaObject(_ db: Database, itemKey: String) throws -> [String: Any] {
         guard let row = try Row.fetchOne(
             db,
@@ -384,7 +438,6 @@ public final class LibraryStore: Sendable {
         }
         let citeKey: String? = row["cite_key"]
         let raw: String = row["raw_zotero_json"]
-        let zotero = (try? StableJSON.object(from: raw)) ?? [:]
         let collections = try collectionPaths(db, itemKey: itemKey)
         let tags = try tagNames(db, itemKey: itemKey)
         let attachmentRows = try Row.fetchAll(
@@ -395,30 +448,27 @@ public final class LibraryStore: Sendable {
             """,
             arguments: [itemKey]
         )
-        let attachments: [[String: Any]] = attachmentRows.map { attachment in
-            let sha: String? = attachment["sha256"]
-            let size: Int64? = attachment["size_bytes"]
-            return [
-                "filename": attachment["filename"] as String,
-                "key": attachment["zotero_key"] as String,
-                "local_state": attachment["local_state"] as String,
-                "rel_path": attachment["rel_path"] as String,
-                "sha256": StableJSON.value(sha),
-                "size_bytes": StableJSON.value(size),
-            ]
+        let attachments: [StoredMetaAttachment] = attachmentRows.map { attachment in
+            StoredMetaAttachment(
+                key: attachment["zotero_key"],
+                filename: attachment["filename"],
+                relPath: attachment["rel_path"],
+                sha256: attachment["sha256"],
+                sizeBytes: attachment["size_bytes"],
+                localState: attachment["local_state"]
+            )
         }
-        return [
-            "attachments": attachments,
-            "cite_key": citeKey ?? "",
-            "collections": collections,
-            "tags": tags,
-            "zotero": zotero,
-        ]
+        return buildMetaObject(
+            citeKey: citeKey,
+            rawZoteroJSON: raw,
+            collections: collections,
+            tags: tags,
+            attachments: attachments
+        )
     }
 
     static func collectionPaths(_ db: Database, itemKey: String) throws -> [String] {
-        let collections = try fetchCollections(db)
-        let byKey = Dictionary(uniqueKeysWithValues: collections.map { ($0.key, $0) })
+        let byKey = try collectionsByKey(db)
         let keys = try String.fetchAll(
             db,
             sql: "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
@@ -435,6 +485,181 @@ public final class LibraryStore: Sendable {
         )
     }
 
+    static func forEachKeyChunk(
+        _ keys: [String],
+        body: (_ placeholders: String, _ arguments: StatementArguments) throws -> Void
+    ) throws {
+        var offset = 0
+        while offset < keys.count {
+            let end = min(offset + sqliteInChunkSize, keys.count)
+            let chunk = Array(keys[offset..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            try body(placeholders, StatementArguments(chunk))
+            offset = end
+        }
+    }
+
+    static func collectionKeysByItemKey(_ db: Database, itemKeys: [String]? = nil) throws -> [String: [String]] {
+        var grouped: [String: [String]] = [:]
+        func collect(_ rows: [Row]) {
+            for row in rows {
+                let itemKey: String = row["item_key"]
+                let collectionKey: String = row["collection_key"]
+                grouped[itemKey, default: []].append(collectionKey)
+            }
+        }
+        if let itemKeys {
+            guard !itemKeys.isEmpty else { return [:] }
+            try forEachKeyChunk(itemKeys) { placeholders, args in
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT item_key, collection_key
+                    FROM collection_items
+                    WHERE item_key IN (\(placeholders))
+                    ORDER BY item_key, collection_key
+                    """,
+                    arguments: args
+                )
+                collect(rows)
+            }
+        } else {
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, collection_key FROM collection_items ORDER BY item_key, collection_key"
+            )
+            collect(rows)
+        }
+        return grouped
+    }
+
+    static func tagNamesByItemKey(_ db: Database, itemKeys: [String]? = nil) throws -> [String: [String]] {
+        var grouped: [String: [String]] = [:]
+        func collect(_ rows: [Row]) {
+            for row in rows {
+                let itemKey: String = row["item_key"]
+                let tagName: String = row["tag_name"]
+                grouped[itemKey, default: []].append(tagName)
+            }
+        }
+        if let itemKeys {
+            guard !itemKeys.isEmpty else { return [:] }
+            try forEachKeyChunk(itemKeys) { placeholders, args in
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT item_key, tag_name
+                    FROM item_tags
+                    WHERE item_key IN (\(placeholders))
+                    ORDER BY item_key, tag_name
+                    """,
+                    arguments: args
+                )
+                collect(rows)
+            }
+        } else {
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT item_key, tag_name FROM item_tags ORDER BY item_key, tag_name"
+            )
+            collect(rows)
+        }
+        return grouped
+    }
+
+    static func metaAttachmentsByItemKey(_ db: Database, itemKeys: [String]? = nil) throws -> [String: [StoredMetaAttachment]] {
+        var grouped: [String: [StoredMetaAttachment]] = [:]
+        func collect(_ rows: [Row]) {
+            for row in rows {
+                let parentKey: String = row["parent_item_key"]
+                let attachment = StoredMetaAttachment(
+                    key: row["zotero_key"],
+                    filename: row["filename"],
+                    relPath: row["rel_path"],
+                    sha256: row["sha256"],
+                    sizeBytes: row["size_bytes"],
+                    localState: row["local_state"]
+                )
+                grouped[parentKey, default: []].append(attachment)
+            }
+        }
+        if let itemKeys {
+            guard !itemKeys.isEmpty else { return [:] }
+            try forEachKeyChunk(itemKeys) { placeholders, args in
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT parent_item_key, zotero_key, filename, rel_path, sha256, size_bytes, local_state
+                    FROM attachments
+                    WHERE parent_item_key IN (\(placeholders))
+                    ORDER BY parent_item_key, zotero_key
+                    """,
+                    arguments: args
+                )
+                collect(rows)
+            }
+        } else {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT parent_item_key, zotero_key, filename, rel_path, sha256, size_bytes, local_state
+                FROM attachments
+                ORDER BY parent_item_key, zotero_key
+                """
+            )
+            collect(rows)
+        }
+        return grouped
+    }
+
+    static func projectionAnnotationsByItemKey(_ db: Database, itemKeys: [String]? = nil) throws -> [String: [StoredProjectionAnnotation]] {
+        var grouped: [String: [StoredProjectionAnnotation]] = [:]
+        func collect(_ rows: [Row]) {
+            for row in rows {
+                let parentKey: String = row["parent_item_key"]
+                let annotation = StoredProjectionAnnotation(
+                    key: row["zotero_key"],
+                    parentItemKey: parentKey,
+                    annotationType: row["annotation_type"],
+                    color: row["color"],
+                    pageIndex: row["page_index"],
+                    text: row["text"],
+                    comment: row["comment"],
+                    positionJSON: row["position_json"],
+                    sortIndex: row["sort_index"]
+                )
+                grouped[parentKey, default: []].append(annotation)
+            }
+        }
+        if let itemKeys {
+            guard !itemKeys.isEmpty else { return [:] }
+            try forEachKeyChunk(itemKeys) { placeholders, args in
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT parent_item_key, zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index
+                    FROM annotations
+                    WHERE parent_item_key IN (\(placeholders))
+                    ORDER BY parent_item_key, zotero_key
+                    """,
+                    arguments: args
+                )
+                collect(rows)
+            }
+        } else {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT parent_item_key, zotero_key, annotation_type, color, page_index, text, comment, position_json, sort_index
+                FROM annotations
+                ORDER BY parent_item_key, zotero_key
+                """
+            )
+            collect(rows)
+        }
+        return grouped
+    }
+
     func storedNotes(itemKey: String) throws -> [StoredNote] {
         try database.read { db in
             try Self.storedNotes(db, itemKey: itemKey)
@@ -448,18 +673,42 @@ public final class LibraryStore: Sendable {
     }
 
     static func allStoredNotesByItemKey(_ db: Database) throws -> [String: [StoredNote]] {
-        let rows = try Row.fetchAll(
-            db,
-            sql: """
-            SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
-                   last_synced_json, updated_at
-            FROM notes
-            """
-        )
+        try storedNotesByItemKey(db, itemKeys: nil)
+    }
+
+    static func storedNotesByItemKey(_ db: Database, itemKeys: [String]? = nil) throws -> [String: [StoredNote]] {
         var grouped: [String: [StoredNote]] = [:]
-        for row in rows {
-            let note = storedNote(from: row)
-            grouped[note.parentItemKey, default: []].append(note)
+        func collect(_ rows: [Row]) {
+            for row in rows {
+                let note = storedNote(from: row)
+                grouped[note.parentItemKey, default: []].append(note)
+            }
+        }
+        if let itemKeys {
+            guard !itemKeys.isEmpty else { return [:] }
+            try forEachKeyChunk(itemKeys) { placeholders, args in
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
+                           last_synced_json, updated_at
+                    FROM notes
+                    WHERE parent_item_key IN (\(placeholders))
+                    """,
+                    arguments: args
+                )
+                collect(rows)
+            }
+        } else {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT zotero_key, parent_item_key, title, markdown, html_raw, version, sync_state,
+                       last_synced_json, updated_at
+                FROM notes
+                """
+            )
+            collect(rows)
         }
         for key in grouped.keys {
             grouped[key]?.sort {
