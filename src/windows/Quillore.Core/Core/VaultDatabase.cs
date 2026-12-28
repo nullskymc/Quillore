@@ -12,9 +12,17 @@ namespace Quillore.Windows.Core;
 /// </summary>
 public sealed class VaultDatabase : IDisposable
 {
+    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
     public string VaultRoot { get; }
     public string DbPath { get; }
     public bool IsReadOnly { get; }
+    private readonly string _canonicalVaultRoot;
+    private readonly string _rawLibraryRoot;
+    private readonly string _rawLibraryRootWithSep;
+    private volatile string? _canonicalLibraryRoot;
     private readonly SqliteConnection? _writeConn;
     private SqliteConnection _conn => _writeConn
         ?? throw new InvalidOperationException("Cannot access write connection on a read-only VaultDatabase.");
@@ -28,6 +36,8 @@ public sealed class VaultDatabase : IDisposable
     public VaultDatabase(string vaultRoot, bool readOnly = false)
     {
         VaultRoot = Path.GetFullPath(vaultRoot);
+        _rawLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, "library"));
+        _rawLibraryRootWithSep = WebViewAssetPolicy.EnsureTrailingSeparator(_rawLibraryRoot);
         IsReadOnly = readOnly;
         var metaDir = Path.Combine(VaultRoot, ".quillore");
         DbPath = Path.Combine(metaDir, "library.sqlite");
@@ -42,10 +52,12 @@ public sealed class VaultDatabase : IDisposable
         if (readOnly)
         {
             using var probe = OpenReadConnection();
+            _canonicalVaultRoot = WebViewAssetPolicy.ResolveCanonicalPath(VaultRoot);
             return;
         }
 
         Directory.CreateDirectory(metaDir);
+        _canonicalVaultRoot = WebViewAssetPolicy.ResolveCanonicalPath(VaultRoot);
 
         var writeCs = new SqliteConnectionStringBuilder
         {
@@ -144,25 +156,53 @@ public sealed class VaultDatabase : IDisposable
             .Replace('/', Path.DirectorySeparatorChar)
             .TrimStart(Path.DirectorySeparatorChar);
 
-        var rawLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, "library"));
-        var rawLibraryRootWithSep = WebViewAssetPolicy.EnsureTrailingSeparator(rawLibraryRoot);
         var lexicalFull = WebViewAssetPolicy.NormalizePath(Path.Combine(VaultRoot, normalized));
-        var pathComparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
 
-        if (!lexicalFull.StartsWith(rawLibraryRootWithSep, pathComparison))
+        if (!lexicalFull.StartsWith(_rawLibraryRootWithSep, PathComparison))
         {
             throw new UnauthorizedAccessException($"Path escapes library root: {relPath}");
         }
 
-        var relativeUnderLibrary = Path.GetRelativePath(rawLibraryRoot, lexicalFull);
-        var canonicalLibraryRoot = WebViewAssetPolicy.ResolveCanonicalPath(rawLibraryRoot);
+        var relativeUnderLibrary = Path.GetRelativePath(_rawLibraryRoot, lexicalFull);
+        var canonicalLibraryRoot = GetCanonicalLibraryRoot();
         return WebViewAssetPolicy.ResolveConfinedSubpath(canonicalLibraryRoot, relativeUnderLibrary, relPath);
     }
 
+    private string GetCanonicalLibraryRoot()
+    {
+        var cached = _canonicalLibraryRoot;
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var candidateLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(_canonicalVaultRoot, "library"));
+        var inspection = FileSystemSafety.InspectPath(candidateLibraryRoot);
+        if (!inspection.Exists)
+        {
+            // Do not cache while library does not exist on disk yet so vaults populated
+            // after VaultDatabase construction still canonicalize it once created.
+            return candidateLibraryRoot;
+        }
+
+        var canonical = candidateLibraryRoot;
+        if (inspection.IsLinkReparsePoint)
+        {
+            FileSystemInfo? target = (inspection.Attributes & FileAttributes.Directory) != 0
+                ? new DirectoryInfo(candidateLibraryRoot).ResolveLinkTarget(returnFinalTarget: true)
+                : new FileInfo(candidateLibraryRoot).ResolveLinkTarget(returnFinalTarget: true);
+            if (target is not null)
+            {
+                canonical = WebViewAssetPolicy.ResolveCanonicalPath(target.FullName);
+            }
+        }
+
+        _canonicalLibraryRoot = canonical;
+        return canonical;
+    }
+
     public string ResolveSafeFigurePath(string? annKey) =>
-        WebViewAssetPolicy.ResolveSafeFigurePath(VaultRoot, annKey);
+        WebViewAssetPolicy.ResolveSafeFigurePathFromCanonicalRoot(_canonicalVaultRoot, annKey);
 
     private const string NoteConflictPrefix = "notes.conflict-";
     private const string NoteConflictSuffix = ".md";

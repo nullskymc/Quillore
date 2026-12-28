@@ -40,6 +40,25 @@ public static partial class WebViewAssetPolicy
         }
 
         var canonicalVaultRoot = ResolveCanonicalPath(vaultRoot);
+        return ResolveSafeFigurePathFromCanonicalRoot(canonicalVaultRoot, annKey);
+    }
+
+    /// <summary>
+    /// Resolves a figure PNG path strictly under an already-canonicalized
+    /// <c>&lt;canonicalVaultRoot&gt;/.quillore/figures/</c> without re-walking vault ancestors.
+    /// </summary>
+    internal static string ResolveSafeFigurePathFromCanonicalRoot(string canonicalVaultRoot, string? annKey)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalVaultRoot))
+        {
+            throw new UnauthorizedAccessException("Vault root cannot be empty.");
+        }
+
+        if (!IsValidFigureKey(annKey))
+        {
+            throw new UnauthorizedAccessException($"Invalid figure key: {annKey}");
+        }
+
         var figuresSubpath = Path.Combine(".quillore", "figures", $"{annKey}.png");
         var resolved = ResolveConfinedSubpath(canonicalVaultRoot, figuresSubpath, annKey!);
 
@@ -109,25 +128,16 @@ public static partial class WebViewAssetPolicy
                 continue;
             }
 
-            FileAttributes attrs;
-            try
-            {
-                attrs = File.GetAttributes(current);
-            }
-            catch (FileNotFoundException)
-            {
-                stillExists = false;
-                continue;
-            }
-            catch (DirectoryNotFoundException)
+            var inspection = FileSystemSafety.InspectPath(current);
+            if (!inspection.Exists)
             {
                 stillExists = false;
                 continue;
             }
 
-            if ((attrs & FileAttributes.ReparsePoint) != 0 && FileSystemSafety.IsLinkReparsePoint(current))
+            if (inspection.IsLinkReparsePoint)
             {
-                FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
+                FileSystemInfo? target = (inspection.Attributes & FileAttributes.Directory) != 0
                     ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
                     : new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
                 if (target is not null)
@@ -199,26 +209,23 @@ public static partial class WebViewAssetPolicy
         string canonicalRootWithSep,
         string originalInput)
     {
-        if (FileSystemSafety.IsLinkReparsePoint(componentPath))
+        var inspection = FileSystemSafety.InspectPath(componentPath);
+        if (inspection.IsLinkReparsePoint)
         {
             throw new UnauthorizedAccessException($"Path traverses a symbolic link or link reparse point: {originalInput}");
         }
 
-        FileAttributes attrs;
-        try
-        {
-            attrs = File.GetAttributes(componentPath);
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
+        if (!inspection.Exists)
         {
             return false;
         }
 
-        FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
+        if ((inspection.Attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return true;
+        }
+
+        FileSystemInfo? target = (inspection.Attributes & FileAttributes.Directory) != 0
             ? new DirectoryInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true)
             : new FileInfo(componentPath).ResolveLinkTarget(returnFinalTarget: true);
         if (target is not null)

@@ -72,48 +72,21 @@ internal static class FileSystemSafety
     internal static bool IsLinkReparseTag(uint reparseTag) =>
         reparseTag is IoReparseTagSymlink or IoReparseTagMountPoint;
 
+    internal readonly record struct PathInspection(
+        bool Exists,
+        FileAttributes Attributes,
+        bool IsLinkReparsePoint);
+
     /// <summary>
-    /// Returns <see langword="true"/> if <paramref name="path"/> is a symbolic link, NTFS junction,
-    /// mount point, or an existing reparse point whose tag cannot be verified (fail closed).
-    /// Returns <see langword="false"/> for non-existent paths, regular files/directories, and
-    /// non-link reparse points such as cloud-filter placeholders (<see cref="IoReparseTagCloud"/>).
+    /// Inspects <paramref name="path"/> with a single attribute lookup on regular paths,
+    /// returning whether it exists, its <see cref="FileAttributes"/>, and whether it is a
+    /// link reparse point (symbolic link, NTFS junction, mount point, or unreadable reparse tag).
     /// </summary>
-    /// <remarks>
-    /// On Windows, reparse tags are read from directory metadata via <c>FindFirstFileW</c>
-    /// (<c>WIN32_FIND_DATAW.dwReserved0</c>) without opening file content handles, avoiding
-    /// OneDrive/cloud-placeholder hydration.
-    /// </remarks>
-    internal static bool IsLinkReparsePoint(string path)
+    internal static PathInspection InspectPath(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
-            return false;
-        }
-
-        // Check FileInfo.LinkTarget and DirectoryInfo.LinkTarget first so symlinks
-        // (including dangling symlinks) on all platforms return true immediately.
-        try
-        {
-            if (new FileInfo(path).LinkTarget is not null)
-            {
-                return true;
-            }
-        }
-        catch (IOException)
-        {
-            // Fall through to directory / attribute checks.
-        }
-
-        try
-        {
-            if (new DirectoryInfo(path).LinkTarget is not null)
-            {
-                return true;
-            }
-        }
-        catch (IOException)
-        {
-            // Fall through to attribute check.
+            return new PathInspection(Exists: false, Attributes: default, IsLinkReparsePoint: false);
         }
 
         var probe = TestProbe.Value;
@@ -131,26 +104,79 @@ internal static class FileSystemSafety
             }
             catch (FileNotFoundException)
             {
-                return false;
+                // On non-Windows hosts, File.GetAttributes can throw FileNotFoundException for
+                // dangling symlinks; fall back to LinkTarget only on that missing-file path.
+                if (!OperatingSystem.IsWindows() && HasLinkTarget(path))
+                {
+                    return new PathInspection(
+                        Exists: true,
+                        Attributes: FileAttributes.ReparsePoint,
+                        IsLinkReparsePoint: true);
+                }
+
+                return new PathInspection(Exists: false, Attributes: default, IsLinkReparsePoint: false);
             }
             catch (DirectoryNotFoundException)
             {
-                return false;
+                return new PathInspection(Exists: false, Attributes: default, IsLinkReparsePoint: false);
             }
         }
 
         if ((attrs & FileAttributes.ReparsePoint) == 0)
         {
-            return false;
+            return new PathInspection(Exists: true, Attributes: attrs, IsLinkReparsePoint: false);
         }
 
         if (!TryReadReparseTag(path, probe, out var reparseTag))
         {
             // Fail closed when an existing reparse point's tag cannot be read.
-            return true;
+            return new PathInspection(Exists: true, Attributes: attrs, IsLinkReparsePoint: true);
         }
 
-        return IsLinkReparseTag(reparseTag);
+        return new PathInspection(Exists: true, Attributes: attrs, IsLinkReparsePoint: IsLinkReparseTag(reparseTag));
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="path"/> is a symbolic link, NTFS junction,
+    /// mount point, or an existing reparse point whose tag cannot be verified (fail closed).
+    /// Returns <see langword="false"/> for non-existent paths, regular files/directories, and
+    /// non-link reparse points such as cloud-filter placeholders (<see cref="IoReparseTagCloud"/>).
+    /// </summary>
+    /// <remarks>
+    /// On Windows, reparse tags are read from directory metadata via <c>FindFirstFileW</c>
+    /// (<c>WIN32_FIND_DATAW.dwReserved0</c>) without opening file content handles, avoiding
+    /// OneDrive/cloud-placeholder hydration.
+    /// </remarks>
+    internal static bool IsLinkReparsePoint(string path) =>
+        InspectPath(path).IsLinkReparsePoint;
+
+    private static bool HasLinkTarget(string path)
+    {
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                return true;
+            }
+        }
+        catch (IOException)
+        {
+            // Fall through to directory check.
+        }
+
+        try
+        {
+            if (new DirectoryInfo(path).LinkTarget is not null)
+            {
+                return true;
+            }
+        }
+        catch (IOException)
+        {
+            // Not a readable symlink.
+        }
+
+        return false;
     }
 
     private static bool TryReadReparseTag(string path, ReparsePointProbe? probe, out uint reparseTag)

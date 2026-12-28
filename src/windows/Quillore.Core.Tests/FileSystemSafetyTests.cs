@@ -1,15 +1,19 @@
+using System.Diagnostics;
 using Quillore.Windows.Bridge;
 using Quillore.Windows.Core;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Quillore.Core.Tests;
 
 public sealed class FileSystemSafetyTests : IDisposable
 {
     private readonly string _tempRoot;
+    private readonly ITestOutputHelper _output;
 
-    public FileSystemSafetyTests()
+    public FileSystemSafetyTests(ITestOutputHelper output)
     {
+        _output = output;
         _tempRoot = Path.Combine(Path.GetTempPath(), "quillore-fs-safety-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempRoot);
     }
@@ -250,5 +254,191 @@ public sealed class FileSystemSafetyTests : IDisposable
             var ex = Assert.Throws<RpcException>(() => AutoExportBibStore.ValidateOutputPath(bibPath));
             Assert.Equal("invalidFormat", ex.Category);
         }
+    }
+
+    [Fact]
+    public void VaultDatabase_ResolveSafePath_CachesRootsAndProbesOncePerRelativeSegment()
+    {
+        var vaultRoot = Path.Combine(_tempRoot, "vault-probe-count");
+        Directory.CreateDirectory(vaultRoot);
+        using var db = new VaultDatabase(vaultRoot);
+
+        var libraryDir = Path.Combine(vaultRoot, "library");
+        var itemDir = Path.Combine(libraryDir, "ITEM0001");
+        Directory.CreateDirectory(itemDir);
+        var pdfPath = Path.Combine(itemDir, "paper.pdf");
+        File.WriteAllText(pdfPath, "%PDF-1.4\n%%EOF\n");
+
+        var figuresDir = Path.Combine(vaultRoot, ".quillore", "figures");
+        Directory.CreateDirectory(figuresDir);
+        var figPath = Path.Combine(figuresDir, "FIG_001.png");
+        File.WriteAllBytes(figPath, [0x89, 0x50, 0x4E, 0x47]);
+
+        // Warm up once so the canonical library root is lazily cached.
+        var warmupResolved = db.ResolveSafePath("library/ITEM0001/paper.pdf");
+        Assert.Equal(Path.GetFullPath(pdfPath), warmupResolved);
+
+        var probedPaths = new List<string>();
+        using var _ = FileSystemSafety.UseTestProbe(
+            getAttributes: p =>
+            {
+                probedPaths.Add(p);
+                return null;
+            });
+
+        // Steady-state ResolveSafePath must perform zero root/ancestor lookups
+        // and exactly one attribute lookup per relative segment (ITEM0001, paper.pdf).
+        var resolved = db.ResolveSafePath("library/ITEM0001/paper.pdf");
+        Assert.Equal(Path.GetFullPath(pdfPath), resolved);
+        Assert.Equal(2, probedPaths.Count);
+        Assert.True(PathEquals(probedPaths[0], itemDir), $"Expected first probe to be '{itemDir}', got '{probedPaths[0]}'");
+        Assert.True(PathEquals(probedPaths[1], pdfPath), $"Expected second probe to be '{pdfPath}', got '{probedPaths[1]}'");
+        Assert.DoesNotContain(probedPaths, p => PathEquals(p, vaultRoot) || PathEquals(p, libraryDir));
+
+        // Repeat call must have identical 1-lookup-per-segment count.
+        probedPaths.Clear();
+        Assert.Equal(Path.GetFullPath(pdfPath), db.ResolveSafePath("library/ITEM0001/paper.pdf"));
+        Assert.Equal(2, probedPaths.Count);
+
+        // ResolveSafeFigurePath must also avoid re-walking vault root ancestors,
+        // probing only .quillore, .quillore/figures, and FIG_001.png.
+        probedPaths.Clear();
+        var resolvedFig = db.ResolveSafeFigurePath("FIG_001");
+        Assert.Equal(Path.GetFullPath(figPath), resolvedFig);
+        Assert.Equal(3, probedPaths.Count);
+        Assert.True(PathEquals(probedPaths[0], Path.Combine(vaultRoot, ".quillore")));
+        Assert.True(PathEquals(probedPaths[1], figuresDir));
+        Assert.True(PathEquals(probedPaths[2], figPath));
+        Assert.DoesNotContain(probedPaths, p => PathEquals(p, vaultRoot));
+    }
+
+    [Fact]
+    public void VaultDatabase_ResolveSafePath_LazilyCanonicalizesLibraryRootOnceCreated()
+    {
+        // Case 1: library does not exist at construction time, then is created as a regular directory.
+        var vaultRoot = Path.Combine(_tempRoot, "vault-lazy-regular");
+        Directory.CreateDirectory(vaultRoot);
+        using var db = new VaultDatabase(vaultRoot);
+
+        var expectedBefore = Path.GetFullPath(Path.Combine(vaultRoot, "library", "ITEM0001", "paper.pdf"));
+        Assert.Equal(expectedBefore, db.ResolveSafePath("library/ITEM0001/paper.pdf"));
+
+        var libraryDir = Path.Combine(vaultRoot, "library");
+        var itemDir = Path.Combine(libraryDir, "ITEM0001");
+        Directory.CreateDirectory(itemDir);
+        var pdfPath = Path.Combine(itemDir, "paper.pdf");
+        File.WriteAllText(pdfPath, "%PDF-1.4\n%%EOF\n");
+
+        var probedPaths = new List<string>();
+        using (FileSystemSafety.UseTestProbe(getAttributes: p => { probedPaths.Add(p); return null; }))
+        {
+            // First call after library exists probes library once to canonicalize & cache, plus 2 relative segments.
+            Assert.Equal(expectedBefore, db.ResolveSafePath("library/ITEM0001/paper.pdf"));
+            Assert.Equal(3, probedPaths.Count);
+            Assert.True(PathEquals(probedPaths[0], libraryDir));
+            Assert.True(PathEquals(probedPaths[1], itemDir));
+            Assert.True(PathEquals(probedPaths[2], pdfPath));
+
+            // Subsequent call uses cached library root: 0 root lookups, 2 relative segment lookups.
+            probedPaths.Clear();
+            Assert.Equal(expectedBefore, db.ResolveSafePath("library/ITEM0001/paper.pdf"));
+            Assert.Equal(2, probedPaths.Count);
+            Assert.True(PathEquals(probedPaths[0], itemDir));
+            Assert.True(PathEquals(probedPaths[1], pdfPath));
+        }
+
+        // Case 2: library is created as a symlink after VaultDatabase construction.
+        // Because we do not cache a missing library root, canonicalization resolves the symlink once created.
+        var vaultRoot2 = Path.Combine(_tempRoot, "vault-lazy-symlink");
+        var externalLib = Path.Combine(_tempRoot, "external-library-target");
+        Directory.CreateDirectory(vaultRoot2);
+        Directory.CreateDirectory(Path.Combine(externalLib, "ITEM0002"));
+        File.WriteAllText(Path.Combine(externalLib, "ITEM0002", "paper.pdf"), "%PDF-1.4\n%%EOF\n");
+
+        using var db2 = new VaultDatabase(vaultRoot2);
+        var beforeLink = db2.ResolveSafePath("library/ITEM0002/paper.pdf");
+        Assert.Equal(Path.GetFullPath(Path.Combine(vaultRoot2, "library", "ITEM0002", "paper.pdf")), beforeLink);
+
+        Directory.CreateSymbolicLink(Path.Combine(vaultRoot2, "library"), externalLib);
+
+        var afterLink = db2.ResolveSafePath("library/ITEM0002/paper.pdf");
+        var expectedCanonical = Path.Combine(WebViewAssetPolicy.ResolveCanonicalPath(externalLib), "ITEM0002", "paper.pdf");
+        Assert.Equal(expectedCanonical, afterLink);
+    }
+
+    [Fact]
+    public void VaultDatabase_ResolveSafePath_Benchmark1000Calls_ReducesMetadataProbes()
+    {
+        const int itemCount = 100;
+        const int totalCalls = 1000;
+
+        var vaultRoot = Path.Combine(_tempRoot, "vault-benchmark-1000");
+        Directory.CreateDirectory(vaultRoot);
+        using var db = new VaultDatabase(vaultRoot);
+
+        var relPaths = new string[itemCount];
+        var subPaths = new string[itemCount];
+        for (var i = 0; i < itemCount; i++)
+        {
+            var itemKey = $"ITEM{i:D4}";
+            var itemDir = Path.Combine(vaultRoot, "library", itemKey);
+            Directory.CreateDirectory(itemDir);
+            File.WriteAllText(Path.Combine(itemDir, "paper.pdf"), "%PDF-1.4\n%%EOF\n");
+            relPaths[i] = $"library/{itemKey}/paper.pdf";
+            subPaths[i] = Path.Combine(itemKey, "paper.pdf");
+        }
+
+        var rawLibraryRoot = WebViewAssetPolicy.NormalizePath(Path.Combine(vaultRoot, "library"));
+
+        // Warm up cached library root.
+        _ = db.ResolveSafePath(relPaths[0]);
+
+        // Measure metadata probe counts: uncached root walk vs cached ResolveSafePath over 1,000 calls.
+        var uncachedProbes = 0;
+        using (FileSystemSafety.UseTestProbe(getAttributes: _ => { uncachedProbes++; return null; }))
+        {
+            for (var i = 0; i < totalCalls; i++)
+            {
+                var idx = i % itemCount;
+                var canonicalRoot = WebViewAssetPolicy.ResolveCanonicalPath(rawLibraryRoot);
+                _ = WebViewAssetPolicy.ResolveConfinedSubpath(canonicalRoot, subPaths[idx], relPaths[idx]);
+            }
+        }
+
+        var cachedProbes = 0;
+        using (FileSystemSafety.UseTestProbe(getAttributes: _ => { cachedProbes++; return null; }))
+        {
+            for (var i = 0; i < totalCalls; i++)
+            {
+                _ = db.ResolveSafePath(relPaths[i % itemCount]);
+            }
+        }
+
+        // Measure wall-clock elapsed time without test probe overhead.
+        var uncachedSw = Stopwatch.StartNew();
+        for (var i = 0; i < totalCalls; i++)
+        {
+            var idx = i % itemCount;
+            var canonicalRoot = WebViewAssetPolicy.ResolveCanonicalPath(rawLibraryRoot);
+            _ = WebViewAssetPolicy.ResolveConfinedSubpath(canonicalRoot, subPaths[idx], relPaths[idx]);
+        }
+        uncachedSw.Stop();
+
+        var cachedSw = Stopwatch.StartNew();
+        for (var i = 0; i < totalCalls; i++)
+        {
+            _ = db.ResolveSafePath(relPaths[i % itemCount]);
+        }
+        cachedSw.Stop();
+
+        _output.WriteLine(
+            $"1,000 ResolveSafePath calls: cached={cachedProbes} probes ({cachedSw.Elapsed.TotalMilliseconds:F2} ms), " +
+            $"uncached root-walk={uncachedProbes} probes ({uncachedSw.Elapsed.TotalMilliseconds:F2} ms)");
+
+        // Exactly 2 attribute probes per 2-segment relative path across 1,000 calls.
+        Assert.Equal(totalCalls * 2, cachedProbes);
+        Assert.True(
+            uncachedProbes > cachedProbes * 2,
+            $"Expected uncached root-walk probes ({uncachedProbes}) to be >2x cached probes ({cachedProbes}).");
     }
 }
