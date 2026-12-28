@@ -617,6 +617,74 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
         return client;
     }
 
+    private static void CloseClient(TcpClient client)
+    {
+        try { client.Client.Shutdown(SocketShutdown.Both); } catch { }
+        client.Dispose();
+    }
+
+    private sealed class StallingResponseStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly TaskCompletionSource<bool> _stallEntered;
+        private readonly TaskCompletionSource<bool> _writeCanceled;
+        private int _writeCalls;
+
+        public StallingResponseStream(
+            Stream inner,
+            TaskCompletionSource<bool> stallEntered,
+            TaskCompletionSource<bool> writeCanceled)
+        {
+            _inner = inner;
+            _stallEntered = stallEntered;
+            _writeCanceled = writeCanceled;
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _writeCalls) == 1)
+            {
+                // Write and flush the HTTP headers so the peer observes a partial 200 OK response.
+                await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+                await _inner.FlushAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            _stallEntered.TrySetResult(true);
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _writeCanceled.TrySetResult(true);
+                throw;
+            }
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
     [Theory]
     [InlineData(0, 10)]
     [InlineData(-1, 10)]
@@ -669,7 +737,7 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
         Assert.Equal(2, server.ActiveConnectionCount);
 
         // Releasing one active client frees a slot so the 3rd request completes promptly.
-        held1.Dispose();
+        CloseClient(held1);
         var completed = await Task.WhenAny(thirdRequestTask, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.Same(thirdRequestTask, completed);
 
@@ -677,7 +745,7 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
 
         // Releasing the second held client returns active connections to zero.
-        held2.Dispose();
+        CloseClient(held2);
         await WaitUntilAsync(() => server.ActiveConnectionCount == 0, TimeSpan.FromSeconds(5));
     }
 
@@ -685,19 +753,9 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
     public async Task RemoteSearchServer_StalledResponseWrite_TimesOutAndReleasesSlot()
     {
         var vaultDir = NewVaultDir("stalled-write");
-        var largeTitleSuffix = new string('A', 512 * 1024);
-        using (var rw = new VaultDatabase(vaultDir))
-        {
-            for (int i = 0; i < 16; i++)
-            {
-                SeedPaper(
-                    rw,
-                    title: $"StalledWritePayload {i} {largeTitleSuffix}",
-                    citeKey: $"Stall{i}",
-                    year: 2025,
-                    abs: $"Large response payload benchmark for stalled write timeout {i}.");
-            }
-        }
+        var stallEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeCanceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int wrappedConnections = 0;
 
         await using var server = new RemoteSearchServer(new RemoteSearchServerConfiguration(
             VaultRoot: vaultDir,
@@ -706,60 +764,53 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
             Port: 0,
             MaxConcurrentConnections: 1,
             ConnectionWriteTimeoutSeconds: 1));
+        server.WrapResponseStreamForTesting = inner =>
+            Interlocked.Increment(ref wrappedConnections) == 1
+                ? new StallingResponseStream(inner, stallEntered, writeCanceled)
+                : inner;
         int port = server.Start();
 
-        // Connect a raw peer with a tiny receive buffer that sends a full RPC request
-        // for a ~8 MB JSON response and intentionally never reads the response bytes.
-        using var stalledPeer = new TcpClient { ReceiveBufferSize = 4096 };
-        await stalledPeer.ConnectAsync(IPAddress.Loopback, port);
-
-        var rpcPayload = JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id = 1,
-            method = "search.query",
-            @params = new { query = "StalledWritePayload", mode = "lexical", top = 16 },
-        });
-        var bodyBytes = Encoding.UTF8.GetBytes(rpcPayload);
-        var rawRequest =
-            "POST /rpc HTTP/1.1\r\n" +
-            "Host: 127.0.0.1\r\n" +
-            "Authorization: Bearer write-timeout-token\r\n" +
-            "Content-Type: application/json\r\n" +
-            $"Content-Length: {bodyBytes.Length}\r\n\r\n";
-        var headerBytes = Encoding.ASCII.GetBytes(rawRequest);
-        var peerStream = stalledPeer.GetStream();
-        await peerStream.WriteAsync(headerBytes);
-        await peerStream.WriteAsync(bodyBytes);
-        await peerStream.FlushAsync();
-
-        await WaitUntilAsync(() => server.ActiveConnectionCount == 1, TimeSpan.FromSeconds(5));
-
-        // With MaxConcurrentConnections = 1, a follow-up /healthz request must remain blocked
-        // while the stalled write holds the sole slot, then succeed once the 1s write timeout
-        // aborts the stalled handler and releases its slot.
         using var http = new HttpClient
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port}"),
             Timeout = TimeSpan.FromSeconds(8),
         };
 
+        // Connect a raw peer that sends a valid HTTP request whose response body write will stall
+        // deterministically inside StallingResponseStream until the 1-second write timeout fires.
+        using var stalledPeer = new TcpClient();
+        await stalledPeer.ConnectAsync(IPAddress.Loopback, port);
+        var peerStream = stalledPeer.GetStream();
+        var rawRequest = Encoding.ASCII.GetBytes("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        await peerStream.WriteAsync(rawRequest);
+        await peerStream.FlushAsync();
+
+        var entered = await Task.WhenAny(stallEntered.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(stallEntered.Task, entered);
+        Assert.Equal(1, server.ActiveConnectionCount);
+
+        // With MaxConcurrentConnections = 1, a follow-up /healthz request must remain blocked
+        // while the stalled write holds the sole slot, then succeed once the 1s write timeout
+        // cancels the stalled write, closes the stalled socket, and releases its slot.
         var followUpTask = http.GetAsync("/healthz");
-        var earlyResult = await Task.WhenAny(followUpTask, Task.Delay(300));
+        var earlyResult = await Task.WhenAny(followUpTask, Task.Delay(250));
         Assert.NotSame(followUpTask, earlyResult);
 
-        var completed = await Task.WhenAny(followUpTask, Task.Delay(TimeSpan.FromSeconds(6)));
+        var canceled = await Task.WhenAny(writeCanceled.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(writeCanceled.Task, canceled);
+
+        var completed = await Task.WhenAny(followUpTask, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.Same(followUpTask, completed);
 
         using var resp = await followUpTask;
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         await WaitUntilAsync(() => server.ActiveConnectionCount == 0, TimeSpan.FromSeconds(5));
 
-        // Drain whatever partial data made it into the stalled peer's kernel buffer and verify
-        // the server began writing the large 200 OK response and aborted it before completion.
-        long totalRead = 0;
-        var prefix = new MemoryStream();
-        var drainBuf = new byte[64 * 1024];
+        // Drain whatever partial data arrived on the stalled peer socket and verify the server
+        // sent the 200 OK headers with a non-zero Content-Length and closed the connection
+        // before sending the response body.
+        var received = new MemoryStream();
+        var drainBuf = new byte[4096];
         try
         {
             using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -767,12 +818,7 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
             {
                 int n = await peerStream.ReadAsync(drainBuf, drainCts.Token);
                 if (n <= 0) break;
-                if (prefix.Length < 1024)
-                {
-                    int toCopy = (int)Math.Min(n, 1024 - prefix.Length);
-                    prefix.Write(drainBuf, 0, toCopy);
-                }
-                totalRead += n;
+                received.Write(drainBuf, 0, n);
             }
         }
         catch (IOException)
@@ -784,18 +830,21 @@ VALUES (last_insert_rowid(), $cid, $ik, $seg)";
             // Expected if the server aborted the socket with RST.
         }
 
-        Assert.True(totalRead > 0, "Expected partial response bytes before write timeout.");
-        var prefixText = Encoding.ASCII.GetString(prefix.ToArray());
-        Assert.StartsWith("HTTP/1.1 200 OK\r\n", prefixText);
-        var contentLengthLine = prefixText
+        var receivedBytes = received.ToArray();
+        var receivedText = Encoding.ASCII.GetString(receivedBytes);
+        Assert.StartsWith("HTTP/1.1 200 OK\r\n", receivedText);
+        var headerEnd = receivedText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        Assert.True(headerEnd > 0, "Expected complete HTTP response headers before write timeout.");
+        var contentLengthLine = receivedText[..headerEnd]
             .Split("\r\n")
             .FirstOrDefault(l => l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase));
         Assert.NotNull(contentLengthLine);
-        long declaredLength = long.Parse(contentLengthLine!.Split(':')[1].Trim());
-        Assert.True(declaredLength >= 8L * 1024 * 1024, $"Expected >= 8 MB response, got {declaredLength} bytes.");
+        int declaredLength = int.Parse(contentLengthLine!.Split(':')[1].Trim());
+        Assert.True(declaredLength > 0);
+        int receivedBodyBytes = receivedBytes.Length - (headerEnd + 4);
         Assert.True(
-            totalRead < declaredLength,
-            $"Expected stalled response write to abort before full {declaredLength} bytes, but read {totalRead} bytes.");
+            receivedBodyBytes < declaredLength,
+            $"Expected stalled response write to abort before full {declaredLength} bytes, but read {receivedBodyBytes} body bytes.");
     }
 
     [Fact]

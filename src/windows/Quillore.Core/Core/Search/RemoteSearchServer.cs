@@ -80,6 +80,8 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         }
     }
 
+    internal Func<NetworkStream, Stream>? WrapResponseStreamForTesting { get; set; }
+
     public RemoteSearchServer(
         RemoteSearchServerConfiguration configuration,
         OnnxSearchService? searchService = null,
@@ -351,6 +353,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                 readCts.CancelAfter(ConnectionReadTimeout);
 
                 var (readStatus, request) = await ReadHttpRequestAsync(stream, readCts.Token).ConfigureAwait(false);
+                var responseStream = WrapResponseStreamForTesting?.Invoke(stream) ?? stream;
                 if (readStatus != 0)
                 {
                     var (reason, msg) = readStatus switch
@@ -360,12 +363,12 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
                         431 => ("Request Header Fields Too Large", "headers too large"),
                         _ => ("Bad Request", "malformed HTTP request"),
                     };
-                    await SendJsonResponseAsync(stream, readStatus, reason, ErrorBody(msg), serverCt).ConfigureAwait(false);
+                    await SendJsonResponseAsync(responseStream, readStatus, reason, ErrorBody(msg), serverCt).ConfigureAwait(false);
                     return;
                 }
 
                 var (status, reasonPhrase, responseBody) = await RouteAsync(request!, serverCt).ConfigureAwait(false);
-                await SendJsonResponseAsync(stream, status, reasonPhrase, responseBody, serverCt).ConfigureAwait(false);
+                await SendJsonResponseAsync(responseStream, status, reasonPhrase, responseBody, serverCt).ConfigureAwait(false);
             }
         }
         catch
@@ -793,7 +796,7 @@ public sealed class RemoteSearchServer : IAsyncDisposable, IDisposable
         JsonSerializer.SerializeToUtf8Bytes(new { error = message }, WireJsonOptions);
 
     private async Task SendJsonResponseAsync(
-        NetworkStream stream,
+        Stream stream,
         int status,
         string reason,
         byte[] body,
