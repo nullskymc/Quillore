@@ -390,10 +390,17 @@ public actor QuilloreSearchService {
         let normalizedRoot = vaultRoot.standardizedFileURL
         let attachments: [String: String]
         let matchedSources: [String: String]
-        if let store = try? borrowStore(vaultRoot: normalizedRoot) {
-            let keys = result.response.results.map(\.itemKey)
-            attachments = (try? pdfKeys(store: store, itemKeys: keys)) ?? [:]
-            matchedSources = (try? inferHitSources(store: store, hits: result.response.results, query: cleaned)) ?? [:]
+        let searchHits = result.response.results
+        if !searchHits.isEmpty,
+           let store = try? borrowStore(vaultRoot: normalizedRoot),
+           let hydrated = try? store.database.read({ database -> ([String: String], [String: String]) in
+               let keys = searchHits.map(\.itemKey)
+               let pdfMap = (try? Self.pdfKeys(database: database, itemKeys: keys)) ?? [:]
+               let sourceMap = (try? Self.inferHitSources(database: database, hits: searchHits, query: cleaned)) ?? [:]
+               return (pdfMap, sourceMap)
+           }) {
+            attachments = hydrated.0
+            matchedSources = hydrated.1
         } else {
             attachments = [:]
             matchedSources = [:]
@@ -597,71 +604,138 @@ public actor QuilloreSearchService {
         releaseTask = nil
     }
 
-    private func pdfKeys(store: LibraryStore, itemKeys: [String]) throws -> [String: String] {
+    private static func pdfKeys(database: Database, itemKeys: [String]) throws -> [String: String] {
         guard !itemKeys.isEmpty else { return [:] }
-        return try store.database.read { database in
-            var found: [String: String] = [:]
-            for key in itemKeys where found[key] == nil {
-                if let attachment = try String.fetchOne(
-                    database,
-                    sql: """
-                    SELECT zotero_key FROM attachments
-                    WHERE parent_item_key = ? AND content_type = 'application/pdf'
-                    ORDER BY CASE local_state WHEN 'present' THEN 0 WHEN 'dirty' THEN 1 ELSE 2 END, zotero_key
-                    LIMIT 1
-                    """,
-                    arguments: [key]
-                ) {
-                    found[key] = attachment
-                }
+        let uniqueKeys = Array(Set(itemKeys)).sorted()
+        var found: [String: String] = [:]
+        found.reserveCapacity(uniqueKeys.count)
+        let batchSize = 500
+        var index = 0
+        while index < uniqueKeys.count {
+            let end = min(index + batchSize, uniqueKeys.count)
+            let batch = Array(uniqueKeys[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let rows = try Row.fetchAll(
+                database,
+                sql: """
+                SELECT parent_item_key, zotero_key
+                FROM (
+                    SELECT
+                        parent_item_key,
+                        zotero_key,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY parent_item_key
+                            ORDER BY CASE local_state WHEN 'present' THEN 0 WHEN 'dirty' THEN 1 ELSE 2 END, zotero_key
+                        ) AS rn
+                    FROM attachments
+                    WHERE parent_item_key IN (\(placeholders))
+                      AND content_type = 'application/pdf'
+                )
+                WHERE rn = 1
+                """,
+                arguments: StatementArguments(batch)
+            )
+            for row in rows {
+                let parentKey: String = row["parent_item_key"]
+                let attachmentKey: String = row["zotero_key"]
+                found[parentKey] = attachmentKey
             }
-            return found
+            index = end
         }
+        return found
     }
 
-    private func inferHitSources(store: LibraryStore, hits: [SearchHit], query: String) throws -> [String: String] {
+    private static func inferHitSources(database: Database, hits: [SearchHit], query: String) throws -> [String: String] {
         guard !hits.isEmpty else { return [:] }
-        let keywords = SearchTextTokenizer.queryKeywords(from: query).map { $0.lowercased() }
-        return try store.database.read { database in
-            var sources: [String: String] = [:]
-            for hit in hits {
-                if hit.pageNum != nil || !hit.passages.isEmpty {
-                    sources[hit.itemKey] = "pdf"
-                    continue
-                }
-                if !keywords.isEmpty {
-                    let annRows = try Row.fetchAll(
-                        database,
-                        sql: "SELECT text, comment FROM annotations WHERE parent_item_key = ?",
-                        arguments: [hit.itemKey]
-                    )
-                    let annMatched = annRows.contains { row in
-                        let combined = ((row["text"] as String?) ?? "") + " " + ((row["comment"] as String?) ?? "")
-                        let lower = combined.lowercased()
-                        return keywords.contains { lower.contains($0) }
-                    }
-                    if annMatched {
-                        sources[hit.itemKey] = "annotation"
-                        continue
-                    }
-                    let noteTexts = try String.fetchAll(
-                        database,
-                        sql: "SELECT markdown FROM notes WHERE parent_item_key = ?",
-                        arguments: [hit.itemKey]
-                    )
-                    let noteMatched = noteTexts.contains { text in
-                        let lower = text.lowercased()
-                        return keywords.contains { lower.contains($0) }
-                    }
-                    if noteMatched {
-                        sources[hit.itemKey] = "note"
-                        continue
-                    }
-                }
-                sources[hit.itemKey] = "meta"
+        var sources: [String: String] = [:]
+        sources.reserveCapacity(hits.count)
+
+        var candidateKeySet: Set<String> = []
+        for hit in hits {
+            if hit.pageNum != nil || !hit.passages.isEmpty {
+                sources[hit.itemKey] = "pdf"
+            } else if sources[hit.itemKey] == nil {
+                candidateKeySet.insert(hit.itemKey)
             }
-            return sources
         }
+        candidateKeySet.subtract(sources.keys)
+        let candidateKeys = candidateKeySet.sorted()
+        guard !candidateKeys.isEmpty else { return sources }
+
+        var seenKeywords: Set<String> = []
+        var keywords: [String] = []
+        for raw in SearchTextTokenizer.queryKeywords(from: query) {
+            let lowered = raw.lowercased()
+            if !lowered.isEmpty && seenKeywords.insert(lowered).inserted {
+                keywords.append(lowered)
+            }
+        }
+
+        if !keywords.isEmpty {
+            let matchClauses = Array(repeating: "instr(lowered_content, ?) > 0", count: keywords.count)
+                .joined(separator: " OR ")
+            let batchSize = 500
+
+            var annotationMatched: Set<String> = []
+            var index = 0
+            while index < candidateKeys.count {
+                let end = min(index + batchSize, candidateKeys.count)
+                let batch = Array(candidateKeys[index..<end])
+                let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                let matched = try String.fetchAll(
+                    database,
+                    sql: """
+                    SELECT DISTINCT parent_item_key
+                    FROM (
+                        SELECT
+                            parent_item_key,
+                            quillore_lower(COALESCE(text, '') || ' ' || COALESCE(comment, '')) AS lowered_content
+                        FROM annotations
+                        WHERE parent_item_key IN (\(placeholders))
+                    )
+                    WHERE \(matchClauses)
+                    """,
+                    arguments: StatementArguments(batch + keywords)
+                )
+                for key in matched {
+                    annotationMatched.insert(key)
+                    sources[key] = "annotation"
+                }
+                index = end
+            }
+
+            let remainingKeys = candidateKeys.filter { !annotationMatched.contains($0) }
+            index = 0
+            while index < remainingKeys.count {
+                let end = min(index + batchSize, remainingKeys.count)
+                let batch = Array(remainingKeys[index..<end])
+                let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                let matched = try String.fetchAll(
+                    database,
+                    sql: """
+                    SELECT DISTINCT parent_item_key
+                    FROM (
+                        SELECT
+                            parent_item_key,
+                            quillore_lower(markdown) AS lowered_content
+                        FROM notes
+                        WHERE parent_item_key IN (\(placeholders))
+                    )
+                    WHERE \(matchClauses)
+                    """,
+                    arguments: StatementArguments(batch + keywords)
+                )
+                for key in matched {
+                    sources[key] = "note"
+                }
+                index = end
+            }
+        }
+
+        for key in candidateKeys where sources[key] == nil {
+            sources[key] = "meta"
+        }
+        return sources
     }
 
     private static func clip(_ text: String) -> String {
